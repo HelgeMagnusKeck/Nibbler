@@ -10,7 +10,7 @@
 
 <p align="center"><b>832 tok/s</b> rewriting a file · <b>257 tok/s</b> writing new code · <b>589 tok/s</b> with 8 requests at
 once · <b>6,232 tok/s</b> reading a 32K prompt. A 35-billion-parameter model on a <i>laptop</i>, about 3x as fast as
-llama.cpp on the same machine. <sub>(<a href="#speed">how it was measured</a>)</sub></p>
+llama.cpp on the same machine.<br><a href="#how-it-is-measured">How it is measured ↓</a></p>
 
 ---
 
