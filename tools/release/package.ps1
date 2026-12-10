@@ -1,6 +1,6 @@
 # package.ps1 - makes the release for other N1X laptops: a staging folder and Nibbler-<version>-win-arm64.zip with
 # bin\nibbler.exe from a build, the installer (Install Nibbler.cmd, install.ps1, uninstall.ps1, models.json), the
-# start/stop scripts, the licenses, INSTALL.txt, a side file that models.json marks "bundled" (none since 0.1.1: the
+# start/stop scripts, the shortcuts' icon, the licenses, INSTALL.txt, a side file that models.json marks "bundled" (none since 0.1.1: the
 # installer downloads it from Hugging Face) and SHA256SUMS. It checks the exe's DLLs (dumpbin), runs it once with --fake (no GPU) and refuses to zip when a text
 # file holds a private string. It builds nothing. Plain ASCII source; runs in Windows PowerShell 5.1 and pwsh 7.
 #   package.ps1                              build\relbuild (tools\release\build-release.ps1), else the newest
@@ -44,6 +44,8 @@ $Payload = [ordered]@{
     'tools\start-nibbler.ps1' = 'start-nibbler.ps1'; 'tools\stop-nibbler.ps1' = 'stop-nibbler.ps1'; 'tools\banner.ps1' = 'banner.ps1'
     'tools\Start Nibbler.cmd' = 'Start Nibbler.cmd'; 'tools\Stop Nibbler.cmd' = 'Stop Nibbler.cmd'; 'LICENSE' = 'LICENSE'
 }
+# copied byte for byte (the shortcuts' icon: tools\release\make_icon.py)
+$Binary = [ordered]@{ 'installer\nibbler.ico' = 'nibbler.ico' }
 
 function Say([string]$Text, [string]$Color = 'Gray') { Write-Host $Text -ForegroundColor $Color }
 function Fail([string]$Text) { Say $Text Red; exit 1 }
@@ -85,6 +87,11 @@ foreach ($k in $Payload.Keys) {
     $t = [IO.File]::ReadAllText($from)
     if ($t -match '[^\x00-\x7F]') { Fail "$k is not plain ASCII (Windows PowerShell 5.1 would misread it)." }
     [IO.File]::WriteAllText((Join-Path $stage $Payload[$k]), ($t -replace "`r?`n", "`r`n"), [Text.Encoding]::ASCII)
+}
+foreach ($k in $Binary.Keys) {
+    $from = Join-Path $Repo $k
+    if (-not (Test-Path -LiteralPath $from)) { Fail "Missing $from" }
+    Copy-Item -LiteralPath $from -Destination (Join-Path $stage $Binary[$k])
 }
 
 # ---- The bundled side file must be the one models.json names --------------------------------------------------------
@@ -171,7 +178,7 @@ if (-not $NoSmoke) {
 
 # ---- No private strings in the text files ---------------------------------------------------------------------------
 $found = @()
-foreach ($f in Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object { $_.FullName -notlike "$stage\bin\*" -and $_.FullName -notlike "$stage\models\*" }) {
+foreach ($f in Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object { $_.FullName -notlike "$stage\bin\*" -and $_.FullName -notlike "$stage\models\*" -and $_.Extension -ne '.ico' }) {
     $n = 0
     foreach ($line in [IO.File]::ReadAllLines($f.FullName)) {
         $n++

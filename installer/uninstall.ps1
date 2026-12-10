@@ -19,7 +19,7 @@ $ErrorActionPreference = 'Continue'
 # What install.ps1 copies to the install folder, besides bin\ and logs\
 $ProgramFiles = @('start-nibbler.ps1', 'stop-nibbler.ps1', 'banner.ps1', 'Start Nibbler.cmd', 'Stop Nibbler.cmd',
                   'uninstall.ps1', 'Uninstall Nibbler.cmd', 'models.json', 'LICENSE', 'THIRD-PARTY-NOTICES.md',
-                  'package.json', 'INSTALL.txt', 'settings.json', 'settings.json.bad')
+                  'package.json', 'INSTALL.txt', 'nibbler.ico', 'settings.json', 'settings.json.bad')
 
 function Say([string]$Text, [string]$Color = 'Gray') { Write-Host $Text -ForegroundColor $Color }
 $CanAsk = -not $Unattended
@@ -109,6 +109,13 @@ if ((Test-Path -LiteralPath $url) -and -not @(Get-ChildItem -LiteralPath $menu -
 if ((Test-Path -LiteralPath $menu) -and -not @(Get-ChildItem -LiteralPath $menu -Force).Count) { Remove-Item -LiteralPath $menu -Force }
 $desk = [Environment]::GetFolderPath('Desktop')
 foreach ($n in 'Start Nibbler.lnk', 'Stop Nibbler.lnk') { Remove-Shortcut (Join-Path $desk $n) }
+# The sign-in entry runs powershell.exe, so it is matched by the start script it names
+$startup = Join-Path ([Environment]::GetFolderPath('Startup')) 'Start Nibbler.lnk'
+if ((Test-Path -LiteralPath $startup) -and
+    $sh.CreateShortcut($startup).Arguments.IndexOf(('"{0}"' -f (Join-Path $TargetFull 'start-nibbler.ps1')), [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    Remove-Item -LiteralPath $startup -Force
+    Say "  removed  $startup"
+}
 
 # ---- Program files -----------------------------------------------------------------------------------------------
 foreach ($d in 'bin', 'logs') {

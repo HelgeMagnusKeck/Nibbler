@@ -6,6 +6,7 @@
 #   start-nibbler.ps1 -Port 8086       another port (one server per port)
 #   start-nibbler.ps1 -PromptK8 off    prompt chunks on the 4-bit weights like decoding (faster writing after short
 #                                      prompts, ~6 % slower reading); on: the 8-bit prompt path; empty: the build's default
+#   start-nibbler.ps1 -Minimized       the server window starts minimized (the installer's sign-in entry uses it)
 # Installed by installer\install.ps1 (bin\nibbler.exe next to this script): that nibbler.exe, the model files in
 # models\, the defaults from settings.json (the options above still win), the log in logs\nibbler-<port>.log.
 param(
@@ -16,7 +17,8 @@ param(
     [string]$Listen = '127.0.0.1',   # 0.0.0.0 for the LAN (then also set an API key below)
     [string]$ApiKey = '',       # empty: no key
     [ValidateSet('', 'on', 'off')][string]$PromptK8 = '',  # NIBBLER_PROMPT_K8 for this server; empty: the build's default
-    [switch]$Fake               # tests only: the fake engine (no GPU, no weights; it still reads the tokenizer)
+    [switch]$Fake,              # tests only: the fake engine (no GPU, no weights; it still reads the tokenizer)
+    [switch]$Minimized          # the server window starts minimized
 )
 
 $Repo = Split-Path -Parent $PSScriptRoot
@@ -102,7 +104,8 @@ $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
 Write-Host "Starting $exe"
 Write-Host "  port $Port, context $Ctx, $Slots slots, listening on $Listen; log $log"
 if ($PromptK8) { Write-Host "  8-bit prompt path: $PromptK8" }
-$proc = Start-Process $shell -ArgumentList '-NoProfile', '-NoExit', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $enc -PassThru
+$style = if ($Minimized) { 'Minimized' } else { 'Normal' }
+$proc = Start-Process $shell -ArgumentList '-NoProfile', '-NoExit', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $enc -WindowStyle $style -PassThru
 
 # ---- Wait until it answers ----------------------------------------------------
 $t0 = Get-Date

@@ -202,6 +202,10 @@ double-click **`Install Nibbler.cmd`**.
 **Use:** Start Menu → Nibbler → **Start Nibbler**. The server listens on `http://127.0.0.1:8085`. Settings (port,
 context, slots, LAN access, API key) are in `settings.json` in the install folder.
 
+**Start with Windows:** the installer asks whether Nibbler should start when you sign in (no by default;
+`-Autostart` says yes without asking). Its window then opens minimized, and it holds about 29 GB of GPU memory until
+you stop it. Run the installer again to change the answer.
+
 **Offline:** `Install Nibbler.cmd -Source E:\models -Link` takes the model files from a folder or drive instead of
 downloading them (`-Link` makes hard links on the same drive).
 

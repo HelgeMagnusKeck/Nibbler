@@ -19,6 +19,7 @@ Install
                                name); -Link makes hard links instead of copies when it is on the same drive
      -Port 8086                another port for the server
      -DesktopShortcuts         Start and Stop on the desktop too;  -NoShortcuts: no shortcuts at all
+     -Autostart                start Nibbler when you sign in to Windows (the installer asks; no by default)
      -Unattended               ask nothing;  -Verify: check every model file again;  -Force: skip failed checks
   Running the installer again repairs or updates an installation; model files that are already right are kept.
 
@@ -27,6 +28,8 @@ Use
   http://127.0.0.1:8085 with an OpenAI-style API (/v1/chat/completions, /v1/completions, /v1/responses), an
   Anthropic-style API (/v1/messages), and a dashboard at http://127.0.0.1:8085/ (Start Menu > Nibbler Dashboard).
   The model id is qwen4-35b-a3b-nibbler. Stop Nibbler frees the GPU memory again.
+  Started with Windows (-Autostart, or "yes" when the installer asks), its window opens minimized at sign-in and
+  holds about 29 GB of GPU memory until you stop it. Run the installer again to change that.
 
 Settings
   settings.json in the install folder: port, ctx (context length in tokens), slots (requests at once), listen

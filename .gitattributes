@@ -5,3 +5,5 @@
 *.safetensors binary
 *.experts binary
 *.tsv text eol=lf
+*.ico binary
+*.png binary

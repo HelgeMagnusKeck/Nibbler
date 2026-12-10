@@ -8,6 +8,7 @@
 #                                        -Link: hard links instead of copies when the folder is on the same drive
 #   install.ps1 -Port 8086               the server's port (kept in settings.json)
 #   install.ps1 -NoShortcuts             no Start Menu or desktop shortcuts; -DesktopShortcuts: Start/Stop on the desktop
+#   install.ps1 -Autostart               start Nibbler (minimized) when this user signs in to Windows; asked otherwise
 #   install.ps1 -Unattended              ask nothing, take the defaults
 #   install.ps1 -Verify                  hash every model file again (a rerun trusts files it checked before)
 #   install.ps1 -Force                   install even when a check of this PC fails
@@ -19,6 +20,7 @@ param(
     [int]$Port = 0,
     [switch]$NoShortcuts,
     [switch]$DesktopShortcuts,
+    [switch]$Autostart,
     [switch]$Unattended,
     [switch]$Verify,
     [switch]$Force,
@@ -36,7 +38,7 @@ $Defaults = [ordered]@{ port = 8085; ctx = 196608; slots = 8; listen = '127.0.0.
 # Copied to the install folder (uninstall.ps1 removes the same list). The first ones must be in the package.
 $Required = @('start-nibbler.ps1', 'stop-nibbler.ps1', 'banner.ps1', 'Start Nibbler.cmd', 'Stop Nibbler.cmd',
               'uninstall.ps1', 'Uninstall Nibbler.cmd', 'models.json', 'LICENSE', 'THIRD-PARTY-NOTICES.md')
-$Optional = @('package.json', 'INSTALL.txt')
+$Optional = @('package.json', 'INSTALL.txt', 'nibbler.ico')
 
 function Say([string]$Text, [string]$Color = 'Gray') { Write-Host $Text -ForegroundColor $Color }
 function GB([double]$Bytes) { '{0:N1} GB' -f ($Bytes / 1GB) }
@@ -499,12 +501,16 @@ foreach ($k in @($Cache.Keys)) { if (-not $known.ContainsKey(($k -replace '/', '
 Save-Cache
 
 # ---- Shortcuts ----------------------------------------------------------------------------------------------------
-function New-Shortcut([string]$Path, [string]$To, [string]$Description) {
+$Icon = Join-Path $TargetFull 'nibbler.ico'
+function New-Shortcut([string]$Path, [string]$To, [string]$Description, [string]$Arguments = '', [int]$WindowStyle = 1) {
     $sh = New-Object -ComObject WScript.Shell
     $l = $sh.CreateShortcut($Path)
     $l.TargetPath = $To
+    $l.Arguments = $Arguments
     $l.WorkingDirectory = $TargetFull
     $l.Description = $Description
+    $l.WindowStyle = $WindowStyle            # 1 normal, 7 minimized
+    if (Test-Path -LiteralPath $Icon) { $l.IconLocation = "$Icon,0" }
     $l.Save()
 }
 if (-not $NoShortcuts) {
@@ -515,7 +521,8 @@ if (-not $NoShortcuts) {
     New-Shortcut (Join-Path $menu 'Start Nibbler.lnk') (Join-Path $TargetFull 'Start Nibbler.cmd') 'Start the Nibbler server'
     New-Shortcut (Join-Path $menu 'Stop Nibbler.lnk') (Join-Path $TargetFull 'Stop Nibbler.cmd') 'Stop the Nibbler server'
     New-Shortcut (Join-Path $menu 'Uninstall Nibbler.lnk') (Join-Path $TargetFull 'Uninstall Nibbler.cmd') 'Remove Nibbler'
-    Write-Text (Join-Path $menu 'Nibbler Dashboard.url') ("[InternetShortcut]`r`nURL=http://127.0.0.1:{0}/`r`n" -f $settings.port)
+    $urlIcon = if (Test-Path -LiteralPath $Icon) { "IconFile=$Icon`r`nIconIndex=0`r`n" } else { '' }
+    Write-Text (Join-Path $menu 'Nibbler Dashboard.url') (("[InternetShortcut]`r`nURL=http://127.0.0.1:{0}/`r`n" -f $settings.port) + $urlIcon)
     Say "  Start Menu > Nibbler: Start Nibbler, Stop Nibbler, Nibbler Dashboard, Uninstall Nibbler"
     if ($DesktopShortcuts -or (Ask '  Put Start Nibbler and Stop Nibbler on the desktop?' $false)) {
         $desk = [Environment]::GetFolderPath('Desktop')
@@ -523,6 +530,27 @@ if (-not $NoShortcuts) {
         New-Shortcut (Join-Path $desk 'Stop Nibbler.lnk') (Join-Path $TargetFull 'Stop Nibbler.cmd') 'Stop the Nibbler server'
         Say "  Desktop: Start Nibbler, Stop Nibbler"
     }
+}
+# Start at sign-in: Windows PowerShell (always there) runs start-nibbler.ps1 without a window of its own; the server's
+# window opens minimized. Not "Start Nibbler.cmd": it waits for a key at the end. A rerun keeps what was chosen before;
+# -NoShortcuts leaves it as it is.
+$startup = Join-Path ([Environment]::GetFolderPath('Startup')) 'Start Nibbler.lnk'
+$startScript = Join-Path $TargetFull 'start-nibbler.ps1'
+# only a shortcut that starts this installation counts (one of another installation is replaced only when the user
+# says yes or gives -Autostart)
+$hadAutostart = (Test-Path -LiteralPath $startup) -and
+    ((New-Object -ComObject WScript.Shell).CreateShortcut($startup).Arguments.IndexOf("`"$startScript`"", [StringComparison]::OrdinalIgnoreCase) -ge 0)
+$autostartOn = $hadAutostart
+if ($Autostart -or (-not $NoShortcuts -and (Ask '  Start Nibbler when you sign in to Windows? It then holds about 29 GB of GPU memory.' $hadAutostart))) {
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    New-Shortcut $startup $ps 'Start the Nibbler server at sign-in' `
+        ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Minimized' -f $startScript) 7
+    $autostartOn = $true
+    Say "  Starts when you sign in (minimized): $startup"
+} elseif ($hadAutostart -and -not $NoShortcuts) {
+    Remove-Item -LiteralPath $startup -Force
+    $autostartOn = $false
+    Say "  No longer starts when you sign in (removed $startup)"
 }
 
 # ---- Done ---------------------------------------------------------------------------------------------------------
@@ -534,4 +562,5 @@ if ($Bad.Count) {
 }
 Say ("Nibbler is installed in {0} ({1} model files kept, {2} fetched)." -f $TargetFull, $counts.kept, $counts.got) Green
 Say ("Start it: Start Menu > Nibbler > Start Nibbler, or `"{0}`". Dashboard: http://127.0.0.1:{1}/" -f (Join-Path $TargetFull 'Start Nibbler.cmd'), $settings.port)
+if ($autostartOn) { Say 'It also starts by itself when you sign in to Windows (its window opens minimized).' }
 exit 0
