@@ -1,0 +1,281 @@
+# src/server - the OpenAI-compatible API server (nibbler)
+
+Library target `fp4_server` (links `fp4_net`, `fp4_chat`, `fp4_json`, `fp4_text`, `bcrypt`, `synchronization`) and
+the executable `nibbler.exe`. It turns HTTP requests (OpenAI chat and text completions, Anthropic Messages, OpenAI
+Responses) into `RequestSpec`s for an `Engine` and the engine's token ids
+back into Basalt-shaped JSON and SSE (docs/spec/14-api-compat.md). Today the only engine is the `FakeEngine`
+(`nibbler --fake`); the real one (src/engine) implements the same `engine_api.h`. Tests: `tests/server`
+(target `server_tests`).
+
+## Engine interface (`src/server/engine_api.h`)
+
+As design section 14: `RequestSpec` (ids, segments, sampling, max_tokens, stop_ids, top_logprobs), `Sink`
+(`progress`, `tokens`, `done`), `Finish`, `StatusSnapshot` (rows of `SlotStatus`, `n_ctx`, `total_slots`, `queued`),
+`Engine` (`open`, `submit`, `cancel`, `status`). Two additions to the sketch, both needed by Basalt's responses:
+`Sink::progress` (defaulted; `return_progress` chunks and llmtop's prefill line) and `Finish` as a struct with the
+clocks (`prompt_ms`, `predicted_ms`, `cached_tokens`, `draft_n`, `draft_accepted`, `slot`) for `usage`/`timings`.
+
+What an engine must do for this server:
+- `submit` copies the spec and returns at once; `SlotId` is a request handle, never 0, never reused.
+- Every Sink call on the launch thread; none blocks (the `Job` sink copies under a short lock and wakes the
+  connection thread with `WaitOnAddress`). Order: `progress*` while the prompt is read, `tokens*`, `done` once;
+  the Sink is never touched after `done` returns.
+- The end token (`<|im_end|>`) is delivered as the last id, then `done(stop)`; ids listed in `stop_ids` likewise.
+  `done(length)` at `max_tokens`; `done(cancelled)` after `cancel` (latched at the start of a round).
+- `TokenInfo` per id when `top_logprobs >= 0` (logprob of the written token, up to 20 alternatives).
+- `status()` is a copy of the last published snapshot; rows carry the request handle so `/slots` can name the
+  request. It is read on connection threads for every `/slots` and `/metrics` poll.
+- `Engine::open` is declared, not defined: src/engine supplies it.
+
+Third addition (M4, compatible: a trailing member with a default and a virtual with a default):
+`RequestSpec::think` (`ThinkControl`) and `virtual bool Engine::think_control() const` (false). An engine that
+returns true ends the thinking itself, in the same pass: inside the thinking (the prompt ends with `<think>`, until a
+`</think>` is written) it writes `wrap` after `budget` thinking tokens, writes `close` instead of an end token
+(the end token is not delivered) and after `loop_tokens` equal tokens in a row, and writes `after` (a forced call's
+opening) right after every `</think>`, its own or the model's. The ids it writes itself go through `Sink::tokens`
+like generated ones (TokenInfo with logprob 0 and no alternatives), count against `max_tokens` and `predicted_n`,
+and the model then goes on from them. An engine that returns false never sees `think` filled: the server then stops
+the pass (`stop_ids` = `</think>` for a forced call, else a cancel at the budget, the loop or an end token inside the
+thinking), drops what came after, and submits a further pass whose prompt is the old one plus the ids kept plus its
+own ids (`segments` gain one segment for them). That costs a prompt read per pass unless the engine reuses the
+earlier pass's cache (the FakeEngine does, A17). The real engine implements `think_control()` since M8 (forced rows,
+src/engine/README.md); `NIBBLER_THINK_CONTROL=0` in its environment turns it off for measurements.
+
+## Routes
+
+| Route | What |
+|---|---|
+| `GET /`, `/dashboard` | The dashboard page (below), text/html; no API key needed. |
+| `GET /health`, `/api/health` | `{"status": "ok"}`; no API key needed. |
+| `GET /props`, `/v1/models`, `/models`, `/v1/models/<id>` | Model id `qwen4-35b-a3b-nibbler` (`--alias`), n_ctx, slots, `build_info`. |
+| `GET /slots` | Basalt's field names, one row per slot, from the snapshot. |
+| `GET /metrics` | Basalt's JSON: the 12 newest finished requests and the totals (llmtop reads it because `build_info` starts with "basalt"). |
+| `GET /api/monitor`, `?id=`; `POST /api/monitor/clear` | Last 100 requests; detail with input (indented as Basalt, so llmtop splits the messages), reasoning, answer, tool calls, usage, as they stream. |
+| `GET /api/agents?window=S` | The monitor's requests as agents (agents.h, for the dashboard page), conversations active in the last S seconds (default 10800): `{"now", "agents": [{key, title, state, kind, requests, tools, ctx_tokens, slot, started_at, last_at, active}]}`, working ones first. 400 for a window that is not a number >= 0. |
+| `GET /api/agents/detail?key=K` | One agent's task, latest instruction, error, and its latest request's thinking, answer and tool calls (main argument), unwrapped: `{"key", "lines": [{"kind": "text\|thinking\|answer\|call\|info", "s"}]}`; `info` lines head the sections. 404 for an unknown key, 400 without one. |
+| `POST /v1/chat/completions` | Plain and streamed; reasoning_effort, tools/tool_choice (forced call), stop strings, logprobs/top_logprobs, return_progress, stream_options.include_usage, seed, sampling ranges as Basalt; keep-alive comments while the prompt is read. |
+| `POST /v1/completions` | Raw prompt (special tokens parsed), plain and streamed. |
+| `POST /v1/messages` (also `/v1/v1/...`) | Anthropic Messages as Basalt 0.7.1 (dialects.cpp rewrites it as a chat request, writers.cpp answers): system blocks, text/image/thinking/tool_use/tool_result blocks, tools with `input_schema`, `tool_choice` auto/any/tool/none, `thinking` disabled/enabled with `budget_tokens`, `output_config.effort`, `stop_sequences` (no limit; `stop_reason` `stop_sequence` with the string), typed SSE events (`message_start`, `content_block_*`, `message_delta` with usage and timings, `message_stop`, `error`). Unknown model 404 `not_found_error`. |
+| `POST /v1/messages/count_tokens` | `{"input_tokens": N}`: the prompt the same request would get (tool order included), without the engine. |
+| `POST /v1/responses` | OpenAI Responses, stateless (`previous_response_id`, `conversation`, `background`, `prompt` 400): input items (message, reasoning with `reasoning_text` or our `encrypted_content`, function_call, custom_tool_call, function_call_output; namespaces flattened), function/custom/namespace tools (hosted ones dropped), `reasoning.effort`, `max_output_tokens`, `include: ["reasoning.encrypted_content"]`; events with `sequence_number`, `response.in_progress` as keep-alive; `incomplete` at the cap. `GET`/`POST /v1/responses/<id>...` 404 `not_found`. |
+| `POST /apply-template`, `/tokenize`, `/detokenize` | As llama.cpp/Basalt (`/apply-template` with the stable tool order). |
+| other known families (`/v1/embeddings`, `/v1/audio`, ...) | 501 with a JSON error. Unknown paths 404, wrong method 405 with `Allow`. |
+
+Beyond the route table (S14 2.2, 2.8):
+- **Stable tool order** (tool_order.cpp, Basalt's): the last 64 tool name orders are remembered; a request whose
+  tools share at least half their names with a remembered order (the one sharing most, ties to the newest) gets
+  the known names in that order, then the new ones as sent, so a client that shuffles its tools keeps its cached
+  prompt. Fewer than 2 tools or a repeated name: as sent. Used by all three chat families, count_tokens and
+  /apply-template.
+- **Answer room and the thinking's ends**: a thinking request with a cap of 32 or more keeps
+  `min(max(512, cap/4), cap/2)` tokens for the answer (`--answer-room N` sets it, 0 off); at `cap - reserve - 16`
+  thinking tokens the server (or the engine, ThinkControl) writes Basalt's wrap-up "\n\nI have thought about this long
+  enough; time to give my answer.</think>" (a bare `</think>` when the cap has no room for it).
+  `reasoning_budget_tokens`, `thinking_budget_tokens`, `reasoning_budget` or `thinking.budget_tokens` set a smaller
+  budget; a value <= 0 opts out. An end token inside the thinking becomes `</think>` and the model answers; 256 equal
+  tokens in a row (`--thinking-loop N`) close it too. A forced call (`tool_choice` required or named) with thinking
+  on gets its opening after `</think>`; after a forced call the reply ends (`tool_calls`), as Basalt.
+- **Host and Origin** (no API key only): `Host` must be an IP, `localhost`, `*.localhost`, one of the server's names
+  (listen address, PC name and `.local`, `host.docker.internal` when bound beyond loopback) or `--allowed-host`
+  (`"*"`, `.example.org`), else 403 `forbidden` (also /health). A POST under `/v1/`, `/tokenize` or `/detokenize` with
+  an `Origin` must come from `--trusted-origin`, an app scheme, the same host:port as `Host`, or a loopback/own name
+  (never an IP), else 403; and must be `application/json`, else 415.
+- **Per-token timings**: `"timings_per_token": true` puts the running `timings` in every streamed chat chunk; the
+  monitor record's `timings` is updated with every batch while the request runs (the engine's figures at the end).
+- `response_format` / `text.format` JSON stays refused with 400: S14 marks it OPTIONAL (question 6) and Basalt needs a
+  grammar engine for it.
+
+Refusals as Basalt: JSON errors with line/column, unknown model 404 `model_not_found`, prompt + max_tokens + 8 over
+the context 400 `context_length_exceeded`, images/video 400, `logit_bias` and non-text `response_format` 400.
+All refusals happen before `submit`.
+
+## Agents (`agents.h`)
+
+`list_agents(monitor, now, window, max_rows)` and `agent_details(monitor, key, width)`: the Video repo's llmtop.ps1 monitor code
+in C++, with the same rules. A conversation is the requests with the same system prompt and first user message
+(key: a hash of both, the record id without a user message); one whose first user message starts with a summary
+("Context summary:", "<summary>", ...) continues the latest conversation with the same system prompt; a request
+without tools whose system prompt or task mentions "summar" or "title" joins the conversation nearest in time (kind
+`title`/`summary` only when alone) but never gives it its title or task: a conversation without a task of its own is
+`request <id>`. An input the monitor cut (131,072 characters) is scanned message by message, and the message the cut
+fell in is closed and read too, so a very long first user message keeps its start: the request keeps its task, title
+and conversation. Kind `subagent`: a system prompt with "file search specialist" (OpenCode's
+explore) or a task that starts "You are a subagent". The title is llmtop's Task-Title (the summary's goal, tags and
+markdown taken off). States: `waiting` (queued), `reading` (no output yet), `thinking`, `writing`, `calling` (a call
+being written), `tool` (ended with tool calls, no next request yet; `done` after 15 minutes), `done`, `error` (the
+request ended in an error; the details show it). The state, slot and `ctx_tokens` are those of the latest running
+request, else the latest; a conversation's own requests go before its title/summary helpers. Where the server knows more than
+llmtop: the record carries the slot (looked up in the engine's snapshot once per pass), the prompt's tokens (at
+submit) and the tokens written so far, so `ctx_tokens` is exact (an estimate of 4 characters per token only for a
+request refused before submit). Cost: what a request's input says is read once and kept in the record
+(`agent_facts`); a call copies the list under the list lock and a few numbers of each record under its own mutex
+(100 records with 40 KB each: 0.43 ms for the first call, then 0.04 ms).
+Details wrap by code points to `width` columns (wide characters 2), at spaces where possible; `width` <= 0 keeps the
+lines as they are; controls and bidi overrides become `?`, tabs 4 spaces. Thinking and answer: their last 32,000
+characters.
+
+## Threads
+
+One thread per connection (fp4_net). The connection thread encodes the prompt, submits, then waits on its `Job`,
+turns ids into parser events and writes chunks; it polls `cancelled()` and calls `Engine::cancel` when the client
+goes. Status routes never wait for the engine. The monitor records are filled by the connection threads.
+
+## What the server costs (measured 2026-12-08, real engine, build srv)
+
+The speed test's tok/s is the final chunk's `timings.predicted_per_second`: the engine's own `decoded_n /
+predicted_ms`, where `predicted_ms` runs from the end of the prompt read to the end of the last round. A client
+that times the streamed events itself (`tests/server/stream_speed.py`, the speed test's request) sees the same
+within 0.3 %: C++ new code 131.6 tok/s engine / 131.7 client, C++ think-then-code 98.1 / 98.1, C# 91.5 / 91.5,
+JS 97.8 / 97.8. The same prompt ids and sampling (T 1, top-p 0.95, top-k 20, seed 42) through `nibbler-run` (the
+Generator alone, 1 slot, 32K context) give the same tokens at 131.25 and 97.7 tok/s, so the server adds nothing
+measurable per round (the launch thread's host time besides the spin wait: src/engine/README.md, `NIBBLER_TRACE`).
+Outside the engine's clocks a request spends about 1 ms in the server (parse, template, submit; done to the last
+write). The user's speed-test runner (dot-sourced, headless) gave C++ new code 131.9, 1 at once 137.1, 8 at once
+440.3 tok/s in the same session; the lower numbers of an earlier run came from that run's conditions, not the
+server. A thinking request that reaches its budget without `think_control()` costs a cancelled round and a re-read
+of the kept thinking (the conversation cache has no snapshot at the cut). Measured 2026-12-08 (build tc,
+`think_real.py measure off|on 3 300`, twice each, alternating): "think, then C++" with `thinking_budget_tokens` 300,
+`max_tokens` 700, seed 42, three different prompts. Off (`NIBBLER_THINK_CONTROL=0`, the server's second pass): 2
+engine passes, 5-13 tokens and 1 whole round after the budget dropped, 320 prompt tokens read again (~110 ms of
+prompt read). On (the engine's forced rows, M8): 1 pass, nothing dropped, nothing read again. The replies are
+identical in both modes, character for character; time to the last byte 7,758 / 7,254 / 6,438 ms off against
+7,536 / 7,037 / 6,174 ms on (second round 7,681 / 7,265 / 6,404 against 7,582 / 7,047 / 6,182): 99-264 ms, median
+220 ms (3 %) less per request that reaches its budget.
+
+`stream_speed.py nibbler.exe [--port P] [new|think|par:N ...]` starts nibbler, runs the cases and stops it; GPU, so
+through tools\gpu.ps1 (`-Is`, because gpu.ps1 takes a bare `-I` for one of its own parameters):
+`pwsh -File tools\gpu.ps1 -TimeoutSec 90 <basalt>\.venv\Scripts\python.exe -Is tests\server\stream_speed.py build\<name>\bin\nibbler.exe`.
+
+## nibbler
+
+`nibbler [--fake] [--host 127.0.0.1] [--port 8086] [--alias id] [--models dir] [--model-dir dir] [--drafter-dir dir]
+[--w4-file file] [--api-key k] [--ctx n] [--slots n] [--build-info text] [--late-system-as-user] [--answer-room n]
+[--thinking-loop n] [--allowed-host name] [--trusted-origin url] [--fake-speed tok/s] [--fake-read tok/s]
+[--fake-round n] [--fake-reply n] [--fake-think-control]`. Without `--fake` it runs the real engine (refused in a build
+without src/engine). The tokenizer comes from the checkpoint folder.
+
+Model files (src/model/paths.h): `--models <root>` names a models folder that holds `qwen4-nvfp4\` (the checkpoint:
+`config.json`, `tiktoken.model`, `tokenizer_config.json`, the 11 `model-000NN-of-00011.safetensors`), `dflash2\`
+(`config.json`, `model.safetensors`) and `w4\dense-nvfp4.safetensors` (the dense_w4 side file, in a folder of its own
+because the loader reads every `*.safetensors` of a folder). Without `--models`: `<exe dir>\..\models` when that
+folder exists (the installed layout `<dir>\bin\nibbler.exe` + `<dir>\models\`), else this machine's development
+folders under `<models>`. `--model-dir`, `--drafter-dir` and `--w4-file` override single paths;
+`NIBBLER_W4_FILE` / `NIBBLER_W4_SHA256` in the environment still override the side file and its hash. The first
+output line says where the files came from (`nibbler: model files: ...`). Before anything else starts, the files the
+run needs are checked (the fake engine: the tokenizer's two; the real engine: the checkpoint's and the drafter's); a
+missing one stops the start with exit code 1 and a plain message on stderr: the file, the folder it was expected in,
+where that folder came from, and "run the Nibbler installer again, or start with --models". A missing side file is not
+an error: the engine starts without dense_w4 (slower) and says so.
+
+Other start errors in plain words (stderr, exit code 1): not an N1X ("this build runs only on the NVIDIA N1X (compute
+capability 12.1)"), a driver older than the CUDA runtime ("update the NVIDIA driver to 616.41 or later"), a GPU share
+without room for the device block (the GiB needed and free, and "NVIDIA app > System > Advanced > GPU memory (set at
+least 32 GB), then restart"), and too little free RAM for the pinned tables (checked with `GlobalMemoryStatusEx`
+before the first big allocation, src/engine core.cpp `check_ram`).
+
+`tests/server/installed_layout.py <nibbler.exe>` (CPU only, `--fake`, ~5 s) builds the installed layout in a temp
+folder (a copy of nibbler.exe in `bin\`, the tokenizer's two files in `models\qwen4-nvfp4\`) and checks that the
+server finds it without `--models`, that `--models` overrides it, the missing-file and missing-folder messages, and the
+fallback to the development folders: `<basalt>\.venv\Scripts\python.exe -I tests\server\installed_layout.py
+build\<name>\bin\nibbler.exe`.
+
+## Start and stop (`tools/start-nibbler.ps1`, `tools/stop-nibbler.ps1`)
+
+`tools\Start Nibbler.cmd` starts the newest build under `build\` (the folder with the newest `bin\nibbler.exe`) in its
+own window, titled "Nibbler server :8085", and waits until `/health` answers (about 10-15 s), then prints the dashboard's address. The window shows the
+server's output and stays open if the server ends, so an error stays readable; the output also goes to
+`build\<build>\nibbler-<port>.log`. If the port already has a Nibbler server it says so and starts nothing. The
+settings are the script's parameters: port 8085, context 196608 (fits the Surface's 32 GB GPU share with 8 slots),
+8 slots, 127.0.0.1, no API key.
+
+`tools\Stop Nibbler.cmd` stops the server on port 8085 and closes its window, but leaves it running while requests
+are in progress (it lists them); `-Force` stops it anyway. Both run in Windows PowerShell 5.1 and pwsh 7:
+
+```
+pwsh -File tools\start-nibbler.ps1 -Build int17     that build instead of the newest
+pwsh -File tools\start-nibbler.ps1 -Port 8086 -Ctx 131072 -Slots 4
+pwsh -File tools\stop-nibbler.ps1 -Force
+```
+
+## Dashboard (`dashboard.html`, http://127.0.0.1:8085/)
+
+A live page nibbler.exe serves itself at `/` and `/dashboard`: status, uptime, context and build; writing and reading
+tok/s, requests running of the slots and agents working; charts of the speeds and of the requests running over the
+last 5 minutes (a table view beside them); one card per slot (reading with its progress and cached part, writing
+with tokens of the cap, t/s, draft acceptance, context; a request that just ended shows for 6 s); the finished
+requests (from `/metrics`, kept by the page up to 50); the agents (`/api/agents`), and per agent a panel with its
+task, thinking (folded), answer and tool calls as they stream, following the end unless scrolled up (`#agent=KEY` in
+the URL reopens it; an agent whose request ended in an error shows `error` in red in the list and the panel's
+head). One HTML file with inline CSS, JS and SVG that loads nothing from elsewhere (a policy header
+says so too); `embed.cmake` compiles it into the exe as a generated header, so edit the .html and rebuild.
+
+It reads only `/health`, `/props`, `/slots`, `/metrics`, `/api/agents` and `/api/agents/detail`, all from snapshots
+and the monitor, never waiting for the launch thread: `/metrics` then `/slots` every 1.5 s, the agents every 3 s (6 s
+while a panel is open; its detail every 1.5 s), `/props` every 30 s; about 2 requests per second, every 10 s (agents
+30 s) while the tab is hidden. The speeds are llmtop's: the deltas of `/metrics`' totals plus the running slots. With
+`--api-key` the page itself loads without the key, asks for it at the first 401, keeps it in the browser's
+localStorage and sends it as `Authorization: Bearer`. Without a key the Host check applies as on every route
+(127.0.0.1, an IP, the PC's name); to open it from another PC, start the server with `--host 0.0.0.0` (and a key).
+
+## FakeEngine (`fake_engine.h`)
+
+Deterministic: a launch thread with rows (slots), prompt read at `prompt_tok_s` with progress per 256 tokens,
+`tokens_per_round` ids per round at `decode_tok_s`, cancel latched per round, a prefix cache of the last 16
+conversations (cancelled ones kept). Replies: thinking text when the prompt ends with `<think>`; a tool call to the
+first offered tool when the last turn is the user's; else "Fake reply to a prompt of N tokens. " and a repeating
+paragraph. Directives in the prompt text: `fake:tokens=N`, `fake:nocall`, `fake:fail=N`, `fake:think=N`,
+`fake:thinkend` (the thinking ends with an end token), `fake:loop` (one token forever inside the thinking). A prompt
+whose turn holds an unclosed `<tool_call>` (a forced opening) gets the rest of that call. With
+`FakeOptions::think_control` (`--fake-think-control`) it honours `RequestSpec::think` as described above.
+`script(prompt, reply, info)` replays exact ids and logprobs (the golden tests).
+
+## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard]`, 10 s)
+
+- golden: the 27 captured Basalt requests (tests/golden/basalt/agent and chat) with Basalt's ids and logprobs as
+  scripts: prompt ids, key order, content, reasoning, tool calls, finish, usage, cached tokens, logprobs, stream
+  chunk kinds, monitor records and llmtop's message split. 2102 checks.
+- routes, errors (32 refusals, none reaching the engine, median 0.3 ms), stream (progress, keep-alive, stop
+  strings, caps, thinking, calls, forced call, logprobs, errors mid-stream, raw), cancel (6 disconnects: slot free
+  after median 12 ms, slowest 20 ms with 20 ms rounds; queued and plain; shutdown), parallel (12 streams on 4 slots;
+  400 status reads during a 32K-token read: median 0.3 ms, p99 0.8 ms), curl.exe (HTTP/1.1 and 1.0 streams, plain,
+  2 MB body with `Expect: 100-continue`, aborted stream).
+- dialects: the 27 goldens rewritten as Messages and Responses requests, plain and streamed (108 requests): the
+  scripts match only identical prompt ids, so each must encode to Basalt's prompt; content, reasoning, calls, stop
+  reason, input/output tokens against Basalt's chat answers; event order and sequence numbers; count_tokens equals
+  the prompt ids. 1136 checks.
+- details (Messages/Responses refusals, aliases, stop sequences, stateless ids, encrypted reasoning, /slots `api`),
+  order (tool order), think (answer room, explicit budgets and opt-out, end token and loop in the thinking, forced
+  named/required calls with thinking, also after the wrap-up, via chat, Messages and Responses, once with the
+  server's passes and once with the engine's ThinkControl), security (16 Host/Origin cases, key bypass,
+  timings_per_token, live monitor timings), curl2 (curl.exe on Messages and Responses streams, count_tokens).
+- agents: hand-made monitor records: a multi-turn conversation through every state, title requests joining (also
+  one running beside the conversation's call), a summary continuing (and one with another system prompt not), a
+  subagent of each kind, an error (also after a call, and a later request ending it), helper requests alone, a cut
+  input (Anthropic `system`), cut first user messages (a string, a text part, a cut system prompt) beside title
+  requests that must not lend their titles, cuts at every offset of an escape, the window, details and their wrapping
+  (widths 30/10/9 and 0, CJK by columns, controls). Then the routes with the FakeEngine: a plain answer and a tool
+  call, the follow-up joining, the detail, a running request's slot and state, an engine error (`fake:fail`), the
+  refusals.
+- dashboard: `/`, `/dashboard` and `/dashboard/` give the page (text/html, its marker, policy and cache headers; HEAD
+  without a body), the routes it reads answer, it knows every agent state (error in red), it names no other site, a
+  foreign Host gets 403 without a key; with a key the page loads without it while its data routes answer 401 without
+  and 200 with it.
+- `think_real.py nibbler.exe check` (M8; GPU, through tools\gpu.ps1 with `-Is`): the think cases against the REAL
+  engine on port 8098 (started and stopped by the script): answer room (cap 200: 84 + 16 reasoning tokens),
+  budget 50, Messages `budget_tokens`, Responses reasoning tokens, a forced named call after the wrap-up, a forced
+  required call after the model's own `</think>`, a loop of one token (`--thinking-loop 32`, if the model repeats);
+  each must be one engine pass (counted from the `NIBBLER_TRACE` request lines). `think_real.py nibbler.exe measure
+  on|off [N] [budget]`: the measurement below. The engine-level cases are `forward_tests think` (src/engine/README.md).
+
+## Known limits
+
+- Not implemented: grammar (`response_format` / `text.format` JSON, custom tools with a grammar get it only as
+  description text), `logit_bias`, images and video (Messages image blocks and Responses `input_image` are refused
+  with 400 as on the chat route), logprobs on Messages and Responses, `OPTIONS` (CORS preflight), Anthropic
+  `signature` checks (we send ""), Responses `store` (always false) and stored responses.
+- Without `Engine::think_control()` the thinking's ends cost a second pass, i.e. a new prompt read of the kept ids
+  unless the engine reuses its cache. Only the FakeEngine without `--fake-think-control` and the real engine with
+  `NIBBLER_THINK_CONTROL=0` take that path now.
+- With ThinkControl and logprobs, the ids the engine wrote itself carry logprob 0 (no alternatives).
+- The Video repo's llmtop finds nibbler only when pointed at it (`-Llama 127.0.0.1:8086`); it detects Basalt by
+  process name. The dashboard (above) replaces it for Nibbler.

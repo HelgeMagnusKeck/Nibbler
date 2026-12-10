@@ -1,0 +1,164 @@
+// main.cpp - nibbler.exe, the server program: the real engine (src/engine, linked when that component is built), or with
+// --fake the FakeEngine, which serves every route with deterministic replies at a chosen speed.
+#include <windows.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <string>
+
+#include "src/model/paths.h"
+#include "src/server/fake_engine.h"
+#include "src/server/server.h"
+#include "src/text/tokenizer.h"
+
+namespace {
+
+HANDLE g_quit = nullptr;
+
+BOOL WINAPI on_ctrl(DWORD) {
+    SetEvent(g_quit);
+    return TRUE;
+}
+
+// The folder of nibbler.exe: an installed server finds its models in <exe dir>\..\models.
+std::filesystem::path exe_dir() {
+    std::wstring path(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (n == 0 || n >= path.size()) return {};
+    path.resize(n);
+    return std::filesystem::path(path).parent_path();
+}
+
+void usage() {
+    std::printf(
+        "nibbler - the Nibbler server\n"
+        "  --fake                 serve with the fake engine (no GPU); without it the real engine (src/engine)\n"
+        "  --host ADDR            listen address (127.0.0.1; 0.0.0.0 for the LAN)\n"
+        "  --port N               port (8086)\n"
+        "  --alias NAME           model id (qwen4-35b-a3b-nibbler)\n"
+        "  --models DIR           models folder: DIR\\qwen4-nvfp4, DIR\\dflash2, DIR\\w4\\dense-nvfp4.safetensors\n"
+        "                         (default: the program's ..\\models if it exists, else this machine's own folders)\n"
+        "  --model-dir DIR        checkpoint folder (overrides the one in --models; the fake engine reads the tokenizer)\n"
+        "  --drafter-dir DIR      DFlash 2 drafter folder (overrides the one in --models)\n"
+        "  --w4-file FILE         dense_w4 side file (overrides the one in --models; NIBBLER_W4_FILE overrides this)\n"
+        "  --api-key KEY          require this key on every route but /health\n"
+        "  --ctx N                context (524288)\n"
+        "  --slots N              requests at once (8)\n"
+        "  --build-info TEXT      /props build_info (\"basalt-compatible nibbler 0.1\": llmtop reads /metrics then)\n"
+        "  --late-system-as-user  system messages after the first become user turns (Basalt's choice)\n"
+        "  --answer-room N        tokens of a thinking request's cap kept for the answer (-1 Basalt's rule, 0 off)\n"
+        "  --thinking-loop N      this many equal tokens in a row end the thinking (256; 0 off)\n"
+        "  --allowed-host NAME    without a key: a Host name to answer besides IPs and localhost (\"*\" any)\n"
+        "  --trusted-origin URL   without a key: a web page origin allowed to POST (\"*\" any)\n"
+        "  --fake-think-control   fake: the engine ends the thinking itself (engine_api.h ThinkControl)\n"
+        "  --fake-speed T       fake: tokens written per second per request (150)\n"
+        "  --fake-read T          fake: prompt tokens read per second (6500)\n"
+        "  --fake-round N         fake: tokens per round (4)\n"
+        "  --fake-reply N         fake: tokens of the default answer (200)\n");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    fp4::server::ServerConfig cfg;
+    fp4::server::FakeOptions fo;
+    fp4::model::ModelFlags mf;
+    bool fake = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        const bool has = i + 1 < argc;
+        auto next = [&]() -> std::string { return argv[++i]; };
+        if (a == "--fake") fake = true;
+        else if (a == "--host" && has) cfg.address = next();
+        else if (a == "--port" && has) cfg.port = static_cast<uint16_t>(std::atoi(next().c_str()));
+        else if (a == "--alias" && has) cfg.model_id = next();
+        else if (a == "--models" && has) mf.models = next();
+        else if (a == "--model-dir" && has) mf.model_dir = next();
+        else if (a == "--drafter-dir" && has) mf.drafter_dir = next();
+        else if (a == "--w4-file" && has) mf.w4_file = next();
+        else if (a == "--api-key" && has) cfg.api_key = next();
+        else if (a == "--ctx" && has) fo.n_ctx = std::atoi(next().c_str());
+        else if (a == "--slots" && has) fo.slots = std::atoi(next().c_str());
+        else if (a == "--build-info" && has) cfg.build_info = next();
+        else if (a == "--late-system-as-user") cfg.late_system_as_user = true;
+        else if (a == "--answer-room" && has) cfg.answer_room = std::atoi(next().c_str());
+        else if (a == "--thinking-loop" && has) cfg.thinking_loop_tokens = std::atoi(next().c_str());
+        else if (a == "--allowed-host" && has) cfg.allowed_hosts.push_back(next());
+        else if (a == "--trusted-origin" && has) cfg.trusted_origins.push_back(next());
+        else if (a == "--fake-think-control") fo.think_control = true;
+        else if (a == "--fake-speed" && has) fo.decode_tok_s = std::atof(next().c_str());
+        else if (a == "--fake-read" && has) fo.prompt_tok_s = std::atof(next().c_str());
+        else if (a == "--fake-round" && has) fo.tokens_per_round = std::atoi(next().c_str());
+        else if (a == "--fake-reply" && has) fo.reply_tokens = std::atoi(next().c_str());
+        else {
+            usage();
+            return a == "--help" || a == "-h" ? 0 : 2;
+        }
+    }
+#ifndef FP4_WITH_ENGINE
+    if (!fake) {
+        std::fprintf(stderr, "nibbler: built without src/engine; start with --fake\n");
+        return 2;
+    }
+#endif
+
+    // Where the model files are, and all there before anything big starts (the fake engine needs the tokenizer only).
+    const fp4::model::ModelPaths mp = fp4::model::find_models(mf, exe_dir());
+    std::printf("nibbler: model files: %s\n", fp4::model::describe_models(mp).c_str());
+    std::fflush(stdout);
+    if (const std::string missing = fp4::model::missing_model_file(mp, !fake, true); !missing.empty()) {
+        std::fprintf(stderr, "nibbler: %s", missing.c_str());
+        return 1;
+    }
+    const std::string& model_dir = mp.model_dir;
+
+    fp4::text::Tokenizer tok;
+    std::string err;
+    if (!tok.load(model_dir, &err)) {
+        std::fprintf(stderr, "nibbler: tokenizer (%s): %s\n", model_dir.c_str(), err.c_str());
+        return 1;
+    }
+    std::unique_ptr<fp4::Engine> engine;
+    if (fake) {
+        cfg.model_path = model_dir + " (fake engine)";
+        engine = std::make_unique<fp4::server::FakeEngine>(tok, fo);
+    } else {
+#ifdef FP4_WITH_ENGINE
+        fp4::Settings es;
+        es.model_dir = model_dir;
+        es.drafter_dir = mp.drafter_dir;
+        es.w4_file = mp.w4_file;
+        es.max_context = fo.n_ctx;
+        es.slots = fo.slots;
+        auto e = fp4::Engine::open(es);
+        if (!e) {
+            std::fprintf(stderr, "nibbler: the engine did not start: %s\n", e.error().message.c_str());
+            return 1;
+        }
+        engine = std::move(*e);
+        cfg.model_path = model_dir;
+#endif
+    }
+    fp4::server::ApiServer server(cfg, *engine, tok);
+    if (!server.start()) {
+        std::fprintf(stderr, "nibbler: %s\n", server.error());
+        return 1;
+    }
+    if (fake)
+        std::printf("nibbler: fake engine, %s on http://%s:%u, %d slots, context %d, %.0f tok/s, read %.0f tok/s\n",
+                    cfg.model_id.c_str(), cfg.address.c_str(), server.port(), fo.slots, fo.n_ctx, fo.decode_tok_s,
+                    fo.prompt_tok_s);
+    else
+        std::printf("nibbler: engine, %s on http://%s:%u, context %d\n", cfg.model_id.c_str(), cfg.address.c_str(),
+                    server.port(), engine->status().n_ctx);
+    std::fflush(stdout);
+    g_quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    SetConsoleCtrlHandler(on_ctrl, TRUE);
+    WaitForSingleObject(g_quit, INFINITE);
+    std::printf("nibbler: stopping\n");
+    server.stop(2000);
+    return 0;
+}

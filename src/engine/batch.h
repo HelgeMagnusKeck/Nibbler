@@ -1,0 +1,117 @@
+// batch.h - several requests at once on the Core's slots (design A18, D8, A17; milestone M6): requests wait in a
+// queue for a free slot; a request's prompt is matched against the conversation cache (cache.h) and only the rest is
+// read; prompt reads run one at a time, in chunk parts interleaved with the decode rounds of the other slots; every
+// decode round puts the rows of all decoding slots (anchor + drafts each) into one window, so one weight stream
+// serves them all, with the drafter block for every slot that wants DFlash drafts. The rows are shared out by the
+// rule of design A13 across the slots. Cancellation per request between rounds. Used by the Engine (engine.cpp) and
+// by the tests; one thread (the launch thread) calls everything.
+#pragma once
+
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "src/engine/cache.h"
+#include "src/engine/core.h"
+#include "src/engine/generate.h"
+#include "src/engine/policy.h"
+
+namespace fp4::engine {
+
+struct BatchConfig {
+    int slots = 0;                  // slots used (0: all of the core's, at most kMaxWindowSlots)
+    double prompt_slice_ms = 0;     // prompt work between two decode rounds while other slots decode (D8; 0: one
+                                    // chunk part of 4 layers, the design's "at most one sub-graph")
+    int window_prompt_max = kMaxWindow;   // prompt pieces up to this many tokens go through 32-row windows
+    int interleave_chunk = 0;       // while other slots decode, prompt segments of at most this many tokens (shorter
+                                    // chunk parts: shorter gaps for the writers, slower reads; 0: no limit)
+    int whole_prompt_max = 256;     // a chunk-path segment of at most this many tokens is read whole even while other
+                                    // slots decode (one gap of one short chunk, 60-90 ms, instead of 10 rounds with
+                                    // a slot missing; M8); 0: always in chunk parts
+    int snapshot_min_gap = 16;      // a snapshot point closer than this to the restart point or another is skipped
+    int snapshot_root_min = 256;    // the end of the first turn is a snapshot point only this far into the prompt
+    bool slot_costs = true;         // the planner's round cost T(slots, rows) per slot count (M8); false: the one-slot
+                                    // table T(rows) with one learnt offset (M6)
+};
+
+inline constexpr int kDoneCancelled = -1, kDoneError = -2;
+
+struct BatchDone {
+    int finish = kFinishNone;       // kFinishStop, kFinishLength, kDoneCancelled or kDoneError
+    std::string error;
+    int slot = -1;
+    int prompt_tokens = 0, cached = 0, generated = 0, rounds = 0;
+    int64_t drafts_offered = 0, drafts_accepted = 0;
+    double queued_ms = 0, prompt_ms = 0, decode_ms = 0, ttft_ms = -1;   // ttft: from add() to the first tokens
+};
+
+struct BatchRequest {
+    std::vector<int32_t> prompt;
+    GenConfig cfg;
+    bool want_info = false;
+    // Called on the batch's thread. progress(read incl. cached, total, cached) while the prompt is read: at its start,
+    // after every whole prompt chunk (8K) and at the end of every window and segment.
+    std::function<void(int, int, int)> progress;
+    std::function<void(const Round&)> tokens;
+    std::function<void(const BatchDone&)> done;
+    std::function<bool()> cancelled;          // polled before every step
+    std::function<void(int slot)> prompt_read;   // tests: the prompt is read (slot holds prompt[0 .. P-2])
+};
+
+class Batch {
+public:
+    Batch(Core& core, ConvCache* cache, const BatchConfig& cfg);
+    ~Batch();
+
+    uint64_t add(BatchRequest r);
+    // One step: retire cancelled requests, admit queued ones, then one decode round and/or one prompt slice.
+    // false: a GPU error the batch could not attribute to one request (the core is then unusable).
+    bool step(std::string* error);
+    bool busy() const;
+    int queued() const { return static_cast<int>(queue_.size()); }
+    int running() const;
+
+    enum class State : uint8_t { idle, waiting, reading, decoding };
+    struct SlotView {
+        uint64_t id = 0;
+        State state = State::idle;
+        int prompt = 0, read = 0, cached = 0, generated = 0, max_tokens = 0, pos = 0;
+        double tok_s = 0, ttft_ms = -1, prompt_ms = -1;
+        float tokens_per_round = 0;
+        int64_t drafts_offered = 0, drafts_accepted = 0;
+    };
+    SlotView view(int slot) const;
+    int slots() const { return static_cast<int>(slots_.size()); }
+    uint64_t rounds() const { return rounds_; }
+    double last_round_ms() const { return last_round_ms_; }
+    int last_round_rows() const { return last_round_rows_; }
+
+private:
+    struct Running;
+    void admit();
+    bool start_read(int s, std::string* error);
+    bool prompt_slice(bool alone, std::string* error);
+    bool read_piece(Running& r, bool alone, std::string* error);
+    bool decode_round(std::string* error);
+    void complete(int s, int finish, const std::string& error);
+    void fail_all(const std::string& error);
+
+    Core& core_;
+    ConvCache* cache_;
+    BatchConfig cfg_;
+    std::deque<std::unique_ptr<Running>> queue_;
+    std::vector<std::unique_ptr<Running>> slots_;
+    std::deque<int> read_order_;    // slots waiting to read, in admission order
+    int reading_ = -1;              // the slot whose prompt is being read
+    bool last_was_decode_ = false;
+    RoundCost cost_;                // T(R) of multi-slot rounds
+    uint64_t next_id_ = 1, rounds_ = 0;
+    double last_round_ms_ = 0;
+    int last_round_rows_ = 0;
+};
+
+}  // namespace fp4::engine

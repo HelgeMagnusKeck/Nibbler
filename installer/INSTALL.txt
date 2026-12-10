@@ -1,0 +1,39 @@
+Nibbler - a fast server for Qwen4-35B-A3B (4-bit NVFP4) on NVIDIA N1X laptops
+==============================================================================
+https://github.com/HelgeMagnusKeck/Nibbler
+
+What it needs
+  - A Windows 11 on Arm laptop with the NVIDIA N1X (RTX Spark) GPU and 128 GB of memory
+  - At least 32 GB of that memory given to the GPU: NVIDIA app > System > Advanced > GPU memory
+  - NVIDIA graphics driver 616.41 or newer
+  - 50 GB of free disk space, and the internet for the 45 GB model download from Hugging Face
+
+Install
+  1. Unpack this zip to a folder.
+  2. Double-click "Install Nibbler.cmd". It checks this PC first and says how to fix anything that is missing,
+     then copies Nibbler to %LOCALAPPDATA%\Nibbler and downloads the model files (every file is checked by its
+     sha256). A download that stops resumes when you run the installer again.
+  Options (add them after "Install Nibbler.cmd" in a terminal):
+     -Target D:\Nibbler        install somewhere else
+     -Source E:\models -Link   take the model files from a folder instead of downloading them (found by file
+                               name); -Link makes hard links instead of copies when it is on the same drive
+     -Port 8086                another port for the server
+     -DesktopShortcuts         Start and Stop on the desktop too;  -NoShortcuts: no shortcuts at all
+     -Unattended               ask nothing;  -Verify: check every model file again;  -Force: skip failed checks
+  Running the installer again repairs or updates an installation; model files that are already right are kept.
+
+Use
+  Start Menu > Nibbler > Start Nibbler. The model loads in about 10-15 s; the server then listens on
+  http://127.0.0.1:8085 with an OpenAI-style API (/v1/chat/completions, /v1/completions, /v1/responses), an
+  Anthropic-style API (/v1/messages), and a dashboard at http://127.0.0.1:8085/ (Start Menu > Nibbler Dashboard).
+  The model id is qwen4-35b-a3b-nibbler. Stop Nibbler frees the GPU memory again.
+
+Settings
+  settings.json in the install folder: port, ctx (context length in tokens), slots (requests at once), listen
+  (127.0.0.1; 0.0.0.0 for the local network, then also set apiKey) and apiKey. They apply at the next start.
+
+Uninstall
+  Start Menu > Nibbler > Uninstall Nibbler. It asks whether to keep the model files (kept by default).
+
+Licenses
+  Nibbler: MIT (LICENSE). The model files: see THIRD-PARTY-NOTICES.md.

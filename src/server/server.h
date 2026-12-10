@@ -1,0 +1,59 @@
+// server.h - the HTTP API of the engine (docs/spec/14-api-compat.md): OpenAI chat and text completions, Anthropic
+// Messages and OpenAI Responses, streamed or not, with tools, reasoning effort, the answer room, logprobs, stop
+// strings and cancellation, and the status routes llmtop, the speed
+// test and the controller read (/health, /props, /slots, /metrics, /api/monitor). Built on fp4_net, fp4_chat and an
+// Engine (engine_api.h); runs against the FakeEngine until the real one exists.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "src/server/engine_api.h"
+#include "src/text/tokenizer.h"
+
+namespace fp4::server {
+
+struct ServerConfig {
+    std::string address = "127.0.0.1";              // "0.0.0.0" for the LAN
+    uint16_t port = 8086;                            // 0: any free port (tests)
+    std::string model_id = "qwen4-35b-a3b-nibbler";
+    std::string api_key;                             // set: every route but /health needs it
+    // llmtop reads /metrics only when build_info starts with "basalt" (S14 question 3).
+    std::string build_info = "basalt-compatible nibbler 0.1";
+    std::string model_path;                          // shown in /props
+    uint32_t keepalive_ms = 10'000;                  // ": keep-alive" after this much silence in a stream
+    bool late_system_as_user = false;                // S14 question 9: Basalt's choice is true
+    uint32_t max_connections = 128;
+    // The answer room of a thinking request (S14 2.8): -1 Basalt's auto rule (max(512, cap/4), at most cap/2, for a
+    // cap of 32 or more), 0 off, N that many tokens kept for the answer.
+    int32_t answer_room = -1;
+    int32_t thinking_loop_tokens = 256;              // one token this often in a row inside the thinking ends it; 0 off
+    // Without an API key (S14 2.2): Host names allowed besides IPs, localhost, *.localhost and the server's own names
+    // ("*" any; ".example.com" it and below), and web origins allowed to POST ("*" any page).
+    std::vector<std::string> allowed_hosts;
+    std::vector<std::string> trusted_origins;
+};
+
+class ApiServer {
+public:
+    // `engine` and `tok` must outlive the server.
+    ApiServer(const ServerConfig& config, Engine& engine, const text::Tokenizer& tok);
+    ~ApiServer();
+    ApiServer(const ApiServer&) = delete;
+    ApiServer& operator=(const ApiServer&) = delete;
+
+    bool start();                       // false: error() says why
+    const char* error() const;
+    uint16_t port() const;
+    // Running requests are cancelled after grace_ms; returns when every connection has ended.
+    void stop(uint32_t grace_ms = 5'000);
+
+    struct Impl;
+
+private:
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace fp4::server

@@ -1,0 +1,72 @@
+# src/gpu - device start-up, the arena, the launch helpers
+
+Library target `fp4_gpu` (CUDA runtime and Win32 only: pdh, dxgi, powrprof). Everything the engine needs from the GPU
+and the process around it before and between kernels: start-up in the order docs/spec/15 section 5 asks for, the one
+arena of design F2/A9 with its placement check, and the launch scheme of design F3 (graphs, PDL, a mapped done word).
+Tests: `tests/load/gpu_basics` (helpers), `tests/load/placement` (arena with the full model).
+Build: `build.cmd <name> src/gpu` (with `src/json+src/model+src/load+tests/load` for the tests).
+
+## Interface
+
+`src/gpu/result.h` (header-only, standard library only; also used by `fp4_model`): `fp4::Error{message}`,
+`fp4::Result<T> = std::expected<T, Error>`, `fail(fmt, args...)`, `fail_with(context, error)`, `FP4_TRY(expr)`.
+
+`src/gpu/gpu.h`, namespace `fp4::gpu`:
+
+| What | Meaning |
+|---|---|
+| `start(StartOptions)` | Call first. Driver and runtime versions first (no context yet): no driver, or a driver older than the runtime (also `cudaErrorInsufficientDriver` from the first calls), fails with "update the NVIDIA driver to 616.41 or later". `cudaSetDeviceFlags(ScheduleSpin \| MapHost)` before the context exists, creates the context, refuses any device but the N1X (cc 12.1, integrated, can map host memory; "this build runs only on the NVIDIA N1X"), stream priority range, the share size (DXGI `DedicatedVideoMemory` of the adapter with CUDA's LUID) and what all processes use of it. Then a power request (system + display required, until the process ends) and the power-throttling opt-out (`EXECUTION_SPEED \| IGNORE_TIMER_RESOLUTION`). Returns `DeviceInfo`. |
+| `device()`, `describe(info)` | The `DeviceInfo` of `start()`; two log lines. |
+| `check(cudaError_t, what)`, `FP4_CUDA(expr)` | A CUDA status as a `Result`. |
+| `process_memory()` | This process's `\GPU Process Memory(pid_N_luid_..)\Dedicated Usage` (in the share) and `Shared Usage` (Windows RAM, includes all pinned/mapped memory), filtered to CUDA's adapter. |
+| `adapter_dedicated_used()` | All processes' dedicated usage of the adapter. |
+| `pin_launch_thread(preferred = 19)` | Calling thread onto one X925 core by CPU set (`SetThreadSelectedCpuSets`, highest `EfficiencyClass`), `THREAD_PRIORITY_HIGHEST` (base 10). Returns the logical processor. |
+| `PowerGate::open()` | Display-state and suspend/resume callbacks (`PowerSettingRegisterNotification(GUID_CONSOLE_DISPLAY_STATE)`, `PowerRegisterSuspendResumeNotification`). `gpu_allowed()` is false from display-off or suspend until display-on or resume: start no new GPU work then (S15 checklist 2; the 0x19C crashes). |
+
+`src/gpu/arena.h`:
+
+| What | Meaning |
+|---|---|
+| `Arena::create(device_capacity)` | Checks that the share has room (adapter counter; if not, a message for people: GiB needed and free, and "NVIDIA app > System > Advanced > GPU memory (set at least N GB), then restart", N = block + 2.5 GiB in steps of 8, at least 32), then ONE `cudaMalloc` of the whole capacity, written once with `cudaMemset` so Windows commits every page now (21.69 GiB: 0.57 s). Call it before any other device allocation. |
+| `device(bytes, align, tag)` | A bump-allocated piece of that block. Start-up only. |
+| `mapped(bytes, tag)` | A new `cudaHostAlloc(Mapped \| Portable)` allocation: `HostSpan{host, dev, bytes}`. Thread-safe. Never `cudaHostRegister`, never managed memory (lab/memory 2). |
+| `verify(tolerance = 64 MiB)` | `Placement`: dedicated growth since `create` must equal the block (+- tolerance) and shared growth must not exceed the mapped allocations (+ tolerance). `ok`, the numbers and a report. |
+| `budget()` | One line per allocation tag, device and mapped totals. |
+| `device_base()`, `device_used()`, `device_capacity()`, `mapped_total()`, `allocations()` | |
+
+`src/gpu/stream.h`: `Stream::create(priority)` (non-blocking), `Graph::capture(stream, record)` (captures what
+`record()` enqueues, instantiates with `cudaGraphInstantiateFlagUpload`, uploads; `launch(stream)`, `nodes()`),
+`DoneWord::create(arena)` (64 mapped bytes; `device_ptr()`, `load()`, `reset()`, `wait(seq, stream, timeout_ms)`:
+spins with `YieldProcessor`, asks `cudaStreamQuery` every 2^16 spins for a failed kernel or an idle stream that never
+wrote the word, never sleeps), `EventTimer`, `read_gbps(ptr, bytes, stream, reps)` (streaming read probe, best of reps).
+
+`src/gpu/kernels.cuh` (device side, `.cu` files only): `pdl_trigger()` (`griddepcontrol.launch_dependents`),
+`pdl_wait()` (`griddepcontrol.wait`), `globaltimer_ns()`, `signal_done(word, seq)` (`__threadfence_system` + volatile
+store), and the host template `launch_pdl(kernel, grid, block, smem, stream, args...)` (`cudaLaunchKernelEx` with
+`ProgrammaticStreamSerialization`). `src/gpu/kernels.h`: `enqueue_done(stream, word, seq, pdl)`, `enqueue_read(...)`.
+
+Header rule: `.cu` files are C++20 (nvcc), host code is C++23; headers that `.cu` files include (`kernels.cuh`,
+`kernels.h`, `src/load/convert.h`, `src/load/fragment.h`) never include `result.h` (`<expected>`).
+
+## Measured (2026-12-08, Basalt stopped)
+
+- **Placement of a full load** (main model + drafter, `tests/load/placement`, 12 runs): device block 21.690 GiB
+  (23,289,275,392 B); this process's dedicated counter grew by +21.731 GiB (+42 MiB: context and driver),
+  shared grew by +20.330 GiB for 20.327 GiB of mapped allocations. Nothing spilled. All processes then use
+  23.15-23.28 GiB of the 31.99 GiB share (the display holds ~1.4 GiB).
+- **Counters are the proof, read speed is not.** Right after a load the whole block read at 240-277 GB/s in single
+  measurements, and at 279-284 GB/s (1 GiB pieces) and 279 GB/s (whole block) one to seven seconds later. The low
+  values come after the previous test process freed ~42 GiB, which Windows zeroes in the background; spilled memory
+  reads 242-263 (lab/memory), so the speed cannot tell the two apart.
+- **A 19 GiB `cudaHostAlloc` blocks other CUDA calls** of the process while it pins (0.59-0.69 s here, 1.95 s once):
+  a helper thread allocating it while another thread launches kernels gains nothing. Allocate mapped memory first.
+- `gpu_basics`: a graph of 32 PDL kernels (mapped per-step input, no node updates) plus a done kernel, launched 300
+  times: every chain value equals the CPU's; launch to "host sees the done word" median 26 us, p99 72-104 us (two
+  launches per round here: graph + done kernel). The timeout path reports an idle stream whose word never came.
+
+## Not done here
+
+- Large pages (`SeLockMemoryPrivilege`, S15 checklist 15) and stream-ordered allocation are not used.
+- `PowerGate` is tested only for opening and the initial state; display-off and suspend were not triggered.
+- The host notice latency of a round whose last kernel calls `signal_done` itself was not measured here (lab/graph:
+  0.1 us after the write).
