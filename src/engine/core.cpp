@@ -3171,6 +3171,22 @@ Result<void> Core::Impl::do_profile(int s, int reps, Profile* out) {
         out->families.push_back({names[f], nk, *ms, fam_bytes[f]});
         out->bytes += fam_bytes[f];
     }
+    // The machine's measured read rate, same process, same memory: plain reads of 1 GiB at 8 places in the device
+    // block (the weights and buffers), the best one (best of 3 each). This is the plain-read ceiling of lab/memory
+    // (278-286 GB/s). One read of the whole block is slower (195-244 GB/s, load_placement --probe); chained chunked
+    // reads with PDL reach 2-4 % more (lab/stream).
+    {
+        const auto* base = static_cast<const uint8_t*>(arena->device_base());
+        const size_t used = arena->device_used() & ~size_t{4095};
+        const size_t piece = std::min(size_t{1} << 30, used);
+        out->read_gbps = 0;
+        for (int i = 0; i < 8; ++i) {
+            const size_t off = ((used - piece) / 7 * i) & ~size_t{4095};
+            auto g = gpu::read_gbps(base + off, piece, stream.get(), 3);
+            if (!g) return std::unexpected(g.error());
+            out->read_gbps = std::max(out->read_gbps, *g);
+        }
+    }
     FP4_TRY(stream.sync());
     return do_reset(s);
 }

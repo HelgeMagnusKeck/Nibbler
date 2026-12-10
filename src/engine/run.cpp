@@ -5,7 +5,9 @@
 //   nibbler-run --ids 248045,846,198 [-n 64]          ids in, greedy continuation out
 //   nibbler-run --text "<|im_start|>user\n..." [-n 64] [--temp 0.7 --seed 1]   text with special tokens parsed
 //   nibbler-run --chat "Write a haiku" [-n 64]        one user turn in the chat format, thinking off
-//   nibbler-run --profile [reps]                      ms per pass and its breakdown by kernel family
+//   nibbler-run --profile [reps]                      ms per pass and its breakdown by kernel family, against the
+//                                                     byte model and the measured read rate of the weights' memory
+//   weights in the server's precision set (kStageServe) unless NIBBLER_STAGE2 / NIBBLER_STAGE choose another
 //   options: --no-draft, --no-dflash, --no-lookup, --no-chunks, --max-window W, --ctx N, --kv-gib G, --quiet,
 //            --models D, --model-dir D, --drafter-dir D, --w4-file F (as nibbler.exe: src/model/paths.h)
 #include <windows.h>
@@ -61,6 +63,7 @@ int usage() {
         "  -n N                                tokens to write (64); stops at <|im_end|> / <|endoftext|>\n"
         "  --temp T --seed S --top-k K --top-p P   sampling (default greedy)\n"
         "  --profile [reps]                    time one pass and each kernel family (default 20 reps)\n"
+        "  (weights in the server's precision set unless NIBBLER_STAGE2 / NIBBLER_STAGE choose another)\n"
         "  --no-draft --max-window W           one row per round / at most W rows per round (default drafts, 32)\n"
         "  --no-dflash --no-lookup             drafts from prompt-lookup only / DFlash 2 only\n"
         "  --no-chunks                         prompt in 32-row windows instead of chunks of up to 4,096\n"
@@ -78,6 +81,8 @@ int main(int argc, char** argv) {
     o.slots = 1;
     o.max_context = 32768;
     o.kv_gib = 1.0;
+    // stage-2 groups as the server runs them (engine.cpp: kStageServe) unless NIBBLER_STAGE2 / NIBBLER_STAGE choose
+    o.stage2 = (std::getenv("NIBBLER_STAGE2") || std::getenv("NIBBLER_STAGE")) ? -1 : static_cast<int>(engine::kStageServe);
     std::vector<int32_t> ids;
     std::string text;
     bool chat = false, have_text = false, profile = false;
@@ -157,13 +162,18 @@ int main(int argc, char** argv) {
             std::printf("ERROR: %s\n", err.c_str());
             return 1;
         }
-        const double gbs = 280.0;
-        std::printf("\none decode pass (W = 1, position 4), median of %d graph launches:\n", reps);
+        const double gbs = 280.0;   // what reads reach on this machine (272-297 GB/s)
+        std::printf("\none decode pass (W = 1, position 4), median of %d graph launches, %s:\n", reps,
+                    engine::stage_name(core->stage2()).c_str());
         std::printf("  full pass %.3f ms (%d graph nodes), without final mixer + head %.3f ms\n", pf.pass_ms, pf.kernels,
                     pf.body_ms);
         std::printf("  byte model: %.3f GB per pass = %.3f ms at %.0f GB/s -> pass at %.1f GB/s (%.0f %% of the model)\n",
                     pf.bytes / 1e9, pf.bytes / 1e9 / gbs * 1e3, gbs, pf.bytes / 1e9 / (pf.pass_ms / 1e3),
                     100.0 * (pf.bytes / 1e9 / gbs * 1e3) / pf.pass_ms);
+        std::printf("  measured read rate (best plain read of 1 GiB of the weights' memory): %.1f GB/s -> %.3f ms for the"
+                    " pass's bytes; the pass runs at %.1f %% of it (one token per pass: at most %.1f tok/s)\n",
+                    pf.read_gbps, pf.bytes / 1e9 / pf.read_gbps * 1e3,
+                    100.0 * (pf.bytes / 1e9 / pf.read_gbps * 1e3) / pf.pass_ms, pf.read_gbps / (pf.bytes / 1e9));
         std::printf("\n  %-36s %7s %9s %9s %9s %8s\n", "family alone (own graph)", "kernels", "ms", "MB", "model ms", "GB/s");
         double sum = 0;
         for (const auto& f : pf.families) {

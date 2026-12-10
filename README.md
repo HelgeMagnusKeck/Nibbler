@@ -35,7 +35,7 @@ GPU can read its memory at about 280 GB/s, so a pass over the weights takes abou
 mostly idle while the bytes arrive.
 
 ```
-  GPU memory (LPDDR5X)                                     the GPU (48 SMs)
+  GPU memory (256 bits wide)                               the GPU (48 SMs)
   ┌───────────────────────────────┐                      ┌───────────────────────────┐
   │ 1011 0110 1101 0011 1110 1001 │    about 280 GB/s    │ FP4 ─▶ f16 in registers   │
   │ 0101 1100 0111 1010 0001 1101 │ ═══════════════════▶ │ tensor cores multiply     │──▶ 1 to 32 tokens
@@ -46,14 +46,15 @@ mostly idle while the bytes arrive.
 
 So the speed comes down to three things:
 
-- **Read at the full memory speed.** Nibbler's kernels start streaming their weights while the kernel before them is
-  still finishing, and decode the 4-bit values in registers on the way to the tensor cores. A pass runs at the
-  memory's read rate, not below it.
+- **Stream without pauses.** Nibbler's kernels start streaming their weights while the kernel before them is still
+  finishing, and decode the 4-bit values in registers on the way to the tensor cores. A decode round has no idle
+  gaps between its kernels.
 - **Read fewer bytes.** The experts ship in 4 bits (a *nibble* per weight) and stay that way. The other layers ship
   in 16 bits (a whole family of four nibbles per weight); Nibbler puts them on a diet of 4 or 8 bits wherever the
   quality gate allows it.
-- **Get more tokens out of each pass.** Reading the weights once costs about the same for 1 row as for 32, so every
-  pass checks the last token together with up to 31 drafted guesses, and keeps all the guesses that were right.
+- **Get more tokens out of each pass.** One read of the weights serves every row of a pass (more rows only touch more
+  experts), so every pass checks the last token together with up to 31 drafted guesses, and keeps all the guesses
+  that were right.
   On new code a pass of about 18 ms keeps about 4 tokens: some 230-260 tok/s. When the answer copies the prompt
   (rewrites, edits), it keeps many more: 520-830 tok/s.
 
@@ -240,7 +241,7 @@ A dashboard at `/` shows the slots and what each agent is doing. The model id is
 | `NIBBLER_PROMPT_K8_MIN` | `4096` | Reads shorter than this use the 4-bit path. `0`: 8-bit for every read. |
 | `NIBBLER_HEAD_APPROX` | `128` | Top tokens the output head computes exactly after its NVFP4 screen. |
 | `NIBBLER_SPEC` | sampled: `rs` | `match` gives seed-repeatable sampled text instead of speculative sampling. |
-| `NIBBLER_STAGE2` | serving set | The precision groups in use. Test programs need the serving set given explicitly. |
+| `NIBBLER_STAGE2` | serving set | The precision groups in use. `nibbler-run` uses the serving set too; other test programs need it given explicitly. |
 
 ## Repository map
 

@@ -277,6 +277,7 @@ struct Profile {
     std::vector<Family> families;
     int kernels = 0;                              // in the full pass graph
     double bytes = 0;                             // byte model of the whole pass
+    double read_gbps = 0;                         // best plain read of 1 GiB in the device block: the measured rate
 };
 
 class Core {

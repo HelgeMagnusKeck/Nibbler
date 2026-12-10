@@ -149,7 +149,10 @@ The Generator writes them itself, in the same pass, as forced rows:
   finished request, in order with the rows (`tests/server/think_real.py measure` reads it).
 
 (Before M6, `engine.cpp` ran on the Generator.) `run.cpp` - `nibbler-run.exe`: as M1 plus
-`--no-draft`, `--no-dflash`, `--no-lookup`, `--no-chunks`, `--max-window W`.
+`--no-draft`, `--no-dflash`, `--no-lookup`, `--no-chunks`, `--max-window W`. Since 2026-12-10 it runs the server's
+precision set (kStageServe) unless NIBBLER_STAGE2 / NIBBLER_STAGE choose another (before: kStageDefault, the head
+only), and `--profile` also measures the plain read rate of the weights' memory (the best 1 GiB read at 8 places)
+and prints the pass's share of it.
 
 Model files: `CoreOptions::model_dir`, `drafter_dir` and `w4_file` (the dense_w4 side file) default to this machine's
 folders (src/model/paths.h `kDev*`); `Settings` (engine_api.h) carries all three from nibbler.exe into them (an empty
