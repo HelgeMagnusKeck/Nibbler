@@ -36,9 +36,9 @@ if ($email) {
 }
 $words.Add('192\.168\.\d')
 $Private = '(?i:' + ($words -join '|') + ')'
-# Public names that hold a private word: the GitHub account of the public repository. Ignored by the scan, in exactly
-# this spelling.
-$PublicNames = @('HelgeMagnusKeck')
+# Public names that hold a private word: the GitHub and Hugging Face accounts of the public repositories.
+# Ignored by the scan, in exactly this spelling.
+$PublicNames = @('HelgeMagnusKeck', 'HelgeKeck')
 # The one private line that belongs in the copy: the copyright line of LICENSE.
 $AllowedLicense = @(Get-Content -LiteralPath (Join-Path $Repo 'LICENSE') | Where-Object { $_ -like 'Copyright*' })
 $Binary = '\.(bin|safetensors|experts|png|jpg|ico|exe|dll|lib|pdb|zip)$'

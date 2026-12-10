@@ -193,8 +193,9 @@ skipping, and 8-bit attention values and outputs in the middle layers.
 double-click **`Install Nibbler.cmd`**.
 - It checks the laptop first and says how to fix anything that is missing.
 - It copies Nibbler to `%LOCALAPPDATA%\Nibbler` (no admin rights needed).
-- It downloads the model files from their original Hugging Face repositories, at the exact versions Nibbler was
-  tested with, and checks every file by its SHA-256.
+- It downloads the model files from Hugging Face, at the exact versions Nibbler was tested with, and checks every
+  file by its SHA-256. The checkpoint and the drafter come from their original repositories, Nibbler's 4-bit dense
+  layers from [their own](https://huggingface.co/HelgeKeck/Qwen4-35B-A3B-NVFP4-Nibbler).
 - Downloads run through Windows BITS: a download that stops resumes when you run the installer again.
 - Running it again repairs or updates an installation and keeps model files that are already right.
 

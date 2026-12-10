@@ -2,6 +2,7 @@
 license: apache-2.0
 base_model:
 - RadixArk/Qwen4-35B-A3B-NVFP4
+base_model_relation: quantized
 tags:
 - nvfp4
 - quantization
@@ -10,10 +11,8 @@ tags:
 
 # Qwen4-35B-A3B dense layers in NVFP4, for Nibbler
 
-<!-- Prepared for a later publish (docs/release.md, step 4). Before uploading, check this card against
-     installer/models.json. -->
-
-This repository holds one file, `dense-nvfp4.safetensors`. It is **not a model you can load on its own**. It is a side
+This repository holds one weights file, `dense-nvfp4.safetensors`, and its manifests. It is **not a model you can load
+on its own**. It is a side
 file for [Nibbler](https://github.com/HelgeMagnusKeck/Nibbler), an inference server for Qwen4-35B-A3B on the NVIDIA N1X.
 
 The checkpoint [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) stores the MoE
@@ -23,8 +22,8 @@ reads fewer bytes, so Nibbler runs faster on a memory-bound laptop GPU.
 
 ## Use
 
-You do not need to download it by hand. Nibbler's installer fetches it at a pinned commit, checks its SHA-256 and puts
-it in `models\w4\dense-nvfp4.safetensors`.
+You do not need to download it by hand. Nibbler's installer puts it in `models\w4\dense-nvfp4.safetensors` and checks
+its SHA-256. The [release zip](https://github.com/HelgeMagnusKeck/Nibbler/releases) includes it.
 
 | | |
 | --- | --- |

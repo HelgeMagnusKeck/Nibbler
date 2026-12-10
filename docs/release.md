@@ -46,11 +46,11 @@ domain, LAN addresses.
     - its two manifests from the side file's folder, `dense-nvfp4.manifest.json` and `calib/corpus.manifest.json`
       (both hold relative names only);
     - the model card `installer\hf\README.md`.
-  - Push with git + git-lfs.
-- **Then:**
-  - Add the side file's Hugging Face URL and pinned commit to `installer\models.json`.
-  - Drop the bundled side file from `package.ps1`.
-  - Package again.
+  - Upload with the `hf` CLI: `hf upload <user>/<repo> <folder> .` (the token needs write access to that repository).
+- **The side file is published** at `HelgeKeck/Qwen4-35B-A3B-NVFP4-Nibbler` (since 0.1.1 the installer downloads it;
+  0.1.0 had it in the zip). A new side file means a new commit there, then its commit, size and sha256 in
+  `installer\models.json`, then package again. `"source": "bundled"` in models.json would put a file into the zip
+  instead (`package.ps1 -SideFile`).
 - **Licenses:**
   - The checkpoint (`RadixArk/Qwen4-35B-A3B-NVFP4`) and the drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`) are
     Apache-2.0. The installer downloads them from their own repositories; they are never re-hosted.

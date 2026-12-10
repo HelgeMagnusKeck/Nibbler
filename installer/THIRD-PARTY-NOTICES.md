@@ -12,8 +12,10 @@ not Nibbler's work. They keep their own licenses, listed here.
   quantized derivative of Qwen/Qwen4-35B-A3B. The repository's LICENSE file (added in a later commit) carries the
   notice "Copyright 2026 Alibaba Cloud".
 
-## models\w4\dense-nvfp4.safetensors (included in this package)
+## Nibbler's 4-bit dense layers (downloaded, not included)
 
+- Source: https://huggingface.co/HelgeKeck/Qwen4-35B-A3B-NVFP4-Nibbler, commit
+  c2eb9595a3252285d01b74163449905d0dbccfba. install.ps1 downloads dense-nvfp4.safetensors into `models\w4`.
 - A modified work made from the checkpoint above: the dense (16-bit) weights of Qwen4-35B-A3B, quantized again to
   4 bits (NVFP4) with Nibbler's own calibration. This file was changed from the original weights in that way.
 - License: Apache License 2.0 (full text below). Copyright 2026 Alibaba Cloud for the original weights.

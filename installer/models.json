@@ -183,7 +183,11 @@
       "name": "dense-nvfp4.safetensors",
       "size": 764667344,
       "sha256": "5c2bc46f42e4836af9ee2988d58f532e0ede9373112c968990c3d8aa89870417",
-      "source": "bundled"
+      "source": {
+        "repo": "HelgeKeck/Qwen4-35B-A3B-NVFP4-Nibbler",
+        "commit": "c2eb9595a3252285d01b74163449905d0dbccfba",
+        "path": "dense-nvfp4.safetensors"
+      }
     }
   ]
 }

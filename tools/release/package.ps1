@@ -1,7 +1,7 @@
 # package.ps1 - makes the release for other N1X laptops: a staging folder and Nibbler-<version>-win-arm64.zip with
 # bin\nibbler.exe from a build, the installer (Install Nibbler.cmd, install.ps1, uninstall.ps1, models.json), the
-# start/stop scripts, the licenses, INSTALL.txt, the bundled side file models\w4\dense-nvfp4.safetensors and
-# SHA256SUMS. It checks the exe's DLLs (dumpbin), runs it once with --fake (no GPU) and refuses to zip when a text
+# start/stop scripts, the licenses, INSTALL.txt, a side file that models.json marks "bundled" (none since 0.1.1: the
+# installer downloads it from Hugging Face) and SHA256SUMS. It checks the exe's DLLs (dumpbin), runs it once with --fake (no GPU) and refuses to zip when a text
 # file holds a private string. It builds nothing. Plain ASCII source; runs in Windows PowerShell 5.1 and pwsh 7.
 #   package.ps1                              build\relbuild (tools\release\build-release.ps1), else the newest
 #                                            build under build\ (refused: it names this machine), into build\release
@@ -31,9 +31,9 @@ if ($email) {
     if ($domain.Length -ge 4) { $words += [regex]::Escape($domain) }
 }
 $Private = '(?i:' + ($words -join '|') + ')'
-# Public names that hold a private word: the GitHub account of the public repository. Ignored by the scan, in exactly
-# this spelling.
-$PublicNames = @('HelgeMagnusKeck')
+# Public names that hold a private word: the GitHub and Hugging Face accounts of the public repositories.
+# Ignored by the scan, in exactly this spelling.
+$PublicNames = @('HelgeMagnusKeck', 'HelgeKeck')
 # The one private line that belongs in the package: the copyright line of LICENSE.
 $Allowed = @{ 'LICENSE' = (@(Get-Content -LiteralPath (Join-Path $Repo 'LICENSE') | Where-Object { $_ -like 'Copyright*' }) | Select-Object -First 1) }
 # repo path -> name at the top of the package
