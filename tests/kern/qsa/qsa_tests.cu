@@ -6,7 +6,13 @@
 // Prompt chunks (prompt()): sampled rows of chunks up to 4,096 rows against float64 and against the same rows run
 // alone; timed per chunk.
 //
-// usage: kern_qsa_tests [check|prompt|time [ctx]|tprompt [ctx [tile]]|all]      (default all; exit 1 on any mismatch)
+// Three-axis positions and the slot delta (rope3; spec 16, design vision 3.2): prep against a host twin of its
+// arithmetic with the axes per frequency (bits), slot deltas on the window path, and the table with t = h = w or with
+// the flag 0 against today's path (bits). dump / cmpdump: every output of a fixed window and prompt chunk, written by
+// one build and compared byte for byte by another; tprep: prep's time per layer (A B across builds).
+//
+// usage: kern_qsa_tests [check|prompt|rope3|time [ctx]|tprompt [ctx [tile]]|tprep|dump <file>|cmpdump <file>|all]
+//        (default all; exit 1 on any mismatch)
 #include "src/kern/qsa/qsa.h"
 
 #include <cuda_runtime.h>
@@ -1337,6 +1343,532 @@ void time_case(Gpu& G, int ctx, int n) {
     std::fflush(stdout);
 }
 
+// ---- A B across builds: today's bits (dump / cmpdump) and the prep kernel's time (tprep) --------------------------
+// A variant changes the layer arguments and the slot table of a run before its launch (rows: the run's rows).
+using Tweak = void (*)(qsa::Layer& L, std::vector<qsa::Slot>& sl, int rows);
+
+struct Section {
+    std::string name;
+    std::vector<uint8_t> bytes;
+};
+template <class T> void put(std::vector<Section>& out, const std::string& name, const T* p, size_t n) {
+    out.push_back({name, std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(p), reinterpret_cast<const uint8_t*>(p + n))});
+}
+// K and V cells (as kcell gives them) and the group keys of the rows at positions [p0, p0 + n) of state 0.
+void put_cells(std::vector<Section>& out, const std::string& name, const Gpu& G, int l, int p0, int n) {
+    const auto lay = G.read_layer(l);
+    std::vector<uint16_t> c;
+    std::vector<float> kg;
+    for (int p = p0; p < p0 + n; ++p) {
+        for (int j = 0; j < 2; ++j)
+            for (bool v : {false, true}) {
+                const auto x = G.kcell(lay, 0, p, j, v);
+                c.insert(c.end(), x.begin(), x.end());
+            }
+        if (p % 4 == 3) kg.insert(kg.end(), G.kg(lay, 0, p / 4), G.kg(lay, 0, p / 4) + 128);
+    }
+    put(out, name + " cells", c.data(), c.size());
+    put(out, name + " group keys", kg.data(), kg.size());
+}
+
+// A fixed window (ctx 2,060, 8 rows: dense and selecting) and a fixed prompt chunk (1,901..2,200, tiles of 100,
+// across the 2,051 border), layers 3 and 23: every output as a list of sections.
+std::vector<Section> ab_run(Gpu& G, Tweak tw) {
+    std::vector<Section> out;
+    {
+        G.reset();
+        G.assign(0, 2060);
+        G.build_history(0, 50, 0, 2052);
+        const std::vector<float> tail_hist = G.d2h(G.tail, (size_t)kMaxStates * qsa::kTailFloats);
+        for (int l = 0; l < 2; ++l) {
+            CK(cudaMemcpy(G.tail, tail_hist.data(), tail_hist.size() * 4, cudaMemcpyHostToDevice));
+            std::vector<qsa::Slot> sl{{0, 8, 2052, 8, 0, {}}};
+            qsa::Layer L = G.layer(l, qsa::kBudget);
+            if (tw) tw(L, sl, 8);
+            G.upload_slots(sl);
+            G.gen_window(l, {{0, 8, 2052, 8, 0, {}}}, {50});
+            CK(qsa::forward(L, kRowsCap, G.s));
+            CK(qsa::commit(G.commit_args(G.slots, kMaxSlots, G.rwin, qsa::scratch_rwin(kRowsCap)), G.s));
+            CK(cudaStreamSynchronize(G.s));
+            const WinOut W = grab(G, l, 8);
+            const std::string nm = "window layer " + std::to_string(l);
+            put(out, nm + " qn", W.qn.data(), W.qn.size());
+            put(out, nm + " iq", W.iq.data(), W.iq.size());
+            put(out, nm + " out", W.out.data(), W.out.size());
+            put(out, nm + " rwin", W.rwin.data(), W.rwin.size());
+            put(out, nm + " sel", W.sel.data(), W.sel.size());
+            put_cells(out, nm, G, l, 2052, 8);
+            const std::vector<float> t = G.d2h(G.tail, qsa::kTailFloats);
+            put(out, nm + " TAIL", t.data(), t.size());
+        }
+    }
+    {
+        g_pb.init();
+        G.reset();
+        const int p0 = 1901, np = 300;
+        G.assign(0, p0 + np);
+        G.build_history(0, 51, 0, p0);
+        const std::vector<float> tail_hist = G.d2h(G.tail, (size_t)kMaxStates * qsa::kTailFloats);
+        for (int l = 0; l < 2; ++l) {
+            CK(cudaMemcpy(G.tail, tail_hist.data(), tail_hist.size() * 4, cudaMemcpyHostToDevice));
+            std::vector<qsa::Slot> sl{{0, np, p0, np, 0, {}}};
+            qsa::Layer L = g_pb.layer(G, l);
+            if (tw) tw(L, sl, np);
+            G.upload_slots(sl);
+            gen_kernel<<<np, 256, 0, G.s>>>(G.data_of(l).d_basis, Gpu::seed(51, l), p0, 0, kProj, g_pb.proj, kProj);
+            CK(cudaGetLastError());
+            CK(qsa::prompt(L, np, 100, G.s));
+            CK(qsa::commit(G.commit_args(G.slots, kMaxSlots, g_pb.rwin, qsa::scratch_rwin(kPromptCap)), G.s));
+            CK(cudaStreamSynchronize(G.s));
+            const std::string nm = "prompt layer " + std::to_string(l);
+            const auto qn = d2h_rows(g_pb.qn, 0, np, 4096);
+            const auto iq = d2h_rows(g_pb.iq, 0, np, 512);
+            const auto o = d2h_rows(g_pb.out, 0, np, 4096);
+            const auto rw = d2h_rows(L.rwin, 0, np, 128);
+            const auto se = d2h_rows(g_pb.sel, 0, np, qsa::kBudget);
+            put(out, nm + " qn", qn.data(), qn.size());
+            put(out, nm + " iq", iq.data(), iq.size());
+            put(out, nm + " out", o.data(), o.size());
+            put(out, nm + " rwin", rw.data(), rw.size());
+            put(out, nm + " sel", se.data(), se.size());
+            put_cells(out, nm, G, l, p0, np);
+            const std::vector<float> t = G.d2h(G.tail, qsa::kTailFloats);
+            put(out, nm + " TAIL", t.data(), t.size());
+        }
+    }
+    return out;
+}
+
+void ab_write(const char* path, const std::vector<Section>& s) {
+    FILE* f = std::fopen(path, "wb");
+    if (!f) {
+        std::fprintf(stderr, "cannot write %s\n", path);
+        std::exit(1);
+    }
+    for (const Section& x : s) {
+        const uint32_t nl = (uint32_t)x.name.size();
+        const uint64_t nb = x.bytes.size();
+        std::fwrite(&nl, 4, 1, f), std::fwrite(x.name.data(), 1, nl, f), std::fwrite(&nb, 8, 1, f);
+        std::fwrite(x.bytes.data(), 1, nb, f);
+    }
+    std::fclose(f);
+}
+std::vector<Section> ab_read(const char* path) {
+    std::vector<Section> s;
+    FILE* f = std::fopen(path, "rb");
+    if (!f) {
+        std::fprintf(stderr, "cannot read %s\n", path);
+        std::exit(1);
+    }
+    for (;;) {
+        uint32_t nl = 0;
+        uint64_t nb = 0;
+        if (std::fread(&nl, 4, 1, f) != 1) break;
+        Section x;
+        x.name.resize(nl);
+        if (std::fread(x.name.data(), 1, nl, f) != nl || std::fread(&nb, 8, 1, f) != 1) std::exit(1);
+        x.bytes.resize(nb);
+        if (std::fread(x.bytes.data(), 1, nb, f) != nb) std::exit(1);
+        s.push_back(std::move(x));
+    }
+    std::fclose(f);
+    return s;
+}
+// Sections of got that differ from want (name, size or any byte); prints each. A TAIL section is compared only in the
+// block of its own layer: commit() also writes the other 9 layers' blocks, from their rwin scratch, which holds
+// whatever earlier runs in the process left there.
+long diff_sections(const std::vector<Section>& got, const std::vector<Section>& want, size_t& bytes, size_t& diff) {
+    long bad = 0;
+    for (size_t i = 0; i < std::max(got.size(), want.size()); ++i) {
+        if (i >= got.size() || i >= want.size() || got[i].name != want[i].name || got[i].bytes.size() != want[i].bytes.size()) {
+            ++bad;
+            continue;
+        }
+        const std::string& nm = got[i].name;
+        size_t b0 = 0, b1 = got[i].bytes.size();
+        if (nm.size() > 5 && nm.compare(nm.size() - 5, 5, " TAIL") == 0) {
+            const int l = nm[nm.find("layer ") + 6] - '0';
+            b0 = (size_t)l * 4 * qsa::kIdxDim * 4, b1 = b0 + 4 * qsa::kIdxDim * 4;
+        }
+        size_t d = 0;
+        for (size_t k = b0; k < b1; ++k) d += got[i].bytes[k] != want[i].bytes[k];
+        if (d) std::printf("  section %-40s %zu of %zu bytes differ\n", nm.c_str(), d, b1 - b0);
+        bad += d != 0, bytes += b1 - b0, diff += d;
+    }
+    return bad;
+}
+// The run of variant tw against want (another build's stream, or another variant): every section byte for byte.
+void ab_compare(Gpu& G, const std::vector<Section>& want, Tweak tw, const char* name, const char* against) {
+    const std::vector<Section> got = ab_run(G, tw);
+    size_t bytes = 0, diff = 0;
+    const long bad = diff_sections(got, want, bytes, diff);
+    check(bad == 0 && !want.empty(), "%-52s vs %s: %zu sections, %zu of %zu bytes differ", name, against, want.size(),
+          diff, bytes);
+}
+
+// ---- three-axis positions (Layer::pos3) and the slot delta (spec 16 3.1-3.8, design vision 3.2) ----------------
+int32_t* g_tab = nullptr;   // [kPromptCap][8] Layer::pos3
+int32_t* g_on[2] = {};      // device words 0 and 1 for Layer::pos3_on
+void tab_init() {
+    if (g_tab) return;
+    CK(cudaMalloc(&g_tab, (size_t)kPromptCap * 32));
+    for (int v : {0, 1}) {
+        CK(cudaMalloc(&g_on[v], 4));
+        CK(cudaMemcpy(g_on[v], &v, 4, cudaMemcpyHostToDevice));
+    }
+}
+using Tab = std::vector<std::array<int32_t, 8>>;
+void upload_tab(const Tab& t) {
+    tab_init();
+    CK(cudaMemcpy(g_tab, t.data(), t.size() * 32, cudaMemcpyHostToDevice));
+}
+// Rows [0, rows) at cells pos0 + r: own (t, h, w) = cell + d on every axis, group start (cell & ~3) + d.
+Tab text_tab(int pos0, int rows, int d) {
+    Tab t(rows);
+    for (int r = 0; r < rows; ++r) {
+        const int c = pos0 + r, g = (c & ~3) + d;
+        t[r] = {c + d, c + d, c + d, g, g, g, -1, -1};
+    }
+    return t;
+}
+constexpr int kDelta = -47;   // not a multiple of 4: (cell + delta) & ~3 is not (cell & ~3) + delta
+// A B variants of ab_run.
+void tw_off(qsa::Layer& L, std::vector<qsa::Slot>&, int rows) {   // a table of junk, flag 0: today's path
+    Tab t(rows);
+    std::mt19937 rng(rows);
+    for (auto& x : t)
+        for (auto& v : x) v = (int32_t)(rng() % 2000000) - 1000000;
+    upload_tab(t);
+    L.pos3 = g_tab, L.pos3_on = g_on[0];
+}
+void tw_thw(qsa::Layer& L, std::vector<qsa::Slot>& sl, int rows) {   // flag on, t = h = w = cell (delta ignored)
+    upload_tab(text_tab(sl[0].pos0, rows, 0));
+    L.pos3 = g_tab, L.pos3_on = g_on[1];
+    sl[0].delta = 999;
+}
+void tw_delta(qsa::Layer&, std::vector<qsa::Slot>& sl, int) {
+    for (auto& s : sl) s.delta = kDelta;
+}
+void tw_thw_delta(qsa::Layer& L, std::vector<qsa::Slot>& sl, int rows) {   // the same positions through the table
+    upload_tab(text_tab(sl[0].pos0, rows, kDelta));
+    L.pos3 = g_tab, L.pos3_on = g_on[1];
+}
+
+// Host twin of prep's arithmetic (qsa.cu rope_lane, rms_norm, rotate, the group-key mean): the same operations in the
+// same order, so its results must equal the kernel's bit for bit. Products as one rounding of the exact double product
+// (no contraction can fuse them with a following add).
+float fmul(float a, float b) { return (float)((double)a * (double)b); }
+// Frequency i's (cos, sin) for a position triple: axis i mod 3 (0 t, 1 h, 2 w; spec 16 3.1), angle float32(p) times
+// inv_freq[i] in float32, cos and sin in double rounded once.
+void rope3_twin(const int32_t* thw, float* c, float* s) {
+    for (int i = 0; i < 32; ++i) {
+        float inv;
+        std::memcpy(&inv, &kInvFreqBits[i], 4);
+        const float ang = fmul((float)thw[i % 3], inv);
+        c[i] = (float)std::cos((double)ang);
+        s[i] = (float)std::sin((double)ang);
+    }
+}
+// RMS norm (gain 1 + w) of n = 32 E values held E per lane, then the rotation of 0..63 in pairs (i, i + 32).
+void norm_rot_twin(const float* x, int n, const uint16_t* w, const float* c, const float* s, float* out) {
+    const int E = n / 32;
+    float part[32];
+    for (int l = 0; l < 32; ++l) {
+        float ss = fmul(x[E * l], x[E * l]);
+        for (int e = 1; e < E; ++e) ss = std::fmaf(x[E * l + e], x[E * l + e], ss);
+        part[l] = ss;
+    }
+    for (int o = 16; o > 0; o >>= 1) {   // xor butterfly: every lane ends with the same sum
+        float q[32];
+        for (int l = 0; l < 32; ++l) q[l] = part[l] + part[l ^ o];
+        std::memcpy(part, q, sizeof q);
+    }
+    const float inv = 1.f / std::sqrt(fmul(part[0], 1.f / (float)n) + 1e-6f);
+    for (int i = 0; i < n; ++i) out[i] = fmul(fmul(x[i], inv), 1.f + bf2f(w[i]));
+    for (int i = 0; i < 32; ++i) {
+        const float a = out[i], b = out[i + 32];
+        out[i] = fmul(a, c[i]) - fmul(b, s[i]);
+        out[i + 32] = fmul(b, c[i]) + fmul(a, s[i]);
+    }
+}
+struct PrepTwin {
+    float q[16][256], k[2][256], iq[4][128], kg[128];
+};
+// Row at `cell` of sequence seq (layer data D), rotated at the triples own and grp (the group key, cell % 4 == 3).
+void prep_twin(const LayerData& D, uint64_t seed, int cell, const int32_t* own, const int32_t* grp, PrepTwin& t) {
+    std::vector<float> proj(kProj);
+    gen_host(D, seed, cell, 0, kProj, proj.data());
+    float c[32], s[32];
+    rope3_twin(own, c, s);
+    for (int h = 0; h < 16; ++h) norm_rot_twin(&proj[512 * h], 256, D.norm[0].data(), c, s, t.q[h]);
+    for (int j = 0; j < 2; ++j) norm_rot_twin(&proj[kOffK + 256 * j], 256, D.norm[1].data(), c, s, t.k[j]);
+    for (int h = 0; h < 4; ++h) norm_rot_twin(&proj[kOffIk + 128 * h], 128, D.norm[2].data(), c, s, t.iq[h]);
+    if (cell % 4 != 3) return;
+    float r[4][128], m[128];
+    for (int i = 0; i < 4; ++i) gen_host(D, seed, cell - 3 + i, kOffIk + 512, 128, r[i]);
+    for (int e = 0; e < 128; ++e) m[e] = fmul(((r[0][e] + r[1][e]) + r[2][e]) + r[3][e], 0.25f);
+    rope3_twin(grp, c, s);
+    norm_rot_twin(m, 128, D.norm[3].data(), c, s, t.kg);
+}
+// The twin's K of head j as the cell holds it: BF16, or kv8's value (Gpu::kcell decodes both to bf16).
+Gpu::Cell k_twin(const PrepTwin& t, int j) {
+    Gpu::Cell c{};
+    float v[256];
+    if (g_kv8) kv8_row_host(t.k[j], v);
+    else std::memcpy(v, t.k[j], sizeof v);
+    for (int d = 0; d < 256; ++d) c[d] = f2bf(v[d]);
+    return c;
+}
+struct TwinCount {
+    long rows = 0, q = 0, k = 0, iq_rows = 0, iq = 0, kg_rows = 0, kg = 0, mixed_rows = 0, mixed_groups = 0;
+    bool ok() const { return q == 0 && k == 0 && iq == 0 && kg == 0; }
+};
+// One row's prep results (qn and iq rows of the kernel, the layer's cells and group keys as read_layer gave them)
+// against the twin at the triples own / grp; iq only if the row selects.
+void twin_row(const Gpu& G, int l, int state, int seq, int cell, const int32_t* own, const int32_t* grp, int budget,
+              const float* qn, const float* iq, const std::vector<uint8_t>& lay, TwinCount& n) {
+    PrepTwin t;
+    prep_twin(G.data_of(l), Gpu::seed(seq, l), cell, own, grp, t);
+    ++n.rows;
+    n.mixed_rows += own[0] != own[1] || own[0] != own[2];
+    for (int h = 0; h < 16; ++h)
+        for (int d = 0; d < 256; ++d) n.q += fbits(qn[h * 256 + d]) != fbits(t.q[h][d]);
+    for (int j = 0; j < 2; ++j) {
+        const auto want = k_twin(t, j), got = G.kcell(lay, state, cell, j, false);
+        for (int d = 0; d < 256; ++d) n.k += got[d] != want[d];
+    }
+    if (((cell + 1) >> 2) > budget) {
+        ++n.iq_rows;
+        for (int h = 0; h < 4; ++h)
+            for (int d = 0; d < 128; ++d) n.iq += fbits(iq[h * 128 + d]) != fbits(t.iq[h][d]);
+    }
+    if (cell % 4 == 3) {
+        ++n.kg_rows;
+        n.mixed_groups += grp[0] != grp[1] || grp[0] != grp[2];
+        const float* kg = G.kg(lay, state, cell / 4);
+        for (int d = 0; d < 128; ++d) n.kg += fbits(kg[d]) != fbits(t.kg[d]);
+    }
+}
+
+// Positions of cells [0, n) with media spans {first cell, gh, gw} by spec 16 3.3: span row j at
+// (s, s + j / gw, s + j % gw) with s = its first cell + D; after the span D += max(gh, gw) - gh gw; text at cell + D.
+std::vector<std::array<int32_t, 3>> mrope_cells(int n, const std::vector<std::array<int, 3>>& spans) {
+    std::vector<std::array<int32_t, 3>> p(n);
+    int D = 0;
+    size_t k = 0;
+    for (int c = 0; c < n;) {
+        if (k < spans.size() && c == spans[k][0]) {
+            const int gh = spans[k][1], gw = spans[k][2], s = c + D;
+            for (int j = 0; j < gh * gw && c < n; ++j, ++c) p[c] = {s, s + j / gw, s + j % gw};
+            D += std::max(gh, gw) - gh * gw, ++k;
+        } else {
+            p[c] = {c + D, c + D, c + D}, ++c;
+        }
+    }
+    return p;
+}
+
+// prep with the table on (rows [cell0, cell0 + n) of one chunk, slot delta 777 which the table overrides) against the
+// twin at each row's own triple and its group start's triple, layers 3 and 23. budget: small, so most rows select and
+// make index queries.
+void rope3_case(Gpu& G, const char* name, int seq, int cell0, const Tab& tab, int budget) {
+    g_pb.init();
+    upload_tab(tab);
+    const int n = (int)tab.size();
+    G.reset();
+    G.assign(0, cell0 + n);
+    for (int l = 0; l < 2; ++l) {
+        const LayerData& D = G.data_of(l);
+        // TAIL: raw keys of the cells of cell0's group before it (members of the first group key)
+        std::vector<float> t1((size_t)kMaxStates * qsa::kTailFloats, 0.f);
+        for (int q = cell0 & ~3; q < cell0; ++q)
+            gen_host(D, Gpu::seed(seq, l), q, kOffIk + 512, 128, &t1[(size_t)l * 4 * 128 + (q & 3) * 128]);
+        CK(cudaMemcpy(G.tail, t1.data(), t1.size() * 4, cudaMemcpyHostToDevice));
+        G.upload_slots({{0, n, cell0, n, 0, 0, 0, 777}});
+        gen_kernel<<<n, 256, 0, G.s>>>(D.d_basis, Gpu::seed(seq, l), cell0, 0, kProj, g_pb.proj, kProj);
+        CK(cudaGetLastError());
+        qsa::Layer L = g_pb.layer(G, l);
+        L.budget = budget, L.hist = nullptr, L.pos3 = g_tab, L.pos3_on = g_on[1];
+        CK(qsa::prep(L, n, G.s));
+        CK(cudaStreamSynchronize(G.s));
+        const auto qn = d2h_rows(g_pb.qn, 0, n, 4096), iq = d2h_rows(g_pb.iq, 0, n, 512);
+        const auto lay = G.read_layer(l);
+        TwinCount c;
+        for (int r = 0; r < n; ++r)
+            twin_row(G, l, 0, seq, cell0 + r, &tab[r][0], &tab[r][3], budget, &qn[(size_t)r * 4096], &iq[(size_t)r * 512],
+                     lay, c);
+        check(c.ok() && c.mixed_rows > 0 && c.mixed_groups > 0,
+              "%-44s layer %2d: table on, %ld rows (%ld with distinct axes) vs the host twin per axis: q %ld, K %ld "
+              "values differ; iq %ld (%ld rows); group keys %ld (%ld, %ld at distinct group-start axes)",
+              name, l == 0 ? 3 : 23, c.rows, c.mixed_rows, c.q, c.k, c.iq, c.iq_rows, c.kg, c.kg_rows, c.mixed_groups);
+    }
+}
+
+// Two slots with their own deltas in one window (forward(): state 0 at 2,056..2,059, selecting; state 1 at
+// 297..300, dense): prep's results against the twin at cell + delta and group start (cell & ~3) + delta; then the
+// same window with the table holding those positions (and slot deltas the table overrides): every output the same.
+void delta_case(Gpu& G) {
+    tab_init();
+    G.reset();
+    struct S {
+        int state, seq, ctx, nrows, delta;
+    };
+    const S ss[2] = {{0, 70, 2060, 4, kDelta}, {1, 71, 301, 4, -5}};
+    std::vector<qsa::Slot> sl;
+    std::vector<int> seqs;
+    Tab tab;
+    int row = 0;
+    for (const S& s : ss) {
+        G.assign(s.state, s.ctx);
+        G.build_history(s.state, s.seq, 0, s.ctx - s.nrows);
+        sl.push_back({row, s.nrows, s.ctx - s.nrows, s.nrows, s.state, 0, 0, s.delta});
+        seqs.push_back(s.seq);
+        const Tab t = text_tab(s.ctx - s.nrows, s.nrows, s.delta);
+        tab.insert(tab.end(), t.begin(), t.end());
+        row += s.nrows;
+    }
+    const int nrows = row;
+    const std::vector<float> tail_hist = G.d2h(G.tail, (size_t)kMaxStates * qsa::kTailFloats);
+    for (int l = 0; l < 2; ++l) {
+        WinOut W[2];
+        std::vector<uint8_t> lay[2];
+        for (int v = 0; v < 2; ++v) {   // v = 0: slot deltas; v = 1: the table, slot deltas junk
+            CK(cudaMemcpy(G.tail, tail_hist.data(), tail_hist.size() * 4, cudaMemcpyHostToDevice));
+            std::vector<qsa::Slot> s2 = sl;
+            qsa::Layer L = G.layer(l, qsa::kBudget);
+            if (v) {
+                for (auto& x : s2) x.delta = 12345;
+                upload_tab(tab);
+                L.pos3 = g_tab, L.pos3_on = g_on[1];
+            }
+            G.upload_slots(s2);
+            G.gen_window(l, sl, seqs);
+            CK(qsa::forward(L, kRowsCap, G.s));
+            CK(cudaStreamSynchronize(G.s));
+            W[v] = grab(G, l, nrows);
+            lay[v] = G.read_layer(l);
+        }
+        TwinCount c;
+        long wrong_kg = 0, kg_rows = 0;   // group keys that equal a twin rotated at (cell + delta) & ~3 instead
+        for (size_t si = 0; si < sl.size(); ++si)
+            for (int i = 0; i < sl[si].nrows; ++i) {
+                const int r = sl[si].row0 + i, cell = sl[si].pos0 + i;
+                twin_row(G, l, sl[si].state, seqs[si], cell, &tab[r][0], &tab[r][3], qsa::kBudget, &W[0].qn[(size_t)r * 4096],
+                         &W[0].iq[(size_t)r * 512], lay[0], c);
+                if (cell % 4 == 3) {
+                    const int g = (cell + sl[si].delta) & ~3;
+                    const int32_t bad[3] = {g, g, g};
+                    PrepTwin t;
+                    prep_twin(G.data_of(l), Gpu::seed(seqs[si], l), cell, &tab[r][0], bad, t);
+                    wrong_kg += std::memcmp(t.kg, G.kg(lay[0], sl[si].state, cell / 4), 512) == 0, ++kg_rows;
+                }
+            }
+        check(c.ok() && c.iq_rows > 0 && kg_rows > 0 && wrong_kg == 0,
+              "slot deltas %d and %d, window of %d rows, layer %2d: vs the host twin at cell + delta: q %ld, K %ld, iq %ld "
+              "(%ld rows), group keys at (cell & ~3) + delta %ld (%ld rows; %ld equal the twin at (cell + delta) & ~3)",
+              ss[0].delta, ss[1].delta, nrows, l == 0 ? 3 : 23, c.q, c.k, c.iq, c.iq_rows, c.kg, c.kg_rows, wrong_kg);
+        long diff = 0;
+        diff += !same_bits(W[0].qn.data(), W[1].qn.data(), W[0].qn.size()) + !same_bits(W[0].iq.data(), W[1].iq.data(), W[0].iq.size());
+        diff += !same_bits(W[0].out.data(), W[1].out.data(), W[0].out.size()) +
+                !same_bits(W[0].rwin.data(), W[1].rwin.data(), W[0].rwin.size());
+        diff += W[0].sel != W[1].sel;
+        for (size_t si = 0; si < sl.size(); ++si)
+            for (int i = 0; i < sl[si].nrows; ++i) {
+                const int cell = sl[si].pos0 + i, st = sl[si].state;
+                for (int j = 0; j < 2; ++j)
+                    for (bool vv : {false, true}) diff += G.kcell(lay[0], st, cell, j, vv) != G.kcell(lay[1], st, cell, j, vv);
+                if (cell % 4 == 3) diff += std::memcmp(G.kg(lay[0], st, cell / 4), G.kg(lay[1], st, cell / 4), 512) != 0;
+            }
+        check(diff == 0, "the same window, layer %2d, with the table at those positions (slot deltas ignored): qn, iq, "
+              "u, rwin, sel, cells, group keys: %ld differ", l == 0 ? 3 : 23, diff);
+    }
+}
+
+void test_rope3(Gpu& G) {
+    // An image layout from cell 0 (spec 16 3.3): text, an image of 4 x 16 rows at cells 41..104 (the group of 40..43
+    // starts on text and ends in the image), text, an image of 8 x 5 at 151..190 (groups 148..151 and 188..191
+    // straddle its borders), text to 255.
+    {
+        const auto p = mrope_cells(256, {{41, 4, 16}, {151, 8, 5}});
+        Tab t(256);
+        for (int c = 0; c < 256; ++c) {
+            const auto& o = p[c];
+            const auto& g = p[c & ~3];
+            t[c] = {o[0], o[1], o[2], g[0], g[1], g[2], 0, 0};
+        }
+        rope3_case(G, "images 4x16 at 41, 8x5 at 151, cells 0..255", 80, 0, t, 8);
+    }
+    {   // independent random triples up to 140,000 for every row and group start, a chunk from cell 5,002
+        std::mt19937 rng(81);
+        Tab t(128);
+        for (auto& x : t) {
+            for (int i = 0; i < 6; ++i) x[i] = (int32_t)(rng() % 140000);
+            x[6] = x[7] = 0;
+        }
+        rope3_case(G, "random triples, cells 5,002..5,129", 81, 5002, t, 8);
+    }
+    delta_case(G);
+    // The table with t = h = w = cell, and a junk table with the flag 0, give today's bits (window and prompt
+    // chunk); a slot delta gives the bits of the table at cell + delta.
+    const std::vector<Section> base = ab_run(G, nullptr);
+    ab_compare(G, base, tw_off, "junk table, flag 0", "no table");
+    ab_compare(G, base, tw_thw, "table on, t = h = w = cell, slot delta 999", "no table");
+    const std::vector<Section> dslot = ab_run(G, tw_delta);
+    ab_compare(G, dslot, tw_thw_delta, "table on at cell - 47, group (cell & ~3) - 47", "slot delta -47");
+}
+
+// prep alone, 10 layers in one graph (PDL), rows 1 or 8 (a window) or 4,096 (a prompt chunk, as prompt() launches it,
+// without the score histogram): us per layer, median and best of 41 launches.
+void time_prep(Gpu& G, int rows, Tweak tw, const char* name) {
+    const bool chunk = rows > kRowsCap;
+    if (chunk) g_pb.init();
+    G.reset();
+    const int p0 = 10000;   // every row selects: the index queries are made too
+    G.assign(0, p0 + rows);
+    std::vector<qsa::Slot> sl{{0, rows, p0, rows, 0, {}}};
+    std::vector<qsa::Layer> Ls;
+    for (int l = 0; l < qsa::kLayers; ++l) {
+        qsa::Layer L = chunk ? g_pb.layer(G, l) : G.layer(l, qsa::kBudget);
+        L.rwin = chunk ? g_pb.rwin + (size_t)l * qsa::scratch_rwin(kPromptCap) : G.rwin + (size_t)l * qsa::scratch_rwin(kRowsCap);
+        if (chunk) L.hist = nullptr;
+        std::vector<qsa::Slot> s2 = sl;
+        if (tw) tw(L, s2, rows);
+        if (l == 0) sl = s2;
+        Ls.push_back(L);
+    }
+    G.upload_slots(sl);
+    gen_kernel<<<rows, 256, 0, G.s>>>(G.data_of(0).d_basis, Gpu::seed(60, 0), p0, 0, kProj, chunk ? g_pb.proj : G.proj, kProj);
+    CK(cudaGetLastError());
+    CK(cudaStreamSynchronize(G.s));
+    cudaGraph_t g;
+    cudaGraphExec_t ge;
+    CK(cudaStreamBeginCapture(G.s, cudaStreamCaptureModeThreadLocal));
+    for (const auto& L : Ls) CK(qsa::prep(L, rows, G.s));
+    CK(cudaStreamEndCapture(G.s, &g));
+    CK(cudaGraphInstantiate(&ge, g, 0));
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
+    std::vector<float> ms;
+    for (int rep = 0; rep < 45; ++rep) {
+        CK(cudaEventRecord(a, G.s));
+        CK(cudaGraphLaunch(ge, G.s));
+        CK(cudaEventRecord(b, G.s));
+        CK(cudaEventSynchronize(b));
+        float t = 0;
+        CK(cudaEventElapsedTime(&t, a, b));
+        if (rep >= 4) ms.push_back(t);
+    }
+    std::sort(ms.begin(), ms.end());
+    CK(cudaEventDestroy(a));
+    CK(cudaEventDestroy(b));
+    CK(cudaGraphExecDestroy(ge));
+    CK(cudaGraphDestroy(g));
+    std::printf("TIME prep rows %4d %-28s | %8.2f us per layer median, %8.2f best\n", rows, name,
+                ms[ms.size() / 2] * 1000.0 / qsa::kLayers, ms[0] * 1000.0 / qsa::kLayers);
+    std::fflush(stdout);
+}
+
 }   // namespace
 
 int main(int argc, char** argv) {
@@ -1396,6 +1928,20 @@ int main(int argc, char** argv) {
         for (int ctx : ctxs)
             for (int n : {1, 8}) time_case(G, ctx, n);
     }
+    if (mode == "rope3" || mode == "all") test_rope3(G);
+    if (mode == "dump" && argc > 2) ab_write(argv[2], ab_run(G, nullptr));
+    if (mode == "cmpdump" && argc > 2) {   // today's bits from another build: the text path and both table forms
+        const std::vector<Section> want = ab_read(argv[2]);
+        ab_compare(G, want, nullptr, "no table, slot delta 0", "the other build");
+        ab_compare(G, want, tw_off, "junk table, flag 0", "the other build");
+        ab_compare(G, want, tw_thw, "table on, t = h = w = cell, slot delta 999", "the other build");
+    }
+    if (mode == "tprep")
+        for (int rows : {1, 8, 4096}) {
+            time_prep(G, rows, nullptr, "(no table)");
+            time_prep(G, rows, tw_off, "(table, flag 0)");
+            time_prep(G, rows, tw_thw, "(table on, t = h = w)");
+        }
     std::printf("%s: %d failed checks\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

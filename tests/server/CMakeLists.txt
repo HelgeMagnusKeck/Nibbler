@@ -1,5 +1,7 @@
 # server_tests: the HTTP server with the FakeEngine, driven over real sockets (own client and curl.exe) with Basalt's
-# captured requests (tests/golden/basalt/agent, chat, raw) and hand-made ones.
+# captured requests (tests/golden/basalt/agent, chat, raw) and hand-made ones; images and video with the CPU fake
+# tower (vision_tests.cpp; pictures and a clip from tests/media/data); pictures by http(s) URL and in tool results
+# from a picture server of the test's own on a loopback port (fetch_tests.cpp; nothing reaches the internet).
 add_executable(server_tests
     server_tests.cpp
     golden.cpp
@@ -7,6 +9,8 @@ add_executable(server_tests
     dialect_tests.cpp
     agents_tests.cpp
     dashboard_tests.cpp
+    vision_tests.cpp
+    fetch_tests.cpp
     client.cpp
     client.h
     check.h

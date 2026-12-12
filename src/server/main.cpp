@@ -1,7 +1,9 @@
 // main.cpp - nibbler.exe, the server program: the real engine (src/engine, linked when that component is built), or with
-// --fake the FakeEngine, which serves every route with deterministic replies at a chosen speed.
+// --fake the FakeEngine, which serves every route with deterministic replies at a chosen speed. Images and video: the
+// GPU tower (src/vision, when built) before the engine, or the CPU fake tower with --fake; --no-vision leaves it out.
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +14,10 @@
 #include "src/model/paths.h"
 #include "src/server/fake_engine.h"
 #include "src/server/server.h"
+#include "src/server/vision.h"
+#ifdef FP4_WITH_VISION
+#include "src/server/gpu_tower.h"
+#endif
 #include "src/text/tokenizer.h"
 
 namespace {
@@ -47,13 +53,20 @@ void usage() {
         "  --api-key KEY          require this key on every route but /health\n"
         "  --ctx N                context (524288)\n"
         "  --slots N              requests at once (8)\n"
+        "  --kv-gib G             memory for the conversation cache in GiB (0: auto, 4..16 from the free GPU share)\n"
         "  --build-info TEXT      /props build_info (\"basalt-compatible nibbler 0.1\": llmtop reads /metrics then)\n"
         "  --late-system-as-user  system messages after the first become user turns (Basalt's choice)\n"
         "  --answer-room N        tokens of a thinking request's cap kept for the answer (-1 Basalt's rule, 0 off)\n"
         "  --thinking-loop N      this many equal tokens in a row end the thinking (256; 0 off)\n"
         "  --allowed-host NAME    without a key: a Host name to answer besides IPs and localhost (\"*\" any)\n"
         "  --trusted-origin URL   without a key: a web page origin allowed to POST (\"*\" any)\n"
-        "  --fake-think-control   fake: the engine ends the thinking itself (engine_api.h ThinkControl)\n"
+        "  --no-vision            no images and video: no tower in memory, the KV pool as without vision\n"
+        "  --image-max-pixels N   larger pictures are resized down to this many pixels (4194304 = 2048 x 2048,\n"
+        "                         4096 rows, also the most; also sizes the tower's workspace)\n"
+        "  --image-cache-mib N    the embedding cache of tower rows (512; 4 KiB per row)\n"
+        "  --no-image-fetch       no downloads: http(s) image and video URLs are refused, and pictures a client's\n"
+        "                         fetch tool read as text stay as sent (default: fetched, 20 MiB and 20 s at most)\n"
+        "  --fake-think-control  fake: the engine ends the thinking itself (engine_api.h ThinkControl)\n"
         "  --fake-speed T       fake: tokens written per second per request (150)\n"
         "  --fake-read T          fake: prompt tokens read per second (6500)\n"
         "  --fake-round N         fake: tokens per round (4)\n"
@@ -67,6 +80,7 @@ int main(int argc, char** argv) {
     fp4::server::FakeOptions fo;
     fp4::model::ModelFlags mf;
     bool fake = false;
+    double kv_gib = 0;   // --kv-gib: 0 = auto
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const bool has = i + 1 < argc;
@@ -82,12 +96,17 @@ int main(int argc, char** argv) {
         else if (a == "--api-key" && has) cfg.api_key = next();
         else if (a == "--ctx" && has) fo.n_ctx = std::atoi(next().c_str());
         else if (a == "--slots" && has) fo.slots = std::atoi(next().c_str());
+        else if (a == "--kv-gib" && has) kv_gib = std::atof(next().c_str());
         else if (a == "--build-info" && has) cfg.build_info = next();
         else if (a == "--late-system-as-user") cfg.late_system_as_user = true;
         else if (a == "--answer-room" && has) cfg.answer_room = std::atoi(next().c_str());
         else if (a == "--thinking-loop" && has) cfg.thinking_loop_tokens = std::atoi(next().c_str());
         else if (a == "--allowed-host" && has) cfg.allowed_hosts.push_back(next());
         else if (a == "--trusted-origin" && has) cfg.trusted_origins.push_back(next());
+        else if (a == "--no-vision") cfg.vision.enabled = false;
+        else if (a == "--image-max-pixels" && has) cfg.vision.image_max_pixels = std::atoll(next().c_str());
+        else if (a == "--image-cache-mib" && has) cfg.vision.cache_mib = std::atoll(next().c_str());
+        else if (a == "--no-image-fetch") cfg.vision.image_fetch = false;
         else if (a == "--fake-think-control") fo.think_control = true;
         else if (a == "--fake-speed" && has) fo.decode_tok_s = std::atof(next().c_str());
         else if (a == "--fake-read" && has) fo.prompt_tok_s = std::atof(next().c_str());
@@ -121,6 +140,41 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "nibbler: tokenizer (%s): %s\n", model_dir.c_str(), err.c_str());
         return 1;
     }
+    // 4,194,304 pixels = 16,384 patch rows, the largest call the tower's workspace is sized and measured for.
+    if (cfg.vision.image_max_pixels < cfg.vision.image_min_pixels || cfg.vision.image_max_pixels > 4'194'304 ||
+        cfg.vision.cache_mib < 16 || cfg.vision.cache_mib > 65536) {
+        std::fprintf(stderr, "nibbler: --image-max-pixels must be %lld..4194304 and --image-cache-mib 16..65536\n",
+                     static_cast<long long>(cfg.vision.image_min_pixels));
+        return 2;
+    }
+    // The tower first: it must outlive the engine (a running request holds rows of its cache), and on the GPU it is
+    // allocated before Engine::open so the automatic KV pool is sized from what is left (design 5 step 7).
+    // Workspace: the largest picture (pixels / 256 patch rows) or a video frame group (768 rows = 3072 patches).
+    const int64_t max_patch_rows = std::max<int64_t>(cfg.vision.image_max_pixels / 256, 4096);
+    const int64_t cache_rows = cfg.vision.cache_mib * (1 << 20) / (fp4::server::kVisionWidth * 2);
+    std::unique_ptr<fp4::server::TowerBackend> tower;
+    if (cfg.vision.enabled) {
+        if (fake) {
+            tower = fp4::server::make_fake_tower(cache_rows, max_patch_rows);
+        } else {
+#ifdef FP4_WITH_VISION
+            auto t = fp4::server::open_gpu_tower({model_dir, max_patch_rows, cache_rows});
+            if (!t) {
+                std::fprintf(stderr, "nibbler: the vision tower did not start: %s (start with --no-vision to serve text only)\n",
+                             t.error().message.c_str());
+                return 1;
+            }
+            tower = std::move(*t);
+#else
+            std::printf("nibbler: built without src/vision: images and video are off\n");
+#endif
+        }
+        if (tower) std::printf("nibbler: vision: %s; pictures up to %lld pixels; http(s) URLs %s\n", tower->describe().c_str(),
+                               static_cast<long long>(cfg.vision.image_max_pixels),
+                               cfg.vision.image_fetch ? "fetched" : "refused (--no-image-fetch)");
+    } else {
+        std::printf("nibbler: vision off (--no-vision)\n");
+    }
     std::unique_ptr<fp4::Engine> engine;
     if (fake) {
         cfg.model_path = model_dir + " (fake engine)";
@@ -133,6 +187,7 @@ int main(int argc, char** argv) {
         es.w4_file = mp.w4_file;
         es.max_context = fo.n_ctx;
         es.slots = fo.slots;
+        es.kv_gib = kv_gib;
         auto e = fp4::Engine::open(es);
         if (!e) {
             std::fprintf(stderr, "nibbler: the engine did not start: %s\n", e.error().message.c_str());
@@ -142,7 +197,7 @@ int main(int argc, char** argv) {
         cfg.model_path = model_dir;
 #endif
     }
-    fp4::server::ApiServer server(cfg, *engine, tok);
+    fp4::server::ApiServer server(cfg, *engine, tok, tower.get());
     if (!server.start()) {
         std::fprintf(stderr, "nibbler: %s\n", server.error());
         return 1;

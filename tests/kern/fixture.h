@@ -2,6 +2,7 @@
 // checkpoint tensors by name (docs/spec/tensors-main.tsv gives file and offset), and small timing / check helpers.
 #pragma once
 
+#include "src/model/devdirs.h"
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -26,7 +27,8 @@
 
 namespace fp4::fix {
 
-inline const char* kCheckpoint = "<models>/RadixArk-Qwen4-35B-A3B-NVFP4/";
+inline const std::string kCheckpointDir = ::fp4::model::dev_model_dir() + "/";
+inline const char* kCheckpoint = kCheckpointDir.c_str();
 
 struct Array {
     uint32_t dtype = 0;   // 0 f32, 1 f64, 2 i32, 3 u8, 4 u16, 5 u64

@@ -13,6 +13,7 @@
 //                    (tokens and state fingerprints), for the wrap-up, the end-token close and a split forced run.
 //   forward_tests think engine    through fp4::Engine (RealEngine): think_control() is on, forced ids carry TokenInfo
 //                    logprob 0 and no alternatives, predicted_n counts them, the end token is not delivered.
+#include "src/model/devdirs.h"
 #include <windows.h>
 
 #include <algorithm>
@@ -37,7 +38,7 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
-constexpr const char* kModel = "<models>/RadixArk-Qwen4-35B-A3B-NVFP4";
+const std::string kModel = ::fp4::model::dev_model_dir();
 constexpr int32_t kThinkEnd = 248069;
 // The server's wrap-up (src/server/generate.cpp kWrapUp, Basalt's).
 constexpr const char* kWrapUp = "\n\nI have thought about this long enough; time to give my answer.</think>";

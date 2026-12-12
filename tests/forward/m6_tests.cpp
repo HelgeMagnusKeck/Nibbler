@@ -16,12 +16,14 @@
 //   forward_tests cache speed          time to the first token of turn 2 of a long conversation (chat/14, 11,761
 //                    tokens) with and without the cache.
 //   forward_tests parallel [identity]  4 different chat prompts at once give the same tokens as each alone (greedy,
-//                    drafts on; and two sampled ones); 2 requests added while 4 decode (their prompts read in chunk
+//                    drafts on; and two sampled ones, not compared under NIBBLER_SPEC=rs, which keeps only the
+//                    distribution); 2 requests added while 4 decode (their prompts read in chunk
 //                    parts between rounds); one request cancelled while the others go on.
 //   forward_tests parallel speed [N ..] [nodraft]   total tok/s with N requests at once (default 1 2 4 8).
 //   forward_tests parallel interleave  a writer's longest gap between two rounds while an 8K-token prompt is read.
 //   forward_tests prompt small         prompt read time of 16..256 tokens: chunk path vs 32-row windows (the
 //                    chunk/window threshold of BatchConfig::window_prompt_max and the Generator).
+#include "src/model/devdirs.h"
 #include <windows.h>
 
 #include <algorithm>
@@ -178,7 +180,7 @@ namespace {
 int run_cache_identity(bool k8) {
     text::Tokenizer tok;
     std::string err;
-    if (!tok.load("<models>/RadixArk-Qwen4-35B-A3B-NVFP4", &err)) {
+    if (!tok.load(::fp4::model::dev_model_dir(), &err)) {
         std::printf("ERROR: tokenizer: %s\n", err.c_str());
         return 1;
     }
@@ -369,7 +371,7 @@ int run_cache_identity(bool k8) {
 int run_cache_speed() {
     text::Tokenizer tok;
     std::string err;
-    if (!tok.load("<models>/RadixArk-Qwen4-35B-A3B-NVFP4", &err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
+    if (!tok.load(::fp4::model::dev_model_dir(), &err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
     Golden g;
     if (!load_golden("chat/14_document_12000", g)) return std::printf("ERROR: golden\n"), 1;
     auto core = open_core({2, 16384, 1.5, 6, false});
@@ -452,6 +454,12 @@ int run_parallel_identity() {
         alone_ms += o[0].done.decode_ms;
         alone_tokens += o[0].done.generated;
     }
+    // Speculative sampling (NIBBLER_SPEC=rs, engine README) keeps the distribution, not the tokens: a sampled token at a
+    // drafted position comes from the accept test or the residual draw, and in a batch the joint rule (A13) may offer
+    // a request fewer drafts than alone. So under rs the sampled requests are not compared; the greedy ones still are.
+    const char* spec = std::getenv("NIBBLER_SPEC");
+    const bool rs = spec && std::string(spec) == "rs";
+    if (rs) std::printf("NIBBLER_SPEC=rs: sampled requests are not compared with alone (greedy ones are)\n");
     auto check = [&](const char* what, std::vector<Job>& js, const std::vector<size_t>& idx, int expect_cancelled) {
         std::vector<Outcome> o;
         double wall = 0;
@@ -460,13 +468,16 @@ int run_parallel_identity() {
         int toks = 0, cancelled = 0;
         for (size_t k = 0; k < js.size(); ++k) {
             toks += static_cast<int>(o[k].tokens.size());
+            const bool skip = rs && js[k].cfg.sampling.temperature > 0.0f;
             if (o[k].done.finish == engine::kDoneCancelled) {
                 ++cancelled;
+                if (skip) continue;
                 const std::vector<int32_t>& a = alone[idx[k]];
                 const bool prefix = o[k].tokens.size() <= a.size() && std::equal(o[k].tokens.begin(), o[k].tokens.end(), a.begin());
                 ck.expect(prefix, "%s: request %zu (cancelled) wrote other tokens", what, k);
                 continue;
             }
+            if (skip) continue;
             size_t same = 0;
             const std::vector<int32_t>& a = alone[idx[k]];
             while (same < a.size() && same < o[k].tokens.size() && a[same] == o[k].tokens[same]) ++same;
@@ -523,7 +534,7 @@ std::vector<Golden> code_set() {
     std::vector<Golden> out;
     text::Tokenizer tok;
     std::string err;
-    if (!tok.load("<models>/RadixArk-Qwen4-35B-A3B-NVFP4", &err)) {
+    if (!tok.load(::fp4::model::dev_model_dir(), &err)) {
         std::printf("ERROR: tokenizer: %s\n", err.c_str());
         return out;
     }

@@ -123,6 +123,38 @@ earlier window row is its anchor (window row `anchor - 1`, the chain's row 0).
   copies its K/V cell (and group key) from `leaf_kv` into the page. `take = 0`: as before.
 - `Slot` gained `anchor` and `take` (zero for every non-tree use).
 
+## Three-axis positions and the slot delta (2026-12-11, branch pr-vision; spec 16, design vision W1)
+
+Only `prep` computes rotary angles, so it is the only kernel that changed. A row's cell (KV cell, page, group, TAIL
+entry, the dense/selecting border) stays `pos0 + i`; its rotary position is new:
+- `Slot::delta` (was `pad[0]`; the Slot stays 32 bytes): own position `cell + delta`, group key at
+  `(cell & ~3) + delta` (a group starts at a cell; `(cell + delta) & ~3` would be wrong, and the test checks that the
+  kernel does not do it). Leaves carry their slot's delta in their own entry. 0 for text.
+- `Layer::pos3` / `pos3_on` (both nullptr in window graphs): `pos3` [rows][8] int32 per window row: own (t, h, w),
+  the group's first cell's (t, h, w), 2 spare; `pos3_on` one device word. With the word nonzero every row of the
+  launch takes its triples from the table and `delta` is ignored. Frequency i (lane i) takes axis i mod 3 (0 t,
+  1 h, 2 w; mrope_section [11, 11, 10] interleaved), then the one-axis arithmetic (`rope_lane3` -> `rope_lane`), so
+  t = h = w = p is position p bit for bit.
+- Both are read before `griddepcontrol.wait`, like the slot table: written before the graph launch.
+
+Tests (`kern_qsa_tests rope3`, part of `all`; BF16 and kv8): prep with the table on against a host twin of prep's
+arithmetic (rope per axis, norm, rotation, group-key mean; float32 products as one rounding of the exact double
+product), bit for bit: an image layout by the closed form of spec 16 3.3 (spans of 4 x 16 and 8 x 5 rows, groups
+that straddle image borders; 102 of 256 rows and 26 of 64 group starts with distinct axes) and random triples up to
+140,000 (128 rows from cell 5,002): q, K, iq and group keys 0 values differ. Two slots with deltas -47 and -5 in one
+window (`forward`): 0 differ from the twin at `cell + delta` / group `(cell & ~3) + delta`, none equal to the twin at
+`(cell + delta) & ~3`; the same window with the table holding those positions (slot deltas junk) gives every output
+(qn, iq, u, rwin, sel, cells, group keys) bit for bit. A fixed window (ctx 2,060, 8 rows) and prompt chunk
+(1,901..2,200, tiles of 100), with a junk table and flag 0 and with the table on at t = h = w = cell: 0 of 24.4 MB
+differ from the run without a table; delta -47 by slot equals delta -47 by table. Against the build before the change
+(`dump <file>` there, `cmpdump <file>` here; BF16 and kv8): no table, junk table with flag 0, t = h = w = cell: 0
+bytes differ.
+
+Speed (`tprep`: prep alone, graph of 10 layers at position 10,000, us per layer, median of 45 launches; A B B A twice
+against the build before): 1 row 2.96 before / 2.87 now; 8 rows 3.32 / 3.21; 4,096 rows 718-757 before, 717-732 now
+without a table and 715-734 with the table set and flag 0 (the chunk graphs' text path), one outlier run of 816 / 819
+each. Equal within the run-to-run spread.
+
 ## Prompt chunks (`prompt(L, rows_cap, tile_rows, s)`, new beside `forward`)
 
 One slot's chunk of rows_cap <= 4,096 rows (slot table as for a window: row0 0, nrows, pos0, state). Writes the
@@ -139,7 +171,9 @@ NVFP4 o_proj has no `prod_round_rows_bh` pass (7 of the 10 attention layers in t
 fewer, round_bh 47 us per round at 1 request gone, the merge +~9 us). Same values as the pass (`kern_qsa_tests check`:
 "forward() with out16", 32,768 values against f16(bf16(u)), u unchanged).
 
-## Tests (`kern_qsa_tests [check|prompt|time [ctx]|tprompt [ctx [tile]]|all]`, exit 1 on any mismatch)
+## Tests (`kern_qsa_tests [check|prompt|rope3|time [ctx]|tprompt [ctx [tile]]|tprep|dump <file>|cmpdump <file>|all]`, exit 1 on any mismatch)
+
+`rope3`, `tprep`, `dump` / `cmpdump`: section "Three-axis positions" above (`all` with them: 116 checks, 2026-12-11).
 
 Fixture `tests/kern/qsa/fixture.bin` (4.3 MB, `make_fixture.py`): real norm weights and projection bases of layers 3
 and 23, spec 03 4.14 anchors. 104 checks pass. `check` (68): anchors (budget 512 and 1), contexts 1, 100, 1,000,

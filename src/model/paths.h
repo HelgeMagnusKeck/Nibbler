@@ -10,21 +10,11 @@
 #include <string_view>
 #include <system_error>
 
+#include "src/model/devdirs.h"
+
 namespace fp4::model {
 
-// This machine's folders: used when no models root is found (development, the tests). A release build
-// (NIBBLER_RELEASE, tools/release/build-release.ps1) has none: it always expects <exe dir>\..\models or --models.
-#ifndef NIBBLER_RELEASE
-inline constexpr bool kDevFolders = true;
-inline constexpr const char* kDevModelDir = "<models>/RadixArk-Qwen4-35B-A3B-NVFP4";
-inline constexpr const char* kDevDrafterDir = "<models>/RadixArk-Qwen4-35B-A3B-Dflash2";
-inline constexpr const char* kDevW4File = "<models>/w4-own-20261209-full/dense-nvfp4.safetensors";
-#else
-inline constexpr bool kDevFolders = false;
-inline constexpr const char* kDevModelDir = "";
-inline constexpr const char* kDevDrafterDir = "";
-inline constexpr const char* kDevW4File = "";
-#endif
+// This machine's development folders (kDev*, NIBBLER_MODELS): src/model/devdirs.h.
 
 // A models root: qwen4-nvfp4\ (the checkpoint), dflash2\ (the DFlash 2 drafter) and w4\dense-nvfp4.safetensors (our
 // dense_w4 side file). The side file needs a folder of its own: the loader reads every *.safetensors of a folder.
@@ -67,15 +57,17 @@ inline ModelPaths find_models(const ModelFlags& f, const std::filesystem::path& 
     const fs::path r(p.root);
     const bool dev = p.root.empty();
     p.model_flag = !f.model_dir.empty(), p.drafter_flag = !f.drafter_dir.empty(), p.w4_flag = !f.w4_file.empty();
-    p.model_dir = p.model_flag ? f.model_dir : dev ? kDevModelDir : (r / kRootModel).string();
-    p.drafter_dir = p.drafter_flag ? f.drafter_dir : dev ? kDevDrafterDir : (r / kRootDrafter).string();
-    p.w4_file = p.w4_flag ? f.w4_file : dev ? kDevW4File : (r / kRootW4Dir / kW4Name).string();
+    p.model_dir = p.model_flag ? f.model_dir : dev ? dev_model_dir() : (r / kRootModel).string();
+    p.drafter_dir = p.drafter_flag ? f.drafter_dir : dev ? dev_drafter_dir() : (r / kRootDrafter).string();
+    p.w4_file = p.w4_flag ? f.w4_file : dev ? dev_w4_file() : (r / kRootW4Dir / kW4Name).string();
     return p;
 }
 
 // One line for the start log: where the model files come from.
 inline std::string describe_models(const ModelPaths& p) {
-    std::string s = p.root.empty()  ? std::format("this machine's development folders (no {})", p.exe_root)
+    const std::string dev = dev_from_env() ? std::format("NIBBLER_MODELS {}", std::getenv("NIBBLER_MODELS"))
+                                           : std::string("this machine's development folders");
+    std::string s = p.root.empty()  ? std::format("{} (no {})", dev, p.exe_root)
                     : p.root_found ? std::format("{} (next to the program)", p.root)
                                    : std::format("{} (--models)", p.root);
     if (p.model_flag) s += ", checkpoint " + p.model_dir + " (--model-dir)";

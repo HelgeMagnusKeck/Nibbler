@@ -153,12 +153,17 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+// Embedding row of an id: embed_tokens, or the staged row of a virtual id (hc.h). Text ids: the same address as
+// without staged rows.
+__device__ __forceinline__ const uint16_t* embed_row(const Read& a, int id) {
+    return id < kVocab ? a.emb + (size_t)id * kHidden : a.emb_x + (size_t)(id - kVocab) * kHidden;
+}
+
 // The streams before the norm, for 4 consecutive values at flat index i of row j (fold, embed or as is).
 __device__ __forceinline__ float4 source4(const Read& a, int j, int i) {
     const int c = i / kHidden, d = i % kHidden;
     if (a.src == Source::kEmbed) {
-        const int id = a.ids[(size_t)j * a.ids_stride];
-        const uint2 e = *reinterpret_cast<const uint2*>(a.emb + (size_t)id * kHidden + d);
+        const uint2 e = *reinterpret_cast<const uint2*>(embed_row(a, a.ids[(size_t)j * a.ids_stride]) + d);
         return make_float4(bf_lo(e.x), bf_hi(e.x), bf_lo(e.y), bf_hi(e.y));
     }
     float4 r = ldcg4(a.R + (size_t)j * kWidth + i);
@@ -171,7 +176,7 @@ __device__ __forceinline__ float4 source4(const Read& a, int j, int i) {
 }
 
 __device__ __forceinline__ float source1(const Read& a, int j, int c, int d) {
-    if (a.src == Source::kEmbed) return bf(a.emb[(size_t)a.ids[(size_t)j * a.ids_stride] * kHidden + d]);
+    if (a.src == Source::kEmbed) return bf(embed_row(a, a.ids[(size_t)j * a.ids_stride])[d]);
     const float r = ldcg(a.R + (size_t)j * kWidth + c * kHidden + d);
     return a.src == Source::kFold ? __fmaf_rn(ldcg(a.w_in + j * 4 + c), ldcg(a.y + (size_t)j * kHidden + d), r) : r;
 }

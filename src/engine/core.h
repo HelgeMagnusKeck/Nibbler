@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "src/engine/mrope.h"
 #include "src/model/paths.h"
 
 namespace fp4::engine {
@@ -128,12 +129,14 @@ struct ScoreRows {
 
 struct CoreOptions {
     // The programs take these from a models root (src/model/paths.h); the defaults are this machine's folders.
-    std::string model_dir = model::kDevModelDir;
-    std::string drafter_dir = model::kDevDrafterDir;
-    std::string w4_file = model::kDevW4File;   // the dense_w4 side file; NIBBLER_W4_FILE overrides it (w4_open)
+    std::string model_dir = model::dev_model_dir();
+    std::string drafter_dir = model::dev_drafter_dir();
+    std::string w4_file = model::dev_w4_file();   // the dense_w4 side file; NIBBLER_W4_FILE overrides it (w4_open)
     int slots = 2;                  // sequences with their own state (GDN 66 MB, PLE ring 1 MB, TAIL 20 KB each)
     int max_context = 131072;       // per slot, multiple of 256
-    double kv_gib = 4.0;            // KV page pool shared by the slots (21,760 B per token, kv8 11,680; >= 0.45 GiB)
+    double kv_gib = 4.0;            // KV page pool shared by the slots (21,760 B per token, kv8 11,680; >= 0.45 GiB);
+                                    // 0: auto, 4 GiB plus the free share above the block and a reserve, at most 16
+                                    // (kKvAuto* in core.cpp; the server's default)
     bool debug = false;             // also build the debug graph (per-layer taps, forced routing) for ref_match
     bool test_hooks = false;        // save/restore of one slot's state and fingerprints (window identity tests)
     bool head_exact = false;        // stage-2 head: every row runs the full two-plane pass, so whole logits rows are
@@ -142,7 +145,8 @@ struct CoreOptions {
     int prompt_chunk = 8192;        // largest prompt chunk (a bucket of kChunkBuckets; 0: no chunk path, M3)
     bool verbose = true;            // start-up lines on stdout
     // M6 (design A17, A18, D8):
-    int snapshots = 0;              // entries of the snapshot pool in pinned mapped host memory (~77 MB each)
+    int snapshots = 0;              // entries of the snapshot pool in pinned mapped host memory (~77 MB each);
+                                    // -1: auto, 32, or 64 when an auto KV pool grew and the free RAM has room
     bool chunk_parts = false;       // also build the chunk-part graphs (prompt reads interleaved with decode rounds)
     bool multi_draft = false;       // also build the round graphs whose drafter block serves 2..16 slots (the tiers
                                     // up to min(slots, 16); the drafter scratch is sized for that tier)
@@ -163,9 +167,23 @@ struct CoreOptions {
 
 // A conversation's non-positional state saved from a slot (design A17): GDN states + conv history, QSA TAIL, the
 // PLE ring, the DFlash 2 ring (cells and tags), position and last two ids. KV cells stay in their pages.
+// rope_delta, media_end: the slot's three-axis position state after images (docs/design/vision.md 4): text cells
+// sit at cell + rope_delta; a window row's group start must not lie below media_end. Both 0 without media.
 struct SnapshotInfo {
     bool valid = false;
     int pos = 0, prev1 = 0, prev2 = 0;
+    int rope_delta = 0, media_end = 0;
+};
+
+// The image rows of a prompt read (docs/design/vision.md 2, 3): every media span of the slot's sequence, cells from
+// 0 in ascending order (also the spans before the read: they decide its positions), and per span its rows in device
+// memory, [rows][2048] BF16 in the span's row order (null for a span that no row of the read falls in). The read's
+// tokens hold the pad ids (248056 / 248057) at span cells: the rows replace their embeddings; PLE, the n-gram hash,
+// the token history and the drafter keep the pad ids. The rows must be complete (no work pending on them) and stay
+// until the read is done.
+struct MediaPlan {
+    std::span<const MediaSpan> spans;
+    std::span<const uint16_t* const> rows;
 };
 
 // What one pass returns (from the head of that row).
@@ -294,6 +312,9 @@ public:
     int kv_tokens() const;          // capacity of the KV pool (all slots together)
     // Tokens the slot's sequence holds (its next position).
     int position(int slot) const;
+    // The slot's three-axis position state (SnapshotInfo): text cells sit at cell + rope_delta; 0 without media.
+    int rope_delta(int slot) const;
+    int media_end(int slot) const;
     // Starts an empty sequence in the slot: zero GDN state, KV pages returned to the pool, position 0.
     bool reset(int slot, std::string* error);
 
@@ -327,7 +348,7 @@ public:
     // row's own router probabilities of these experts. Empty: free routing (forcing a run's own experts gives its
     // bits again).
     bool score(int slot, std::span<const int32_t> tokens, std::span<const int32_t> gather, std::span<const uint8_t> force,
-               ScoreRows* out, std::string* error);
+               ScoreRows* out, std::string* error, const MediaPlan* media = nullptr);
 
     // The same prompt read in steps (design A16 "Interleaving", D8; M6), so decode rounds of other slots can run in
     // between. One read at a time. prompt_start copies the tokens and runs nothing; each prompt_run runs either the
@@ -337,7 +358,11 @@ public:
     // slot left in the middle of a chunk holds a mixed state and must be reset or resumed before it is used again.
     // w4 (prompt_k8 only): 1 the chunks run NVFP4 (as windows), 0 K8, -1 by the read's length (prompt_k8_min). A read
     // cut into pieces (Batch) decides once for the whole rest and passes it to every piece.
-    bool prompt_start(int slot, std::span<const int32_t> tokens, std::string* error, int w4 = -1);
+    // media: the read's image rows and the sequence's spans (MediaPlan; null: text only). Every piece of a read with
+    // images gets the same plan. Without one, a read must not start within 4 cells after an image (its first group
+    // start would be an image row: its position comes only from the plan).
+    bool prompt_start(int slot, std::span<const int32_t> tokens, std::string* error, int w4 = -1,
+                      const MediaPlan* media = nullptr);
     bool prompt_run(int parts, int* read, bool* finished, std::string* error);
     void prompt_abort();
     int prompt_slot() const;    // -1: no read in progress

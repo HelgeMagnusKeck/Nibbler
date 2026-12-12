@@ -7,16 +7,29 @@
 #   start-nibbler.ps1 -PromptK8 off    prompt chunks on the 4-bit weights like decoding (faster writing after short
 #                                      prompts, ~6 % slower reading); on: the 8-bit prompt path; empty: the build's default
 #   start-nibbler.ps1 -Minimized       the server window starts minimized (the installer's sign-in entry uses it)
+#   start-nibbler.ps1 -KvGib 4         memory for the conversation cache in GiB; 0 (default): auto, 4 GiB plus the free
+#                                      GPU share above the model and a reserve, at most 16 (64 GB share: 16); less than
+#                                      4 when even that does not fit (a 32 GB share with the image support: 3.7)
+#   start-nibbler.ps1 -W4File <path>   another dense W4 side file (dense-nvfp4.safetensors), e.g. this machine's own
 # Installed by installer\install.ps1 (bin\nibbler.exe next to this script): that nibbler.exe, the model files in
 # models\, the defaults from settings.json (the options above still win), the log in logs\nibbler-<port>.log.
+# settings.json keys, as the Nibbler app's settings page writes them: port, ctx, slots, listen, apiKey, kvGib, w4File,
+# promptK8 ("on"/"off"), alias, images (false: --no-vision), imageMaxPixels, imageCacheMib, imageFetch (false:
+# --no-image-fetch), thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists), buildInfo;
+# a key that is absent leaves the server default.
 param(
     [string]$Build = '',        # a folder under build\; empty: the newest build that has bin\nibbler.exe
     [int]$Port     = 8085,
-    [int]$Ctx      = 196608,    # 192K: fits the Surface's 32 GB GPU share with 8 slots (about 28 GB)
+    [int]$Ctx      = 196608,    # 192K: fits a 32 GB GPU share with 8 slots (about 28 GB)
     [int]$Slots    = 8,         # requests at once
+    [double]$KvGib = 0,         # conversation cache (KV pool) in GiB; 0: auto from the free GPU share (4..16)
     [string]$Listen = '127.0.0.1',   # 0.0.0.0 for the LAN (then also set an API key below)
     [string]$ApiKey = '',       # empty: no key
     [ValidateSet('', 'on', 'off')][string]$PromptK8 = '',  # NIBBLER_PROMPT_K8 for this server; empty: the build's default
+    [string]$Models = '',       # a models root (qwen4-nvfp4, dflash2, w4) for a repository build, e.g. an installation's
+                                # %LOCALAPPDATA%\Nibbler\models; empty: the build's development folders (src/model/paths.h)
+    [string]$W4File = '',       # the dense W4 side file (dense-nvfp4.safetensors) instead of the models root's (--w4-file);
+                                # installed: settings.json "w4File", as the Nibbler app passes it
     [switch]$Fake,              # tests only: the fake engine (no GPU, no weights; it still reads the tokenizer)
     [switch]$Minimized          # the server window starts minimized
 )
@@ -27,6 +40,7 @@ $Installed = Test-Path (Join-Path $PSScriptRoot 'bin\nibbler.exe')
 function Q([string]$Text) { "'" + $Text.Replace("'", "''") + "'" }   # a PowerShell string literal for the window's command
 
 # ---- Which nibbler.exe ------------------------------------------------------
+$more = ''   # settings.json's other options for nibbler.exe (installed only)
 if ($Installed) {
     # settings.json holds this installation's defaults; options given on the command line win
     $settingsFile = Join-Path $PSScriptRoot 'settings.json'
@@ -36,8 +50,24 @@ if ($Installed) {
         if (-not $PSBoundParameters.ContainsKey('Port') -and $s.port) { $Port = [int]$s.port }
         if (-not $PSBoundParameters.ContainsKey('Ctx') -and $s.ctx) { $Ctx = [int]$s.ctx }
         if (-not $PSBoundParameters.ContainsKey('Slots') -and $s.slots) { $Slots = [int]$s.slots }
+        if (-not $PSBoundParameters.ContainsKey('KvGib') -and $s.kvGib) { $KvGib = [double]$s.kvGib }
         if (-not $PSBoundParameters.ContainsKey('Listen') -and $s.listen) { $Listen = [string]$s.listen }
         if (-not $PSBoundParameters.ContainsKey('ApiKey') -and $s.apiKey) { $ApiKey = [string]$s.apiKey }
+        if (-not $PSBoundParameters.ContainsKey('W4File') -and $s.w4File) { $W4File = [string]$s.w4File }
+        if (-not $PSBoundParameters.ContainsKey('PromptK8') -and $s.promptK8 -in 'on', 'off') { $PromptK8 = [string]$s.promptK8 }
+        # The rest of nibbler.exe's options, under the names the Nibbler app's settings page writes; a key that is
+        # absent leaves the server's default (0 is a value: thinkingLoop 0 and answerRoom 0 turn those off)
+        if ($s.alias) { $more += ' --alias ' + (Q ([string]$s.alias)) }
+        if ($s.images -eq $false) { $more += ' --no-vision' }
+        if ($null -ne $s.imageMaxPixels) { $more += ' --image-max-pixels ' + [long]$s.imageMaxPixels }
+        if ($null -ne $s.imageCacheMib) { $more += ' --image-cache-mib ' + [long]$s.imageCacheMib }
+        if ($s.imageFetch -eq $false) { $more += ' --no-image-fetch' }
+        if ($null -ne $s.thinkingLoop) { $more += ' --thinking-loop ' + [int]$s.thinkingLoop }
+        if ($null -ne $s.answerRoom) { $more += ' --answer-room ' + [int]$s.answerRoom }
+        if ($s.lateSystemAsUser -eq $true) { $more += ' --late-system-as-user' }
+        foreach ($h in @($s.allowedHosts)) { if ($h) { $more += ' --allowed-host ' + (Q ([string]$h)) } }
+        foreach ($o in @($s.trustedOrigins)) { if ($o) { $more += ' --trusted-origin ' + (Q ([string]$o)) } }
+        if ($s.buildInfo) { $more += ' --build-info ' + (Q ([string]$s.buildInfo)) }
     }
     if ($Build) { Write-Host "-Build is for the repository; this is an installation ($PSScriptRoot)." -ForegroundColor Red; exit 1 }
     $exe = Join-Path $PSScriptRoot 'bin\nibbler.exe'
@@ -83,9 +113,19 @@ foreach ($o in $others) { Write-Host "Note: $($o.ProcessName) (PID $($o.Id)) is 
 $shell = if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' }
 $serverArgs = "--port $Port --ctx $Ctx --slots $Slots --host $Listen"
 if ($ApiKey) { $serverArgs += " --api-key $(Q $ApiKey)" }
+if ($KvGib -gt 0) { $serverArgs += ' --kv-gib ' + $KvGib.ToString([Globalization.CultureInfo]::InvariantCulture) }
 # the fake engine takes only the tokenizer's folder; the real one the models root (qwen4-nvfp4, dflash2, w4)
 if ($Fake) { $serverArgs = '--fake ' + $serverArgs; if ($Installed) { $serverArgs += ' --model-dir ' + (Q (Join-Path $models 'qwen4-nvfp4')) } }
 elseif ($Installed) { $serverArgs += ' --models ' + (Q $models) }
+if (-not $Installed -and $Models) {
+    if ($Fake) { $serverArgs += ' --model-dir ' + (Q (Join-Path $Models 'qwen4-nvfp4')) } else { $serverArgs += ' --models ' + (Q $Models) }
+}
+# A missing side file is not fatal, as in the Nibbler app: the server then reads the models root's own W4 file
+if ($W4File -and -not $Fake) {
+    if (Test-Path -LiteralPath $W4File -PathType Leaf) { $serverArgs += ' --w4-file ' + (Q $W4File) }
+    else { Write-Host "Note: the W4 file $W4File does not exist; the server uses the one in its models folder." -ForegroundColor Yellow }
+}
+$serverArgs += $more
 $title = "Nibbler server :$Port"
 # The window's command: its title, the server with its output also in the log
 # -PromptK8 sets NIBBLER_PROMPT_K8 in the server's window only; empty leaves whatever this shell has

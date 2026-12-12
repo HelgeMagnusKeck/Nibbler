@@ -15,6 +15,11 @@ Row at a time: the recurrent parts (Gated DeltaNet state, attention over earlier
 token by token in order (decode form, never the chunk form); products with weights are batched over rows, which
 changes only the order of float64 sums (results equal up to rare 1-ulp float32 double roundings).
 Rows are processed layer by layer over whole sequences (every weight converted once per layer and pass).
+Media form (docs/spec/16-vision-in-the-model.md): forward(..., media=...) takes per sequence a list of spans (cell, gh,
+gw, rows): the BF16 rows replace the token embedding at the span's cells (no scale, S16 4.1), the ids stay the pad ids
+(PLE and the n-gram hash see them, S16 4.3), and the 10 attention layers rotate with three-axis positions from
+rope_index (get_rope_index, S16 3.2; checked against the closed form of 3.3), axis of frequency i = i % 3 (3.1). gh = 0
+is the engine's test form (design T2): gw rows at text positions. Without media every result is today's, bit for bit.
 
     python -I tools/ref/forward_ref.py selftest              block test vectors of specs 01-06 (a few seconds)
     python -I tools/ref/forward_ref.py run 760,6511,314      greedy top-10 after a list of ids
@@ -23,13 +28,20 @@ Rows are processed layer by layer over whole sequences (every weight converted o
     python -I tools/ref/forward_ref.py spec410               the prompts of spec 01 section 4.10 (~30 s)
     python -I tools/ref/forward_ref.py spread                fixtures against their --emulate-a1 versions (*_a1)
 Option --emulate-a1: round activations at every product input as the engine's canonical product does (BF16 for
-BF16 weights, FP16 for the experts); used once to measure how far the engine may lie from this reference.
+BF16 weights, FP16 for the experts); used once to measure how far the engine may lie from this reference. In the media
+form it also rounds the rotated K and V of the 10 attention layers to BF16, as the engine's KV cells hold them (image
+rows are far more sensitive to that rounding than text: design vision.md 7, T5); without media the emulation is the
+one the text fixtures (*_a1forced) were made with, bit for bit.
+Option --model-dir DIR: the checkpoint folder; without it NIBBLER_MODEL_DIR (a checkpoint folder), else
+NIBBLER_MODELS/qwen4-nvfp4 (a models root in the installed layout, as src/model/devdirs.h), else the old development
+folder. Modules that import this one set MODEL_DIR before making a Model.
 """
 from __future__ import annotations
 
 import importlib.util
 import json
 import math
+import os
 import struct
 import sys
 import time
@@ -38,7 +50,9 @@ from pathlib import Path
 
 import numpy as np
 
-MODEL_DIR = Path(r"<models>/RadixArk-Qwen4-35B-A3B-NVFP4")
+MODEL_DIR = Path(os.environ.get("NIBBLER_MODEL_DIR")
+                 or (os.environ.get("NIBBLER_MODELS") and str(Path(os.environ["NIBBLER_MODELS"]) / "qwen4-nvfp4"))
+                 or r"<models>/RadixArk-Qwen4-35B-A3B-NVFP4")
 REPO = Path(__file__).resolve().parents[2]
 TSV = REPO / "docs" / "spec" / "tensors-main.tsv"
 FIXTURES = REPO / "tests" / "forward" / "fixtures"
@@ -51,6 +65,7 @@ EPS = 1e-6
 EOS = 248044            # cuts the n-gram context (spec 06 4.1)
 V = 248320
 NGRAM_SHARD_ROWS = 1250028
+VISION_START, VISION_END, IMAGE_PAD, VIDEO_PAD = 248053, 248054, 248056, 248057   # spec 16 2.1
 
 np.seterr(over="ignore", under="ignore")
 
@@ -108,6 +123,79 @@ def decode_qs(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
     return (q * E4M3[scales].astype(f32)[:, :, None]).reshape(r, half * 2)
 
 
+# --------------------------------------------------------------------------------------------- media positions
+
+def span_rows(gh: int, gw: int) -> int:
+    return gw if gh == 0 else gh * gw                    # gh = 0: the engine's test form, gw rows at text positions
+
+
+def rope_index(ids, spans) -> tuple[np.ndarray, int]:
+    """(t, h, w) of every cell of ONE sequence and its rope delta, the way get_rope_index walks a prompt (spec 16
+    3.2): the token types (1 image pad, 2 video pad, 0 else) are cut into runs; a text run counts on from the current
+    position on all three axes; a pad run takes the next grid of its kind (here: the next span of that kind, which
+    must start where the run starts and be exactly as long) and puts its row j at (s, s + j // gw, s + j % gw), s =
+    the current position, which then becomes the run's largest value + 1. delta = largest position + 1 - length.
+    spans: (cell, gh, gw, ...) in ascending cells; gh = 0 spans lie over text ids and take no grid."""
+    ids = np.asarray(ids, np.int64)
+    T = len(ids)
+    kind = np.where(ids == IMAGE_PAD, 1, np.where(ids == VIDEO_PAD, 2, 0))
+    grids: dict[int, list] = {1: [], 2: []}
+    for sp in spans:
+        cell, gh, gw = int(sp[0]), int(sp[1]), int(sp[2])
+        if gh == 0:
+            if kind[cell:cell + gw].any():
+                raise ValueError(f"a test-form span (gh = 0) at {cell} lies over pad ids")
+            continue
+        grids[int(kind[cell])].append((cell, gh, gw))
+    used = {1: 0, 2: 0}
+    pos = np.empty((T, 3), np.int64)
+    cur, i = 0, 0
+    while i < T:
+        j = i
+        while j < T and kind[j] == kind[i]:
+            j += 1
+        k = int(kind[i])
+        if k == 0:
+            pos[i:j] = (cur + np.arange(j - i))[:, None]
+            cur += j - i
+        else:
+            if used[k] >= len(grids[k]):
+                raise ValueError(f"a run of pads at {i} has no span")
+            cell, gh, gw = grids[k][used[k]]
+            used[k] += 1
+            if cell != i or gh * gw != j - i:
+                raise ValueError(f"the run of {j - i} pads at {i} does not match the span ({cell}, {gh}, {gw})")
+            r = np.arange(gh * gw)
+            pos[i:j, 0] = cur
+            pos[i:j, 1] = cur + r // gw
+            pos[i:j, 2] = cur + r % gw
+            cur = int(pos[i:j].max()) + 1
+        i = j
+    if used[1] != len(grids[1]) or used[2] != len(grids[2]):
+        raise ValueError("more spans than runs of pads")
+    delta = int(pos.max()) + 1 - T if T else 0
+    return pos, delta
+
+
+def rope_closed(T: int, spans) -> tuple[np.ndarray, int]:
+    """The same by the closed form of spec 16 3.3 (the engine's form): a text cell c at c + D(c) on all axes, span k
+    at s_k = a_k + D_k with row j at (s_k, s_k + j // gw, s_k + j % gw), then D += max(gh, gw) - gh * gw."""
+    pos = np.repeat(np.arange(T, dtype=np.int64)[:, None], 3, axis=1)
+    D, c = 0, 0
+    for sp in sorted(spans, key=lambda s: int(s[0])):
+        a, gh, gw = int(sp[0]), int(sp[1]), int(sp[2])
+        if gh == 0:
+            continue
+        pos[c:a] += D
+        r = np.arange(gh * gw)
+        s = a + D
+        pos[a:a + gh * gw] = np.stack([np.full(gh * gw, s), s + r // gw, s + r % gw], axis=1)
+        D += max(gh, gw) - gh * gw
+        c = a + gh * gw
+    pos[c:] += D
+    return pos, D
+
+
 # --------------------------------------------------------------------------------------------- checkpoint
 
 DTYPES = {"BF16": np.uint16, "F32": np.float32, "U8": np.uint8, "F8_E4M3": np.uint8, "I64": np.int64}
@@ -116,8 +204,8 @@ DTYPES = {"BF16": np.uint16, "F32": np.float32, "U8": np.uint8, "F8_E4M3": np.ui
 class Checkpoint:
     """Tensors by name from tensors-main.tsv, read through one read-only memory map per file."""
 
-    def __init__(self, model_dir: Path = MODEL_DIR, tsv: Path = TSV):
-        self.dir = model_dir
+    def __init__(self, model_dir: Path | None = None, tsv: Path = TSV):
+        self.dir = Path(model_dir) if model_dir else MODEL_DIR       # MODEL_DIR as it is now (--model-dir sets it)
         self.t: dict[str, tuple] = {}
         with open(tsv, encoding="utf-8") as f:
             next(f)
@@ -164,6 +252,7 @@ class Model:
     def __init__(self, ck: Checkpoint | None = None, emulate_a1: bool = False, log=None):
         self.ck = ck or Checkpoint()
         self.emu = emulate_a1
+        self.kv_bf16 = False        # set by forward: A1 emulation in the media form (module doc)
         self.log = log or (lambda s: print(s, flush=True))
         self.pool = ThreadPoolExecutor(8)
         cfg = json.loads((self.ck.dir / "config.json").read_text(encoding="utf-8"))["text_config"]
@@ -273,7 +362,10 @@ class Model:
     @staticmethod
     def rope(pos: np.ndarray):
         inv = 10000000.0 ** (-np.arange(32, dtype=f64) / 32.0)
-        th = np.asarray(pos, f64)[:, None] * inv[None, :]
+        if np.ndim(pos) == 2:   # [n, 3] (t, h, w): frequency i takes axis i % 3 (spec 16 3.1); equal axes = the 1D bits
+            th = np.asarray(pos, f64)[:, np.arange(32) % 3] * inv[None, :]
+        else:
+            th = np.asarray(pos, f64)[:, None] * inv[None, :]
         return r32(np.cos(th)), r32(np.sin(th))
 
     @staticmethod
@@ -337,6 +429,8 @@ class Model:
              tr: dict | None = None) -> np.ndarray:
         n = x.shape[0]
         pr = self.attn_project(x, pos, L)
+        if self.kv_bf16:                    # the engine's KV cells: rotated K and V stored as BF16, read from there
+            pr["k"], pr["v"] = round_bf16(pr["k"]), round_bf16(pr["v"])
         o = np.empty((n, 16, 256), f32)
         wts = {}
         for st, T in seqs:
@@ -478,9 +572,12 @@ class Model:
 
     # ---- whole model, layer by layer over all rows of all sequences
     def forward(self, seqs_ids: list[list[int]], dump: list[list[int]] | None = None,
-                logits_at: list[list[int]] | None = None) -> dict:
+                logits_at: list[list[int]] | None = None, media: list[list] | None = None,
+                routes: bool = False) -> dict:
         """dump[s]: positions of sequence s whose streams after every layer, routing and inject weights are kept.
-        logits_at[s]: positions of sequence s whose final h and logits are computed. Empty state at the start."""
+        logits_at[s]: positions of sequence s whose final h and logits are computed. Empty state at the start.
+        media[s]: None or the spans of sequence s, (cell, gh, gw, rows) in ascending cells with rows = uint16 BF16 bits
+        [span_rows][2048] (module doc "Media form"); routes: also return every row's experts and weights."""
         seqs, st = [], 0
         for ids in seqs_ids:
             seqs.append((st, len(ids)))
@@ -488,12 +585,36 @@ class Model:
         n = st
         ids = np.concatenate([np.asarray(s, np.int64) for s in seqs_ids])
         pos = np.concatenate([np.arange(T) for _, T in seqs])
+        over_rows, over_vals = [], []
+        self.kv_bf16 = bool(self.emu and media is not None and any(media))
+        if media is not None and any(media):
+            if len(media) != len(seqs):
+                raise ValueError("media: one entry per sequence")
+            p3 = []
+            for (s0, T), spans, sid in zip(seqs, media, seqs_ids):
+                spans = spans or []
+                p, d = rope_index(sid, spans)
+                pc, dc = rope_closed(T, spans)
+                if not np.array_equal(p, pc) or d != dc:
+                    raise AssertionError("rope_index and the closed form disagree")
+                p3.append(p)
+                for cell, gh, gw, rows in spans:
+                    k = span_rows(gh, gw)
+                    rows = np.asarray(rows)
+                    if rows.dtype != np.uint16 or rows.shape != (k, 2048) or cell < 0 or cell + k > T:
+                        raise ValueError(f"media span at {cell}: rows must be uint16 BF16 [{k}][2048] inside the sequence")
+                    over_rows.append(s0 + cell + np.arange(k))
+                    over_vals.append(r32(bf16_to_f64(rows)))
+            pos = np.concatenate(p3)                                                     # [n, 3]
         drows = [seqs[s][0] + q for s, ps in enumerate(dump or []) for q in ps]
         lrows = [seqs[s][0] + q for s, ps in enumerate(logits_at or []) for q in ps]
         t0 = time.perf_counter()
         R = self.embed(ids)
+        if over_rows:                                    # the rows replace the embedding; four copies (S16 4.1, 4.2)
+            R[np.concatenate(over_rows)] = np.concatenate(over_vals)[:, None, :]
         streams = [R[drows].reshape(len(drows), 8192).copy()]
         experts, eweights, inject = [], [], []
+        all_idx, all_w = [], []
         for L in range(40):
             if L == 1:
                 R = self.ple(R, ids, seqs)
@@ -507,15 +628,21 @@ class Model:
             experts.append(idx[drows])
             eweights.append(wr[drows])
             inject.append(np.stack([wa[drows], wm[drows]], axis=1))
+            if routes:
+                all_idx.append(idx)
+                all_w.append(wr)
             self.log(f"  layer {L:2d} {'attn' if self.full[L] else 'gdn '} done, {time.perf_counter() - t0:7.1f} s")
         h, _ = self.hc_read(R[lrows], P + "hyper_connection_mixer", inject=False)
         logits = self.head(h) if lrows else np.zeros((0, V), f32)
         self.log(f"  head done, {time.perf_counter() - t0:7.1f} s for {n} rows")
-        return dict(streams=np.stack(streams, axis=1) if drows else None,
-                    experts=np.stack(experts, axis=1).astype(np.int32) if drows else None,
-                    expert_weights=np.stack(eweights, axis=1) if drows else None,
-                    inject=np.stack(inject, axis=1) if drows else None,
-                    h=h, logits=logits, seconds=time.perf_counter() - t0, rows=n)
+        out = dict(streams=np.stack(streams, axis=1) if drows else None,
+                   experts=np.stack(experts, axis=1).astype(np.int32) if drows else None,
+                   expert_weights=np.stack(eweights, axis=1) if drows else None,
+                   inject=np.stack(inject, axis=1) if drows else None,
+                   h=h, logits=logits, seconds=time.perf_counter() - t0, rows=n)
+        if routes:
+            out.update(routes=np.stack(all_idx, axis=1).astype(np.int32), route_weights=np.stack(all_w, axis=1))
+        return out
 
 
 # --------------------------------------------------------------------------------------------- helpers
@@ -530,11 +657,11 @@ def tokenizer():
     spec = importlib.util.spec_from_file_location("tokenizer_ref", Path(__file__).with_name("tokenizer_ref.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod.Tokenizer()
+    return mod.Tokenizer(MODEL_DIR)
 
 
 def write_safetensors(path: Path, tensors: dict[str, np.ndarray], meta: dict[str, str]) -> None:
-    names = {np.dtype(np.float32): "F32", np.dtype(np.int32): "I32"}
+    names = {np.dtype(np.float32): "F32", np.dtype(np.int32): "I32", np.dtype(np.uint16): "BF16"}   # BF16: raw bits
     hdr, off, blobs = {"__metadata__": meta}, 0, []
     for k, a in tensors.items():
         a = np.ascontiguousarray(a)
@@ -555,7 +682,7 @@ def read_safetensors(path: Path) -> tuple[dict[str, np.ndarray], dict]:
     n = struct.unpack("<Q", raw[:8])[0]
     hdr = json.loads(raw[8:8 + n])
     meta = hdr.pop("__metadata__", {})
-    dt = {"F32": np.float32, "I32": np.int32}
+    dt = {"F32": np.float32, "I32": np.int32, "BF16": np.uint16}
     out = {k: np.frombuffer(raw[8 + n + v["data_offsets"][0]:8 + n + v["data_offsets"][1]], dt[v["dtype"]])
            .reshape(v["shape"]) for k, v in hdr.items()}
     return out, meta
@@ -985,6 +1112,11 @@ def cmd_spec410(m: Model) -> int:
 
 
 def main(argv: list[str]) -> int:
+    global MODEL_DIR
+    if "--model-dir" in argv:
+        i = argv.index("--model-dir")
+        MODEL_DIR = Path(argv[i + 1])
+        argv = argv[:i] + argv[i + 2:]
     emu = "--emulate-a1" in argv
     args = [a for a in argv if a != "--emulate-a1"]
     if not args:

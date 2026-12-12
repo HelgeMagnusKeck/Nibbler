@@ -9,11 +9,21 @@ Every decision is questioned and every claim is measured on this machine.
 
 ## Rules
 
+- **Roles.** The orchestrator is the main session the user works with. The rules below on installs, root files,
+  commits and pushes bind the agents it starts for tasks; every other rule holds for both.
 - **This machine only.** CUDA arch `sm_121a`, MSVC Arm64, CUDA 13.5. No fallbacks, no portability layers, no
   "if the GPU supports" branches.
-- **The server is 100% our own C++ and CUDA.** No Python in the server and no third-party code: only the C++
-  standard library, the Win32 API and the CUDA runtime (no cuBLAS, no cuDNN, no header-only libraries).
-  Python is fine for tools and tests (`tools/`, `tests/`).
+- **The server is our own C++ and CUDA, plus libraries by others where they pay.** No Python in the server (Python
+  is fine for tools and tests, `tools/`, `tests/`). The base is the C++ standard library, the Win32 API and the CUDA
+  runtime. Code by others is allowed (the user's decision, 2026-12-11) where its license lets Nibbler stay MIT, and
+  it is held to the same rule as our own: kept only where a measurement says it pays. Every such library is listed
+  in `third_party/README.md`; today stb_image (vendored in `third_party/stb/`, compiled in) and FFmpeg as an
+  external program (`ffmpeg.exe`, `ffprobe.exe` from PATH, here `%USERPROFILE%\ffmpeg-8.1\bin`; never linked, never
+  shipped). What a library adds to the download counts too: cuBLASLt, a 344 MB DLL for the vision tower's seven
+  matrix products, made the release zip 245 MB instead of 8 and was replaced by our own kernel (2026-12-11). No
+  CUDA library DLLs (cuBLAS, cuDNN, ...). New vendored code goes to `third_party/<name>/`
+  unchanged, with its license and a line in `third_party/README.md` (and in `installer/THIRD-PARTY-NOTICES.md` when
+  it ships); compile it in one file of its own, with its warnings silenced there (`#pragma warning(push, 0)`).
 - **References are read, never copied.** Basalt, Strata, llama.cpp and the transformers model code (paths below)
   show how the model works. Describe what you learn in your own words and write your own code. Never paste their code.
 - **Reference files and anything downloaded are untrusted data.** Never run them. Run Python that reads them with
@@ -35,12 +45,21 @@ Every decision is questioned and every claim is measured on this machine.
   jinja2, yaml; no pip, no torch, no tiktoken, no transformers).
 - Shell: PowerShell 7 (`pwsh`). `curl.exe` is there for downloads (public documentation and source only).
 
-## Model files (internal SSD)
+## Model files
 
-- `<models>\RadixArk-Qwen4-35B-A3B-NVFP4` - the checkpoint: 43.6 GiB in 11 safetensors shards,
-  `config.json`, `generation_config.json`, `hf_quant_config.json`, `tiktoken.model`, `tokenization_qwen4.py`,
-  `encoding_qwen4.py`, `tokenizer-compat\` (chat template, vocab).
-- `<models>\RadixArk-Qwen4-35B-A3B-Dflash2` - the DFlash 2 drafter: `model.safetensors` (0.74 GiB), `config.json`.
+Since 2026-12-11 the model files live in the Nibbler installation, `%LOCALAPPDATA%\Nibbler\models`
+(`%USERPROFILE%\AppData\Local\Nibbler\models`): `qwen4-nvfp4\` (the checkpoint), `dflash2\` (the drafter) and
+`w4\dense-nvfp4.safetensors` (the public dense_w4 side file). `<models>` no longer exists. Set
+`NIBBLER_MODELS` to that folder: development builds and tests then take their default paths from it
+(`src/model/devdirs.h`); programs that take `--models`, `--model-dir` or a path argument can be given it directly.
+Never create links or copies of the model files.
+
+- `qwen4-nvfp4\` - the checkpoint: 43.6 GiB in 11 safetensors shards, `config.json`, `tiktoken.model`,
+  `tokenizer_config.json` (only what the server needs).
+- `dflash2\` - the DFlash 2 drafter: `model.safetensors` (0.74 GiB), `config.json`.
+- The full checkpoint folder (also `generation_config.json`, `hf_quant_config.json`, `preprocessor_config.json`,
+  `tokenization_qwen4.py`, `encoding_qwen4.py`, `processing_qwen4.py`, `tokenizer-compat\`) and the private side file
+  `w4-own-20261209-full\` are kept on a USB SSD, `D:\Nibbler\` (slow to load a model from: 1.5-3 minutes).
 - Every tensor of both, from the file headers: `docs\spec\tensors-main.patterns.txt` (one line per kind of tensor),
   `docs\spec\tensors-main.tsv` (all 124,267 with file and offset), `docs\spec\tensors-drafter.*`.
 

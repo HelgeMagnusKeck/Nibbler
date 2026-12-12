@@ -12,6 +12,8 @@ set(FP4_ALL_COMPONENTS
     tests/text
     src/chat
     tests/chat
+    src/media
+    tests/media
     src/server
     tests/server
     src/gpu
@@ -34,6 +36,9 @@ set(FP4_ALL_COMPONENTS
     tests/kern/ple
     src/kern/draft
     tests/kern/draft
+    src/vision
+    tests/vision
     src/engine
-    tests/forward tests/forward/long tests/gate
+    tests/engine
+    tests/forward tests/forward/long tests/forward/vision tests/gate
 )

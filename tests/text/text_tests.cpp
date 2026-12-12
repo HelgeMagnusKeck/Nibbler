@@ -1,6 +1,7 @@
 // text_tests: the tokenizer against Basalt's token ids and the reference tokenizer's golden file, properties
 // (round trips, the UTF-8 stream, random bytes) and speed. Prints what it checked; exit 0 if everything passed.
 //   text_tests [model dir] [basalt] [reference] [properties] [speed]      (no section named: all of them)
+#include "src/model/devdirs.h"
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -14,7 +15,7 @@
 int main(int argc, char** argv) {
     using namespace fp4::text;
     using namespace fp4::text::test;
-    std::string model = "<models>/RadixArk-Qwen4-35B-A3B-NVFP4";
+    std::string model = ::fp4::model::dev_model_dir();
     bool sections[4] = {};
     bool any = false;
     const char* names[4] = {"basalt", "reference", "properties", "speed"};

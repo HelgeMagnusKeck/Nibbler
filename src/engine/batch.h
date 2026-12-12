@@ -18,6 +18,7 @@
 #include "src/engine/cache.h"
 #include "src/engine/core.h"
 #include "src/engine/generate.h"
+#include "src/engine/mrope.h"
 #include "src/engine/policy.h"
 
 namespace fp4::engine {
@@ -49,8 +50,23 @@ struct BatchDone {
     double queued_ms = 0, prompt_ms = 0, decode_ms = 0, ttft_ms = -1;   // ttft: from add() to the first tokens
 };
 
+// One image or video frame group of a request (fp4::MediaRows of src/server/engine_api.h; docs/design/vision.md 5).
+struct MediaInput {
+    MediaSpan span;                         // its pad cells in the prompt and its merged grid
+    uint64_t key = 0;                       // content hash: the conversation cache matches its cells by it
+    const uint16_t* rows = nullptr;         // device [rows][2048] BF16
+    std::shared_ptr<const void> owner;      // keeps rows alive while the request runs
+};
+
+// A request's media against its prompt: spans in order and inside it, grids > 0 (gh 0: the test form of mrope.h),
+// rows given, every span cell a pad and one kind of pad per span (any ids for the test form), every pad of the prompt
+// in a span, and the last prompt token's group start at or after the last span's end (its window rows need no
+// table, design 3.4). False with *why. No media: true.
+bool media_check(std::span<const int32_t> prompt, std::span<const MediaInput> media, std::string* why);
+
 struct BatchRequest {
     std::vector<int32_t> prompt;
+    std::vector<MediaInput> media;            // images and video groups (ascending cells); empty: text only
     GenConfig cfg;
     bool want_info = false;
     // Called on the batch's thread. progress(read incl. cached, total, cached) while the prompt is read: at its start,

@@ -1,6 +1,7 @@
 // server_tests.cpp - the server's tests: the HTTP API with the FakeEngine, over real sockets.
 // usage: server_tests [model dir] [golden] [routes] [errors] [stream] [cancel] [parallel] [curl] [dialects] [details]
-//        [order] [think] [security] [curl2] [agents] [dashboard]   (none: all)
+//        [order] [think] [security] [curl2] [agents] [dashboard] [vision] [fetch]   (none: all)
+#include "src/model/devdirs.h"
 #include <cstring>
 #include <string>
 
@@ -9,11 +10,12 @@
 int main(int argc, char** argv) {
     using namespace fp4::server::test;
     const char* names[] = {"golden", "routes",  "errors", "stream", "cancel",   "parallel", "curl",
-                           "dialects", "details", "order", "think", "security", "curl2", "agents", "dashboard"};
-    constexpr int kSections = 15;
+                           "dialects", "details", "order", "think", "security", "curl2", "agents", "dashboard", "vision",
+                           "fetch"};
+    constexpr int kSections = 17;
     bool want[kSections] = {};
     bool any = false;
-    std::string model = "<models>/RadixArk-Qwen4-35B-A3B-NVFP4";
+    std::string model = ::fp4::model::dev_model_dir();
     for (int a = 1; a < argc; ++a) {
         bool known = false;
         for (int s = 0; s < kSections; ++s)
@@ -46,6 +48,8 @@ int main(int argc, char** argv) {
     if (want[12]) test_dialect_curl(tok);
     if (want[13]) test_agents(tok);
     if (want[14]) test_dashboard(tok);
+    if (want[15]) test_vision(tok, repo);
+    if (want[16]) test_fetch(tok, repo);
     std::printf("server_tests: %lld checks, %lld failed (%.1f s)\n", g_tally.checks, g_tally.fails, (now_ms() - t0) / 1000);
     return g_tally.fails == 0 ? 0 : 1;
 }

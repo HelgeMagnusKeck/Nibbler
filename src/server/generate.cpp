@@ -3,7 +3,8 @@
 // HTTP error), the prompt from fp4_chat (the other two families are first rewritten as chat requests, dialects.h),
 // the request handed to the engine, the ends of the thinking (answer room, forced call, S14 2.8) either by the engine
 // (ThinkControl) or by further passes, and the reply turned into each family's answer: one JSON body, or an event
-// stream. The connection thread does all of this; the launch thread only fills the Job.
+// stream. Images and video go through vision.h first (bytes, widened prompt, the tower's rows). The connection
+// thread does all of this; the launch thread only fills the Job.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -27,6 +28,8 @@ namespace {
 constexpr int32_t kImEnd = 248046;
 constexpr int32_t kEndOfText = 248044;
 constexpr int32_t kThinkEnd = 248069;
+constexpr int32_t kImagePad = 248056;
+constexpr int32_t kVideoPad = 248057;
 constexpr int kMaxStops = 4;
 constexpr int64_t kAnswerRoomMinCap = 32;
 constexpr int64_t kAnswerReserveMin = 512;
@@ -298,6 +301,8 @@ struct PassBase {
     std::vector<chat::Segment> segments;
     Sampling sampling;
     int32_t top_logprobs = -1;
+    std::vector<MediaRows> media;              // the tower's rows of the images and video groups; their owners keep
+                                               // the rows alive while the request runs (every pass reads them)
 };
 
 // One request from its submission to its last byte.
@@ -338,6 +343,7 @@ public:
         spec.sampling = base_.sampling;
         spec.max_tokens = static_cast<int32_t>(cap_);
         spec.top_logprobs = base_.top_logprobs;
+        spec.media = base_.media;
         if (engine_ctl_ && think_.thinking) {
             spec.think.thinking = true;
             spec.think.budget = static_cast<int32_t>(think_.budget);
@@ -396,6 +402,7 @@ public:
             spec.sampling = base_.sampling;
             spec.max_tokens = static_cast<int32_t>(cap_ - generated_);
             spec.top_logprobs = base_.top_logprobs;
+            spec.media = base_.media;   // the spans lie in the old prompt: their cells stay
             if (think_live_ && !think_.after.empty()) spec.stop_ids = stop_think_;
             ++passes_;
             job = std::make_unique<Job>();
@@ -1148,7 +1155,8 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     const json::Value& sent = empty ? kEmptyObject : doc.root();
     {
         std::string input;
-        json::dump(sent, input, {.ensure_ascii = false, .indent = std::string_view("  ")});
+        ElideStore elided;   // pictures as a short note: the monitor keeps the conversation, not base64
+        json::dump(elide_media(sent, elided), input, {.ensure_ascii = false, .indent = std::string_view("  ")});
         std::lock_guard lock(rec->mu);
         rec->input.add(input, kMonitorChars);
         rec->stream = truthy_json(sent["stream"]);
@@ -1223,6 +1231,8 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     bool thinking = false, forced = false;
     std::vector<json::Member> members;
     std::vector<json::Value> items;
+    JsonStore pictures;   // the request with tool results' pictures attached; the prompt's views point into it
+    MediaBatch media;
     if (chat) {
         if (api == Api::chat || api == Api::messages) {
             const json::Value& msgs = (*root)["messages"];
@@ -1234,15 +1244,18 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
             refuse(400, "invalid_request_error", "input: send at least one input item", {}, "input");
             return;
         }
-        const json::Value arranged = arrange_tools(*root, members, items);
+        const json::Value arranged = vision.attach_tool_images(arrange_tools(*root, members, items), pictures);
         std::string err;
         if (!encoder.encode(arranged, prompt, &err)) {
             refuse(400, "invalid_request_error", err, {}, api == Api::responses && err.starts_with("tool_choice") ? "tool_choice" : "");
             return;
         }
-        if (!prompt.media.empty()) {
-            refuse(400, "invalid_request_error", "images and video are not served: this server reads text only");
-            return;
+        if (!prompt.media.empty()) {   // fetch, plan and widen the pads (design 5 steps 2-4)
+            VisionError ve;
+            if (!vision.prepare(prompt, tok, media, ve)) {
+                refuse(ve.status, ve.status >= 500 ? "server_error" : "invalid_request_error", ve.message, ve.code);
+                return;
+            }
         }
         ids = prompt.ids;
         segments = prompt.segments;
@@ -1272,6 +1285,13 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
             return;
         }
         tok.encode_with_special(text, ids);
+        // A pad stands for one row of the tower (spec 16 4.1); a raw prompt brings no picture for it.
+        if (std::find_if(ids.begin(), ids.end(), [](int32_t id) { return id == kImagePad || id == kVideoPad; }) != ids.end()) {
+            refuse(400, "invalid_request_error",
+                   "prompt: <|image_pad|> and <|video_pad|> stand for the rows of a picture, and a raw prompt has none: "
+                   "send images as image_url parts to /v1/chat/completions");
+            return;
+        }
     }
 
     // The context fit: prompt + cap + 8 must fit, and a request is never truncated (S14 2.10).
@@ -1295,6 +1315,23 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
                    std::to_string(n_ctx - P - 8) + " here), or a shorter conversation.",
                "context_length_exceeded");
         return;
+    }
+
+    // The tower's rows (design 5 steps 6-7): the embedding cache, the tower for what it misses. After the context
+    // check, so a request that cannot fit never runs the tower.
+    std::vector<MediaRows> media_rows;
+    if (!media.spans.empty()) {
+        const chat::MediaSpan& last = media.spans.back();
+        if (static_cast<int64_t>(last.cell) + int64_t{last.gh} * last.gw + 4 > P) {   // engine_api.h RequestSpec::media
+            refuse(400, "invalid_request_error",
+                   "the prompt ends right after an image: an image or video needs at least 4 tokens of text after it");
+            return;
+        }
+        VisionError ve;
+        if (!vision.rows(media, media_rows, ve)) {
+            refuse(ve.status, ve.status >= 500 ? "server_error" : "invalid_request_error", ve.message, ve.code);
+            return;
+        }
     }
 
     // The ends of the thinking (S14 2.8): the answer room keeps a part of the cap for the answer; at the limit the
@@ -1335,6 +1372,7 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     base.segments.assign(segments.begin(), segments.end());
     base.sampling = p.sampling;
     base.top_logprobs = api == Api::chat && p.logprobs ? p.top_logprobs : -1;
+    base.media = std::move(media_rows);
     const int64_t prompt_n = static_cast<int64_t>(base.ids.size());
     std::unique_ptr<Writer> writer;
     if (api == Api::messages) writer = make_anthropic_writer(cfg.model_id, prompt_n);
@@ -1368,10 +1406,17 @@ void ApiServer::Impl::count_tokens(net::Request& req, net::Response& res) {
     if (!translated.parse(text, po)) return send_error(res, 500, "server_error", "the request could not be rewritten");
     std::vector<json::Member> members;
     std::vector<json::Value> items;
-    const json::Value arranged = arrange_tools(translated.root(), members, items);
+    JsonStore pictures;   // the count is of the prompt the generating route renders, tool results' pictures too
+    const json::Value arranged = vision.attach_tool_images(arrange_tools(translated.root(), members, items), pictures);
     chat::Prompt prompt;
     std::string err;
     if (!encoder.encode(arranged, prompt, &err)) return send_error(res, 400, "invalid_request_error", err);
+    if (!prompt.media.empty() && vision.images()) {   // the pads as the model reads them (no tower run)
+        MediaBatch media;
+        VisionError ve;
+        if (!vision.prepare(prompt, tok, media, ve))
+            return send_error(res, ve.status, ve.status >= 500 ? "server_error" : "invalid_request_error", ve.message);
+    }
     std::string s;
     JsonOut(s).obj().kv_int("input_tokens", static_cast<int64_t>(prompt.ids.size())).end_obj();
     send_json(res, 200, s);

@@ -57,6 +57,9 @@ enum class Source : int32_t {
     kEmbed = 2,     // R[c][d] = embed_tokens[id][d] for c = 0..3, stored into R (layer 0's attention read)
 };
 
+// Ids of kEmbed reads: id < kVocab reads row id of `emb`; a virtual id kVocab + k reads row k of `emb_x` (an image
+// row staged by the engine, design vision 2.2). Text ids load exactly what they load without emb_x.
+
 // One read. Row r of every [rows][..] buffer is window row r. y may alias mixed and w_in may alias w_out (they are
 // read before any CTA writes the outputs), so one buffer of each serves the whole chain of 81 reads.
 struct Read {
@@ -66,7 +69,9 @@ struct Read {
     const float* y;           // kFold: [rows][2048] output of the block the previous read fed
     const float* w_in;        // kFold: [rows][4] that read's injection weights
     const uint16_t* emb;      // kEmbed: embed_tokens.weight [248320][2048] BF16 (mapped host memory or device)
-    const int32_t* ids;       // kEmbed: token id of row r at ids[r * ids_stride]
+    const uint16_t* emb_x = nullptr;   // kEmbed: staged rows [k][2048] BF16 of virtual ids kVocab + k (device memory);
+                                       // nullptr where no virtual id can occur (window graphs)
+    const int32_t* ids;       // kEmbed: token id of row r at ids[r * ids_stride], < kVocab or virtual (above)
     int32_t ids_stride;
     float* mixed;             // out: [rows][2048] f32 block input (also the DFlash tap of layers 20, 24, .., 36)
     float* w_out;             // out: [rows][4] injection weights for the next read's fold (unused without inject)

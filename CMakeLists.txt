@@ -38,6 +38,9 @@ add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
 
 # Headers are included from the project root: #include "src/text/tokenizer.h"
 include_directories(${CMAKE_SOURCE_DIR})
+# Code by others is listed in third_party/README.md; its headers are included from the root as well
+# ("third_party/stb/stb_image.h").
+find_package(CUDAToolkit REQUIRED)
 
 include(components.cmake)
 set(FP4_COMPONENTS "all" CACHE STRING "component folders joined with +, or all")

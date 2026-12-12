@@ -128,11 +128,20 @@ The Generator writes them itself, in the same pass, as forced rows:
 - `view(slot)` gives the dashboard values.
 
 `engine.cpp` - `fp4::Engine` (src/server/engine_api.h) on `Batch` + `ConvCache`.
-- Up to 32 slots (`Settings::slots`, clamped to `kMaxWindowSlots`), KV pool 4 GiB (BF16: 771 pages = 197,376 tokens;
-  kv8: 1,436 pages = 367,616 tokens). The server's default is 8
-  (`--slots`).
-- 32 snapshot entries (2.4 GiB pinned). `NIBBLER_SNAPSHOTS` (0..4096) overrides this; 0 turns the cache off.
-  Settings has no field for it.
+- Up to 32 slots (`Settings::slots`, clamped to `kMaxWindowSlots`). The server's default is 8 (`--slots`).
+- KV pool (the conversation cache): `Settings::kv_gib` (`--kv-gib`), 0 by default = auto (2026-12-10, branch
+  pr-kvauto; core.cpp `kKvAuto*`): 4 GiB plus the free GPU share above the block and a 6 GiB reserve, at most
+  16 GiB. 4 GiB holds 197,376 BF16 tokens (kv8: 367,616) for all conversations together, 16 GiB 789,504. A 32 GiB
+  share keeps 4 GiB; the 64 GiB share gets 16 (device block 40.7 GiB, 44.6 of 64 GB in use). When even 4 GiB does
+  not fit, the pool gives way down to 1 GiB (`kKvAutoFloorGiB`), keeping 1 GiB of headroom for the driver
+  (`kKvAutoHeadroomGiB`; 2026-12-11, branch pr-vision): the vision tower and its picture cache (1.6 GiB) are
+  allocated before the engine, and a 32 GiB share then gets 3.75 GiB (185,088 tokens).
+  Why: idle conversations stay in the pool until it is full (LRU). With 4 GiB, five conversations of 47K tokens one
+  after the other pushed the first one out: its next turn read 46,827 tokens again (8,478 ms to the first token);
+  with 16 GiB it resumed from the cache (54 ms). Writing speed is the same (new code C++, 3 runs each, 4 GiB
+  222.6-223.3 tok/s, auto 221.6-227.2).
+- Snapshot entries: auto (`CoreOptions::snapshots` -1): 32, or 64 when an auto pool grew and the free RAM has room
+  (64 x 74.4 MiB = 4.65 GiB pinned). `NIBBLER_SNAPSHOTS` (0..4096) overrides this; 0 turns the cache off.
 - `chunk_parts` and `multi_draft` are on when slots > 1.
 - Any number of requests is accepted (the server's own connection limit, 128, applies); `Finish::cached_tokens` is
   filled.

@@ -4,7 +4,9 @@ add_library(fp4_chat STATIC
     encoder.cpp
     parser.cpp
     schema.cpp
+    media.cpp
     chat.h
+    media.h
     parser.h
     schema.h
     pytext.h

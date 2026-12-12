@@ -75,11 +75,15 @@ inline constexpr size_t kTailFloats = (size_t)kLayers * 4 * kIdxDim;            
 //   row0, nrows, pos0, state: written by the host before the graph launch; kernels read them BEFORE
 //                             griddepcontrol.wait.
 //   keep, take:               may be written earlier in the same graph (accept); read after the wait (commit only).
-//   anchor:                   host, read before the wait.
+//   anchor, delta:            host, read before the wait.
+// Cells (KV cell, page, group, TAIL entry, the dense/selecting border) are pos0 + i. The rotary position of row i is
+// pos0 + i + delta on all three axes, its group key's (((pos0 + i) & ~3) + delta): media before the slot's rows
+// shift text positions by delta <= 0 (spec 16 3.3, 3.7; design vision 3.2). 0 for text-only sequences. Rows whose own
+// or group-start cell lies in an image take Layer::pos3 instead.
 // The draft tree (README "Leaves"): a leaf is an entry of its own {row0 = its window row, nrows 1, pos0 = p + 1,
-// keep 0, state = its slot's, anchor = 1 + the window row of position p (its slot's row 0)}: another candidate for
-// position p + 1 beside the slot's row 1. Its K, V cells and its group key go to Layer::leaf_kv (never into the
-// pool), it reads them from there and everything below p + 1 from the pool; the members of its group key at
+// keep 0, state and delta = its slot's, anchor = 1 + the window row of position p (its slot's row 0)}: another
+// candidate for position p + 1 beside the slot's row 1. Its K, V cells and its group key go to Layer::leaf_kv (never
+// into the pool), it reads them from there and everything below p + 1 from the pool; the members of its group key at
 // position p come from the anchor's row. The slot's own entry gets take = 1 + the leaf's window row when the accept
 // keeps that leaf (keep = 2): commit() then writes the leaf's cells, group key and raw key at p + 1.
 struct Slot {
@@ -90,8 +94,9 @@ struct Slot {
     int32_t state;   // the slot's page-table row and TAIL block
     int32_t anchor;  // 0, or (a leaf entry) 1 + the window row of its parent at position pos0 - 1
     int32_t take;    // 0, or (written by the accept) 1 + the window row of the leaf the commit keeps at pos0 + 1
-    int32_t pad[1];
+    int32_t delta;   // rotary position minus cell of this slot's rows (0 without media; see above)
 };
+static_assert(sizeof(Slot) == 32, "the engine copies the slot table as 32-byte entries");
 // A leaf's cells in Layer::leaf_kv, per window row r: K of kv head j at r * kLeafCell + j * kCellBytes, V at
 // kLayerV + the same, the group key [128] f32 at kLeafKg + r * 512. kLeafKvBytes(rows) per layer.
 // kv8: the cells as in a kv8 layer block with c' = 2 r + j (K8 at c' * 256, V8 at kLayerV8 + c' * 256, exponents at
@@ -150,6 +155,15 @@ struct Layer {
     // a power-of-two scale per kvq values, kvq in {8, 16, 32, 64, 128, 256}); 0 = off. With kvq = kKv8Group the cells
     // hold exactly the bf16 values kv8 decodes to.
     int kvq = 0;
+    // Three-axis rotary positions (M-RoPE, spec 16 3.1-3.3, 3.7) of prompt chunks that touch an image; both nullptr
+    // in window graphs. Device memory, written before the graph launch, read by prep BEFORE griddepcontrol.wait.
+    //   pos3:    [rows][8] int32 per window row r: own (t, h, w), then (t, h, w) of the group's first cell (r's cell
+    //            & ~3), then 2 spare. Frequency i (lane i of prep) takes axis i mod 3: 0 t, 1 h, 2 w.
+    //   pos3_on: one word; nonzero: every row of the launch takes its positions from pos3 (Slot::delta is ignored),
+    //            0: the slot table's pos0 + i + delta as without the table.
+    // t = h = w = p gives exactly the bits of the one-axis position p (spec 16 3.8).
+    const int32_t* pos3 = nullptr;
+    const int32_t* pos3_on = nullptr;
 };
 
 // Commit of all 10 layers after accept (A11): TAIL <- raw keys of positions 4 floor(n'/4) .. n'-1, n' = pos0 + keep.

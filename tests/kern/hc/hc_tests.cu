@@ -7,8 +7,13 @@
 //   kern_hc_tests prof <rows> [m1] three plain reads of the fold case (for Nsight Compute)
 //   kern_hc_tests nocheck          only the speeds (no checks)
 //   kern_hc_tests chunkspeed        only the speed of the prompt-chunk path (no checks; for Nsight Systems)
+//   kern_hc_tests embspeed          only the speed of layer 0's embedding read (kEmbed), without and with Read::emb_x
+//   kern_hc_tests dump <file> / cmpdump <file>   every case's outputs on the three paths, written by one build and
+//                                   compared byte for byte by another (cmpdump also with Read::emb_x set)
 //   add e4m3 to any of them: the stage-2 weight format (hc.h WFmt): the conversion against its host reference, the
 //   same identity checks on E4M3 modules, the error against float64 and against the stage-1 (BF16) kernels, speed
+//   add --model-dir <checkpoint folder> where the checkpoint is not at fixture.h's default path
+// The checks include virtual ids (hc.h): rows reading staged rows Read::emb_x against the same content in the table.
 #include <algorithm>
 #include <cstdlib>
 #include <random>
@@ -82,6 +87,12 @@ struct Call {
     bool x16 = false;       // window / api path: also the 16-bit rows (Read::mixed_bf16 / mixed_f16; f32 rows too)
 };
 
+// Changes the arguments of every read run() launches (A B variants across builds); nullptr: none.
+void (*g_read_hook)(hc::Read&) = nullptr;
+// Staged rows of virtual ids (hc.h Read::emb_x), set by hook_emb_x.
+const uint16_t* g_emb_x = nullptr;
+void hook_emb_x(hc::Read& r) { r.emb_x = g_emb_x; }
+
 // Runs one read on rows `rows` of `in` (window row j = input row rows[j]).
 Out run(const Bufs& b, const hc::Module& m, hc::Source src, const uint16_t* emb, const std::vector<int>& rows,
         const Inputs& in, Call call) {
@@ -120,6 +131,7 @@ Out run(const Bufs& b, const hc::Module& m, hc::Source src, const uint16_t* emb,
         CK(cudaMemset(b.xh, 0xFF, (size_t)cap * hc::kHidden * 2));
     }
     if (call.x16) rd.mixed_bf16 = b.xb, rd.mixed_f16 = b.xh;
+    if (g_read_hook) g_read_hook(rd);
     if (call.path == Path::m1) CK(hc::read_m1(rd, nullptr, true));
     if (call.path == Path::window) CK(hc::window_kernel_launch(rd, call.ncap, nullptr, true));
     if (call.path == Path::api) CK(hc::read_window(rd, call.ncap, nullptr, true));
@@ -224,15 +236,89 @@ std::vector<int> iota(int n, int from = 0) {
     return v;
 }
 
+// ---- A B across builds (dump <file> / cmpdump <file>): the outputs of every case on the three paths, as named
+// sections, written by one build and compared byte for byte by another.
+struct Section {
+    std::string name;
+    std::vector<uint8_t> bytes;
+};
+template <class T> void put(std::vector<Section>& s, const std::string& name, const std::vector<T>& v) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(v.data());
+    s.push_back({name, std::vector<uint8_t>(p, p + v.size() * sizeof(T))});
+}
+void put_out(std::vector<Section>& s, const std::string& name, const Out& o) {
+    put(s, name + " R", o.R), put(s, name + " mixed", o.mixed), put(s, name + " w", o.w);
+    put(s, name + " bf16", o.xb), put(s, name + " f16", o.xh);
+}
+bool write_sections(const char* path, const std::vector<Section>& s) {
+    FILE* f = std::fopen(path, "wb");
+    if (!f) return false;
+    for (const Section& x : s) {
+        const uint32_t nl = (uint32_t)x.name.size();
+        const uint64_t nb = x.bytes.size();
+        std::fwrite(&nl, 4, 1, f), std::fwrite(x.name.data(), 1, nl, f), std::fwrite(&nb, 8, 1, f);
+        std::fwrite(x.bytes.data(), 1, nb, f);
+    }
+    std::fclose(f);
+    return true;
+}
+std::vector<Section> read_sections(const char* path) {
+    std::vector<Section> s;
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return s;
+    for (;;) {
+        uint32_t nl = 0;
+        uint64_t nb = 0;
+        if (std::fread(&nl, 4, 1, f) != 1) break;
+        Section x;
+        x.name.resize(nl);
+        if (std::fread(x.name.data(), 1, nl, f) != nl || std::fread(&nb, 8, 1, f) != 1) break;
+        x.bytes.resize(nb);
+        if (std::fread(x.bytes.data(), 1, nb, f) != nb) break;
+        s.push_back(std::move(x));
+    }
+    std::fclose(f);
+    return s;
+}
+// Sections of got that differ from want (name, size or any byte); prints each.
+int compare_sections(const std::vector<Section>& got, const std::vector<Section>& want, size_t& bytes, size_t& diff) {
+    int bad = 0;
+    for (size_t i = 0; i < std::max(got.size(), want.size()); ++i) {
+        if (i >= got.size() || i >= want.size() || got[i].name != want[i].name || got[i].bytes.size() != want[i].bytes.size()) {
+            ++bad;
+            continue;
+        }
+        size_t d = 0;
+        for (size_t k = 0; k < got[i].bytes.size(); ++k) d += got[i].bytes[k] != want[i].bytes[k];
+        if (d) std::printf("  section %-28s %zu of %zu bytes differ\n", got[i].name.c_str(), d, got[i].bytes.size());
+        bad += d != 0, bytes += got[i].bytes.size(), diff += d;
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const bool prof = argc > 2 && std::strcmp(argv[1], "prof") == 0;
-    bool quick = false, chunks = true, cspeed = false, e4 = false, nocheck = false;
-    for (int i = 1; i < argc; ++i)
+    bool quick = false, chunks = true, cspeed = false, e4 = false, nocheck = false, embspeed = false;
+    const char* dump_path = nullptr;   // dump <file> / cmpdump <file>
+    bool cmpdump = false;
+    for (int i = 1; i < argc; ++i) {
         quick |= std::strcmp(argv[i], "quick") == 0, chunks &= std::strcmp(argv[i], "nochunk") != 0,
             cspeed |= std::strcmp(argv[i], "chunkspeed") == 0, e4 |= std::strcmp(argv[i], "e4m3") == 0,
-            nocheck |= std::strcmp(argv[i], "nocheck") == 0;
+            nocheck |= std::strcmp(argv[i], "nocheck") == 0, embspeed |= std::strcmp(argv[i], "embspeed") == 0;
+        if (i + 1 < argc && (std::strcmp(argv[i], "dump") == 0 || std::strcmp(argv[i], "cmpdump") == 0))
+            dump_path = argv[i + 1], cmpdump = argv[i][0] == 'c';
+    }
+    nocheck |= embspeed;
+    // --model-dir <checkpoint folder>: where the modules are read from (fixture.h's default path may not exist)
+    static std::string model_dir;
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::strcmp(argv[i], "--model-dir") == 0) {
+            model_dir = argv[i + 1];
+            if (!model_dir.empty() && model_dir.back() != '/' && model_dir.back() != '\\') model_dir += '/';
+            fix::kCheckpoint = model_dir.c_str();
+        }
     fix::Checks ck;
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
@@ -444,6 +530,44 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // A B across builds: every case on the M1 kernel (8 rows), the window kernel (32 rows, with 16-bit rows) and a
+    // 320-row chunk; dump writes the outputs, cmpdump compares them with another build's file byte for byte.
+    auto ab_run = [&] {
+        std::vector<Section> s;
+        for (int c = 0; c < 4; ++c) {
+            const std::string nm = cases[c].name;
+            put_out(s, nm + " M1", run(b, *cases[c].m, cases[c].src, emb_d, iota(W8), inputs[c], {Path::m1, W8}));
+            put_out(s, nm + " window",
+                    run(b, *cases[c].m, cases[c].src, emb_d, iota(W32), inputs[c], {Path::window, W32, false, true}));
+            put_out(s, nm + " chunk",
+                    run(b, *cases[c].m, cases[c].src, emb_d, iota(kChunkRows), inputs[c], {Path::chunk, kChunkRows}));
+        }
+        return s;
+    };
+    if (dump_path && !cmpdump) {
+        const bool ok = write_sections(dump_path, ab_run());
+        std::printf("%s %s\n", ok ? "wrote" : "cannot write", dump_path);
+        return ok ? 0 : 1;
+    }
+    if (dump_path) {   // without staged rows, and with junk staged rows (text ids never read them)
+        const std::vector<Section> want = read_sections(dump_path);
+        uint16_t* junk = nullptr;
+        CK(cudaMalloc(&junk, (size_t)b.cap * hc::kHidden * 2));
+        CK(cudaMemset(junk, 0x5A, (size_t)b.cap * hc::kHidden * 2));
+        for (const bool hook : {false, true}) {
+            g_emb_x = junk, g_read_hook = hook ? hook_emb_x : nullptr;
+            size_t bytes = 0, diff = 0;
+            const int bad = compare_sections(ab_run(), want, bytes, diff);
+            ck.check(!want.empty() && bad == 0, "%-28s vs the other build's file (%s): %zu sections, %zu of %zu bytes differ",
+                     hook ? "text ids, emb_x set" : "text ids, emb_x nullptr", e4 ? "E4M3" : "BF16", want.size(), diff,
+                     bytes);
+        }
+        g_read_hook = nullptr;
+        CK(cudaFree(junk));
+        std::printf("%d checks, %d failed\n", ck.run, ck.failed);
+        return ck.failed ? 1 : 0;
+    }
+
     for (int ci = 0; ci < (cspeed || nocheck ? 0 : 4); ++ci) {
         const Case& c = cases[ci];
         const Inputs& in = inputs[ci];
@@ -604,6 +728,63 @@ int main(int argc, char** argv) {
                  "(320 rows, 77 shuffled, 77 without f32 rows: %d values differ; R, w, f32 rows untouched: %d differ)",
                  c.name, xbad, rbad);
     }
+    // Virtual ids (hc.h, design vision 2.2): a read whose rows carry ids kVocab + k (k: a staged row of Read::emb_x,
+    // device memory, in a shuffled order) must equal bit for bit the same read with those rows' content placed at
+    // free ids of the embedding table; its text rows must equal the text-only read's, and staged rows that no id
+    // points to change nothing. The M1 kernel (source1 in its epilogue), the window kernel and a 320-row chunk whose
+    // virtual rows also cross the 256-row sub-chunk border.
+    if (!nocheck) {
+        const Inputs& in0 = inputs[0];
+        const auto& frows = fx.get("embed.rows");
+        std::vector<uint16_t> stg((size_t)kChunkRows * hc::kHidden);   // staged rows: other content than any text row
+        for (int k = 0; k < kChunkRows; ++k)
+            for (int i = 0; i < hc::kHidden; ++i)
+                stg[(size_t)k * hc::kHidden + i] =
+                    (uint16_t)(frows.as<uint16_t>()[(size_t)((k + 3) % W8) * hc::kHidden + (i * 7 + k) % hc::kHidden] ^ ((i + k) & 15));
+        uint16_t* d_stg = fix::to_device(stg);
+        Inputs virt = in0, real = in0;
+        std::vector<char> is_virt(kChunkRows, 0);
+        int32_t free_id = 1000;
+        for (int r = 0; r < kChunkRows; ++r) {
+            if (!(r % 3 == 1 || (r >= 240 && r < 280))) continue;
+            is_virt[r] = 1;
+            const int k = (r * 37 + 5) % kChunkRows;   // a permutation of the staged rows
+            virt.ids[r] = hc::kVocab + k;
+            while (std::find(in0.ids.begin(), in0.ids.end(), free_id) != in0.ids.end()) ++free_id;
+            real.ids[r] = free_id;
+            std::memcpy(emb_h + (size_t)free_id * hc::kHidden, &stg[(size_t)k * hc::kHidden], hc::kHidden * 2);
+            ++free_id;
+        }
+        g_emb_x = d_stg;
+        int bad = 0, xbad = 0, text_bad = 0, text_hook = 0, nvirt = 0, virt_same = 0;
+        for (const Call call : {Call{Path::m1, W8}, Call{Path::window, W32, false, true}, Call{Path::chunk, kChunkRows}}) {
+            if (call.path == Path::chunk && !chunks) continue;
+            const int n = call.ncap;
+            g_read_hook = hook_emb_x;
+            const Out ov = run(b, mod_a0.m, hc::Source::kEmbed, emb_d, iota(n), virt, call);
+            const Out ot = run(b, mod_a0.m, hc::Source::kEmbed, emb_d, iota(n), in0, call);   // text ids, staged rows set
+            g_read_hook = nullptr;
+            const Out orr = run(b, mod_a0.m, hc::Source::kEmbed, emb_d, iota(n), real, call);
+            const Out o0 = run(b, mod_a0.m, hc::Source::kEmbed, emb_d, iota(n), in0, call);
+            bad += differ(ov, n, orr, iota(n), true);
+            xbad += ov.xb != orr.xb || ov.xh != orr.xh;
+            text_hook += differ(ot, n, o0, iota(n), true) + (ot.xb != o0.xb || ot.xh != o0.xh);
+            for (int j = 0; j < n; ++j) {
+                const size_t m = (size_t)j * hc::kHidden, rr = (size_t)j * hc::kWidth;
+                const bool same = same_bits(&ov.mixed[m], &o0.mixed[m], hc::kHidden) &&
+                                  same_bits(&ov.R[rr], &o0.R[rr], hc::kWidth) && same_bits(&ov.w[j * 4], &o0.w[j * 4], 4);
+                if (is_virt[j]) ++nvirt, virt_same += same;
+                else text_bad += !same;
+            }
+        }
+        g_read_hook = nullptr, g_emb_x = nullptr;
+        CK(cudaFree(d_stg));
+        ck.check(bad == 0 && xbad == 0 && text_bad == 0 && text_hook == 0 && virt_same == 0 && nvirt > 0,
+                 "embed with virtual ids (M1 8, window 32, chunk 320 rows; %d rows virtual): rows that differ from the read "
+                 "with the staged rows in the table: %d (16-bit rows: %d); its text rows that differ from the text-only "
+                 "read: %d; text-only read with emb_x set: %d differ; virtual rows equal to the text read's (must differ): %d",
+                 nvirt, bad, xbad, text_bad, text_hook, virt_same);
+    }
     // nrows = 0: nothing is written, on every path.
     if (!nocheck) {
         int bad = 0;
@@ -666,7 +847,7 @@ int main(int argc, char** argv) {
                             {Path::window, 8, true}, {Path::window, 16, true}, {Path::window, 32, true},
                             {Path::window, 1, false}, {Path::window, 32, false}};
     for (const Speed& sp : speeds) {
-        if (cspeed) break;
+        if (cspeed || embspeed) break;
         run(b, mod_m5.m, hc::Source::kFold, emb_d, iota(sp.rows), inputs[1], {Path::m1, W8});   // sets nrows, inputs
         cudaGraph_t gr;
         cudaGraphExec_t ge;
@@ -702,8 +883,71 @@ int main(int argc, char** argv) {
         CK(cudaGraphExecDestroy(ge));
         CK(cudaGraphDestroy(gr));
     }
+    // Layer 0's attention read (Source::kEmbed, the embedding rows from the mapped table): the M1 kernel at 1 and 8
+    // rows, the window kernel at 32, a 4,096-row chunk; graphs of 32 reads (chunk: 4), best and median per read.
+    if (embspeed) {
+        const int kRows = 4096;
+        std::vector<int32_t> hid(kRows);
+        const auto& frows = fx.get("embed.rows");
+        for (int r = 0; r < kRows; ++r) {
+            hid[r] = (int32_t)(((int64_t)r * 7919 + 13) % hc::kVocab);
+            std::memcpy(emb_h + (size_t)hid[r] * hc::kHidden, frows.as<uint16_t>() + (size_t)(r % W8) * hc::kHidden, hc::kHidden * 2);
+        }
+        int32_t* ids = fix::to_device(hid);
+        float *R, *yx, *w;
+        int32_t* nr;
+        void* cw;
+        CK(cudaMalloc(&R, (size_t)kRows * hc::kWidth * 4));
+        CK(cudaMalloc(&yx, (size_t)kRows * hc::kHidden * 4));
+        CK(cudaMalloc(&w, (size_t)kRows * 16));
+        CK(cudaMalloc(&nr, 4));
+        CK(cudaMalloc(&cw, hc::chunk_workspace_bytes(kRows)));
+        struct Emb {
+            Path path;
+            int rows;
+        };
+        uint16_t* stg = nullptr;   // staged rows the text ids never read: the chunk graphs' form (Read::emb_x set)
+        CK(cudaMalloc(&stg, (size_t)kRows * hc::kHidden * 2));
+        CK(cudaMemset(stg, 0, (size_t)kRows * hc::kHidden * 2));
+        g_emb_x = stg;
+        for (const bool hook : {false, true})
+        for (const Emb& e : {Emb{Path::m1, 1}, Emb{Path::m1, 8}, Emb{Path::window, 32}, Emb{Path::chunk, kRows}}) {
+            g_read_hook = hook ? hook_emb_x : nullptr;
+            CK(cudaMemcpy(nr, &e.rows, 4, cudaMemcpyHostToDevice));
+            const int reads = e.path == Path::chunk ? 4 : 32;
+            cudaGraph_t gr;
+            cudaGraphExec_t ge;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+            for (int i = 0; i < reads; ++i) {
+                hc::Read rd{};
+                rd.m = mods[i % kCopies], rd.src = hc::Source::kEmbed, rd.R = R, rd.y = yx, rd.w_in = w;
+                rd.emb = emb_d, rd.ids = ids, rd.ids_stride = 1;
+                rd.mixed = yx, rd.w_out = w, rd.nrows = nr, rd.work = e.path == Path::chunk ? cw : b.work;
+                if (g_read_hook) g_read_hook(rd);
+                if (e.path == Path::m1) CK(hc::read_m1(rd, st, true));
+                else if (e.path == Path::window) CK(hc::window_kernel_launch(rd, e.rows, st, true));
+                else CK(hc::read_chunk(rd, e.rows, st, true));
+            }
+            CK(cudaStreamEndCapture(st, &gr));
+            CK(cudaGraphInstantiate(&ge, gr, 0));
+            auto t = fix::time_ms([&] { CK(cudaGraphLaunch(ge, st)); }, e.path == Path::chunk ? 9 : 21, st);
+            std::printf("RESULT hc embed %-6s rows %4d  %s  best %8.2f us  median %8.2f us per read\n",
+                        e.path == Path::m1 ? "M1" : e.path == Path::window ? "window" : "chunk", e.rows,
+                        g_read_hook ? "(emb_x)" : "       ", t.first * 1e3 / reads, t.second * 1e3 / reads);
+            CK(cudaGraphExecDestroy(ge));
+            CK(cudaGraphDestroy(gr));
+        }
+        g_read_hook = nullptr, g_emb_x = nullptr;
+        CK(cudaFree(stg));
+        CK(cudaFree(ids));
+        CK(cudaFree(R));
+        CK(cudaFree(yx));
+        CK(cudaFree(w));
+        CK(cudaFree(nr));
+        CK(cudaFree(cw));
+    }
     // Prompt chunks: 4,096 rows of the fold case (the test rows repeated), one module per read, several reads.
-    if (chunks) {
+    if (chunks && !embspeed) {
         const int kRows = 4096;
         float *R, *yx, *w;
         int32_t* nr;

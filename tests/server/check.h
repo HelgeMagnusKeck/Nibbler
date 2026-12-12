@@ -106,10 +106,11 @@ struct Rig {
     std::unique_ptr<FakeEngine> engine;
     std::unique_ptr<ApiServer> server;
     uint16_t port = 0;
-    Rig(const text::Tokenizer& tok, const FakeOptions& fo, ServerConfig cfg = {}) {
+    // `tower` (vision.h) must outlive the rig; null: images are refused.
+    Rig(const text::Tokenizer& tok, const FakeOptions& fo, ServerConfig cfg = {}, TowerBackend* tower = nullptr) {
         cfg.port = 0;
         engine = std::make_unique<FakeEngine>(tok, fo);
-        server = std::make_unique<ApiServer>(cfg, *engine, tok);
+        server = std::make_unique<ApiServer>(cfg, *engine, tok, tower);
         if (!server->start()) std::printf("  cannot start the server: %s\n", server->error());
         port = server->port();
     }
@@ -162,5 +163,7 @@ void test_security(const text::Tokenizer& tok);
 void test_dialect_curl(const text::Tokenizer& tok);
 void test_agents(const text::Tokenizer& tok);
 void test_dashboard(const text::Tokenizer& tok);
+void test_vision(const text::Tokenizer& tok, const std::string& repo);
+void test_fetch(const text::Tokenizer& tok, const std::string& repo);
 
 }  // namespace fp4::server::test

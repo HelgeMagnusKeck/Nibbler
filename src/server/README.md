@@ -1,7 +1,7 @@
 # src/server - the OpenAI-compatible API server (nibbler)
 
-Library target `fp4_server` (links `fp4_net`, `fp4_chat`, `fp4_json`, `fp4_text`, `bcrypt`, `synchronization`) and
-the executable `nibbler.exe`. It turns HTTP requests (OpenAI chat and text completions, Anthropic Messages, OpenAI
+Library target `fp4_server` (links `fp4_net`, `fp4_chat`, `fp4_json`, `fp4_text`, `fp4_media`, `bcrypt`,
+`synchronization`) and the executable `nibbler.exe` (also `fp4_engine` and `fp4_vision` when they are in the build). It turns HTTP requests (OpenAI chat and text completions, Anthropic Messages, OpenAI
 Responses) into `RequestSpec`s for an `Engine` and the engine's token ids
 back into Basalt-shaped JSON and SSE (docs/spec/14-api-compat.md). Today the only engine is the `FakeEngine`
 (`nibbler --fake`); the real one (src/engine) implements the same `engine_api.h`. Tests: `tests/server`
@@ -41,23 +41,30 @@ own ids (`segments` gain one segment for them). That costs a prompt read per pas
 earlier pass's cache (the FakeEngine does, A17). The real engine implements `think_control()` since M8 (forced rows,
 src/engine/README.md); `NIBBLER_THINK_CONTROL=0` in its environment turns it off for measurements.
 
+Fourth addition (vision, design section 4): `RequestSpec::media`, one `MediaRows` per image or video frame group:
+`cell` (the prompt index of its first pad), the merged grid `gh` x `gw`, `key` (the span's content key, below),
+`rows` (device BF16 [gh*gw][2048], row-major over the merged grid) and `owner` (a `shared_ptr` that keeps the rows
+alive; the engine holds it until the request is done). Spans ascend, do not overlap, cover every pad id of the
+prompt, and the prompt ends at least 4 tokens after the last one; the server checks this before `submit`, and the
+FakeEngine checks it again.
+
 ## Routes
 
 | Route | What |
 |---|---|
 | `GET /`, `/dashboard` | The dashboard page (below), text/html; no API key needed. |
-| `GET /health`, `/api/health` | `{"status": "ok"}`; no API key needed. |
-| `GET /props`, `/v1/models`, `/models`, `/v1/models/<id>` | Model id `qwen4-35b-a3b-nibbler` (`--alias`), n_ctx, slots, `build_info`. |
+| `GET /health`, `/api/health` | `{"status": "ok", "max_context", "model", "images": bool, "image_fetch": bool}`; no API key needed. |
+| `GET /props`, `/v1/models`, `/models`, `/v1/models/<id>` | Model id `qwen4-35b-a3b-nibbler` (`--alias`), n_ctx, slots, `build_info`. `/props`: `modalities: {"vision", "video"}` and `nibbler.capabilities` with `"vision"` / `"video"` when served; `/v1/models`: `architecture.input_modalities` `["text", "image", "video"]` as served. |
 | `GET /slots` | Basalt's field names, one row per slot, from the snapshot. |
-| `GET /metrics` | Basalt's JSON: the 12 newest finished requests and the totals (llmtop reads it because `build_info` starts with "basalt"). |
+| `GET /metrics` | Basalt's JSON: the 12 newest finished requests and the totals (llmtop reads it because `build_info` starts with "basalt"); `engine.vision` holds the image counters (below). |
 | `GET /api/monitor`, `?id=`; `POST /api/monitor/clear` | Last 100 requests; detail with input (indented as Basalt, so llmtop splits the messages), reasoning, answer, tool calls, usage, as they stream. |
 | `GET /api/agents?window=S` | The monitor's requests as agents (agents.h, for the dashboard page), conversations active in the last S seconds (default 10800): `{"now", "agents": [{key, title, state, kind, requests, tools, ctx_tokens, slot, started_at, last_at, active}]}`, working ones first. 400 for a window that is not a number >= 0. |
 | `GET /api/agents/detail?key=K` | One agent's task, latest instruction, error, and its latest request's thinking, answer and tool calls (main argument), unwrapped: `{"key", "lines": [{"kind": "text\|thinking\|answer\|call\|info", "s"}]}`; `info` lines head the sections. 404 for an unknown key, 400 without one. |
-| `POST /v1/chat/completions` | Plain and streamed; reasoning_effort, tools/tool_choice (forced call), stop strings, logprobs/top_logprobs, return_progress, stream_options.include_usage, seed, sampling ranges as Basalt; keep-alive comments while the prompt is read. |
-| `POST /v1/completions` | Raw prompt (special tokens parsed), plain and streamed. |
-| `POST /v1/messages` (also `/v1/v1/...`) | Anthropic Messages as Basalt 0.7.1 (dialects.cpp rewrites it as a chat request, writers.cpp answers): system blocks, text/image/thinking/tool_use/tool_result blocks, tools with `input_schema`, `tool_choice` auto/any/tool/none, `thinking` disabled/enabled with `budget_tokens`, `output_config.effort`, `stop_sequences` (no limit; `stop_reason` `stop_sequence` with the string), typed SSE events (`message_start`, `content_block_*`, `message_delta` with usage and timings, `message_stop`, `error`). Unknown model 404 `not_found_error`. |
+| `POST /v1/chat/completions` | Plain and streamed; `image_url` / `video_url` parts with data: URLs (below); reasoning_effort, tools/tool_choice (forced call), stop strings, logprobs/top_logprobs, return_progress, stream_options.include_usage, seed, sampling ranges as Basalt; keep-alive comments while the prompt is read. |
+| `POST /v1/completions` | Raw prompt (special tokens parsed), plain and streamed; `<\|image_pad\|>` / `<\|video_pad\|>` refused (a raw prompt has no pictures). |
+| `POST /v1/messages` (also `/v1/v1/...`) | Anthropic Messages as Basalt 0.7.1 (dialects.cpp rewrites it as a chat request, writers.cpp answers): system blocks, text/image (base64 source)/thinking/tool_use/tool_result blocks, tools with `input_schema`, `tool_choice` auto/any/tool/none, `thinking` disabled/enabled with `budget_tokens`, `output_config.effort`, `stop_sequences` (no limit; `stop_reason` `stop_sequence` with the string), typed SSE events (`message_start`, `content_block_*`, `message_delta` with usage and timings, `message_stop`, `error`). Unknown model 404 `not_found_error`. |
 | `POST /v1/messages/count_tokens` | `{"input_tokens": N}`: the prompt the same request would get (tool order included), without the engine. |
-| `POST /v1/responses` | OpenAI Responses, stateless (`previous_response_id`, `conversation`, `background`, `prompt` 400): input items (message, reasoning with `reasoning_text` or our `encrypted_content`, function_call, custom_tool_call, function_call_output; namespaces flattened), function/custom/namespace tools (hosted ones dropped), `reasoning.effort`, `max_output_tokens`, `include: ["reasoning.encrypted_content"]`; events with `sequence_number`, `response.in_progress` as keep-alive; `incomplete` at the cap. `GET`/`POST /v1/responses/<id>...` 404 `not_found`. |
+| `POST /v1/responses` | OpenAI Responses, stateless (`previous_response_id`, `conversation`, `background`, `prompt` 400): input items (message with `input_text` / `input_image` (data: URL), reasoning with `reasoning_text` or our `encrypted_content`, function_call, custom_tool_call, function_call_output; namespaces flattened), function/custom/namespace tools (hosted ones dropped), `reasoning.effort`, `max_output_tokens`, `include: ["reasoning.encrypted_content"]`; events with `sequence_number`, `response.in_progress` as keep-alive; `incomplete` at the cap. `GET`/`POST /v1/responses/<id>...` 404 `not_found`. |
 | `POST /apply-template`, `/tokenize`, `/detokenize` | As llama.cpp/Basalt (`/apply-template` with the stable tool order). |
 | other known families (`/v1/embeddings`, `/v1/audio`, ...) | 501 with a JSON error. Unknown paths 404, wrong method 405 with `Allow`. |
 
@@ -86,8 +93,68 @@ Beyond the route table (S14 2.2, 2.8):
   grammar engine for it.
 
 Refusals as Basalt: JSON errors with line/column, unknown model 404 `model_not_found`, prompt + max_tokens + 8 over
-the context 400 `context_length_exceeded`, images/video 400, `logit_bias` and non-text `response_format` 400.
-All refusals happen before `submit`.
+the context 400 `context_length_exceeded` (the widened prompt, every image row counted), `logit_bias` and non-text
+`response_format` 400; the image refusals of the next section. All refusals happen before `submit`.
+
+## Images and video (`vision.h`, `fetch.h`, `tool_images.h`, `gpu_tower.h`; design docs/design/vision.md sections 4, 5)
+
+Where they come from: OpenAI chat `image_url` parts (`{"url": ...}` or the URL as a string) and `video_url` parts;
+Anthropic `image` blocks with `source: {"type": "base64", "media_type", "data"}` (dialects.cpp makes them data:
+URLs) or `{"type": "url", "url"}`; Responses `input_image` with `image_url`; and pictures in tool results that a
+client's fetch tool read as text (step 0 below). data: URLs, base64 and http(s) URLs are read; a URL that cannot be
+fetched is 400 "image 1 of the request: the URL could not be fetched: <why>". With `--no-image-fetch` a remote URL
+(http, https) is refused with 400 "remote URLs (http, https) are not fetched by this server (it was started with
+--no-image-fetch); send it inline as a data: URL ... or as a base64 source"; local paths and `file:` URLs, file ids
+and Anthropic `file` sources are always refused, each with its own message naming the picture ("image 2 of the
+request: ..."). Broken base64, an undecodable picture,
+a video without ffmpeg on the PATH, and `<|image_pad|>` / `<|video_pad|>` typed into a prompt that has no media are
+400 `invalid_request_error`, before the engine sees anything. A picture larger than `--image-max-pixels` is resized
+(src/media `plan_image`), never refused; smaller than 65,536 pixels is scaled up.
+
+The flow for a request with media (generate.cpp, on the connection thread):
+0. Before the chat request is encoded (after dialects.cpp's rewrite; count_tokens and /apply-template do the same),
+   `Vision::attach_tool_images` (tool_images.h) reads every role `tool` message for results that hold a picture read
+   as text: a `URL: http(s)://...` line, then `Content-Type: image/<x>` (not `image/svg+xml`), the head lines and
+   `--- Content ---`, then the body (Cline's `fetch_web_content` decodes every download as UTF-8). The body becomes
+   a one-line note and the picture an `image_url` part after the message's text, fetched now and checked (header and
+   plan); one that cannot be fetched keeps a note with the reason and no picture, and the request goes on. The AI
+   SDK's JSON form (`[{"query", "result"}, ...]`) is edited inside each result's string, every other byte as sent;
+   plain text may hold several results. Same request, same tree.
+1. The chat template puts one `<|vision_start|><|image_pad|><|vision_end|>` per picture (one `<|video_pad|>` per
+   video); `Vision::prepare` reads the bytes (data: URL, base64, or an http(s) URL through `UrlFetcher` in fetch.h:
+   WinHTTP, 20 MiB, about 10 s per wait and 20 s in all, redirects, gzip, the system proxy; the bodies kept by exact
+   URL in a 64 MiB LRU cache, a failure's error kept 60 s (at most 256); `--no-image-fetch` refuses URLs), finds the size (`probe_image`, header only) and
+   the grid (`plan_image`), for a video runs src/media's ffmpeg path once (frames, grid, timestamps), and widens the
+   prompt with `chat::expand_media` (src/chat): gh x gw pads per picture, per frame group `<t.t seconds>` and its
+   own markers. Every span gets its key: `span_hash(kind, content hash, grid, group, first frame, last frame)`
+   (a 64-bit hash of the decoded bytes' hash and the shape; the same picture at another size is another key).
+2. The context check runs on the widened prompt; the last span must end 4 tokens before the prompt does.
+3. `Vision::rows` looks up every span in the embedding cache. A miss decodes and preprocesses the picture (src/media)
+   and hands the patches to the tower worker (one thread, "vision tower", with its own CUDA stream on the GPU); the
+   connection thread waits for it. The rows go straight into a cache block (BF16, 4 KiB a row). A hit skips decode,
+   preprocess and the tower; a resent video skips ffmpeg too (the plan of the last 256 media is remembered by content).
+4. `RequestSpec::media` gets one `MediaRows` per span, its `owner` a reference on the cache block, and every pass of
+   the request (the server's thinking passes too) carries the same spans.
+
+The embedding cache (`--image-cache-mib`, default 512 MiB = 131,072 rows): one arena allocated before the engine
+(the GPU tower: `cudaMalloc` before `Engine::open`, so the KV pool is sized from what is left), first-fit blocks, LRU
+by bytes. Eviction takes only blocks no running request holds. A request whose rows cannot all be placed while
+other requests hold theirs gets 503 `server_busy` ("the embedding cache is full with the images of running requests;
+retry ..."); one whose own rows are more than the whole cache gets 400 `context_length_exceeded` naming
+`--image-cache-mib`. `/metrics` `engine.vision`: `images`, `video`, `tower` (description), `requests`,
+`images_seen`, `videos_seen`, `spans`, `cache_hits`, `cache_misses`, `evictions`, `cache_full`, `tower_calls`,
+`tower_rows`, `tower_ms`, `prepare_ms`, `cache_entries`, `cache_rows`, `rows_in_use`, `rows_capacity`;
+`image_fetch`, `tool_images` and `tool_image_failures` (pictures in tool results attached, or left out with a
+note), `url_downloads`, `url_download_failures`, `url_bytes_downloaded`, `url_download_ms`, `url_cache_hits`,
+`url_cache_entries`, `url_cache_bytes`, `url_cache_evictions`, `url_failure_hits` (errors given again without a
+download), `url_failures_kept`.
+
+The tower backend (`TowerBackend` in vision.h): `open_gpu_tower` (gpu_tower.cpp, nibbler.exe only, when src/vision is
+in the build) wraps `vision::Tower` with its own stream and copies its BF16 output into the cache blocks;
+`make_fake_tower` (`--fake` and the tests) computes deterministic rows from the patches on the CPU into a host
+arena. The monitor (`/api/monitor`) keeps a request's input without the media bytes: data: URLs of 512 characters or
+more and base64 `data` members become a short note of their length (`elide_media`).
+
 
 ## Agents (`agents.h`)
 
@@ -116,7 +183,8 @@ characters.
 
 ## Threads
 
-One thread per connection (fp4_net). The connection thread encodes the prompt, submits, then waits on its `Job`,
+One thread per connection (fp4_net), and one vision tower thread (when images are served) that runs every tower
+call in turn. The connection thread encodes the prompt (and waits for the tower on a cache miss), submits, then waits on its `Job`,
 turns ids into parser events and writes chunks; it polls `cancelled()` and calls `Engine::cancel` when the client
 goes. Status routes never wait for the engine. The monitor records are filled by the connection threads.
 
@@ -149,10 +217,21 @@ through tools\gpu.ps1 (`-Is`, because gpu.ps1 takes a bare `-I` for one of its o
 ## nibbler
 
 `nibbler [--fake] [--host 127.0.0.1] [--port 8086] [--alias id] [--models dir] [--model-dir dir] [--drafter-dir dir]
-[--w4-file file] [--api-key k] [--ctx n] [--slots n] [--build-info text] [--late-system-as-user] [--answer-room n]
+[--w4-file file] [--api-key k] [--ctx n] [--slots n] [--kv-gib g] [--build-info text] [--late-system-as-user] [--answer-room n]
 [--thinking-loop n] [--allowed-host name] [--trusted-origin url] [--fake-speed tok/s] [--fake-read tok/s]
-[--fake-round n] [--fake-reply n] [--fake-think-control]`. Without `--fake` it runs the real engine (refused in a build
-without src/engine). The tokenizer comes from the checkpoint folder.
+[--fake-round n] [--fake-reply n] [--fake-think-control] [--no-vision] [--image-max-pixels n] [--image-cache-mib n]
+[--no-image-fetch]`.
+Without `--fake` it runs the real engine (refused in a build without src/engine). The tokenizer comes from the
+checkpoint folder.
+
+Vision: the tower and the embedding cache start before the engine (the GPU tower from the checkpoint's
+`model.visual.*` tensors; the fake tower with `--fake`); a tower that does not start stops nibbler with "the vision
+tower did not start: ... (start with --no-vision to serve text only)". `--no-vision` loads no tower and allocates
+no cache: memory and behaviour as before vision, image requests 400. `--image-max-pixels` (default and most 4,194,304 =
+2048 x 2048 = 16,384 patch rows, the largest call the tower takes) is the resize limit and sizes the tower's workspace (pixels / 256 patch rows, at least
+4096); `--image-cache-mib` (default 512, 16..65,536). A build without src/vision serves no images and says so.
+`--no-image-fetch`: no downloads; http(s) URLs in image and video parts are refused as before fetching existed, tool
+results stay as sent, and /health says `"image_fetch": false`.
 
 Model files (src/model/paths.h): `--models <root>` names a models folder that holds `qwen4-nvfp4\` (the checkpoint:
 `config.json`, `tiktoken.model`, `tokenizer_config.json`, the 11 `model-000NN-of-00011.safetensors`), `dflash2\`
@@ -227,9 +306,11 @@ paragraph. Directives in the prompt text: `fake:tokens=N`, `fake:nocall`, `fake:
 `fake:thinkend` (the thinking ends with an end token), `fake:loop` (one token forever inside the thinking). A prompt
 whose turn holds an unclosed `<tool_call>` (a forced opening) gets the rest of that call. With
 `FakeOptions::think_control` (`--fake-think-control`) it honours `RequestSpec::think` as described above.
-`script(prompt, reply, info)` replays exact ids and logprobs (the golden tests).
+`script(prompt, reply, info)` replays exact ids and logprobs (the golden tests). It checks `RequestSpec::media` by
+the rules above (an invalid spec is refused like a bad prompt), hashes every span's rows, keeps the owners until the
+request is done, and `seen()` gives the last 64 submissions (prompt length, pads, spans with keys and row hashes).
 
-## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard]`, 10 s)
+## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard|vision]`, 12 s)
 
 - golden: the 27 captured Basalt requests (tests/golden/basalt/agent and chat) with Basalt's ids and logprobs as
   scripts: prompt ids, key order, content, reasoning, tool calls, finish, usage, cached tokens, logprobs, stream
@@ -260,6 +341,39 @@ whose turn holds an unclosed `<tool_call>` (a forced opening) gets the rest of t
   without a body), the routes it reads answer, it knows every agent state (error in red), it names no other site, a
   foreign Host gets 403 without a key; with a key the page loads without it while its data routes answer 401 without
   and 200 with it.
+- vision (FakeEngine and the fake tower, test pictures from tests/media/data and generated BMPs; 49 checks, about
+  2.5 s): capabilities on /health, /props, /v1/models; a chat `image_url` (64 x 64 BMP: 64 pads, 8 x 8, the expected
+  key and rows, usage, the engine holding the rows); the same picture as an Anthropic base64 block (a cache hit,
+  the same rows, count_tokens equal); a Responses `input_image` (JPEG 120 x 80: 7 x 10); three pictures in one
+  request (ascending spans, each its key); 1000 x 700 PNG at the default limit (22 x 31); streamed, and the server's
+  thinking passes each with the span; 16 refusals (https and http with `--no-image-fetch`, `file:`, a Windows path,
+  ftp, broken base64, not a picture, an empty data: URL, a part without a URL, a Responses `file_id`, Anthropic `file`
+  and (with `--no-image-fetch`) `url` sources, image
+  and video pads in raw prompts, a broken second picture named as such, an undecodable video), none reaching the
+  engine; the monitor without the bytes; a 3-group video (if ffmpeg is on the
+  PATH: spans, timestamps, keys, the resend all hits and runs no ffmpeg); `--no-vision` refusing; and a 260-row cache
+  with `--image-max-pixels` 262,144: the 1000 x 700 PNG resized to 13 x 19, LRU evictions, a resend after eviction
+  running the tower again, 503 while a running request holds the rows and 200 after it ends, 400 for rows beyond the cache.
+- fetch (fetch_tests.cpp; a picture server of the test's own on a loopback port and one that accepts and never
+  answers, nothing on the internet; 55 checks, about 12 s, most of it the two time limits): the tool-result rewrite on
+  Cline's shapes (the AI SDK's JSON text with `\n`, `\u0000` and U+FFFD, the plain text, a picture and an HTML page in
+  one message in both forms, SVG / ftp / pages / no Content-Type left alone, a failed fetch's note, a whole request
+  with numbering per message and the other messages untouched, the same bytes twice, `root` itself when nothing
+  changes); the fetcher (a second get from the cache, LRU eviction, a 404 given again without a download and tried again
+  after its shortened 400 ms, two failures kept and the oldest dropped, a redirect, 21 MiB with and
+  without a length, ftp, a silent server ending after about 4 s for a 1.5 s limit, a drip ending at the 2.5 s total,
+  six threads on one URL); through the server: an http `image_url` (70 pads, the photo's key, no second download), an
+  Anthropic url source, five refusals (404, too large, not a picture, ftp, silent) none reaching the engine; a Cline
+  tool result with the photo and a page (70 pads, the resend the same prompt without a download, /apply-template:
+  head lines, note, page as sent, then the picture inside the tool turn), the plain form, a `tool_result` block over
+  /v1/messages, a 404 picture (answered, the note, no pads), an SVG left as text; /metrics counters; and
+  `--no-image-fetch` (the URL refused, /health `image_fetch` false, the tool result as sent, nothing downloaded).
+- `vision_real.py nibbler.exe --model-dir ... --drafter-dir ... --w4-file ...` (GPU, through tools\gpu.ps1 with
+  `-Is -TimeoutSec 240`): the real tower and engine on port 8099: /props, a drawn picture (a red circle left of a
+  blue square, 640 x 400 PNG as a data: URL) whose answer must name both, and the resend a cache hit. 2026-12-11
+  (build w67g, the engine as it was on pr-vision then): ready in 109.5 s (checkpoint from the USB SSD), 281 prompt
+  tokens read in 123 ms, first request 771 ms in all, the tower 25.8 ms for 240 rows; "On the left, there is a
+  **red circle**. On the right, there is a **blue square**."; resent 458 ms, a cache hit, the same answer.
 - `think_real.py nibbler.exe check` (M8; GPU, through tools\gpu.ps1 with `-Is`): the think cases against the REAL
   engine on port 8098 (started and stopped by the script): answer room (cap 200: 84 + 16 reasoning tokens),
   budget 50, Messages `budget_tokens`, Responses reasoning tokens, a forced named call after the wrap-up, a forced
@@ -270,12 +384,16 @@ whose turn holds an unclosed `<tool_call>` (a forced opening) gets the rest of t
 ## Known limits
 
 - Not implemented: grammar (`response_format` / `text.format` JSON, custom tools with a grammar get it only as
-  description text), `logit_bias`, images and video (Messages image blocks and Responses `input_image` are refused
-  with 400 as on the chat route), logprobs on Messages and Responses, `OPTIONS` (CORS preflight), Anthropic
+  description text), `logit_bias`, local files and file ids as images, logprobs on Messages and Responses, `OPTIONS` (CORS preflight), Anthropic
   `signature` checks (we send ""), Responses `store` (always false) and stored responses.
 - Without `Engine::think_control()` the thinking's ends cost a second pass, i.e. a new prompt read of the kept ids
   unless the engine reuses its cache. Only the FakeEngine without `--fake-think-control` and the real engine with
   `NIBBLER_THINK_CONTROL=0` take that path now.
 - With ThinkControl and logprobs, the ids the engine wrote itself carry logprob 0 (no alternatives).
+- Images: two requests that send the same new picture at the same time both run the tower (no in-flight
+  sharing; the second insert finds the first and uses it). Every picture of a request is its own tower call (no
+  batching across pictures). The patches are copied from pageable host memory. The content key is a 64-bit
+  non-cryptographic hash. `/apply-template` and `Prompt::text` show the unwidened markers. server_tests use the
+  fake tower; the GPU tower runs only in `vision_real.py`.
 - The Video repo's llmtop finds nibbler only when pointed at it (`-Llama 127.0.0.1:8086`); it detects Basalt by
   process name. The dashboard (above) replaces it for Nibbler.

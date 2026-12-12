@@ -7,6 +7,8 @@ What it needs
   - At least 32 GB of that memory given to the GPU: NVIDIA app > System > Advanced > GPU memory
   - NVIDIA graphics driver 616.41 or newer
   - 50 GB of free disk space, and the internet for the 45 GB model download from Hugging Face
+  - For video, and pictures other than JPEG, PNG, BMP and GIF: FFmpeg (ffmpeg.exe and ffprobe.exe) on the PATH.
+    Optional, and not included: Nibbler runs it as a separate program when it finds it.
 
 Install
   1. Unpack this zip to a folder.
@@ -33,10 +35,15 @@ Use
 
 Settings
   settings.json in the install folder: port, ctx (context length in tokens), slots (requests at once), listen
-  (127.0.0.1; 0.0.0.0 for the local network, then also set apiKey) and apiKey. They apply at the next start.
+  (127.0.0.1; 0.0.0.0 for the local network, then also set apiKey) and apiKey. More keys, each optional (absent
+  means the server's default): kvGib (conversation cache, GiB), w4File, promptK8 ("on"/"off"), alias, images
+  (false turns images off), imageMaxPixels, imageCacheMib, imageFetch (false: picture links are not downloaded),
+  thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists) and buildInfo. They apply at
+  the next start.
 
 Uninstall
   Start Menu > Nibbler > Uninstall Nibbler. It asks whether to keep the model files (kept by default).
 
 Licenses
-  Nibbler: MIT (LICENSE). The model files: see THIRD-PARTY-NOTICES.md.
+  Nibbler: MIT (LICENSE). Not Nibbler's work, each under its own license (see THIRD-PARTY-NOTICES.md):
+  stb_image (built into nibbler.exe; MIT) and the model files.

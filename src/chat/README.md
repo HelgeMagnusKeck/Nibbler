@@ -22,6 +22,13 @@ Tests: `tests/chat` (target `chat_tests`). Build: `build.cmd chat src/json+src/t
 | `Encoder::forced_opening(name)` | For `tool_choice` required (one tool) or named: `"<tool_call>\n<function=NAME>\n"`, which the server feeds to the model and to the parser (`encode_with_special`). An empty name gives `"<tool_call>\n<function="`. |
 | `cache_stats()`, `clear_cache()` | The segment cache: hits, misses, entries, bytes, evictions. |
 
+`src/chat/media.h` (images and video, docs/spec/16 section 2.2 and 3.4; the server calls it after `encode`):
+
+| What | Meaning |
+|---|---|
+| `MediaShape` | One per `Prompt::media` entry, in order: `groups` (1 for an image; a video's frame groups), the merged grid `gh` x `gw` (patches / 2 each way), `stamps` (a video's `"<t.t seconds>"` per group, from src/media `timestamp_text`; empty for an image). |
+| `expand_media(prompt, shapes, tok, spans, &error)` | Widens the prompt in place: an image's one `<\|image_pad\|>` becomes `gh*gw` of them; a video's `<\|vision_start\|><\|video_pad\|><\|vision_end\|>` becomes, per group, `stamp <\|vision_start\|>` + `gh*gw` `<\|video_pad\|>` + `<\|vision_end\|>` (the checkpoint's processor nests the group markers inside the outer ones; the replacement is tokenized with special tokens as one string, as its processor does). `spans` gets one `MediaSpan` per image or video group (`cell` = index of its first pad, `gh`, `gw`, `media`, `group`), ascending. `segments` and `turns` move with the ids; the widened marker stays one special segment; `media[k].token` becomes the first pad of the part. `text` and byte offsets keep the marker form. `false` with one sentence in `error` (prompt unchanged) for: a shape count unlike `media`, a pad that is not one `<\|vision_start\|> pad <\|vision_end\|>` (e.g. a prompt widened before), an empty grid, an image with more than one group, a video whose stamps are not one per group or a stamp holding vision tokens, a part of more than 2^24 rows (a video's groups together), or more than 2^31 ids. |
+
 `src/chat/parser.h`:
 
 | What | Meaning |
@@ -167,7 +174,8 @@ generation prompt:  S "<|im_start|>assistant\n"  S "<think>"  [S "</think>" when
 ```
 
 - Parts: each text part is its own D segment; an image is S `<|vision_start|><|image_pad|><|vision_end|>`, a video
-  S `<|vision_start|><|video_pad|><|vision_end|>` (`Media::token` = index of the pad).
+  S `<|vision_start|><|video_pad|><|vision_end|>` (`Media::token` = index of the pad). `expand_media` widens them
+  afterwards to the picture's rows (Interface).
 - Tool shown (`T`): a function object that itself has `type: "function"` and a `function` member is shown as it is;
   one with a `function` member shows `{"type": "function", "function": <that member>}`; any other is wrapped:
   `{"type": "function", "function": <object>}`. `json.dumps` default separators `", "`, `": "`.
@@ -276,7 +284,8 @@ busy on the machine (2026-12-08):
 
 ## Tests
 
-`build\chat\bin\chat_tests.exe [model dir] [goldens] [cases] [parser] [speed]`, about 1 s:
+`build\chat\bin\chat_tests.exe [model dir] [goldens] [cases] [parser] [speed] [media]`, about 2.5 s (the model
+dir is `D:\Nibbler\RadixArk-Qwen4-35B-A3B-NVFP4` since 2026-12-11):
 
 - **goldens** (`tests/golden/basalt`): all 35 chat-format requests (chat 14, score 4, copy 4, agent 13) encode to
   Basalt's `prompt.token_ids` and text, segment by segment (546 segments, 30,026 tokens). All 31 captured replies
@@ -300,15 +309,24 @@ busy on the machine (2026-12-08):
   (tag pieces, control tokens, any id) checked for invariants (final arguments are a JSON object printed as
   `json.dumps` prints it; streamed pieces read as the same JSON; valid UTF-8; byte-by-byte feeding reads the same).
 - **speed**: the table above, with checks that hostile inputs stay linear and encoding costs under 10 ms beyond
-  tokenizing.
+  tokenizing. These are timing checks: with other agents' builds busy on the machine (2026-12-11) one run in five
+  failed "encoding costs 117 ms beyond tokenizing" and passed when run again.
+- **media** (`media_tests.cpp`, 67 checks): every case against ids built by hand from the reference's rules: one
+  image 2 x 3 (spec 16 3.4 example 1) and widening it twice refused; three images in two user turns (8 x 8, 4 x 16,
+  13 x 7) with their exact cells; images in the system, user and tool turns between texts (the turns decode to the
+  same text with the pads widened); a video of 3 groups 2 x 2 with stamps `<0.3 seconds>`, `<1.4 seconds>`,
+  `<2.6 seconds>` beside an image (the nested markers, each stamp's ids equal to the stamp tokenized alone);
+  7 refusals that leave the prompt as it was; a prompt without media unchanged. Cost: 20 images of 4,096 rows
+  (82,307 ids) widened in 0.2-0.3 ms.
 
 `fp4_json` and `fp4_text` were used unchanged; no defect was found in them.
 
 ## Open points
 
-- Only the OpenAI chat request shape is read here; the Anthropic Messages and OpenAI Responses dialects must be
-  mapped onto it by the server.
-- The vision side must widen each media pad token to the picture's rows; `Media` names the token and the part.
+- Only the OpenAI chat request shape is read here; the Anthropic Messages and OpenAI Responses dialects are mapped
+  onto it by the server (src/server dialects.cpp, images included).
+- `expand_media` keeps `Prompt::text` in the marker form (one pad per part): a caller that shows the text sees the
+  unwidened prompt.
 - Basalt's `stable_tool_order` (state across requests: reorder tools as an earlier request listed them, so the
   prompt prefix can be reused) is not implemented; it belongs to the server's prefix cache, not to this library.
 - Document content parts (Basalt expands PDFs into text and page images) are dropped.

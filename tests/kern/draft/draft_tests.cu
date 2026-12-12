@@ -7,6 +7,7 @@
 //   prod() and speed vs prod_rows (rowspeed: speed only); needs no model files
 //   kern_draft_tests hotsel   the hot selection against a CPU sort, and its speed; needs no model files
 //   kern_draft_tests dump <file>   round outputs of fixed cases for every drafter form, to compare two builds' bits
+#include "src/model/devdirs.h"
 #include "src/kern/draft/draft.h"
 #include "tests/kern/fixture.h"
 
@@ -25,7 +26,8 @@ using fix::Checks;
 
 namespace {
 
-const char* kDrafterFile = "<models>/RadixArk-Qwen4-35B-A3B-Dflash2/model.safetensors";
+const std::string kDrafterPath = ::fp4::model::dev_drafter_dir() + "/model.safetensors";
+const char* kDrafterFile = kDrafterPath.c_str();
 
 struct DTensor {
     uint64_t bytes = 0, offset = 0;

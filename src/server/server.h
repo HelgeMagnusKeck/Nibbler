@@ -1,6 +1,6 @@
 // server.h - the HTTP API of the engine (docs/spec/14-api-compat.md): OpenAI chat and text completions, Anthropic
 // Messages and OpenAI Responses, streamed or not, with tools, reasoning effort, the answer room, logprobs, stop
-// strings and cancellation, and the status routes llmtop, the speed
+// strings and cancellation, images and video (vision.h), and the status routes llmtop, the speed
 // test and the controller read (/health, /props, /slots, /metrics, /api/monitor). Built on fp4_net, fp4_chat and an
 // Engine (engine_api.h); runs against the FakeEngine until the real one exists.
 #pragma once
@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "src/server/engine_api.h"
+#include "src/server/vision.h"
 #include "src/text/tokenizer.h"
 
 namespace fp4::server {
@@ -34,12 +35,14 @@ struct ServerConfig {
     // ("*" any; ".example.com" it and below), and web origins allowed to POST ("*" any page).
     std::vector<std::string> allowed_hosts;
     std::vector<std::string> trusted_origins;
+    // Images and video (docs/design/vision.md 5): on when the server is given a tower and this is enabled.
+    VisionConfig vision;
 };
 
 class ApiServer {
 public:
-    // `engine` and `tok` must outlive the server.
-    ApiServer(const ServerConfig& config, Engine& engine, const text::Tokenizer& tok);
+    // `engine`, `tok` and `tower` must outlive the server. `tower` null: images and video are refused (vision off).
+    ApiServer(const ServerConfig& config, Engine& engine, const text::Tokenizer& tok, TowerBackend* tower = nullptr);
     ~ApiServer();
     ApiServer(const ApiServer&) = delete;
     ApiServer& operator=(const ApiServer&) = delete;

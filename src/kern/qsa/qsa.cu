@@ -34,6 +34,13 @@ __device__ __forceinline__ void rope_lane(int p, int lane, float& c, float& s) {
     c = (float)cd;
     s = (float)sd;
 }
+// Three position axes (M-RoPE, spec 16 3.1): frequency i takes axis i mod 3 (the reference overwrites frequencies
+// 1, 4, .., 31 of the T row with H and 2, 5, .., 29 with W), then the one-axis arithmetic. t = h = w = p is
+// rope_lane(p) bit for bit.
+__device__ __forceinline__ void rope_lane3(int t, int h, int w, int lane, float& c, float& s) {
+    const int a = lane % 3;
+    rope_lane(a == 0 ? t : a == 1 ? h : w, lane, c, s);
+}
 
 __device__ __forceinline__ float bf16f(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
 __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
@@ -94,8 +101,9 @@ __device__ __forceinline__ void store_f32(float* p, const float (&x)[E]) {
 }
 
 struct Row {
-    int pos, row0, pos0, state, nrows;
+    int pos, row0, pos0, state, nrows;   // pos: the row's cell
     int anchor = -1;   // a leaf (README "Leaves"): the window row of its parent at pos - 1; -1: not a leaf
+    int delta = 0;     // rotary position minus cell (Slot::delta)
 };
 
 // The slot that owns window row r (slot table read before the wait, see Slot).
@@ -103,7 +111,7 @@ __device__ __forceinline__ bool find_row(const Slot* slots, int max_slots, int r
     for (int i = 0; i < max_slots; ++i) {
         const Slot s = slots[i];
         if (s.nrows > 0 && r >= s.row0 && r < s.row0 + s.nrows) {
-            out = {s.pos0 + (r - s.row0), s.row0, s.pos0, s.state, s.nrows, s.anchor - 1};
+            out = {s.pos0 + (r - s.row0), s.row0, s.pos0, s.state, s.nrows, s.anchor - 1, s.delta};
             return true;
         }
     }
@@ -198,14 +206,22 @@ constexpr int kPrepWarps = 23;
 __global__ void __launch_bounds__(32 * kPrepWarps) prep_kernel(const Layer L, int hist_rows) {
     pdl_trigger();
     const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const bool rot = w == 0 || w == 22;
+    // Three-axis positions (Layer::pos3): the flag is loaded before the slot search, so the two latencies overlap.
+    const bool three = rot && L.pos3 != nullptr && *L.pos3_on != 0;
     Row row;
     const bool found = find_row(L.slots, L.max_slots, r, row);
     // The rotary pairs of the row's position (warp 0) and of its group's first position (warp 22), once per row: the
     // double-precision sincos is slow, every warp computing its own cost about half of prep at 4,096 rows (measured).
     __shared__ float s_rot[2][2][32];
-    if (found && (w == 0 || w == 22)) {   // positions are known before the wait
+    if (found && rot) {   // positions are known before the wait
         float c0, s0;
-        rope_lane(w == 22 ? (row.pos & ~3) : row.pos, lane, c0, s0);
+        if (three) {   // the row's own (t, h, w), or those of its group's first cell
+            const int32_t* p = L.pos3 + (size_t)r * 8 + (w == 22 ? 3 : 0);
+            rope_lane3(p[0], p[1], p[2], lane, c0, s0);
+        } else {   // the group starts at cell pos & ~3, its position is that cell's + delta (not (pos + delta) & ~3)
+            rope_lane((w == 22 ? (row.pos & ~3) : row.pos) + row.delta, lane, c0, s0);
+        }
         s_rot[w == 22][0][lane] = c0, s_rot[w == 22][1][lane] = s0;
     }
     __syncthreads();

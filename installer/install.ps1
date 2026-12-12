@@ -154,17 +154,21 @@ function Write-Text([string]$Path, [string]$Text) { [IO.File]::WriteAllText($Pat
 # ---- The package ---------------------------------------------------------------------------------------------------
 Say ''
 Say 'Nibbler setup' White
+$Package = $null
+if (Test-Path -LiteralPath (Join-Path $Here 'package.json')) {
+    try { $Package = Get-Content -Raw -LiteralPath (Join-Path $Here 'package.json') | ConvertFrom-Json } catch { }
+}
+# bin\: nibbler.exe and any DLL it needs (package.json's bin; none today); without one of them Windows does not start
+# nibbler.exe at all
+$BinFiles = @('nibbler.exe')
+if ($Package -and $Package.bin) { $BinFiles += @($Package.bin | ForEach-Object { [string]$_ } | Where-Object { $_ -match '^[^\\/:*?"<>|]+$' -and $_ -ne 'nibbler.exe' }) }
 $missing = @($Required | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Here $_)) })
-if (-not (Test-Path -LiteralPath (Join-Path $Here 'bin\nibbler.exe'))) { $missing += 'bin\nibbler.exe' }
+$missing += @($BinFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Here "bin\$_")) } | ForEach-Object { "bin\$_" })
 if ($missing.Count) {
     Stop-Install ("This folder is not a complete Nibbler package; missing: {0}. Unpack the whole zip and run Install Nibbler.cmd from it." -f ($missing -join ', '))
 }
 try { $Manifest = Get-Content -Raw -LiteralPath (Join-Path $Here 'models.json') | ConvertFrom-Json } catch { Stop-Install "models.json: $($_.Exception.Message)" }
 $Files = @($Manifest.files)
-$Package = $null
-if (Test-Path -LiteralPath (Join-Path $Here 'package.json')) {
-    try { $Package = Get-Content -Raw -LiteralPath (Join-Path $Here 'package.json') | ConvertFrom-Json } catch { }
-}
 if (-not $Target) { $Target = Join-Path $env:LOCALAPPDATA 'Nibbler' }
 $TargetFull = (Get-FullPath $Target).TrimEnd('\')
 $ModelsDir = Join-Path $TargetFull 'models'
@@ -295,29 +299,50 @@ if ($failed.Count) {
 # ---- The program --------------------------------------------------------------------------------------------------
 Say ''
 Say 'Program' White
-$exeTo = Join-Path $TargetFull 'bin\nibbler.exe'
+$binTo = Join-Path $TargetFull 'bin'
+$exeTo = Join-Path $binTo 'nibbler.exe'
+# bin\ in this order: the DLLs, then nibbler.exe, so a server started meanwhile never lacks one
+$binFrom = @(Get-ChildItem -LiteralPath (Join-Path $Here 'bin') -File | Sort-Object @{ Expression = { $_.Name -eq 'nibbler.exe' } }, Name)
 $running = @(Get-Process nibbler -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -eq $exeTo })
 if ($running.Count -and (Test-Path -LiteralPath $exeTo)) {
-    $same = (Invoke-HashCopy (Join-Path $Here 'bin\nibbler.exe') '' 'Comparing nibbler.exe') -eq (Invoke-HashCopy $exeTo '' 'Comparing nibbler.exe')
-    if (-not $same) { Stop-Install "Nibbler is running from $TargetFull (PID $($running[0].Id)). Stop it first (Start Menu > Nibbler > Stop Nibbler), then run the installer again." }
+    # Windows keeps a running program's exe and the DLLs it loaded from being replaced: a rerun over a running server
+    # goes on only when every file of bin\ is this version's already
+    $differ = @($binFrom | Where-Object {
+        $t = Get-Item -LiteralPath (Join-Path $binTo $_.Name) -ErrorAction SilentlyContinue
+        -not $t -or $t.Length -ne $_.Length -or
+            (Invoke-HashCopy $_.FullName '' "Comparing $($_.Name)") -ne (Invoke-HashCopy $t.FullName '' "Comparing $($_.Name)")
+    })
+    if ($differ.Count) { Stop-Install "Nibbler is running from $TargetFull (PID $($running[0].Id)). Stop it first (Start Menu > Nibbler > Stop Nibbler), then run the installer again." }
 }
-foreach ($d in @($TargetFull, (Join-Path $TargetFull 'bin'), $ModelsDir, (Join-Path $TargetFull 'logs'))) {
+foreach ($d in @($TargetFull, $binTo, $ModelsDir, (Join-Path $TargetFull 'logs'))) {
     New-Item -ItemType Directory -Force -Path $d -ErrorAction Stop | Out-Null
 }
+# Copy-Item -Force, a few tries: a virus scanner may hold a file it has just seen open for a moment
+function Copy-ProgramFile([string]$From, [string]$To) {
+    for ($try = 1; ; $try++) {
+        try { Copy-Item -LiteralPath $From -Destination $To -Force -ErrorAction Stop; break }
+        catch {
+            if ($try -ge 5) { Stop-Install ("Could not write {0}: {1} Close the program that has it open, then run the installer again." -f $To, $_.Exception.Message) }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    Unblock-File -LiteralPath $To -ErrorAction SilentlyContinue   # a zip from the internet marks every file
+}
 $copied = 0
-foreach ($b in @(Get-ChildItem -LiteralPath (Join-Path $Here 'bin') -File)) {
-    $to = Join-Path $TargetFull ('bin\' + $b.Name)
-    if ($running.Count -and $b.Name -eq 'nibbler.exe') { continue }   # running and identical (checked above)
-    Copy-Item -LiteralPath $b.FullName -Destination $to -Force -ErrorAction Stop
-    Unblock-File -LiteralPath $to -ErrorAction SilentlyContinue
-    $copied++
+if (-not $running.Count) {   # running: every file of bin\ is this version's (checked above)
+    foreach ($b in $binFrom) { Copy-ProgramFile $b.FullName (Join-Path $binTo $b.Name); $copied++ }
+    # bin\ holds this version's files only: a DLL an older version shipped would just take room
+    $keep = @{}; foreach ($b in $binFrom) { $keep[$b.Name] = $true }
+    foreach ($x in @(Get-ChildItem -LiteralPath $binTo -File -ErrorAction SilentlyContinue | Where-Object { -not $keep.ContainsKey($_.Name) })) {
+        Remove-Item -LiteralPath $x.FullName -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $x.FullName) { Say "  note     bin\$($x.Name) is not part of this version and could not be removed" Yellow }
+        else { Say "  removed  bin\$($x.Name) (not part of this version)" }
+    }
 }
 foreach ($n in $Required + $Optional) {
     $from = Join-Path $Here $n
     if (-not (Test-Path -LiteralPath $from)) { continue }
-    $to = Join-Path $TargetFull $n
-    Copy-Item -LiteralPath $from -Destination $to -Force -ErrorAction Stop
-    Unblock-File -LiteralPath $to -ErrorAction SilentlyContinue   # a zip from the internet marks every file
+    Copy-ProgramFile $from (Join-Path $TargetFull $n)
     $copied++
 }
 Say "  $copied files in $TargetFull"

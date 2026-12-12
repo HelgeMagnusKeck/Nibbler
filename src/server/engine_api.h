@@ -69,6 +69,18 @@ struct ThinkControl {
                                           // the opening of a forced tool call
 };
 
+// One image, or one frame group of a video, in the prompt (docs/design/vision.md 5): the tower's rows that replace
+// the pad tokens ids[cell .. cell + gh * gw - 1] (all 248056 for an image, all 248057 for a video group), row j at
+// merged grid cell (j / gw, j % gw) (row-major, docs/spec/16 4.1). gh, gw: the merged grid (patches / 2 each way).
+struct MediaRows {
+    int32_t cell = 0;                             // index of the first pad in RequestSpec::ids
+    int32_t gh = 0, gw = 0;
+    uint64_t key = 0;                             // a hash of the content and its preprocessing: equal keys = equal rows
+                                                  // (the conversation cache's identity of these cells)
+    const uint16_t* rows = nullptr;               // device memory, [gh * gw][2048] BF16, complete (no work pending)
+    std::shared_ptr<const void> owner;            // keeps `rows` alive: the engine holds it until the request is done
+};
+
 // What the server hands the engine. The spans need to live only during submit(): the engine copies what it keeps.
 struct RequestSpec {
     std::span<const int32_t> ids;                 // the whole prompt (fp4_chat), forced call opening included
@@ -78,6 +90,10 @@ struct RequestSpec {
     std::span<const int32_t> stop_ids;            // besides the two end tokens 248046 and 248044, which always stop
     int32_t top_logprobs = -1;                    // < 0: no TokenInfo; 0..20: logprob plus that many alternatives
     ThinkControl think;                           // M4 addition: read only when Engine::think_control() is true
+    // Images and video frame groups, ascending cell, not overlapping; empty: text only. With media, every pad in ids
+    // must lie in one of them, and the prompt must end at least 4 tokens after the last (the generation prompt always
+    // does); submit() refuses a list that breaks these rules.
+    std::span<const MediaRows> media;
 };
 
 enum class FinishReason : uint8_t {
@@ -162,6 +178,7 @@ struct Settings {
     std::string w4_file;            // the dense_w4 side file (NIBBLER_W4_FILE overrides it); empty: the engine's default
     int32_t max_context = 524288;
     int32_t slots = 8;
+    double kv_gib = 0;              // the KV pool (the conversation cache) in GiB; 0: auto, from the free GPU share
 };
 
 class Engine {

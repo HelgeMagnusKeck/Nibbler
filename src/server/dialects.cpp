@@ -63,6 +63,11 @@ bool is_media_type(std::string_view t) {
            t == "video";
 }
 
+// An image_url part, the shape the encoder and the vision path read (vision.cpp also reads the others).
+void image_url_part(JsonOut& j, std::string_view url) {
+    j.obj().kv("type", "image_url").key("image_url").obj().kv("url", url).end_obj().end_obj();
+}
+
 constexpr std::string_view kBase64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 constexpr std::string_view kEncryptedPrefix = "basalt.r1:";   // Basalt's form, so a history moves between both
 
@@ -158,9 +163,38 @@ bool decrypt_reasoning(std::string_view value, std::string& text) {
 
 namespace {
 
+// An Anthropic image block as an OpenAI image_url part: a base64 source becomes a data: URL, a url source its URL
+// (the vision path accepts only data: URLs and says so). Other media blocks pass as they are.
+bool anthropic_media(JsonOut& j, const json::Value& b, DialectError& e) {
+    const json::Value& src = b["source"];
+    if (b["type"].as_string() != "image" || !src.is_object()) {
+        j.value(b);
+        return true;
+    }
+    const std::string_view kind = src["type"].as_string();
+    if (kind == "base64") {
+        if (!src["data"].is_string()) return fail(e, "image source: data must be a base64 string");
+        if (!src["media_type"].is_null() && !src["media_type"].is_string()) return fail(e, "image source: media_type must be a string");
+        std::string url = "data:";
+        url += src["media_type"].as_string();
+        url += ";base64,";
+        url += src["data"].as_string();
+        image_url_part(j, url);
+        return true;
+    }
+    if (kind == "url") {
+        if (!src["url"].is_string()) return fail(e, "image source: url must be a string");
+        image_url_part(j, src["url"].as_string());
+        return true;
+    }
+    if (kind == "file")
+        return fail(e, "image source type 'file' needs the Files API, and this server keeps no files: send the image as a "
+                       "base64 source");
+    return fail(e, "image source type must be base64 or url, not " + brief(src["type"]));
+}
+
 // A content value (string, list of blocks, one block) as chat content: a string stays a string; text blocks become
-// text parts (each tokenized on its own, as Basalt's parts); image and video blocks pass to the encoder, which
-// refuses them. `with_tool_blocks` false: only content-like blocks are kept.
+// text parts (each tokenized on its own, as Basalt's parts); image blocks become image_url parts.
 bool anthropic_parts(JsonOut& j, const json::Value& content, DialectError& e) {
     if (content.is_string() || content.is_null()) {
         j.str(content.as_string());
@@ -177,7 +211,7 @@ bool anthropic_parts(JsonOut& j, const json::Value& content, DialectError& e) {
             if (!b["text"].is_null() && !b["text"].is_string()) return fail(e, "content text must be a string");
             j.obj().kv("type", "text").kv("text", b["text"].as_string()).end_obj();
         } else if (is_media_type(t)) {
-            j.value(b);
+            if (!anthropic_media(j, b, e)) return false;
         } else if (t == "document") {
             return fail(e, "documents are not served: this server reads text only");
         }
@@ -267,7 +301,7 @@ bool anthropic_to_chat(const json::Value& req, std::string& out, DialectError& e
             for (const json::Value* p : parts) {
                 const std::string_view t = (*p)["type"].as_string();
                 if (is_media_type(t)) {
-                    j.value(*p);
+                    if (!anthropic_media(j, *p, e)) return false;
                     continue;
                 }
                 if (!(*p)["text"].is_null() && !(*p)["text"].is_string()) return fail(e, "content text must be a string");
@@ -375,8 +409,21 @@ bool responses_content(JsonOut& j, const json::Value& content, const std::string
         } else if (t == "refusal") {
             if (!p["refusal"].is_null() && !p["refusal"].is_string()) return fail(e, "refusal must be a string", at + ".refusal");
             j.obj().kv("type", "text").kv("text", p["refusal"].as_string()).end_obj();
+        } else if (t == "input_image") {
+            // {"type": "input_image", "image_url": "data:...", "detail": ...} or a file_id of the Files API
+            const json::Value& url = p["image_url"];
+            if (url.is_string() && !url.as_string().empty()) {
+                image_url_part(j, url.as_string());
+            } else if (url.is_object()) {
+                j.value(p);
+            } else if (truthy_json(p["file_id"])) {
+                return fail(e, "input_image with a file_id needs stored files, and this server keeps none: send image_url "
+                               "with a data: URL", at + ".file_id", "unsupported_parameter");
+            } else {
+                return fail(e, "input_image needs image_url, a data: URL (data:image/png;base64,...)", at + ".image_url");
+            }
         } else if (is_media_type(t)) {
-            j.value(p);   // the encoder refuses images and video: this server reads text only
+            j.value(p);   // the vision path reads the other media shapes as they are
         } else if (t == "input_file") {
             return fail(e, "files are not served: this server reads text only", at, "unsupported_parameter");
         } else {

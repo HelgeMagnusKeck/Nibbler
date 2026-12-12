@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <format>
 
 namespace fp4::engine {
 namespace {
@@ -17,6 +18,42 @@ constexpr int kMinDraftRows = 3;       // rows left for drafts below which a rou
 
 }  // namespace
 
+bool media_check(std::span<const int32_t> prompt, std::span<const MediaInput> media, std::string* why) {
+    if (media.empty()) return true;
+    auto fail = [&](std::string s) {
+        if (why) *why = std::move(s);
+        return false;
+    };
+    const int P = static_cast<int>(prompt.size());
+    std::vector<MediaSpan> spans;
+    spans.reserve(media.size());
+    for (const MediaInput& m : media) spans.push_back(m.span);
+    std::string err;
+    if (!spans_valid(spans, P, &err)) return fail("media: " + err);
+    size_t k = 0;   // the first span that ends after cell c
+    for (int c = 0; c < P; ++c) {
+        while (k < spans.size() && span_end(spans[k]) <= c) ++k;
+        const bool in = k < spans.size() && spans[k].cell <= c;
+        const int32_t t = prompt[static_cast<size_t>(c)];
+        const bool pad = t == kImagePad || t == kVideoPad;
+        if (!in) {
+            if (pad) return fail(std::format("media: prompt cell {} holds a pad id outside every image", c));
+            continue;
+        }
+        if (spans[k].gh == 0) continue;   // the test form: any ids
+        if (!pad) return fail(std::format("media: cell {} of the image at {} holds id {}, not a pad", c, spans[k].cell, t));
+        if (t != prompt[static_cast<size_t>(spans[k].cell)])
+            return fail(std::format("media: the image at {} mixes image and video pads", spans[k].cell));
+    }
+    for (size_t i = 0; i < media.size(); ++i)
+        if (!media[i].rows) return fail(std::format("media: the image at {} has no rows", spans[i].cell));
+    // the last prompt token is read by the first decode window: its group start must lie after every image
+    if (((P - 1) & ~3) < span_end(spans.back()))
+        return fail(std::format("media: the prompt ends at {}, within 4 cells of an image ending at {}", P,
+                                span_end(spans.back())));
+    return true;
+}
+
 struct Batch::Running {
     uint64_t id = 0;
     BatchRequest req;
@@ -27,6 +64,11 @@ struct Batch::Running {
     std::vector<int> points;        // snapshot positions inside the read, ascending
     bool windows = false;           // the whole read goes through 32-row windows (else the chunk path), see start_read
     bool w4 = false;                // prompt_k8: the read is shorter than prompt_k8_min: NVFP4 chunks, see start_read
+    // images (docs/design/vision.md 2-4): the prompt with media keys in its image cells (what the cache matches; the
+    // Core reads the pad ids), and req.media's spans and rows (the MediaPlan of every chunk of the read). Empty: text.
+    std::vector<int32_t> match;
+    std::vector<MediaSpan> spans;
+    std::vector<const uint16_t*> rows;
     Clock::time_point added, read_start, decode_start;
     double queued_ms = 0, prompt_ms = -1, ttft_ms = -1;
 };
@@ -108,9 +150,22 @@ bool Batch::start_read(int s, std::string* error) {
         return true;
     }
     const int n_ctx = r.gen->config().n_ctx;
+    // images: the cache matches their cells by content key and row (design 4), the chunks read their rows
+    r.match.clear(), r.spans.clear(), r.rows.clear();
+    if (!r.req.media.empty()) {
+        r.match.assign(ids.begin(), ids.end());
+        for (const MediaInput& m : r.req.media) {
+            r.spans.push_back(m.span);
+            r.rows.push_back(m.rows);
+            const bool video = ids[static_cast<size_t>(m.span.cell)] == kVideoPad;
+            for (int j = 0; j < span_rows(m.span); ++j)
+                r.match[static_cast<size_t>(m.span.cell + j)] = media_key(video, m.key, j);
+        }
+    }
+    const std::span<const int32_t> mids = r.match.empty() ? ids : std::span<const int32_t>(r.match);
     if (cache_) {
-        const ConvCache::Match m = cache_->find(ids, P - 1);
-        r.conv = cache_->open(s, ids, m, &err);
+        const ConvCache::Match m = cache_->find(mids, P - 1);
+        r.conv = cache_->open(s, mids, m, &err);
         if (r.conv == -1) {
             complete(s, kDoneError, "resuming the conversation failed: " + err);
             return true;
@@ -156,6 +211,16 @@ bool Batch::start_read(int s, std::string* error) {
     r.w4 = core_.prompt_k8() && left < core_.prompt_k8_min();
     const bool k8 = core_.prompt_k8() && !r.w4;
     r.windows = core_.prompt_chunk() == 0 || !r.req.cfg.prompt_chunks || (k8 && left <= cfg_.window_prompt_max);
+    // images (docs/design/vision.md 3.4): rows whose own or group-start cell lies in an image have three-axis
+    // positions only the chunk table gives; such a read goes through chunks (its pieces after the images may still
+    // be windows as above, with the slot's delta)
+    if (media_touches(r.spans, core_.position(s), P - 1)) {
+        if (core_.prompt_chunk() == 0) {
+            complete(s, kDoneError, "images need the prompt chunk path (prompt_chunk is 0)");
+            return true;
+        }
+        r.windows = false;
+    }
     r.state = State::reading;
     reading_ = s;
     if (r.req.progress) r.req.progress(r.cached, P, r.cached);
@@ -186,7 +251,8 @@ bool Batch::read_piece(Running& r, bool alone, std::string* error) {
             }
         if (!alone && cfg_.interleave_chunk > 0) seg = std::min(seg, pos + cfg_.interleave_chunk);
         const int len = seg - pos;
-        if (len > 0 && (r.windows || ((!core_.prompt_k8() || r.w4) && len <= cfg_.window_prompt_max))) {
+        const bool media = media_touches(r.spans, pos, seg);   // only chunks read image rows (start_read)
+        if (len > 0 && !media && (r.windows || ((!core_.prompt_k8() || r.w4) && len <= cfg_.window_prompt_max))) {
             const int n = std::min({len, kMaxWindow, r.req.cfg.prompt_window > 0 ? r.req.cfg.prompt_window : kMaxWindow});
             const WindowIn wi{s, ids.subspan(static_cast<size_t>(pos), static_cast<size_t>(n))};
             WindowOut wo[1];
@@ -195,7 +261,9 @@ bool Batch::read_piece(Running& r, bool alone, std::string* error) {
                 return false;
             }
         } else if (len > 0) {
-            if (!core_.prompt_start(s, ids.subspan(static_cast<size_t>(pos), static_cast<size_t>(len)), &err, r.w4 ? 1 : 0)) {
+            const MediaPlan plan{r.spans, r.rows};
+            if (!core_.prompt_start(s, ids.subspan(static_cast<size_t>(pos), static_cast<size_t>(len)), &err, r.w4 ? 1 : 0,
+                                    r.spans.empty() ? nullptr : &plan)) {
                 complete(s, kDoneError, err);
                 return true;
             }
@@ -390,9 +458,18 @@ void Batch::complete(int s, int finish, const std::string& error) {
     if (core_.prompt_slot() == s) core_.prompt_abort();
     if (cache_ && r.conv >= 0) {
         std::string err;
-        if (finish == kDoneError || r.state == State::waiting) cache_->drop(r.conv);
-        else if (!cache_->close(r.conv, r.gen ? r.gen->sequence() : std::span<const int32_t>(r.req.prompt), !mid, &err))
-            std::fprintf(stderr, "engine: cache: %s\n", err.c_str());
+        if (finish == kDoneError || r.state == State::waiting) {
+            cache_->drop(r.conv);
+        } else {
+            std::span<const int32_t> seq = r.gen ? r.gen->sequence() : std::span<const int32_t>(r.req.prompt);
+            std::vector<int32_t> keyed;   // images: the cache keeps their cells' keys (start_read)
+            if (!r.match.empty()) {
+                keyed.assign(seq.begin(), seq.end());
+                std::copy_n(r.match.begin(), std::min(keyed.size(), r.match.size()), keyed.begin());
+                seq = keyed;
+            }
+            if (!cache_->close(r.conv, seq, !mid, &err)) std::fprintf(stderr, "engine: cache: %s\n", err.c_str());
+        }
     }
     std::string err;
     if (r.state != State::waiting) core_.reset(s, &err);

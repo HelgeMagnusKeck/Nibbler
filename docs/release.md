@@ -7,10 +7,15 @@ only when the owner decides to publish.
 
 ```powershell
 pwsh -File tools\release\build-release.ps1     # build\relbuild\bin\nibbler.exe: NIBBLER_RELEASE, no private strings
-pwsh -File tools\release\package.ps1 -Version 0.1.0 -SideFile <path to dense-nvfp4.safetensors>
+pwsh -File tools\release\package.ps1 -Version 0.2.1   # side file and tokenizer from NIBBLER_MODELS, else the
+                                                # installed %LOCALAPPDATA%\Nibbler\models (-SideFile, -TokenizerDir)
 ```
 
-`package.ps1` makes `build\release\Nibbler-<version>-win-arm64.zip` and `SHA256SUMS`. It refuses to zip when:
+`build-release.ps1` fails when the exe has no vision tower (src/vision missing from the build). `package.ps1` makes
+`build\release\Nibbler-<version>-win-arm64.zip` and `SHA256SUMS`; `package.json` lists the files of `bin\`, which the
+installer requires. It refuses to zip when:
+- the exe needs a DLL that is neither Windows' own nor in the package (dumpbin; it would take only a CUDA DLL that
+  NVIDIA lets an application ship, unchanged and signed, and none is needed since 2026-12-11);
 - the exe imports the Visual C++ runtime;
 - the exe or a text file holds a private string;
 - the side file does not match `installer\models.json`.
@@ -19,26 +24,37 @@ pwsh -File tools\release\package.ps1 -Version 0.1.0 -SideFile <path to dense-nvf
 
 - Unpack it into a new folder and run `Install Nibbler.cmd -Source <models folder> -Link`.
 - Start Nibbler from the Start Menu.
-- Run `speed-test.ps1 -Quick` against it.
+- Run `speed-test.ps1 -Quick` against it, and send one picture (`/health` says `images`).
 - Uninstall.
 
-## 3. The public tree
+## 3. The public commit
 
 ```powershell
-pwsh -File tools\release\export.ps1 -Out <empty folder>
+pwsh -File tools\release\public-commit.ps1 -Message "Nibbler <version>"
 ```
 
-It writes the tracked files with this machine's paths replaced and `tests\text\golden.bin` rebuilt, and fails if a
-private string is left. The private strings come from the machine at run time: the user name, git's email and its
-domain, LAN addresses.
+There is no permanent copy of the public tree on the build machine. The script works in a new folder under
+`%TEMP%` and pushes nothing:
+- `export.ps1` writes the tracked files of `master` with this machine's paths replaced and `tests\text\golden.bin`
+  rebuilt. It fails if a private string is left; the private strings come from the machine at run time: the user
+  name, git's email and its domain, LAN addresses.
+- A fresh clone of the public repository takes that tree over (added, changed and deleted files).
+- The commit gets the author of the public repository's last commit (the owner's name with the GitHub noreply
+  address); the script stops if that address is not a noreply address.
+
+It prints the commit and the folder. `golden.bin` needs the checkpoint's tokenizer: without the models in their
+development folders, give `-ModelDir <models>\qwen4-nvfp4` (an installed Nibbler has them in
+`%LOCALAPPDATA%\Nibbler\models`). `export.ps1 -Out <empty folder>` alone writes only the cleaned tree.
 
 ## 4. Publish (only on the owner's decision)
 
 - **GitHub:**
   - Run `gh auth login`; the owner does this.
-  - Make a new public repository from the exported tree, with fresh history: one commit per release. The author is
-    the owner's name with the GitHub noreply address, never a work address.
+  - Push the commit of step 3: `git -C <folder>\public push origin main` (the folder the script printed). The public
+    history is fresh, one commit per release (and small fixes between); the author is the owner's name with the
+    GitHub noreply address, never a work address.
   - Make a release with the zip and `SHA256SUMS`.
+  - Delete the script's folder.
 - **Hugging Face:**
   - The owner creates a write token.
   - Make a model repository for the side file. It holds:

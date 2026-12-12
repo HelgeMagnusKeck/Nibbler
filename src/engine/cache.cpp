@@ -78,7 +78,8 @@ int ConvCache::open(int slot, std::span<const int32_t> ids, const Match& m, std:
         // the request continues this idle conversation: its pages move to the slot, later snapshots are dropped
         std::vector<int> pages = std::move(src.pages);
         src.pages.clear();
-        const bool ok = core_.resume(slot, m.snap, src.tokens, pages, true, error);
+        // the cache matches image cells by their keys (mrope.h media_key); the Core's history holds the pad ids
+        const bool ok = core_.resume(slot, m.snap, media_unkeyed(src.tokens), pages, true, error);
         std::vector<std::pair<int, int>> keep;
         for (const auto& s : src.snaps)
             if (s.first <= m.pos) keep.push_back(s);
@@ -102,7 +103,8 @@ int ConvCache::open(int slot, std::span<const int32_t> ids, const Match& m, std:
     } else {
         pages.assign(src.pages.begin(), src.pages.begin() + std::min<size_t>(src.pages.size(), static_cast<size_t>(need)));
     }
-    std::vector<int32_t> history(src.tokens.begin(), src.tokens.begin() + std::min<size_t>(src.tokens.size(), static_cast<size_t>(m.pos)));
+    const std::vector<int32_t> history = media_unkeyed(
+        std::span<const int32_t>(src.tokens).first(std::min<size_t>(src.tokens.size(), static_cast<size_t>(m.pos))));
     std::vector<std::pair<int, int>> inherit;
     for (const auto& s : src.snaps)
         if (s.first <= m.pos) inherit.push_back(s);

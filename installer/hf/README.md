@@ -22,8 +22,10 @@ reads fewer bytes, so Nibbler runs faster on a memory-bound laptop GPU.
 
 ## Use
 
-You do not need to download it by hand. Nibbler's installer puts it in `models\w4\dense-nvfp4.safetensors` and checks
-its SHA-256. The [release zip](https://github.com/HelgeMagnusKeck/Nibbler/releases) includes it.
+You do not need to download it by hand. Nibbler's installer (the
+[release zip](https://github.com/HelgeMagnusKeck/Nibbler/releases)) and the
+[Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) download it from here into
+`models\w4\dense-nvfp4.safetensors`, at a pinned commit, and check its SHA-256.
 
 | | |
 | --- | --- |

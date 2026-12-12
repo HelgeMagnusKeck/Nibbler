@@ -1,11 +1,12 @@
 # chat_tests: the encoder against Basalt's prompts and the generated cases (cases.json, written by gen_cases.py), the
-# parser against Basalt's replies, round trips, hostile output, and speed.
+# parser against Basalt's replies, round trips, hostile output, speed, and the widening of media pads (media_tests.cpp).
 add_executable(chat_tests
     chat_tests.cpp
     golden.cpp
     cases.cpp
     parser_tests.cpp
     speed.cpp
+    media_tests.cpp
     check.h
 )
 target_link_libraries(chat_tests PRIVATE fp4_chat)

@@ -1,18 +1,24 @@
 # package.ps1 - makes the release for other N1X laptops: a staging folder and Nibbler-<version>-win-arm64.zip with
-# bin\nibbler.exe from a build, the installer (Install Nibbler.cmd, install.ps1, uninstall.ps1, models.json), the
-# start/stop scripts, the shortcuts' icon, the licenses, INSTALL.txt, a side file that models.json marks "bundled" (none since 0.1.1: the
-# installer downloads it from Hugging Face) and SHA256SUMS. It checks the exe's DLLs (dumpbin), runs it once with --fake (no GPU) and refuses to zip when a text
-# file holds a private string. It builds nothing. Plain ASCII source; runs in Windows PowerShell 5.1 and pwsh 7.
+# bin\nibbler.exe from a build and any CUDA DLL it needs (none today: AGENTS.md wants none; one would come unchanged
+# from the toolkit the build used, as NVIDIA's EULA lets an application ship it), the installer (Install Nibbler.cmd, install.ps1,
+# uninstall.ps1, models.json), the start/stop scripts, the shortcuts' icon, the licenses, INSTALL.txt, a side file that
+# models.json marks "bundled" (none since 0.1.1: the installer downloads it from Hugging Face) and SHA256SUMS. It
+# refuses an exe that needs a DLL which is neither Windows' own nor in the package (dumpbin), runs it once with --fake
+# (no GPU) and refuses to zip when a text file holds a private string. It builds nothing. Plain ASCII source; runs in
+# Windows PowerShell 5.1 and pwsh 7.
 #   package.ps1                              build\relbuild (tools\release\build-release.ps1), else the newest
 #                                            build under build\ (refused: it names this machine), into build\release
 #   package.ps1 -Build int40 -Version 0.1.0 -Out D:\release
 #   package.ps1 -SideFile <dense-nvfp4.safetensors>   (must match its entry in installer\models.json)
+#   package.ps1 -CudaBin <folder>            where the CUDA DLLs come from when the build has no CMakeCache.txt
+# The smoke test takes its tokenizer from the installed model files (NIBBLER_MODELS, else %LOCALAPPDATA%\Nibbler\models).
 param(
     [string]$Build = '',            # a folder under build\ or a path; empty: the newest build with bin\nibbler.exe
     [string]$Version = '0.1.0',
     [string]$Out = '',              # empty: build\release
-    [string]$SideFile = (Join-Path $env:USERPROFILE 'Documents\LLM\w4-pub-20261210\dense-nvfp4.safetensors'),
-    [string]$TokenizerDir = (Join-Path $env:USERPROFILE 'Documents\LLM\RadixArk-Qwen4-35B-A3B-NVFP4'),   # for --fake
+    [string]$SideFile = '',         # empty: w4\dense-nvfp4.safetensors of the installed model files
+    [string]$TokenizerDir = '',     # for --fake; empty: qwen4-nvfp4 of the installed model files
+    [string]$CudaBin = '',          # empty: bin\arm64 of the toolkit in the build's CMakeCache.txt (CMAKE_CUDA_COMPILER)
     [int]$SmokePort = 8089,
     [switch]$NoSmoke,
     [switch]$NoZip,
@@ -21,6 +27,10 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $Repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+# The model files live in the installation since 2026-12-11 (AGENTS.md); NIBBLER_MODELS names them for development
+$ModelsRoot = if ($env:NIBBLER_MODELS) { $env:NIBBLER_MODELS } else { Join-Path $env:LOCALAPPDATA 'Nibbler\models' }
+if (-not $SideFile) { $SideFile = Join-Path $ModelsRoot 'w4\dense-nvfp4.safetensors' }
+if (-not $TokenizerDir) { $TokenizerDir = Join-Path $ModelsRoot 'qwen4-nvfp4' }
 # Private strings, taken from this machine at run time (this file is published too, so it names none): the Windows
 # user name, git's user.email and its domain, the LAN prefix 192.168.
 $words = @([regex]::Escape($env:USERNAME), '192\.168\.\d')
@@ -46,6 +56,17 @@ $Payload = [ordered]@{
 }
 # copied byte for byte (the shortcuts' icon: tools\release\make_icon.py)
 $Binary = [ordered]@{ 'installer\nibbler.ico' = 'nibbler.ico' }
+# The DLLs nibbler.exe needs (dumpbin /dependents; the same for every DLL the package takes) must be one of:
+# - Windows' own: an API set, or a DLL in System32 that Microsoft made;
+# - the Visual C++ runtime: install.ps1 checks for it (package.json's vcRuntime), though the build links it statically;
+# - the NVIDIA driver's: install.ps1 checks for the driver;
+# - a CUDA DLL that NVIDIA's CUDA Toolkit EULA lets an application ship with it (Attachment A: cudart, cublas,
+#   cublasLt), copied unchanged from the toolkit the build used into bin\ next to nibbler.exe, where Windows looks first.
+# Anything else stops the package: nibbler.exe would not start on another laptop.
+$ApiSetDll = '^(api-ms-win-|ext-ms-)'
+$VcRuntimeDll = '^(MSVCP140|VCRUNTIME140|CONCRT140|VCCORLIB140|VCOMP140)'
+$DriverDll = '^(nvcuda|nvml)\.dll$'
+$CudaDll = '^(cudart64_\d+|cublas64_\d+|cublasLt64_\d+)\.dll$'
 
 function Say([string]$Text, [string]$Color = 'Gray') { Write-Host $Text -ForegroundColor $Color }
 function Fail([string]$Text) { Say $Text Red; exit 1 }
@@ -122,25 +143,78 @@ if (-not $dumpbin) {
         $dumpbin = & $vswhere -latest -products * -prerelease -find 'VC\Tools\MSVC\**\bin\Hostarm64\arm64\dumpbin.exe' 2>$null | Select-Object -First 1
     }
 }
-$deps = @()
-if ($dumpbin) {
-    $deps = @(& $dumpbin /nologo /dependents $exe | ForEach-Object { if ($_ -match '^\s+(\S+\.dll)\s*$') { $Matches[1] } })
-    Say ("  nibbler.exe needs: {0}" -f ($deps -join ', '))
-} else {
-    Say '  dumpbin not found; looking for the runtime DLL names in the exe instead' Yellow
-    $ascii = [Text.Encoding]::ASCII.GetString($bytes)
-    $deps = @('MSVCP140.dll', 'VCRUNTIME140.dll') | Where-Object { $ascii.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }
+# Without dumpbin the DLLs nibbler.exe needs are unknown, and a package that lacks one does not start elsewhere
+if (-not $dumpbin) { Fail 'dumpbin.exe not found (Visual Studio Build Tools, ARM64 tools): the DLLs nibbler.exe needs cannot be checked.' }
+function Get-Dependents([string]$Path) {
+    @(& $dumpbin /nologo /dependents $Path | ForEach-Object { if ($_ -match '^\s+(\S+\.dll)\s*$') { $Matches[1] } })
+}
+# The CUDA DLLs come from the toolkit the build was made with: the ones nibbler.exe was linked against
+if (-not $CudaBin) {
+    $cache = Join-Path $bd 'CMakeCache.txt'
+    $nvcc = $null
+    if (Test-Path -LiteralPath $cache) { $nvcc = Select-String -LiteralPath $cache -Pattern '^CMAKE_CUDA_COMPILER:FILEPATH=(.+)$' | Select-Object -First 1 }
+    if ($nvcc) {
+        $cudaRoot = Split-Path -Parent (Split-Path -Parent ($nvcc.Matches[0].Groups[1].Value.Trim() -replace '/', '\'))
+        foreach ($c in (Join-Path $cudaRoot 'bin\arm64'), (Join-Path $cudaRoot 'bin')) {
+            if (-not $CudaBin -and (Test-Path -LiteralPath $c -PathType Container)) { $CudaBin = $c }
+        }
+    }
+}
+$exeDeps = Get-Dependents $exe
+Say ("  nibbler.exe needs: {0}" -f ($exeDeps -join ', '))
+$vc = @(); $lacking = @()
+$Shipped = New-Object System.Collections.ArrayList   # file names in bin\ besides nibbler.exe, in the order found
+$dllFrom = @{}                                       # name -> the toolkit's file
+$todo = New-Object System.Collections.ArrayList      # (who, path) whose DLLs are to be checked
+[void]$todo.Add(@('nibbler.exe', $exe))
+for ($i = 0; $i -lt $todo.Count; $i++) {
+    $who = $todo[$i][0]
+    $deps = if ($i -eq 0) { $exeDeps } else { Get-Dependents $todo[$i][1] }
+    foreach ($d in $deps) {
+        if ($d -match $ApiSetDll -or $d -match $DriverDll -or $dllFrom.ContainsKey($d)) { continue }
+        if ($d -match $VcRuntimeDll) { if ($vc -notcontains $d) { $vc += $d }; continue }
+        $sys = Get-Item -LiteralPath (Join-Path $env:SystemRoot "System32\$d") -ErrorAction SilentlyContinue
+        if ($sys -and $sys.VersionInfo.CompanyName -eq 'Microsoft Corporation') { continue }
+        $f = $null
+        if ($CudaBin -and $d -match $CudaDll) { $f = Get-Item -LiteralPath (Join-Path $CudaBin $d) -ErrorAction SilentlyContinue }
+        if ($f) {
+            $dllFrom[$d] = $f.FullName
+            [void]$Shipped.Add($f.Name)
+            [void]$todo.Add(@($f.Name, $f.FullName))
+        } else { $lacking += "$d (for $who)" }
+    }
+}
+if ($lacking.Count) {
+    $where = if ($CudaBin) { $CudaBin } else { 'the build''s toolkit, which its CMakeCache.txt does not name (-CudaBin)' }
+    Fail ("  nibbler.exe needs DLLs that are neither Windows' own nor in the package: {0}. The package takes only the CUDA DLLs NVIDIA lets an application ship (cudart, cublas, cublasLt), from {1}." -f ($lacking -join ', '), $where)
+}
+foreach ($n in $Shipped) {
+    # NVIDIA's own file, unchanged: the EULA lets an application ship it, not change it
+    $src = $dllFrom[$n]
+    $sig = Get-AuthenticodeSignature -LiteralPath $src
+    if ("$($sig.Status)" -ne 'Valid' -or -not $sig.SignerCertificate -or $sig.SignerCertificate.Subject -notmatch 'O=NVIDIA Corporation') {
+        Fail ("  {0}: its signature is {1}, not NVIDIA's; the package takes only NVIDIA's unchanged files." -f $src, $sig.Status)
+    }
+    Copy-Item -LiteralPath $src -Destination (Join-Path $stage "bin\$n")
+    Say ("  bin\{0}: {1:N0} MB, signed by NVIDIA, from {2}" -f $n, ((Get-Item -LiteralPath $src).Length / 1MB), (Split-Path -Parent $src))
 }
 $vcRuntime = ''
-$vc = @($deps | Where-Object { $_ -match '^(MSVCP140|VCRUNTIME140)' })
 if ($vc.Count) {
     $vcRuntime = $linker
     Say ("  WARNING: nibbler.exe uses {0}: the user's PC needs the Visual C++ runtime (ARM64) {1} or newer; install.ps1 checks for it. A static runtime (/MT) would remove this." -f ($vc -join ', '), $linker) Yellow
 }
-$other = @($deps | Where-Object { $_ -match '^(cudart|cublas|cudnn|nvrtc|msvcp|vcruntime|concrt)' -and $_ -notmatch '^(MSVCP140|VCRUNTIME140)' })
-if ($other.Count) { Say ("  WARNING: nibbler.exe needs DLLs that are not in the package: {0}" -f ($other -join ', ')) Yellow }
 $ascii = [Text.Encoding]::ASCII.GetString($bytes)
-$hits = @([regex]::Matches($ascii, '[ -~]{0,40}' + $Private + '[ -~]{0,40}') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+$hits = @([regex]::Matches($ascii, '[ -~]{0,40}' + $Private + '[ -~]{0,40}') | ForEach-Object { $_.Value })
+# UTF-16 strings as well (a wide literal, such as an assert's file name), at both byte offsets: the word first, then
+# the text around it
+foreach ($skip in 0, 1) {
+    $wide = [Text.Encoding]::Unicode.GetString($bytes, $skip, $bytes.Length - $skip)
+    foreach ($m in [regex]::Matches($wide, $Private)) {
+        $a = [Math]::Max(0, $m.Index - 40)
+        $hits += ($wide.Substring($a, [Math]::Min($wide.Length, $m.Index + $m.Length + 40) - $a) -replace '[^ -~]', '.')
+    }
+}
+$hits = @($hits | Sort-Object -Unique)
 if ($hits.Count) {
     # A development build has this machine's folders and the source paths of -lineinfo in it; a release build
     # (tools\release\build-release.ps1, NIBBLER_RELEASE) has neither.
@@ -152,7 +226,9 @@ if ($hits.Count) {
 # ---- package.json: what install.ps1 and start-nibbler.ps1 read --------------------------------------------------------
 $commit = ''
 if (Get-Command git -ErrorAction SilentlyContinue) { $commit = (& git -C $Repo rev-parse --short HEAD 2>$null) }
-$pkg = [ordered]@{ name = 'Nibbler'; version = $Version; commit = [string]$commit; build = (Split-Path -Leaf $bd); vcRuntime = $vcRuntime }
+# bin: every file of the package's bin\, which install.ps1 and the Nibbler app require before they install anything
+$pkg = [ordered]@{ name = 'Nibbler'; version = $Version; commit = [string]$commit; build = (Split-Path -Leaf $bd); vcRuntime = $vcRuntime
+                   bin = @(@($Shipped) + 'nibbler.exe') }
 [IO.File]::WriteAllText((Join-Path $stage 'package.json'), (($pkg | ConvertTo-Json) -replace "`r?`n", "`r`n") + "`r`n", [Text.Encoding]::ASCII)
 
 # ---- Smoke test: the packaged exe with the fake engine (no GPU), /health --------------------------------------------
@@ -161,8 +237,17 @@ if (-not $NoSmoke) {
     if (Get-NetTCPConnection -State Listen -LocalPort $SmokePort -ErrorAction SilentlyContinue) { Fail "Smoke test: port $SmokePort is in use (-SmokePort)." }
     $logDir = Join-Path ([IO.Path]::GetTempPath()) ("nibbler-package-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-    $p = Start-Process -FilePath (Join-Path $stage 'bin\nibbler.exe') -ArgumentList "--fake --port $SmokePort --model-dir `"$TokenizerDir`"" `
-        -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $logDir 'out.txt') -RedirectStandardError (Join-Path $logDir 'err.txt')
+    # The package's own copies of the DLLs, as on another laptop: PATH folders that hold one too (a toolkit's) are
+    # left out of the server's environment
+    $pathBefore = $env:PATH
+    $env:PATH = (@($env:PATH -split ';' | Where-Object {
+        $dir = $_
+        $dir -and -not @($Shipped | Where-Object { try { Test-Path -LiteralPath (Join-Path $dir $_) } catch { $false } }).Count
+    }) -join ';')
+    try {
+        $p = Start-Process -FilePath (Join-Path $stage 'bin\nibbler.exe') -ArgumentList "--fake --port $SmokePort --model-dir `"$TokenizerDir`"" `
+            -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $logDir 'out.txt') -RedirectStandardError (Join-Path $logDir 'err.txt')
+    } finally { $env:PATH = $pathBefore }
     $ok = $false; $t0 = Get-Date
     while (((Get-Date) - $t0).TotalSeconds -lt 10 -and -not $p.HasExited) {
         Start-Sleep -Milliseconds 250

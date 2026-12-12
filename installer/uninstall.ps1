@@ -118,9 +118,11 @@ if ((Test-Path -LiteralPath $startup) -and
 }
 
 # ---- Program files -----------------------------------------------------------------------------------------------
+# bin\ whole: nibbler.exe and any DLL that ships with it
 foreach ($d in 'bin', 'logs') {
     $p = Join-Path $TargetFull $d
     if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $p) { Say "  note     $d\ could not be removed completely: a program has a file in it open" Yellow }
 }
 foreach ($n in $ProgramFiles) {
     $p = Join-Path $TargetFull $n

@@ -62,6 +62,7 @@ struct Job {
     double t_submit = 0, t_prefill = 0, t_decode = 0, prompt_ms = -1, ttft_ms = -1;
     std::atomic<bool> cancel{false};
     double cancel_at = 0;
+    std::vector<std::shared_ptr<const void>> media_owners;   // RequestSpec::media: held until done, as the engine does
 
     // The id at reply position k, or -1 when the planned reply is over.
     int32_t at(int64_t k) const {
@@ -117,6 +118,7 @@ struct FakeEngine::Impl {
     std::vector<Script> scripts;
     Counters counters;
     SlotId next_id = 1;
+    std::deque<FakeEngine::Seen> seen;   // the latest submits' media
 
     // Launch thread only.
     std::deque<std::unique_ptr<Job>> queue;
@@ -644,8 +646,40 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
     if (spec.max_tokens <= 0) return std::unexpected(Error{"max_tokens must be positive"});
     if (static_cast<int64_t>(spec.ids.size()) + spec.max_tokens > impl_->opt.n_ctx)
         return std::unexpected(Error{"the request does not fit into the context"});
+    // RequestSpec::media's rules (engine_api.h), checked as the real engine checks them.
+    constexpr int32_t kImagePad = 248056, kVideoPad = 248057;
+    Seen seen;
+    seen.prompt_tokens = spec.ids.size();
+    for (int32_t id : spec.ids) {
+        seen.image_pads += id == kImagePad;
+        seen.video_pads += id == kVideoPad;
+    }
+    int64_t covered = 0, end = 0;
+    for (const MediaRows& m : spec.media) {
+        const int64_t n = int64_t{m.gh} * m.gw;
+        if (m.gh < 1 || m.gw < 1 || m.cell < end || m.cell + n > static_cast<int64_t>(spec.ids.size()) || !m.rows || !m.owner)
+            return std::unexpected(Error{"media: a span outside the prompt, overlapping, or without rows"});
+        const int32_t pad = spec.ids[static_cast<size_t>(m.cell)];
+        for (int64_t c = m.cell; c < m.cell + n; ++c)
+            if (spec.ids[static_cast<size_t>(c)] != pad || (pad != kImagePad && pad != kVideoPad))
+                return std::unexpected(Error{"media: a span's cells are not all pads of one kind"});
+        covered += n;
+        end = m.cell + n;
+        SeenSpan sp{m.cell, m.gh, m.gw, m.key, m.rows, 0};
+        uint64_t h = 1469598103934665603ull;   // FNV-1a over the rows' bytes
+        const auto* b = reinterpret_cast<const unsigned char*>(m.rows);
+        for (int64_t i = 0; i < n * 2048 * 2; ++i) h = (h ^ b[i]) * 1099511628211ull;
+        sp.rows_hash = h;
+        seen.media.push_back(sp);
+    }
+    if (covered != static_cast<int64_t>(seen.image_pads + seen.video_pads))
+        return std::unexpected(Error{"media: pads outside the spans"});
+    if (!spec.media.empty() && end + 4 > static_cast<int64_t>(spec.ids.size()))
+        return std::unexpected(Error{"media: the prompt ends within 4 tokens after a span"});
+    if (!spec.media.empty()) seen.owners = spec.media[0].owner.use_count();
     auto j = std::make_unique<Job>();
     j->sink = sink;
+    for (const MediaRows& m : spec.media) j->media_owners.push_back(m.owner);
     j->prompt.assign(spec.ids.begin(), spec.ids.end());
     j->max_tokens = spec.max_tokens;
     j->stop_ids.assign(spec.stop_ids.begin(), spec.stop_ids.end());
@@ -669,6 +703,8 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
         impl_->by_id[id] = j.get();
         ++impl_->counters.submitted;
         impl_->incoming.push_back(std::move(j));
+        impl_->seen.push_back(std::move(seen));
+        if (impl_->seen.size() > 64) impl_->seen.pop_front();
     }
     SetEvent(impl_->wake);
     return id;
@@ -692,6 +728,11 @@ StatusSnapshot FakeEngine::status() const {
 FakeEngine::Counters FakeEngine::counters() const {
     std::lock_guard lock(impl_->mu);
     return impl_->counters;
+}
+
+std::vector<FakeEngine::Seen> FakeEngine::seen() const {
+    std::lock_guard lock(impl_->mu);
+    return {impl_->seen.begin(), impl_->seen.end()};
 }
 
 }  // namespace fp4::server

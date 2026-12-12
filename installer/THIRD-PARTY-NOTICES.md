@@ -1,7 +1,41 @@
 # Third-party notices
 
-Nibbler's own code (nibbler.exe and the scripts) is under the MIT License: see LICENSE. The model files it runs are
-not Nibbler's work. They keep their own licenses, listed here.
+Nibbler's own code (nibbler.exe and the scripts) is under the MIT License: see LICENSE. One part of the program is
+not Nibbler's work: stb_image, built into nibbler.exe. FFmpeg, which Nibbler can use for video, is not included. The
+model files it runs are not Nibbler's work either. Each keeps its own license, listed here.
+
+## stb_image (built into nibbler.exe)
+
+- Source: https://github.com/nothings/stb, `stb_image.h` v2.34, commit 1da9ade1e66195252114f5da497f244704a6c58d,
+  unchanged. nibbler.exe decodes JPEG, PNG, BMP and GIF pictures with it.
+- License: the MIT License or public domain (the Unlicense), whichever one prefers, as stated at the end of
+  `stb_image.h`. Nibbler uses it under the MIT License:
+
+```
+Copyright (c) 2017 Sean Barrett
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## FFmpeg (not included)
+
+- For video, and for pictures other than JPEG, PNG, BMP and GIF, nibbler.exe runs `ffmpeg.exe` and `ffprobe.exe` as
+  separate programs when they are on the PATH. Nibbler does not include, link or download FFmpeg. An FFmpeg one
+  installs comes with its own license (the LGPL 2.1 or later, or the GPL, depending on how it was built; see
+  https://ffmpeg.org/legal.html).
 
 ## Qwen4-35B-A3B, NVFP4 checkpoint (downloaded, not included)
 

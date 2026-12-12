@@ -32,6 +32,8 @@ public:
     // The best restart point for a prompt: the latest snapshot <= min(common prefix, limit) of any conversation.
     Match find(std::span<const int32_t> ids, int limit) const;
 
+    // Token ids here (find, open, close) are the ones the cache matches: image and video cells hold their media keys
+    // (mrope.h media_key), so only the same media in the same cells match; Core::resume gets the pad ids back.
     // Opens the conversation of a request in `slot`: resumes it from `m` (Core::resume) or, without a match, resets
     // the slot. `ids` = the request's prompt. Returns the conversation id (>= 0), -2 when the cache is disabled (the
     // slot was reset, nothing is tracked), or -1 with *error.

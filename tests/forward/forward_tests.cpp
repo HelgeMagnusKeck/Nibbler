@@ -14,6 +14,7 @@
 //   forward_tests think [batch|cache|engine]   the engine's own ends of the thinking (M8, think_tests.cpp)
 //
 // Each mode loads the model once (~6 s). Run through tools\gpu.ps1. Exit 0 = pass.
+#include "src/model/devdirs.h"
 #include <windows.h>
 
 #include <algorithm>
@@ -406,7 +407,7 @@ int run_greedy() {
         return 1;
     }
     Settings s;
-    s.model_dir = "<models>/RadixArk-Qwen4-35B-A3B-NVFP4";
+    s.model_dir = ::fp4::model::dev_model_dir();
     s.max_context = 4096;
     s.slots = 1;
     const auto t0 = Clock::now();

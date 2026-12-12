@@ -26,6 +26,7 @@
 //                       Without NIBBLER_STAGE2 /
 //                       NIBBLER_STAGE the serving set (kStageServe, as the server); kv8 on top: NIBBLER_STAGE2=<list>,kv8.
 //                       kv= as the prompt tests (21,760 B per token for the longest N, both KV forms alike).
+#include "src/model/devdirs.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -68,7 +69,7 @@ std::vector<std::vector<int32_t>> prompts() {
     std::vector<std::vector<int32_t>> out;
     text::Tokenizer tok;
     std::string err;
-    if (!tok.load("<models>/RadixArk-Qwen4-35B-A3B-NVFP4", &err)) {
+    if (!tok.load(::fp4::model::dev_model_dir(), &err)) {
         std::printf("ERROR: tokenizer: %s\n", err.c_str());
         return out;
     }
@@ -415,7 +416,7 @@ int run_long(const std::vector<std::string>& args) {
     if (ns.empty()) ns = {1024, 8192, 32768};
     text::Tokenizer tok;
     std::string err;
-    if (!tok.load("<models>/RadixArk-Qwen4-35B-A3B-NVFP4", &err))
+    if (!tok.load(::fp4::model::dev_model_dir(), &err))
         return std::printf("ERROR: tokenizer: %s\n", err.c_str()), 1;
     ftest::Golden doc;
     if (!ftest::load_golden("raw/14_document_12000", doc)) return std::printf("ERROR: cannot read raw/14_document_12000\n"), 1;

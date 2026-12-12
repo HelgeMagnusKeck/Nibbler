@@ -33,8 +33,9 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// Snapshot pool entries (design A17; ~77 MB of pinned host memory each). NIBBLER_SNAPSHOTS overrides it.
-constexpr int kDefaultSnapshots = 32;
+// Snapshot pool entries (design A17; ~77 MB of pinned host memory each): -1 lets the core choose (32, or 64 with an auto
+// KV pool that grew and RAM to spare; core.cpp kSnapAuto*). NIBBLER_SNAPSHOTS overrides it.
+constexpr int kDefaultSnapshots = -1;
 
 // NIBBLER_TRACE=<file> (measurement only, off by default): one line per launch-thread iteration, appended to the
 // file whenever the batch falls idle, so no round waits for the file. It shows the host time of a round besides
@@ -132,6 +133,7 @@ private:
 struct Request {
     SlotId id = 0;
     std::vector<int32_t> ids;
+    std::vector<engine::MediaInput> media;   // images (RequestSpec::media), checked by submit()
     Sampling sampling;
     int32_t max_tokens = 0;
     std::vector<int32_t> stop_ids;
@@ -175,6 +177,10 @@ public:
         auto r = std::make_shared<Request>();
         r->id = next_id_.fetch_add(1);
         r->ids.assign(spec.ids.begin(), spec.ids.end());
+        r->media.reserve(spec.media.size());
+        for (const MediaRows& m : spec.media)
+            r->media.push_back(engine::MediaInput{engine::MediaSpan{m.cell, m.gh, m.gw}, m.key, m.rows, m.owner});
+        if (std::string why; !engine::media_check(r->ids, r->media, &why)) return std::unexpected(Error{why});
         r->sampling = spec.sampling;
         r->max_tokens = spec.max_tokens;
         r->stop_ids.assign(spec.stop_ids.begin(), spec.stop_ids.end());
@@ -222,7 +228,7 @@ private:
         if (!settings_.w4_file.empty()) o.w4_file = settings_.w4_file;
         o.slots = std::clamp(settings_.slots, 1, engine::kMaxWindowSlots);
         o.max_context = std::max(256, settings_.max_context / 256 * 256);
-        o.kv_gib = 4.0;
+        o.kv_gib = settings_.kv_gib > 0 ? settings_.kv_gib : 0.0;   // 0: auto (core.cpp kKvAuto*)
         // stage-2 groups: the gated set (core.h kStageServe) unless NIBBLER_STAGE2 / NIBBLER_STAGE choose
         o.stage2 = (std::getenv("NIBBLER_STAGE2") || std::getenv("NIBBLER_STAGE")) ? -1 : static_cast<int>(engine::kStageServe);
         o.snapshots = kDefaultSnapshots;
@@ -277,6 +283,7 @@ private:
     void add(const std::shared_ptr<Request>& r) {
         engine::BatchRequest b;
         b.prompt = r->ids;
+        b.media = std::move(r->media);
         engine::GenConfig& cfg = b.cfg;
         cfg.sampling.temperature = r->sampling.temperature, cfg.sampling.top_p = r->sampling.top_p;
         cfg.sampling.min_p = r->sampling.min_p, cfg.sampling.top_k = r->sampling.top_k, cfg.sampling.seed = r->sampling.seed;

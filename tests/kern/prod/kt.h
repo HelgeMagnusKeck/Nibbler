@@ -3,6 +3,7 @@
 // tensor's bytes by the file and offset of docs/spec/tensors-main.tsv), PDL graph timing and a thread pool loop.
 #pragma once
 
+#include "src/model/devdirs.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -31,7 +32,8 @@
 
 namespace kt {
 
-inline const char* kModelDir = "<models>/RadixArk-Qwen4-35B-A3B-NVFP4";
+inline const std::string kModelDirS = ::fp4::model::dev_model_dir();
+inline const char* kModelDir = kModelDirS.c_str();
 
 struct Rng {
     uint64_t s;

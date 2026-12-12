@@ -26,8 +26,8 @@
 namespace fp4::load {
 
 struct LoadOptions {
-    std::filesystem::path main_dir = model::kDevModelDir;        // the engine sets both (CoreOptions)
-    std::filesystem::path drafter_dir = model::kDevDrafterDir;   // empty: no drafter
+    std::filesystem::path main_dir = model::dev_model_dir();        // the engine sets both (CoreOptions)
+    std::filesystem::path drafter_dir = model::dev_drafter_dir();   // empty: no drafter
     uint32_t slots = 24;                 // pinned read buffers (96 MiB)
     uint32_t in_flight = 16;             // reads in flight (S15: 16 x 4 MiB); the other buffers wait for conversion
     uint32_t block_bytes = 4u << 20;     // read size

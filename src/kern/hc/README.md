@@ -17,6 +17,10 @@ Interface: `hc.h`. Three paths, the same bits per row in all of them (tested):
 
 - Layer 0 attention read: `Source::kEmbed` (ids from a row table, `ids_stride`), embedding in mapped host memory
   or device memory: it writes the four streams into R.
+- Virtual ids (2026-12-11, branch pr-vision, design vision W2): an id `kVocab + k` reads row k of `Read::emb_x`
+  (BF16 [k][2048], device memory: the engine's staging of image embeddings; nullptr where no virtual id can occur,
+  as in window graphs). The choice is per row in `embed_row` (common.cuh), shared by `source4` / `source1`, so all
+  three paths take it; ids < kVocab load exactly what they loaded before.
 - Layer 0's MoE write is folded by the PLE mix kernel (src/kern/ple), which writes H' into R; layer 1's attention
   read therefore uses `Source::kStreams`.
 - Every other read: `Source::kFold` with `y` = the block output, `w_in` = the previous read's `w_out`. `y` may
@@ -253,6 +257,17 @@ within 6.8e-6 relative; per source (embed, fold, plain, final): every row alone 
 bit-identical to the 8-row window, the window kernel at 32 rows and shuffled 13 / 5-of-6 rows (also through
 `read_window`) equal to M1, and the chunk path at 320 rows (two sub-chunks) and 77 shuffled rows of a 128-row
 chunk equal to the window kernel (0 differ each); nrows = 0 writes nothing on all three paths.
+
+The checkpoint path: `--model-dir <dir>` overrides the fixture's default (2026-12-11: `D:/Nibbler/RadixArk-Qwen4-35B-A3B-NVFP4`).
+Virtual ids (2026-12-11, BF16 and E4M3; M1 8 rows, window kernel 32 rows with x16, chunk 320 rows): 148 rows
+take `kVocab + k` from staged rows; against the same read with those rows placed at free ids of the table: R,
+mixed, w and x16 0 differ; text rows equal to a text-only read, a text-only read with `emb_x` set equal to one
+without, and no virtual row equal to the text read. `dump <file>` / `cmpdump <file>`: every output of 4 sources x
+(M1 8, window 32 with x16, chunk 320) against a file from the build before the change, with `emb_x` null and set:
+0 of 79,976,960 bytes differ (BF16 and E4M3). `embspeed`: embed reads (graphs of 32; chunk 4) with and without
+`emb_x`, A B B A against the build before: best us per read BF16 M1 1 row 33.2-34.2 before / 32.9-33.8 now,
+8 rows 43.4-44.6 / 43.8-45.7, window 32 56.1-64.6 / 54.9-61.1, chunk 4,096 2,419-2,825 / 2,291-2,645; E4M3 M1 1 row
+19.09 / 19.37 (mean of 5 pairs, spread +-1.5), the rest equal. No measurable change.
 
 ## Speed (N1X, fold mode, 16 module copies round-robin, graph of 96 reads)
 

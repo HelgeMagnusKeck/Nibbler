@@ -61,6 +61,22 @@ public:
     };
     Counters counters() const;
 
+    // What the latest 64 submits handed over, for the vision tests: the prompt's pads and RequestSpec::media, each
+    // span's rows hashed (the fake tower's rows are host memory). submit() refuses media that break engine_api.h's
+    // rules (ascending, inside the prompt, all pads covered, 4 tokens after the last), as the real engine does.
+    struct SeenSpan {
+        int32_t cell = 0, gh = 0, gw = 0;
+        uint64_t key = 0;
+        const uint16_t* rows = nullptr;
+        uint64_t rows_hash = 0;
+    };
+    struct Seen {
+        size_t prompt_tokens = 0, image_pads = 0, video_pads = 0;
+        std::vector<SeenSpan> media;
+        long owners = 0;   // use_count of the first span's owner while the engine held it
+    };
+    std::vector<Seen> seen() const;
+
     struct Impl;
 
 private:
