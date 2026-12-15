@@ -54,6 +54,9 @@ public:
     void cancel(SlotId id) override;
     StatusSnapshot status() const override;
     bool think_control() const override;
+    // The model view: synthetic routes (a few hot experts per layer that drift), recorded every round whether or not
+    // someone reads them, with the real engine's row-to-token rule (engine_api.h RouteRecord).
+    size_t routes(uint64_t since, std::span<RouteRecord> out, RouteRead* read) const override;
 
     struct Counters {
         uint64_t submitted = 0, finished = 0, cancelled = 0, rounds = 0;

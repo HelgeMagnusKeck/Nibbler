@@ -1,54 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="300" viewBox="0 0 1120 300" role="img" aria-label="Nibbler: a small critter eating 4-bit nibbles next to the word NIBBLER">
-<defs><linearGradient id="g" gradientUnits="userSpaceOnUse" x1="400" y1="0" x2="970" y2="0"><stop offset="0" stop-color="#5eead4"/><stop offset="0.35" stop-color="#60a5fa"/><stop offset="0.7" stop-color="#a78bfa"/><stop offset="1" stop-color="#f472b6"/></linearGradient><linearGradient id="shade" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#151a2b"/><stop offset="1" stop-color="#0b0d14"/></linearGradient></defs>
-<rect width="1120" height="300" rx="14" fill="url(#shade)"/>
-<g font-family="Cascadia Mono, Consolas, Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve">
-<text x="643.2" y="28" font-size="12.0" fill="#171c2f" textLength="460.79999999999995" lengthAdjust="spacingAndGlyphs">0110 1011 0011 1110 0101 1001 0111 1100 1010 0001 1101 0100 0110</text>
-<text x="643.2" y="62" font-size="12.0" fill="#171c2f" textLength="460.79999999999995" lengthAdjust="spacingAndGlyphs">1100 1010 0001 1101 0100 0110 1011 0011 1110 0101 1001 0111 1100</text>
-<text x="643.2" y="96" font-size="12.0" fill="#171c2f" textLength="460.79999999999995" lengthAdjust="spacingAndGlyphs">0011 1110 0101 1001 0111 1100 1010 0001 1101 0100 0110 1011 0011</text>
-<text x="643.2" y="130" font-size="12.0" fill="#171c2f" textLength="460.79999999999995" lengthAdjust="spacingAndGlyphs">0001 1101 0100 0110 1011 0011 1110 0101 1001 0111 1100 1010 0001</text>
-<text x="643.2" y="164" font-size="12.0" fill="#171c2f" textLength="460.79999999999995" lengthAdjust="spacingAndGlyphs">0101 1001 0111 1100 1010 0001 1101 0100 0110 1011 0011 1110 0101</text>
-<text x="643.2" y="198" font-size="12.0" fill="#171c2f" textLength="460.79999999999995" lengthAdjust="spacingAndGlyphs">0100 0110 1011 0011 1110 0101 1001 0111 1100 1010 0001 1101 0100</text>
-<text x="643.2" y="232" font-size="12.0" fill="#171c2f" textLength="460.79999999999995" lengthAdjust="spacingAndGlyphs">0111 1100 1010 0001 1101 0100 0110 1011 0011 1110 0101 1001 0111</text>
-<text x="643.2" y="266" font-size="12.0" fill="#171c2f" textLength="460.79999999999995" lengthAdjust="spacingAndGlyphs">1011 0011 1110 0101 1001 0111 1100 1010 0001 1101 0100 0110 1011</text>
-<text x="97.6 107.2 232.0 241.6" y="60" fill="#facc15">████</text>
-<text x="116.8 126.4 212.8 222.4" y="77" fill="#6d28d9">████</text>
-<text x="97.6 107.2 116.8 126.4 136.0 145.6 155.2 164.8 174.4 184.0 193.6 203.2 212.8 222.4 232.0 241.6" y="94" fill="#6d28d9">████████████████</text>
-<text x="97.6 107.2 116.8 126.4 136.0 145.6 155.2 164.8 174.4 184.0 193.6 203.2 212.8 222.4 232.0 241.6" y="111" fill="#a78bfa">████████████████</text>
-<text x="78.4 88.0 251.2 260.8" y="111" fill="#6d28d9">████</text>
-<text x="78.4 88.0 136.0 145.6 155.2 164.8 174.4 184.0 232.0 241.6 251.2 260.8" y="128" fill="#a78bfa">████████████</text>
-<text x="97.6 107.2 116.8 126.4 193.6 203.2 212.8 222.4" y="128" fill="#f8fafc">████████</text>
-<text x="59.2 68.8 270.4 280.0" y="128" fill="#6d28d9">████</text>
-<text x="78.4 88.0 136.0 145.6 155.2 164.8 174.4 184.0 232.0 241.6 251.2 260.8" y="145" fill="#a78bfa">████████████</text>
-<text x="116.8 126.4 212.8 222.4" y="145" fill="#0f0a1e">████</text>
-<text x="97.6 107.2 193.6 203.2" y="145" fill="#f8fafc">████</text>
-<text x="59.2 68.8 270.4 280.0" y="145" fill="#6d28d9">████</text>
-<text x="78.4 88.0 97.6 107.2 116.8 126.4 136.0 145.6 155.2 164.8 174.4 184.0 193.6 203.2 212.8 222.4 232.0 241.6" y="162" fill="#a78bfa">██████████████████</text>
-<text x="59.2 68.8" y="162" fill="#6d28d9">██</text>
-<text x="78.4 88.0 136.0 145.6 155.2 164.8 174.4 184.0 193.6 203.2 212.8 222.4" y="179" fill="#a78bfa">████████████</text>
-<text x="59.2 68.8" y="179" fill="#6d28d9">██</text>
-<text x="97.6 107.2 116.8 126.4" y="179" fill="#f472b6">████</text>
-<text x="78.4 88.0 97.6 107.2 116.8 126.4 136.0 145.6 155.2 164.8 174.4 184.0 193.6 203.2 212.8 222.4 232.0 241.6" y="196" fill="#a78bfa">██████████████████</text>
-<text x="59.2 68.8" y="196" fill="#6d28d9">██</text>
-<text x="97.6 107.2 116.8 126.4 136.0 145.6 155.2 164.8 174.4 184.0 193.6 203.2 212.8 222.4 232.0 241.6" y="213" fill="#a78bfa">████████████████</text>
-<text x="78.4 88.0 251.2 260.8" y="213" fill="#6d28d9">████</text>
-<text x="97.6 107.2 116.8 126.4 136.0 145.6 155.2 164.8 174.4 184.0 193.6 203.2 212.8 222.4 232.0 241.6" y="230" fill="#6d28d9">████████████████</text>
-<text x="116.8 126.4 136.0 145.6 193.6 203.2 212.8 222.4" y="247" fill="#7c3aed">████████</text>
-<text x="270.4" y="170" fill="#facc15">·</text>
-<text x="284.4" y="190" fill="#fde68a">˙</text>
-<text x="296.4" y="175" fill="#f472b6">·</text>
-<text x="314.4" y="179" fill="#f472b6" opacity="1.00" textLength="38.4" lengthAdjust="spacingAndGlyphs">1011</text>
-<text x="372.0" y="179" fill="#a78bfa" opacity="0.91" textLength="38.4" lengthAdjust="spacingAndGlyphs">0110</text>
-<text x="429.6" y="179" fill="#60a5fa" opacity="0.81" textLength="38.4" lengthAdjust="spacingAndGlyphs">1101</text>
-<text x="487.2" y="179" fill="#5eead4" opacity="0.72" textLength="38.4" lengthAdjust="spacingAndGlyphs">0011</text>
-<text x="544.8" y="179" fill="#60a5fa" opacity="0.63" textLength="38.4" lengthAdjust="spacingAndGlyphs">1110</text>
-<text x="602.4" y="179" fill="#a78bfa" opacity="0.54" textLength="38.4" lengthAdjust="spacingAndGlyphs">1001</text>
-<text x="660.0" y="179" fill="#f472b6" opacity="0.44" textLength="38.4" lengthAdjust="spacingAndGlyphs">0101</text>
-<text x="400.0 409.6 419.2 428.8 467.2 476.8 486.4 505.6 515.2 524.8 544.0 553.6 563.2 572.8 582.4 592.0 601.6 630.4 640.0 649.6 659.2 668.8 678.4 688.0 716.8 726.4 736.0 803.2 812.8 822.4 832.0 841.6 851.2 860.8 870.4 889.6 899.2 908.8 918.4 928.0 937.6 947.2" y="52" fill="url(#g)">███╗██╗██╗██████╗██████╗██╗███████╗██████╗</text>
-<text x="400.0 409.6 419.2 428.8 438.4 467.2 476.8 486.4 505.6 515.2 524.8 544.0 553.6 563.2 572.8 582.4 592.0 601.6 611.2 630.4 640.0 649.6 659.2 668.8 678.4 688.0 697.6 716.8 726.4 736.0 803.2 812.8 822.4 832.0 841.6 851.2 860.8 870.4 889.6 899.2 908.8 918.4 928.0 937.6 947.2 956.8" y="72" fill="url(#g)">████╗██║██║██╔══██╗██╔══██╗██║██╔════╝██╔══██╗</text>
-<text x="400.0 409.6 419.2 428.8 438.4 448.0 467.2 476.8 486.4 505.6 515.2 524.8 544.0 553.6 563.2 572.8 582.4 592.0 601.6 611.2 630.4 640.0 649.6 659.2 668.8 678.4 688.0 697.6 716.8 726.4 736.0 803.2 812.8 822.4 832.0 841.6 851.2 889.6 899.2 908.8 918.4 928.0 937.6 947.2 956.8" y="92" fill="url(#g)">██╔██╗██║██║██████╔╝██████╔╝██║█████╗██████╔╝</text>
-<text x="400.0 409.6 419.2 428.8 438.4 448.0 457.6 467.2 476.8 486.4 505.6 515.2 524.8 544.0 553.6 563.2 572.8 582.4 592.0 601.6 611.2 630.4 640.0 649.6 659.2 668.8 678.4 688.0 697.6 716.8 726.4 736.0 803.2 812.8 822.4 832.0 841.6 851.2 889.6 899.2 908.8 918.4 928.0 937.6 947.2 956.8" y="112" fill="url(#g)">██║╚██╗██║██║██╔══██╗██╔══██╗██║██╔══╝██╔══██╗</text>
-<text x="400.0 409.6 419.2 438.4 448.0 457.6 467.2 476.8 486.4 505.6 515.2 524.8 544.0 553.6 563.2 572.8 582.4 592.0 601.6 611.2 630.4 640.0 649.6 659.2 668.8 678.4 688.0 697.6 716.8 726.4 736.0 745.6 755.2 764.8 774.4 784.0 803.2 812.8 822.4 832.0 841.6 851.2 860.8 870.4 889.6 899.2 908.8 937.6 947.2 956.8" y="132" fill="url(#g)">██║╚████║██║██████╔╝██████╔╝███████╗███████╗██║██║</text>
-<text x="400.0 409.6 419.2 448.0 457.6 467.2 476.8 486.4 505.6 515.2 524.8 544.0 553.6 563.2 572.8 582.4 592.0 601.6 630.4 640.0 649.6 659.2 668.8 678.4 688.0 716.8 726.4 736.0 745.6 755.2 764.8 774.4 784.0 803.2 812.8 822.4 832.0 841.6 851.2 860.8 870.4 889.6 899.2 908.8 937.6 947.2 956.8" y="152" fill="url(#g)">╚═╝╚═══╝╚═╝╚═════╝╚═════╝╚══════╝╚══════╝╚═╝╚═╝</text>
-<text x="400" y="222" fill="#e5e7eb" font-size="20">streams 4-bit weights at memory speed</text>
-<text x="400" y="252" fill="#8b93a7" font-size="14">Qwen4-35B-A3B  ·  NVFP4  ·  DFlash 2  ·  C++ &amp; CUDA, nothing else  ·  one GPU</text>
-</g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="240" viewBox="0 0 1120 240" role="img" aria-label="Nibbler: a brain with a Pac-Man mouth next to the word NIBBLER">
+<defs><mask id="mark"><rect x="199" y="20" width="200" height="200" fill="black"/><ellipse cx="299.5" cy="118.8" rx="88.2" ry="70.5" fill="white"/><circle cx="364.9" cy="107.2" r="27.8" fill="white"/><circle cx="352.7" cy="88.6" r="27.8" fill="white"/><circle cx="329.5" cy="74.5" r="27.8" fill="white"/><circle cx="299.5" cy="69.2" r="27.8" fill="white"/><circle cx="269.6" cy="74.5" r="27.8" fill="white"/><circle cx="246.4" cy="88.6" r="27.8" fill="white"/><circle cx="234.2" cy="107.2" r="27.8" fill="white"/><circle cx="233.1" cy="126.6" r="27.8" fill="white"/><circle cx="243" cy="145.5" r="27.8" fill="white"/><circle cx="253.1" cy="170.8" r="27.8" fill="white"/><polygon points="314.4,127.2 553.1,-16.2 553.1,270.6" fill="black"/><path d="M316.2 117C290.3 122.6 266.1 117 253.1 92.9" fill="none" stroke="black" stroke-width="7" stroke-linecap="round"/><path d="M294 42.7C279.1 63.2 305.1 76.1 290.3 98.4" fill="none" stroke="black" stroke-width="7" stroke-linecap="round"/><path d="M342.2 55.7C327.4 66.9 347.8 79.9 336.7 92.9" fill="none" stroke="black" stroke-width="7" stroke-linecap="round"/><path d="M245.7 55.7C260.6 68.7 230.9 78 238.3 100.3" fill="none" stroke="black" stroke-width="7" stroke-linecap="round"/><path d="M333 156C314.4 163.4 297.7 152.3 284.7 155" fill="none" stroke="black" stroke-width="7" stroke-linecap="round"/><path d="M266.1 165.2C256.8 152.3 238.3 150.4 223.4 157.8" fill="none" stroke="black" stroke-width="7" stroke-linecap="round"/></mask></defs>
+<rect width="1120" height="240" rx="14" fill="#111111"/>
+<rect x="199" y="20" width="200" height="200" fill="#ffffff" mask="url(#mark)"/>
+<text x="431" y="132" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="96" font-weight="700" fill="#ffffff" textLength="490" lengthAdjust="spacing">NIBBLER</text>
+<text x="435" y="176" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="24" fill="#9c9c9c">streams 4-bit weights at memory speed</text>
+</svg>

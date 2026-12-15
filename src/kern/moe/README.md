@@ -75,6 +75,14 @@ tests/forward ref_match forces the reference's expert choices, so A1 rounding ca
 streams can be compared with tight bounds. The engine's normal graphs pass null; the kernel then runs as before
 (`kern_moe_tests check` passes unchanged).
 
+## Route copy (`MoeLayer::route`, the model view, 2026-12-14)
+
+`MoeLayer::route` (default null; `moe()` only) points to bytes, usually pinned mapped host memory: beside its `idx`
+store the top-k body writes row r's 8 experts in rank order to `route[r * route_ld + 0..7]`. The engine gives each of
+the 40 layers its own column of one [rows][40][8] buffer, so after a round the host has every row's routing without
+a copy node (src/engine/README.md "Model view"). One byte store per (row, rank) that no thread waits on; nothing else
+changes (the arithmetic and every other output keep their bits).
+
 ## Tests (`tests/kern/moe`, `kern_moe_tests [all|check|speed|real|prompt|prompt16]`)
 
 `gen_moe.py` (numpy, float64, `python -I`) first reproduces the spec 04 4.7 check values of layers 0 and 20, then

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/readme/banner.svg" alt="Nibbler: a small critter eating 4-bit nibbles next to the word NIBBLER" width="100%">
+  <img src="docs/readme/banner.svg" alt="Nibbler: a brain with a Pac-Man mouth next to the word NIBBLER" width="100%">
 </p>
 
 <p align="center"><b>A from-scratch C++/CUDA inference server for one model on one machine, built for speed.</b></p>
@@ -8,13 +8,13 @@
   <img src="docs/readme/stats.svg" alt="832 tok/s rewriting a file, 544 tok/s editing a file, 257 tok/s writing new code, 589 tok/s with 8 requests at once, 6,232 tok/s reading a 32K prompt, 272 tok/s average of 15 writing tests" width="100%">
 </p>
 
-<p align="center"><b>832 tok/s</b> rewriting a file · <b>257 tok/s</b> writing new code · <b>589 tok/s</b> with 8 requests at
-once · <b>6,232 tok/s</b> reading a 32K prompt. A 35-billion-parameter model on a <i>laptop</i>, about 3x as fast as
-llama.cpp on the same machine.<br><a href="#how-it-is-measured">How it is measured ↓</a></p>
-
----
-
-> **New in 0.2: pictures and video.** Nibbler now reads images in all three chat APIs, fetches pictures by link, and
+> **New in 0.3: the model view.** `GET /api/routes` hands out the 8 routed experts each token went through in every
+> one of the 40 layers, and the **[Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App)** draws them live: a
+> 40 x 256 grid of the experts, the path of each token through it, and a column order per layer that it learns from
+> what it sees. Recording them costs no measurable speed. The dashboard is flat and dark now, with the new brain mark,
+> and its reading speed is taken over the reading's own time, not over the time between two polls.
+>
+> **New in 0.2: pictures and video.** Nibbler reads images in all three chat APIs, fetches pictures by link, and
 > comes with a Windows app, the **[Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App)**, that installs,
 > starts and configures the server. What images cost is under [What image support costs](#what-image-support-costs).
 
@@ -24,7 +24,7 @@ is built for **one machine**: the Surface Laptop Ultra with the NVIDIA N1X (Blac
 supports" branches. Every kernel is written for this chip, and every trick is kept only if a measurement on this
 machine says it pays.
 
-The server is **our own code** where the speed is: about 44,000 lines of C++23 and CUDA, built on the C++ standard
+The server is **our own code** where the speed is: about 46,000 lines of C++23 and CUDA, built on the C++ standard
 library, the Win32 API and the CUDA runtime, with no Python. Every GPU kernel is our own, the vision tower's
 included. The one library by others in the server is stb_image, which decodes pictures (see [License](#license)).
 Other engines (Basalt, Strata, llama.cpp) and the reference PyTorch model were read to understand the model, never
@@ -54,6 +54,8 @@ A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbl
   ([How it is measured](#how-it-is-measured)).
 - **A dashboard** at `http://127.0.0.1:8085/`: the slots, and what each agent is doing, thinking and calling as it
   streams.
+- **A view into the model:** `/api/routes` gives every token's routed experts, 8 of 256 in each of the 40 layers,
+  which the Nibbler App shows as they happen.
 - **One-click install** on Windows: checks the machine, downloads and verifies the model, resumes broken downloads,
   can start with Windows, and has an uninstaller ([Install](#install)).
 - **LAN access** with an API key, if you want it.
@@ -71,6 +73,7 @@ model id `qwen4-35b-a3b-nibbler`.
 | Anthropic Messages | `/v1/messages`, `/v1/messages/count_tokens` | text, `image` (base64 or url source), thinking, `tool_use` and `tool_result` blocks, `tool_choice`, `thinking` with `budget_tokens`, `stop_sequences`, typed stream events |
 | llama.cpp server style | `/tokenize`, `/detokenize`, `/apply-template`, `/props`, `/slots`, `/health` | as llama-server and Basalt answer them |
 | Models and metrics | `/v1/models`, `/metrics` (JSON) | |
+| Nibbler's own | `/api/routes`, `/api/agents`, `/api/monitor` | each token's routed experts per layer (the model view), the agents and the requests as they stream (the dashboard) |
 
 Pictures and videos come inside the request, as `data:` URLs or base64, or by `http://` or `https://` URL. Nibbler
 fetches a URL itself: at most 20 MB, about 10 s per wait and 20 s in all, redirects followed, through the system's
@@ -309,9 +312,9 @@ skipping, and 8-bit attention values and outputs in the middle layers.
 
 **The easy way: the [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App).** A small Windows app that lives
 in the tray. Its setup checks the laptop, installs the latest server release and downloads the model; then it loads
-and unloads the model with one click, shows the live speed, puts every server setting in a form and has a built-in
-benchmark. It installs into the same folder and layout as the zip below, so either can update or repair what the
-other installed.
+and unloads the model with one click, shows the live speed and the experts each token goes through, puts every
+server setting in a form and has a built-in benchmark. It installs into the same folder and layout as the zip below,
+so either can update or repair what the other installed.
 
 **The zip:** download `Nibbler-<version>-win-arm64.zip` from the [releases](https://github.com/HelgeMagnusKeck/Nibbler/releases), unpack it and
 double-click **`Install Nibbler.cmd`**.
@@ -404,4 +407,5 @@ external program that Nibbler runs when it is on the PATH, never linked or shipp
 
 ---
 
-<sub>The banner is made from text: `docs/readme/banner.py` writes `banner.svg`, and `stats.py` writes the scoreboard `stats.svg`.</sub>
+<sub>The pictures are made by code: `docs/brand/mark.py` holds the mark (a brain with a Pac-Man mouth) and writes
+its SVGs, `docs/readme/banner.py` writes `banner.svg`, and `stats.py` writes the scoreboard `stats.svg`.</sub>

@@ -21,6 +21,10 @@
 #include "src/engine/mrope.h"
 #include "src/engine/policy.h"
 
+namespace fp4::server {
+class RouteLog;
+}
+
 namespace fp4::engine {
 
 struct BatchConfig {
@@ -76,6 +80,7 @@ struct BatchRequest {
     std::function<void(const BatchDone&)> done;
     std::function<bool()> cancelled;          // polled before every step
     std::function<void(int slot)> prompt_read;   // tests: the prompt is read (slot holds prompt[0 .. P-2])
+    uint64_t route_tag = 0;                   // the model view: RouteRecord::request of this request's routes
 };
 
 class Batch {
@@ -87,6 +92,9 @@ public:
     // One step: retire cancelled requests, admit queued ones, then one decode round and/or one prompt slice.
     // false: a GPU error the batch could not attribute to one request (the core is then unusable).
     bool step(std::string* error);
+    // The model view (src/server/routes.h): while the log is watched, every decode round appends a record per kept
+    // row (route_rows.h) with the row's routed experts (Core::routes). Null (the default): nothing.
+    void set_routes(server::RouteLog* log) { routes_ = log; }
     bool busy() const;
     int queued() const { return static_cast<int>(queue_.size()); }
     int running() const;
@@ -97,6 +105,7 @@ public:
         State state = State::idle;
         int prompt = 0, read = 0, cached = 0, generated = 0, max_tokens = 0, pos = 0;
         double tok_s = 0, ttft_ms = -1, prompt_ms = -1;
+        double read_ms = 0;          // reading time up to `read` (the last step that moved it)
         float tokens_per_round = 0;
         int64_t drafts_offered = 0, drafts_accepted = 0;
     };
@@ -128,6 +137,7 @@ private:
     uint64_t next_id_ = 1, rounds_ = 0;
     double last_round_ms_ = 0;
     int last_round_rows_ = 0;
+    server::RouteLog* routes_ = nullptr;
 };
 
 }  // namespace fp4::engine

@@ -472,7 +472,7 @@ __device__ __forceinline__ void route_row(const float* l, int lane, const int* f
 // e = thread e): topk_kernel, and the last router CTA of start_kernel (CG: logits read from L2).
 template <bool CG>
 __device__ __forceinline__ void topk_body(const float* lg, int n, int* idx, float* wts, MoeJob* jobs, int* njobs,
-                                          int* nexp, const int* force) {
+                                          int* nexp, const int* force, uint8_t* route, int route_ld) {
     constexpr int kPairWarps = kMoeMaxRows * kMoeTopK / 32;   // 8
     __shared__ int sidx[kMoeMaxRows * kMoeTopK];
     __shared__ int cw[kPairWarps][kMoeExperts];   // pairs of expert e in pair warp w
@@ -488,6 +488,8 @@ __device__ __forceinline__ void topk_body(const float* lg, int n, int* idx, floa
             idx[row * kMoeTopK + lane] = ek;
             wts[row * kMoeTopK + lane] = wk;
             sidx[row * kMoeTopK + lane] = ek;
+            // the route copy (MoeLayer::route): one byte more per (row, rank), nothing waits on it
+            if (route) route[static_cast<size_t>(row) * route_ld + lane] = static_cast<uint8_t>(ek);
         }
     }
     __syncthreads();
@@ -540,10 +542,11 @@ __device__ __forceinline__ void topk_body(const float* lg, int n, int* idx, floa
 }
 
 __global__ void __launch_bounds__(1024) topk_kernel(const float* lg, const int* n_live, int ncap, int* idx,
-                                                    float* wts, MoeJob* jobs, int* njobs, int* nexp, const int* force) {
+                                                    float* wts, MoeJob* jobs, int* njobs, int* nexp, const int* force,
+                                                    uint8_t* route, int route_ld) {
     ptx::pdl_trigger();
     ptx::pdl_wait();
-    topk_body<false>(lg, n_live ? min(ncap, *n_live) : ncap, idx, wts, jobs, njobs, nexp, force);
+    topk_body<false>(lg, n_live ? min(ncap, *n_live) : ncap, idx, wts, jobs, njobs, nexp, force, route, route_ld);
 }
 
 // The start of a decode MoE call in one launch: CTAs 0 .. rctas - 1 run the router's tiles (RouterP, as its own
@@ -560,6 +563,8 @@ struct StartTopk {
     int* nexp;
     const int* force;
     unsigned* cnt;
+    uint8_t* route;
+    int route_ld;
 };
 // SF: the shared stage's format (kSfBf16, kSfK8, kSfNvfp4: MoeLayer::sh_gu4, 4 steps per load).
 constexpr int kSfBf16 = 0, kSfK8 = 1, kSfNvfp4 = 2;
@@ -583,7 +588,7 @@ __global__ void __launch_bounds__(256) start_kernel(RouterP pr, SP ps, int K, in
     __threadfence();
     ptx::pdl_wait();   // (returned already in run: n_live is the previous kernels')
     topk_body<true>(pr.lg, tk.n_live ? min(tk.ncap, *tk.n_live) : tk.ncap, tk.idx, tk.wts, tk.jobs, tk.njobs, tk.nexp,
-                    tk.force);
+                    tk.force, tk.route, tk.route_ld);
 }
 
 struct Shape {
@@ -1137,7 +1142,7 @@ cudaError_t moe(const MoeLayer& L, const float* x, int ldx, float* out, int ldo,
     const bool a8 = k8 && s.a8x;
     RouterP rp{};
     rp.n_live = n_live, rp.n = ncap, rp.wr = u8(L.router), rp.wg = u8(L.gate_vec), rp.x = x, rp.ldx = ldx, rp.lg = s.logits;
-    const StartTopk tk{n_live, ncap, s.idx, s.w, s.jobs, s.njobs, s.nexp, L.force, s.start_cnt};
+    const StartTopk tk{n_live, ncap, s.idx, s.w, s.jobs, s.njobs, s.nexp, L.force, s.start_cnt, L.route, L.route_ld};
     if (!a8 && k8) {   // router, top-k and shared gate+up side by side in one launch (start_kernel)
         SharedGu8P p{};
         p.n_live = n_live, p.n = ncap, p.w = L.sh_gu8.w, p.scale = L.sh_gu8.scale, p.x = x, p.ldx = ldx, p.hs = s.hs, p.xh = s.xh;
@@ -1157,7 +1162,7 @@ cudaError_t moe(const MoeLayer& L, const float* x, int ldx, float* out, int ldo,
     } else {   // dense_a8 shared expert: router, top-k, x quantized, shared gate+up W8A8
         if ((e = stage<kBF16, float>(rp, kMoeHidden, pl.router, 17, ncap, st, pdl)) != cudaSuccess) return e;
         if ((e = launch(topk_kernel, 1, 1024, 0, st, pdl, static_cast<const float*>(s.logits), n_live, ncap, s.idx,
-                        s.w, s.jobs, s.njobs, s.nexp, L.force)) != cudaSuccess)
+                        s.w, s.jobs, s.njobs, s.nexp, L.force, L.route, L.route_ld)) != cudaSuccess)
             return e;
         if ((e = prod8a8_quantize(XFmt::f32, x, ldx, kMoeHidden, s.a8x, kMoeHidden, s.a8xs, ncap, n_live, st, pdl)) !=
             cudaSuccess)

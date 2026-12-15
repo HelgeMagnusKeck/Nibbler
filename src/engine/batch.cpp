@@ -2,6 +2,9 @@
 // rounds (see batch.h).
 #include "src/engine/batch.h"
 
+#include "src/engine/route_rows.h"
+#include "src/server/routes.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -71,6 +74,9 @@ struct Batch::Running {
     std::vector<const uint16_t*> rows;
     Clock::time_point added, read_start, decode_start;
     double queued_ms = 0, prompt_ms = -1, ttft_ms = -1;
+    // From read_start to the last step that moved the position: /slots' read_ms, so that a reading speed taken from
+    // its changes and prefill_done's always pairs tokens with the time they took (a chunk part moves neither).
+    double read_ms = 0;
 };
 
 Batch::Batch(Core& core, ConvCache* cache, const BatchConfig& cfg) : core_(core), cache_(cache), cfg_(cfg) {
@@ -113,6 +119,7 @@ Batch::SlotView Batch::view(int s) const {
     v.read = r.state == State::decoding ? v.prompt : std::min(v.pos, v.prompt);
     v.ttft_ms = r.ttft_ms;
     v.prompt_ms = r.prompt_ms;
+    v.read_ms = r.state == State::waiting ? 0.0 : r.state == State::decoding ? r.prompt_ms : r.read_ms;
     if (r.gen) {
         v.generated = r.gen->generated();
         v.drafts_offered = r.gen->drafts_offered(), v.drafts_accepted = r.gen->drafts_accepted();
@@ -278,10 +285,14 @@ bool Batch::read_piece(Running& r, bool alone, std::string* error) {
     if (core_.prompt_slot() == s) {   // inside a segment
         // A segment is often the whole prompt (32K: four 8K chunks): without this, return_progress clients and the
         // agents view saw 0 % until the read was over. After every whole chunk the position is how far the read is.
-        if (r.req.progress && !core_.prompt_mid_chunk()) r.req.progress(core_.position(s), P, r.cached);
+        if (!core_.prompt_mid_chunk()) {
+            r.read_ms = ms_since(r.read_start);
+            if (r.req.progress) r.req.progress(core_.position(s), P, r.cached);
+        }
         return true;
     }
     const int pos = core_.position(s);
+    r.read_ms = ms_since(r.read_start);
     if (std::find(r.points.begin(), r.points.end(), pos) != r.points.end())
         if (!cache_->snapshot(r.conv, &err)) {
             *error = err;
@@ -290,7 +301,7 @@ bool Batch::read_piece(Running& r, bool alone, std::string* error) {
     if (r.req.progress) r.req.progress(pos, P, r.cached);
     if (pos >= body) {
         r.state = State::decoding;
-        r.prompt_ms = ms_since(r.read_start);
+        r.prompt_ms = r.read_ms = ms_since(r.read_start);
         r.decode_start = Clock::now();
         reading_ = -1;
         if (r.req.prompt_read) r.req.prompt_read(s);
@@ -420,6 +431,19 @@ bool Batch::decode_round(std::string* error) {
     ++rounds_;
     last_round_ms_ = ms, last_round_rows_ = rows;
     if (n > 1) cost_.observe(rows, any_drafter, ms);
+    // the model view: the kept rows of every slot with the tokens they processed, taken before finish() (which
+    // overwrites the leaves the spans point at); recorded after it, cut to the tokens it delivered
+    const uint8_t* route = routes_ && routes_->watched() ? core_.routes() : nullptr;
+    int route_row[kMaxWindow], route_n[kMaxWindowSlots]{}, route_off[kMaxWindowSlots]{};
+    int32_t route_tok[kMaxWindow];
+    if (route)
+        for (size_t k = 0, at = 0; k < order.size() && k < static_cast<size_t>(kMaxWindowSlots); ++k) {
+            route_n[k] = route_rows(in[k], out[k], row0[static_cast<size_t>(order[k])], kMaxWindow, route_row + at,
+                                    route_tok + at);
+            route_n[k] = std::min(route_n[k], kMaxWindow - static_cast<int>(at));
+            route_off[k] = static_cast<int>(at);
+            at += static_cast<size_t>(route_n[k]);
+        }
     for (size_t k = 0; k < order.size(); ++k) {
         const int i = order[k];
         const int s = ds[static_cast<size_t>(i)];
@@ -430,6 +454,11 @@ bool Batch::decode_round(std::string* error) {
             continue;
         }
         if (r.ttft_ms < 0) r.ttft_ms = ms_since(r.added);
+        if (route && k < static_cast<size_t>(kMaxWindowSlots)) {
+            const int nr = std::min(route_n[k], static_cast<int>(rd.tokens.size()) + 1);
+            for (int j = route_off[k]; j < route_off[k] + nr; ++j)
+                routes_->push(r.req.route_tag, s, route_tok[j], route + static_cast<size_t>(route_row[j]) * kLayers * 8);
+        }
         if (r.req.tokens) r.req.tokens(rd);
         if (rd.finish != kFinishNone) complete(s, rd.finish, "");
     }
@@ -514,7 +543,7 @@ bool Batch::step(std::string* error) {
             Running& r = *slots_[static_cast<size_t>(reading_)];
             if (core_.position(reading_) >= static_cast<int>(r.req.prompt.size()) - 1) {   // all of it was cached
                 r.state = State::decoding;
-                r.prompt_ms = ms_since(r.read_start);
+                r.prompt_ms = r.read_ms = ms_since(r.read_start);
                 r.decode_start = Clock::now();
                 if (r.req.prompt_read) r.req.prompt_read(reading_);
                 reading_ = -1;

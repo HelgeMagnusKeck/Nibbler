@@ -11,6 +11,7 @@ add_executable(server_tests
     dashboard_tests.cpp
     vision_tests.cpp
     fetch_tests.cpp
+    routes_view_tests.cpp
     client.cpp
     client.h
     check.h

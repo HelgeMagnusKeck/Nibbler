@@ -7,7 +7,7 @@ only when the owner decides to publish.
 
 ```powershell
 pwsh -File tools\release\build-release.ps1     # build\relbuild\bin\nibbler.exe: NIBBLER_RELEASE, no private strings
-pwsh -File tools\release\package.ps1 -Version 0.2.1   # side file and tokenizer from NIBBLER_MODELS, else the
+pwsh -File tools\release\package.ps1 -Version 0.3.0   # side file and tokenizer from NIBBLER_MODELS, else the
                                                 # installed %LOCALAPPDATA%\Nibbler\models (-SideFile, -TokenizerDir)
 ```
 

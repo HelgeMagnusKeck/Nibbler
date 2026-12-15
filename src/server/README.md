@@ -60,6 +60,7 @@ FakeEngine checks it again.
 | `GET /api/monitor`, `?id=`; `POST /api/monitor/clear` | Last 100 requests; detail with input (indented as Basalt, so llmtop splits the messages), reasoning, answer, tool calls, usage, as they stream. |
 | `GET /api/agents?window=S` | The monitor's requests as agents (agents.h, for the dashboard page), conversations active in the last S seconds (default 10800): `{"now", "agents": [{key, title, state, kind, requests, tools, ctx_tokens, slot, started_at, last_at, active}]}`, working ones first. 400 for a window that is not a number >= 0. |
 | `GET /api/agents/detail?key=K` | One agent's task, latest instruction, error, and its latest request's thinking, answer and tool calls (main argument), unwrapped: `{"key", "lines": [{"kind": "text\|thinking\|answer\|call\|info", "s"}]}`; `info` lines head the sections. 404 for an unknown key, 400 without one. |
+| `GET /api/routes?since=N` | The model view (below): the routed experts of the tokens the engine ran after record N, `{"layers": 40, "experts": 256, "next", "dropped", "tokens": [{"seq", "request", "slot", "id", "text", "experts": [320 ints]}]}`. since 0 or absent: the newest 64. At most 512 tokens per answer. 400 for a since that is not a number. |
 | `POST /v1/chat/completions` | Plain and streamed; `image_url` / `video_url` parts with data: URLs (below); reasoning_effort, tools/tool_choice (forced call), stop strings, logprobs/top_logprobs, return_progress, stream_options.include_usage, seed, sampling ranges as Basalt; keep-alive comments while the prompt is read. |
 | `POST /v1/completions` | Raw prompt (special tokens parsed), plain and streamed; `<\|image_pad\|>` / `<\|video_pad\|>` refused (a raw prompt has no pictures). |
 | `POST /v1/messages` (also `/v1/v1/...`) | Anthropic Messages as Basalt 0.7.1 (dialects.cpp rewrites it as a chat request, writers.cpp answers): system blocks, text/image (base64 source)/thinking/tool_use/tool_result blocks, tools with `input_schema`, `tool_choice` auto/any/tool/none, `thinking` disabled/enabled with `budget_tokens`, `output_config.effort`, `stop_sequences` (no limit; `stop_reason` `stop_sequence` with the string), typed SSE events (`message_start`, `content_block_*`, `message_delta` with usage and timings, `message_stop`, `error`). Unknown model 404 `not_found_error`. |
@@ -291,10 +292,40 @@ says so too); `embed.cmake` compiles it into the exe as a generated header, so e
 It reads only `/health`, `/props`, `/slots`, `/metrics`, `/api/agents` and `/api/agents/detail`, all from snapshots
 and the monitor, never waiting for the launch thread: `/metrics` then `/slots` every 1.5 s, the agents every 3 s (6 s
 while a panel is open; its detail every 1.5 s), `/props` every 30 s; about 2 requests per second, every 10 s (agents
-30 s) while the tab is hidden. The speeds are llmtop's: the deltas of `/metrics`' totals plus the running slots. With
+30 s) while the tab is hidden. The speeds are llmtop's: the deltas of `/metrics`' totals plus the running slots; reading
+is over its own time (the deltas of `totals.prompt_ms` plus the slots' `read_ms`), not the time between polls. With
 `--api-key` the page itself loads without the key, asks for it at the first 401, keeps it in the browser's
 localStorage and sends it as `Authorization: Bearer`. Without a key the Host check applies as on every route
 (127.0.0.1, an IP, the PC's name); to open it from another PC, start the server with `--host 0.0.0.0` (and a key).
+
+## Model view (`GET /api/routes`, `routes.h`, `Engine::routes`)
+
+For the Nibbler App's grid of 40 layers x 256 routed experts. Per token a decode round ran through the model one
+record (engine_api.h `RouteRecord`, 344 bytes): `seq` (global, from 1, +1 per record), `request` (the submit id),
+`slot`, `token`, and `experts[40][8]`, each layer's 8 experts in rank order (rank 0 = largest router probability).
+
+What a record shows: **the experts that processed token X** (whose outputs chose the token after X). A decode round
+runs a slot's rows [anchor, d_1, ..]; row j processes the token at position p + j. The kept rows are exactly the
+tokens that entered the sequence: the anchor (the previous round's last token, or the prompt's last token in the
+first round) and the kept drafts (= the round's written tokens but its last). A kept leaf of the draft tree replaces
+row 1 by the leaf's own row; forced rows (ThinkControl) are all kept. So a request's records are its last prompt
+token, then every written token but the last one, which never runs through the model (src/engine/route_rows.h).
+The newest written token's record therefore comes with the next round.
+
+The answer, layer-major: `experts[l * 8 + k]` = layer l, rank k. `next` is the since of the next poll (one after the
+last record returned, or where the log stands). `dropped` is true when records between since and the first returned
+one are gone (the log keeps the newest 4,096, about 16 s at 256 tok/s) or since was ahead of the log (a server
+restart: the newest 64 then). `text` is the token's own bytes as UTF-8 (part of a character becomes U+FFFD). Same
+key rule as the other `/api` routes. The route is cheap: buffers per HTTP thread, one copy of the records out of
+the log, about 1.4 KB of JSON per token.
+
+`routes.h` is the log both engines use: a ring of 4,096 cells, each a seqlock of its own (record as atomic words),
+one writer (the launch thread, never waits: 64 ns per record measured with the test pattern) and any readers (a cell
+the writer lapped during the copy is skipped and counted as dropped). A read marks the log watched; the real engine
+records only while it was read in the last 2 s, so with no viewer a round's host work is one clock read. On the GPU
+the top-k kernel of every MoE layer writes the bytes into pinned mapped memory whether watched or not (no node, no
+sync; src/engine/README.md "Model view"). The FakeEngine records every round (watched or not, for deterministic tests)
+with synthetic routes: per layer 5 hot experts that drift (a rank moves every 48 tokens) and 3 that change per token.
 
 ## FakeEngine (`fake_engine.h`)
 
@@ -310,7 +341,12 @@ whose turn holds an unclosed `<tool_call>` (a forced opening) gets the rest of t
 the rules above (an invalid spec is refused like a bad prompt), hashes every span's rows, keeps the owners until the
 request is done, and `seen()` gives the last 64 submissions (prompt length, pads, spans with keys and row hashes).
 
-## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard|vision]`, 12 s)
+## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard|vision|fetch|modelview]`, 12 s)
+
+- modelview (`routes_view_tests.cpp`): `/api/routes` with the FakeEngine: the form (40 x 8 distinct ids < 256 per
+  record), one request's records against its written text (the prompt's last token first, then every written token
+  but the end token), seq continuity while polling during a 600-token request, since 0 (newest 64), the 512 cap, a
+  since ahead of the log, a lapped ring (dropped, then on without a gap), bad since values (400), the key rule.
 
 - golden: the 27 captured Basalt requests (tests/golden/basalt/agent and chat) with Basalt's ids and logprobs as
   scripts: prompt ids, key order, content, reasoning, tool calls, finish, usage, cached tokens, logprobs, stream

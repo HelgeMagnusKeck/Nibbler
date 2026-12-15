@@ -1070,6 +1070,28 @@ Not kept: an L2 prefetch of out_proj's weights by GDN prep (bulk prefetches hold
 per-line prefetches queue ahead of its loads: prep lost more than out_proj gained), and the start kernel with
 several CTAs per SM.
 
+## Model view (2026-12-14, branch pr-routes)
+
+`GET /api/routes` (src/server/README.md "Model view") shows per written token the 8 routed experts of all 40 MoE
+layers. How the engine gets them without costing tokens per second:
+
+- GPU: `kern::MoeLayer::route` / `route_ld`. The top-k body (decode `start_kernel`'s last router CTA, or `topk_kernel`
+  with dense_a8) already stores each row's 8 experts into the scratch's `idx`; beside that store it writes them as
+  bytes to `route[row * 320 + layer * 8 + rank]`, a 10 KB pinned mapped buffer (`Core::routes()`, [32][40][8]). Set in
+  the full windows' graphs only (decode, score; not prompt chunks, which run `moe_prompt`, nor the debug graph). No
+  node, no launch, no sync, no allocation: per round rows x 8 bytes per layer more (at most 256 B per layer, 10 KB per
+  round) from 8 lanes of one warp, stores nothing waits on. Always on (not gated): the cost is far below anything
+  measurable, and a gate would need a graph update or a device flag read in the kernel, which costs more than the store.
+  The arithmetic is untouched (the same bits; the orchestrator's identity run checks it).
+- Host: after `Core::window` returns (it waits for the done word, so the buffer is complete), `Batch::decode_round`
+  takes per slot the kept rows and the tokens they processed (`route_rows.h`, before `finish()`, whose next drafts
+  overwrite the leaves the spans point at), and after `finish()` pushes one record per row, cut to the tokens
+  delivered (the host cut of stop ids beyond kMaxStopIds). Only while the route log is watched (read in the last 2 s);
+  else the round's extra host work is one `steady_clock` read. Watched: about 4 records x 64 ns per round.
+- Mapping (route_rows.h, tests/engine engine_routes_tests): row j of a slot processes the token at p + j; kept rows
+  0..keep-1 hold the anchor and the kept drafts (row j >= 1 ran t_{j-1}); a kept leaf (taken > 0, keep 2): its own row
+  W + taken - 1 after the chain ran t_0 = the leaf; forced rounds keep every row.
+
 ## Tests (`tests/forward`)
 
 - `ref`, `golden`, `greedy` as in M1. `window [short|long|pair]`: every W in 1..32 and every k against the 1-row path

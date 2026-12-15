@@ -159,6 +159,7 @@ struct SlotStatus {
     int64_t drafts_offered = 0, drafts_accepted = 0;
     double ttft_s = -1.0;           // engine clock from submit to the first token, < 0 before it
     double prompt_ms = -1.0;        // < 0 while the prompt is read
+    double read_ms = 0.0;           // engine time the prompt has been read for, up to prefill_done's last move
 };
 
 inline constexpr int kMaxSlots = 64;
@@ -181,6 +182,26 @@ struct Settings {
     double kv_gib = 0;              // the KV pool (the conversation cache) in GiB; 0: auto, from the free GPU share
 };
 
+// The model view (GET /api/routes, src/server/README.md "Model view"): per token a decode round ran through the model,
+// the 8 routed experts each of the 40 MoE layers chose for it, in rank order (rank 0 = largest probability). What a
+// record shows is "the experts that processed token X": the experts whose outputs led to the token after X. So a
+// request's records are its last prompt token, then every written token but the last (which is never run through the
+// model); a record arrives one round after its token was written when it was a round's last token.
+inline constexpr int kRouteLayers = 40, kRouteExperts = 256, kRouteTopK = 8;
+struct RouteRecord {
+    uint64_t seq = 0;               // global, increasing by 1 per record, from 1
+    SlotId request = 0;             // the request (submit()'s id)
+    int32_t slot = 0;               // the row it ran in (SlotStatus's index)
+    int32_t token = 0;              // the token the experts processed
+    uint8_t experts[kRouteLayers][kRouteTopK]{};
+};
+// What a read of the route log came to.
+struct RouteRead {
+    uint64_t next = 1;              // the seq to ask with next time
+    bool dropped = false;           // records between `since` and the first returned one are gone (or since was ahead)
+};
+inline constexpr size_t kRouteFresh = 64;   // since = 0: at most the newest this many (a new viewer starts live)
+
 class Engine {
 public:
     virtual ~Engine() = default;
@@ -197,6 +218,14 @@ public:
     // M4 addition: true if submit() honours RequestSpec::think. The default keeps every engine working: the server
     // then ends the thinking itself with a second pass, which the conversation cache (A17) makes cheap.
     virtual bool think_control() const { return false; }
+    // Model view addition: the route records after `since` (since = 0: the newest kRouteFresh), oldest first, at most
+    // out.size(); any thread, never blocks the launch thread. A read also tells the engine someone is watching: an
+    // engine may record routes only while it was read in the last 2 s. The default: an engine without routes.
+    virtual size_t routes(uint64_t since, std::span<RouteRecord> out, RouteRead* read) const {
+        (void)out;
+        if (read) *read = RouteRead{since ? since : 1, false};
+        return 0;
+    }
 };
 
 }  // namespace fp4

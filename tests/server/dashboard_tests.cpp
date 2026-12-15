@@ -49,7 +49,7 @@ void test_dashboard(const text::Tokenizer& tok) {
         for (const char* st : {"waiting", "reading", "thinking", "writing", "calling", "tool", "done", "error"})
             expect(page.find("    " + std::string(st) + ": { color: \"--") != std::string::npos, "the page knows the state %s", st);
         expect(page.find("error: { color: \"--critical\"") != std::string::npos &&
-                   page.find(".state.error { color: var(--critical); }") != std::string::npos,
+                   page.find(".state.error { color: var(--critical-text); }") != std::string::npos,
                "the page shows an error in red");
         // Nothing from another site: the only address in it is the SVG namespace.
         size_t at = 0, foreign = 0;

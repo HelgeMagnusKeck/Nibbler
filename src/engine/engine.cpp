@@ -27,6 +27,7 @@
 #include "src/engine/core.h"
 #include "src/engine/generate.h"
 #include "src/server/engine_api.h"
+#include "src/server/routes.h"
 
 namespace fp4 {
 namespace {
@@ -219,6 +220,10 @@ public:
 
     bool think_control() const override { return think_control_; }
 
+    size_t routes(uint64_t since, std::span<RouteRecord> out, RouteRead* read) const override {
+        return routes_.read(since, out, read);
+    }
+
 private:
     void run(std::promise<std::string>& ready) {
         engine::Core::pin_launch_thread();
@@ -244,6 +249,7 @@ private:
         n_ctx_ = std::min(core_->max_context(), core_->kv_tokens());
         cache_ = std::make_unique<engine::ConvCache>(*core_);
         batch_ = std::make_unique<engine::Batch>(*core_, cache_.get(), engine::BatchConfig{});
+        batch_->set_routes(&routes_);
         trace_.open();
         ready.set_value(std::string());
         for (;;) {
@@ -297,6 +303,7 @@ private:
         // mode, a seed no longer repeats the text); NIBBLER_SPEC=match brings back seed-exact output
         cfg.spec = std::getenv("NIBBLER_SPEC") ? -1 : 1;
         b.want_info = r->top_logprobs >= 0;
+        b.route_tag = r->id;
         r->fin.prompt_tokens = static_cast<int32_t>(r->ids.size());
         const auto t0 = Clock::now();
         b.cancelled = [r] { return r->cancel.load(std::memory_order_relaxed); };
@@ -386,6 +393,7 @@ private:
             st.drafts_offered = v.drafts_offered, st.drafts_accepted = v.drafts_accepted;
             st.ttft_s = v.ttft_ms >= 0 ? v.ttft_ms / 1000.0 : -1.0;
             st.prompt_ms = v.prompt_ms;
+            st.read_ms = v.read_ms;
         }
         std::lock_guard lock(snap_mu_);
         snap_ = s;
@@ -398,6 +406,7 @@ private:
         return !(e && e[0] == '0');
     }();
     LoopTrace trace_;
+    server::RouteLog routes_;   // the model view (GET /api/routes): filled by the batch while someone reads it
     std::unique_ptr<engine::Core> core_;
     std::unique_ptr<engine::ConvCache> cache_;
     std::unique_ptr<engine::Batch> batch_;

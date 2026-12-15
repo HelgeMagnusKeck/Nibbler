@@ -407,6 +407,11 @@ public:
     int last_experts(std::string* error) const;
     // NIBBLER_TRIM_STATS (measurement): every row's routed experts of the last full round, [40][32][8]; else null.
     const int32_t* expert_stats() const;
+    // The model view (README "Model view"): every row's routed experts of the last full window (decode, score),
+    // [kMaxWindow][kLayers][8] bytes in rank order, row r of the window at r * kLayers * 8 (the leaves after their
+    // slot's chain, as row_result). Pinned mapped host memory the top-k kernels write inside the graph: valid after
+    // window() returns, until the next window or prompt read. Rows beyond the window's live rows are stale.
+    const uint8_t* routes() const;
     // Host clocks of the last step(): the cudaGraphLaunch call and the spin wait for the done word after it (us).
     double last_launch_us() const;
     double last_wait_us() const;

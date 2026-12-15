@@ -464,6 +464,8 @@ struct Core::Impl {
     int32_t* force_host = nullptr;            // [40][8], mapped; force_dev points at its device view
     int32_t* xstat_host = nullptr;            // NIBBLER_TRIM_STATS: [40][32][8] every row's experts, mapped
     int32_t* xstat_dev = nullptr;
+    uint8_t* route_host = nullptr;            // [32][40][8] every row's routed experts of the last full window, mapped
+    uint8_t* route_dev = nullptr;             // (written by the MoE's top-k kernel: MoeLayer::route, GET /api/routes)
 
     // graphs: per bucket the prompt form (no head), the full round (head, accept, commits) and the full round with
     // the drafter block for 1, up to 4 and up to 8 slots; per chunk bucket the prompt chunk, whole and in parts; the
@@ -1074,6 +1076,12 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
     if (!m4) return std::unexpected(m4.error());
     force_host = static_cast<int32_t*>(m4->host), force_dev = static_cast<int32_t*>(m4->dev);
     for (int i = 0; i < kLayers * 8; ++i) force_host[i] = -1;
+    {   // the route copy (README "Model view"): 10 KB the top-k kernels of the full windows write beside their idx
+        auto m9 = arena->mapped(static_cast<size_t>(kRows) * kLayers * 8, "mapped: routes");
+        if (!m9) return std::unexpected(m9.error());
+        route_host = static_cast<uint8_t*>(m9->host), route_dev = static_cast<uint8_t*>(m9->dev);
+        std::memset(route_host, 0, static_cast<size_t>(kRows) * kLayers * 8);
+    }
     if (const char* e = std::getenv("NIBBLER_TRIM_STATS"); e && *e) {
         auto m8 = arena->mapped(kLayers * kRows * 8 * 4, "mapped: expert stats");
         if (!m8) return std::unexpected(m8.error());
@@ -2262,6 +2270,7 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
         if (fam & kMoe) {
             kern::MoeLayer M = moe[l];
             if (debug) M.force = force_dev + 8 * l;
+            if (full && !debug) M.route = route_dev + 8 * l, M.route_ld = kLayers * 8;   // [row][layer][rank]
             FP4_CUDA(kern::moe(M, X, kH, Y, kH, rows, nlive, moe_s, s));
             count(3, moe_s.a8x ? 8 : 4);   // start (router + top-k + shared gate+up), routed gate+up, down, shared down
             if (xstat_dev && full && !debug)
@@ -3611,6 +3620,8 @@ int Core::last_experts(std::string* error) const {
 }
 
 const int32_t* Core::expert_stats() const { return impl_->xstat_host; }
+
+const uint8_t* Core::routes() const { return impl_->route_host; }
 
 bool Core::read_logits(float* dst, std::string* error) const { return read_logits_row(0, dst, error); }
 

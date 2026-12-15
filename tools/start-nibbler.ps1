@@ -130,7 +130,7 @@ $title = "Nibbler server :$Port"
 # The window's command: its title, the server with its output also in the log
 # -PromptK8 sets NIBBLER_PROMPT_K8 in the server's window only; empty leaves whatever this shell has
 $envSet = switch ($PromptK8) { 'on' { "`$env:NIBBLER_PROMPT_K8 = '1'; " } 'off' { "`$env:NIBBLER_PROMPT_K8 = '0'; " } default { '' } }
-# On top of the window, like a login banner: the README's critter and logo (banner.ps1), then one line about this
+# On top of the window, like a login banner: the brain mark and the word NIBBLER (banner.ps1, as the README's), then one line about this
 # server. Only on the screen, not in the log; a banner that fails does not stop the server.
 $ctxText = if ($Ctx % 1024 -eq 0) { "$($Ctx / 1024)K" } else { "$Ctx" }
 $info = "port $Port  |  $ctxText context  |  $Slots slots  |  $buildName  |  $env:COMPUTERNAME"

@@ -38,6 +38,11 @@ struct MoeLayer {
     // replace row r's top-8 choice when force[8 r] >= 0. The row's weights are then its own softmax probabilities
     // of these experts, renormalised in rank order (step 4 unchanged). Read after the PDL wait.
     const int* force = nullptr;
+    // The route copy (moe() only; nullptr = off): the top-k kernel also stores row r's 8 experts in rank order as
+    // bytes at route[r * route_ld + 0..7] (the engine: pinned mapped host memory, [rows][40 layers][8], for the
+    // live model view of GET /api/routes). A store beside idx's: no kernel, no wait, the same bits.
+    uint8_t* route = nullptr;
+    int route_ld = 0;
     // Stage 2 (design A6, README "Shared expert as K8"): when sh_gu8.w is set, the shared expert runs as K8 (int8
     // rows + f32 row scale, src/kern/prod k8.h): sh_gu8 = the interleaved gate+up [1024][2048], sh_dn8 = down
     // [2048][512], both with the K-plans of moe_plans() (sh_gu, sh_down); they replace sh_gu and sh_down. The gate

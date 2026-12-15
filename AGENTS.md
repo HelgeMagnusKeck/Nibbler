@@ -48,7 +48,7 @@ Every decision is questioned and every claim is measured on this machine.
 ## Model files
 
 Since 2026-12-11 the model files live in the Nibbler installation, `%LOCALAPPDATA%\Nibbler\models`
-(`%USERPROFILE%\AppData\Local\Nibbler\models`): `qwen4-nvfp4\` (the checkpoint), `dflash2\` (the drafter) and
+(`<models>`): `qwen4-nvfp4\` (the checkpoint), `dflash2\` (the drafter) and
 `w4\dense-nvfp4.safetensors` (the public dense_w4 side file). `<models>` no longer exists. Set
 `NIBBLER_MODELS` to that folder: development builds and tests then take their default paths from it
 (`src/model/devdirs.h`); programs that take `--models`, `--model-dir` or a path argument can be given it directly.

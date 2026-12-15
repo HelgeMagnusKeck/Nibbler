@@ -71,6 +71,7 @@ struct ApiServer::Impl {
     void metrics_route(net::Response& res);
     void monitor_route(net::Request& req, net::Response& res);
     void agents_route(net::Request& req, net::Response& res, std::string_view path);
+    void routes_route(net::Request& req, net::Response& res);
     void apply_template(net::Request& req, net::Response& res);
     void tokenize(net::Request& req, net::Response& res);
     void detokenize(net::Request& req, net::Response& res);

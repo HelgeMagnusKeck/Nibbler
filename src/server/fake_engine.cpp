@@ -16,6 +16,7 @@
 #include <unordered_map>
 
 #include "src/json/json.h"
+#include "src/server/routes.h"
 #include "src/server/util.h"
 
 namespace fp4::server {
@@ -58,6 +59,8 @@ struct Job {
     int64_t emitted = 0;   // ids delivered: planned ones and those the engine wrote on its own
     int64_t pos = 0;       // position in the planned reply
     int64_t rounds = 0;
+    int64_t routed = 0;    // route records made (the model view): the k of the next one
+    int32_t anchor = -1;   // the newest token not yet "run through the model": the prompt's last, then each round's last
     std::vector<int32_t> written;
     double t_submit = 0, t_prefill = 0, t_decode = 0, prompt_ms = -1, ttft_ms = -1;
     std::atomic<bool> cancel{false};
@@ -74,6 +77,24 @@ struct Job {
         return -1;
     }
 };
+
+// Made-up routes for the model view that look like a model's: per layer 5 hot experts that drift slowly with the
+// token count k (a step every 48 tokens, one rank at a time) and 3 that change with every token; 8 distinct ids < 256.
+void synthetic_route(SlotId request, int64_t k, uint8_t (&out)[kRouteLayers][kRouteTopK]) {
+    for (int l = 0; l < kRouteLayers; ++l) {
+        uint64_t used[4] = {};
+        for (int r = 0; r < kRouteTopK; ++r) {
+            uint64_t h = (request * 0x9E3779B97F4A7C15ull) ^ (static_cast<uint64_t>(l) << 40) ^ (static_cast<uint64_t>(r) << 32);
+            if (r >= 5) h ^= static_cast<uint64_t>(k) * 0xD6E8FEB86659FD93ull;
+            else h ^= static_cast<uint64_t>((k + 9 * r) / 48) * 0xA0761D6478BD642Full;
+            h ^= h >> 29, h *= 0xBF58476D1CE4E5B9ull, h ^= h >> 32;
+            unsigned e = static_cast<unsigned>(h % kRouteExperts);
+            while (used[e >> 6] >> (e & 63) & 1) e = (e + 1) % kRouteExperts;
+            used[e >> 6] |= 1ull << (e & 63);
+            out[l][r] = static_cast<uint8_t>(e);
+        }
+    }
+}
 
 // A made-up but deterministic distribution: the written token first.
 TokenInfo made_up_info(int32_t id, int32_t n_top) {
@@ -117,6 +138,7 @@ struct FakeEngine::Impl {
     };
     std::vector<Script> scripts;
     Counters counters;
+    RouteLog routes;   // the model view: every round's records, watched or not (deterministic for the tests)
     SlotId next_id = 1;
     std::deque<FakeEngine::Seen> seen;   // the latest submits' media
 
@@ -458,6 +480,15 @@ struct FakeEngine::Impl {
             }
         }
         ++j.rounds;
+        if (n > 0) {   // the model view, as the engine shows it: the anchor and every id of the round but the last
+            uint8_t ex[kRouteLayers][kRouteTopK];
+            for (int i = 0; i < n; ++i) {
+                const int32_t t = i == 0 ? j.anchor : ids[i - 1];
+                synthetic_route(j.id, j.routed++, ex);
+                routes.push(j.id, j.slot, t, &ex[0][0]);
+            }
+            j.anchor = ids[n - 1];
+        }
         if (n > 0) {
             if (j.ttft_ms < 0) j.ttft_ms = mono_ms() - j.t_submit;
             j.sink->tokens({ids, static_cast<size_t>(n)},
@@ -497,6 +528,7 @@ struct FakeEngine::Impl {
             st.drafts_accepted = std::max<int64_t>(0, j->emitted - j->rounds);
             st.ttft_s = j->ttft_ms >= 0 ? j->ttft_ms / 1000.0 : -1.0;
             st.prompt_ms = j->prompt_ms;
+            st.read_ms = j->prompt_ms >= 0 ? j->prompt_ms : j->t_prefill > 0 ? now - j->t_prefill : 0.0;
         }
         std::unique_lock lock(snap_mu);
         snap = s;
@@ -578,6 +610,7 @@ struct FakeEngine::Impl {
                     j.sink->progress(p);
                     if (j.processed >= total) {
                         j.decoding = true;
+                        j.anchor = j.prompt.back();
                         j.t_decode = mono_ms();
                         j.prompt_ms = j.t_decode - j.t_prefill;
                     }
@@ -719,6 +752,10 @@ void FakeEngine::cancel(SlotId id) {
 }
 
 bool FakeEngine::think_control() const { return impl_->opt.think_control; }
+
+size_t FakeEngine::routes(uint64_t since, std::span<RouteRecord> out, RouteRead* read) const {
+    return impl_->routes.read(since, out, read);
+}
 
 StatusSnapshot FakeEngine::status() const {
     std::shared_lock lock(impl_->snap_mu);

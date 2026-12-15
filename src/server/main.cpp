@@ -39,8 +39,8 @@ std::filesystem::path exe_dir() {
 }
 
 void usage() {
+    std::printf("nibbler %s - the Nibbler server\n", fp4::server::kVersion);
     std::printf(
-        "nibbler - the Nibbler server\n"
         "  --fake                 serve with the fake engine (no GPU); without it the real engine (src/engine)\n"
         "  --host ADDR            listen address (127.0.0.1; 0.0.0.0 for the LAN)\n"
         "  --port N               port (8086)\n"
@@ -54,7 +54,7 @@ void usage() {
         "  --ctx N                context (524288)\n"
         "  --slots N              requests at once (8)\n"
         "  --kv-gib G             memory for the conversation cache in GiB (0: auto, 4..16 from the free GPU share)\n"
-        "  --build-info TEXT      /props build_info (\"basalt-compatible nibbler 0.1\": llmtop reads /metrics then)\n"
+        "  --build-info TEXT      /props build_info (\"basalt-compatible nibbler <version>\": llmtop reads /metrics then)\n"
         "  --late-system-as-user  system messages after the first become user turns (Basalt's choice)\n"
         "  --answer-room N        tokens of a thinking request's cap kept for the answer (-1 Basalt's rule, 0 off)\n"
         "  --thinking-loop N      this many equal tokens in a row end the thinking (256; 0 off)\n"

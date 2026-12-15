@@ -5,11 +5,13 @@
 #   export.ps1 -Out D:\nibbler-public               HEAD
 #   export.ps1 -Out D:\nibbler-public -Commit master
 # The private strings are not written in this file (it is exported too): they come from this machine at run time:
-# the Windows user name, git's user.email and its domain, the LAN prefix 192.168.
+# the Windows user name, git's user.email and its domain, the LAN prefix 192.168., and every line of the file
+# -PrivateWords (outside the repository; one word or name per line) for names that are not derived from this machine.
 param(
     [Parameter(Mandatory = $true)][string]$Out,
     [string]$Commit = 'HEAD',
-    [string]$ModelDir = (Join-Path $env:USERPROFILE 'Documents\LLM\RadixArk-Qwen4-35B-A3B-NVFP4'),   # for golden.bin
+    [string]$ModelDir = (Join-Path $env:LOCALAPPDATA 'Nibbler\models\qwen4-nvfp4'),                    # for golden.bin
+    [string]$PrivateWords = (Join-Path $env:USERPROFILE '.nibbler-private-words.txt'),
     [string]$Python = (Join-Path $env:USERPROFILE 'basalt\.venv\Scripts\python.exe')                  # with regex
 )
 
@@ -21,6 +23,7 @@ $Paths = [ordered]@{}
 $Paths[$Repo] = '<repo>'
 $Paths[(Split-Path -Parent $Repo)] = '<dev>'
 $Paths["$Home_\Documents\LLM"] = '<models>'
+$Paths[(Join-Path $env:LOCALAPPDATA 'Nibbler\models')] = '<models>'
 $Paths["$Home_\cuda-13.5"] = '%ProgramFiles%\NVIDIA GPU Computing Toolkit\CUDA\v13.5'
 $Paths["$Home_\basalt"] = '<basalt>'
 $Paths["$Home_\fp4-ref"] = '<ref>'
@@ -35,6 +38,13 @@ if ($email) {
     if ($domain.Length -ge 4) { $words.Add([regex]::Escape($domain)) }
 }
 $words.Add('192\.168\.\d')
+# Without the list the check would miss names no machine setting gives away: refuse to run.
+if (-not (Test-Path -LiteralPath $PrivateWords)) {
+    Write-Host "  no private word list at $PrivateWords (one word per line; -PrivateWords to point elsewhere)" -ForegroundColor Red; exit 1
+}
+foreach ($w in Get-Content -LiteralPath $PrivateWords) {
+    if ($w.Trim()) { $words.Add([regex]::Escape($w.Trim())) }
+}
 $Private = '(?i:' + ($words -join '|') + ')'
 # Public names that hold a private word: the GitHub and Hugging Face accounts of the public repositories.
 # Ignored by the scan, in exactly this spelling.

@@ -32,6 +32,8 @@ Use
   The model id is qwen4-35b-a3b-nibbler. Stop Nibbler frees the GPU memory again.
   Started with Windows (-Autostart, or "yes" when the installer asks), its window opens minimized at sign-in and
   holds about 29 GB of GPU memory until you stop it. Run the installer again to change that.
+  The Nibbler App (https://github.com/HelgeMagnusKeck/Nibbler-App) does the same from the tray: it installs,
+  starts and stops the server, edits its settings and shows the speed and the model's experts at work.
 
 Settings
   settings.json in the install folder: port, ctx (context length in tokens), slots (requests at once), listen

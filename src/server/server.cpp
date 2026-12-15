@@ -252,6 +252,7 @@ void ApiServer::Impl::dispatch(net::Request& req, net::Response& res) {
         if (path == "/metrics") return metrics_route(res);
         if (path == "/api/monitor") return monitor_route(req, res);
         if (path == "/api/agents" || path == "/api/agents/detail") return agents_route(req, res, path);
+        if (path == "/api/routes") return routes_route(req, res);
         if (path == "/v1/models" || path == "/models") return models(res, {});
         if (path.starts_with("/v1/models/")) return models(res, path.substr(11));
         for (std::string_view p : kPostRoutes) {
@@ -315,7 +316,7 @@ void ApiServer::Impl::props(net::Response& res) {
     j.kv_bool("supports_reasoning_effort", true).kv_bool("supports_system_role", true);
     j.kv_bool("supports_preserve_reasoning", true).end_obj();
     j.kv("model_path", cfg.model_path).kv("build_info", cfg.build_info);
-    j.key("nibbler").obj().kv("version", "0.1").key("capabilities").arr().str("logprobs");
+    j.key("nibbler").obj().kv("version", kVersion).key("capabilities").arr().str("logprobs");
     if (vision.images()) j.str("vision");
     if (vision.video()) j.str("video");
     j.end_arr().end_obj();
@@ -355,6 +356,11 @@ void ApiServer::Impl::slots(net::Response& res) {
         else j.kv_null("started").kv_null("path");
         if (busy && row.prompt_ms >= 0) j.kv_num("prompt_ms", round_to(row.prompt_ms, 1));
         else j.kv_null("prompt_ms");
+        // Reading time paired with prefill_done (both move when a step of the read ends): a reading speed from two
+        // polls is d(prefill_done - reused) / d(read_ms), not over the time between the polls, which a whole chunk of
+        // 8,192 tokens (about 1.4 s) would make 0 or 8,192 tokens a second.
+        if (busy) j.kv_num("read_ms", round_to(row.read_ms, 1));
+        else j.kv_null("read_ms");
         j.kv_null("accept_pos").kv_null("accept_hist").kv_null("hit").end_obj();
     }
     j.end_arr();
@@ -402,6 +408,42 @@ void ApiServer::Impl::monitor_route(net::Request& req, net::Response& res) {
         return send_json(res, 200, out);
     }
     send_json(res, 200, monitor.list_json());
+}
+
+// GET /api/routes?since=N: the model view (README "Model view"), the routed experts of the tokens the engine ran
+// since record N. Polled 15-30 times a second while the app shows it: buffers per thread, kept between calls.
+void ApiServer::Impl::routes_route(net::Request& req, net::Response& res) {
+    constexpr size_t kMaxAnswer = 512;
+    uint64_t from = 0;
+    if (const std::string_view v = req.query_value("since"); v.data() && !v.empty()) {
+        for (char c : v) {
+            if (c < '0' || c > '9' || from > (UINT64_MAX - 9) / 10)
+                return send_error(res, 400, "invalid_request_error", "since: send the next value of the last answer");
+            from = from * 10 + static_cast<uint64_t>(c - '0');
+        }
+    }
+    thread_local std::vector<RouteRecord> recs(kMaxAnswer);
+    thread_local std::string body, bytes, text;
+    RouteRead rd;
+    const size_t n = engine.routes(from, std::span<RouteRecord>(recs.data(), kMaxAnswer), &rd);
+    body.clear();
+    body.reserve(256 + n * 1400);
+    JsonOut j(body);
+    j.obj().kv_int("layers", kRouteLayers).kv_int("experts", kRouteExperts);
+    j.kv_int("next", static_cast<int64_t>(rd.next)).kv_bool("dropped", rd.dropped).key("tokens").arr();
+    for (size_t i = 0; i < n; ++i) {
+        const RouteRecord& r = recs[i];
+        bytes.assign(tok.token_bytes(r.token));
+        text.clear();
+        text::utf8_sanitize(bytes, text);   // a token may hold part of a character: U+FFFD then
+        j.obj().kv_int("seq", static_cast<int64_t>(r.seq)).kv_int("request", static_cast<int64_t>(r.request));
+        j.kv_int("slot", r.slot).kv_int("id", r.token).kv("text", text).key("experts").arr();
+        for (int l = 0; l < kRouteLayers; ++l)
+            for (int k = 0; k < kRouteTopK; ++k) j.integer(r.experts[l][k]);
+        j.end_arr().end_obj();
+    }
+    j.end_arr().end_obj();
+    send_json(res, 200, body);
 }
 
 // GET /api/agents?window=S (default 3 hours) and /api/agents/detail?key=K: the monitor's requests as agents

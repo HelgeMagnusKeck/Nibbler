@@ -75,7 +75,8 @@ void test_routes(const text::Tokenizer& tok, const std::string& repo) {
         const json::Value& row = s.root()[i];
         rows_ok = row["id"].as_int64() == static_cast<int64_t>(i) && row["is_processing"].is_bool() &&
                   row["n_ctx"].as_int64() == 524288 && row["generated"].is_integer() && row.find("reused") &&
-                  row.find("prompt_tokens") && row.find("prefill_done") && row.find("started") && row.find("tok_s");
+                  row.find("prompt_tokens") && row.find("prefill_done") && row.find("started") && row.find("tok_s") &&
+                  row.find("read_ms");
     }
     expect(rows_ok, "slots: %d %s", r.status, r.body.substr(0, 300).c_str());
 
