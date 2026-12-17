@@ -3,7 +3,8 @@
 The full numbers behind the [README's Speed section](README.md#speed), measured on one machine: the Surface Laptop
 Ultra with the NVIDIA RTX Spark N1X (128 GB, 64 GB of it given to the GPU), Windows 11 on Arm, with nothing else
 running. Every engine runs the same model, Qwen4-35B-A3B with its experts in NVIDIA's 4-bit NVFP4, and the same tests.
-All speeds are tokens per second.
+All speeds are tokens per second. How close each engine's output is to Qwen's original BF16 model (KL divergence,
+same top token, perplexity): [Accuracy against the original BF16 model](README.md#accuracy-against-the-original-bf16-model).
 
 ## The tests
 

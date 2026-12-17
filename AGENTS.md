@@ -103,6 +103,10 @@ Never create links or copies of the model files.
 - **Prose** (`tools/prosebench.py`: story, essay, explanation, letter, rewrite, translation; 2026-12-17, one session,
   mean of two runs): Nibbler 0.4.2 174 tok/s mean of the 6 (free prose 128-160, rewrite 334), Basalt 0.8.0 103,
   llama.cpp b13358 48. Drafts taken on free prose: Nibbler 34-43 %, Basalt 40-54 %, llama.cpp 16-24 %.
+- **Against Qwen's original BF16 model** (llama.cpp b13358 as reference, `tools/kld`, 2026-12-17, 16,376 positions each of
+  wikitext-2 and Nibbler's src/, chunks of 4,096): mean KLD prose / code: Nibbler 0.4.2 as served (kStageServe,
+  decode form) 0.0637 / 0.0275, prompt form 0.0535 / 0.0228, stage 1 0.0504 / 0.0197; llama.cpp NVIDIA NVFP4 GGUF
+  0.0764 / 0.0299. Same top token as served 89.8 / 95.7 %.
 - The speed drifts about 10 % between GPU sessions: compare builds only in A B B A runs within one session.
 
 ## Layout

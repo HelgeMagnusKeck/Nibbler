@@ -6,6 +6,9 @@
 //
 //   gate_run <out dir> [--set all|chat|score|copy|agent] [--ref <ref dir>] [--stage 1|2|gdn,attn,..] [--null [n]]
 //
+// --set <other name> --ref <dir>: the documents are those of <dir>/<name>.bin itself (tools/kld writes such a file from
+// llama.cpp's KL-divergence base, so Nibbler scores exactly the tokens the reference engine scored).
+//
 // --null [n]: a null candidate, stage 1 with one weight changed by one ulp (engine NIBBLER_GATE_NULL=n, default 1:
 // the first GDN layer's in_proj_a row 0 column 0; other n: a weight of a GDN in_proj picked by a hash of n).
 // --fakeq gdn.ab,gdn.qkvz,gdn.out,attn.qkv,attn.o: stage 1 with these parts' weights replaced by their int8-row
@@ -210,7 +213,30 @@ int main(int argc, char** argv) {
     std::vector<std::vector<std::vector<uint8_t>>> forced(sets.size());
     size_t longest = 0;
     for (size_t k = 0; k < sets.size(); ++k) {
-        if (!load_set(sets[k], docs[k])) return 1;
+        // A set that is not one of G's four comes with its reference: the documents are the reference file's own
+        // (tools/kld: the token ids another engine scored, so both read exactly the same tokens).
+        const bool own_set = sets[k] == "chat" || sets[k] == "score" || sets[k] == "copy" || sets[k] == "agent";
+        if (own_set && !load_set(sets[k], docs[k])) return 1;
+        if (!own_set && ref_dir.empty()) {
+            std::printf("ERROR: the set %s is not one of G's; give --ref <dir> with %s.bin\n", sets[k].c_str(), sets[k].c_str());
+            return 1;
+        }
+        if (!ref_dir.empty()) {
+            const std::string rp = (std::filesystem::path(ref_dir) / (sets[k] + ".bin")).string();
+            if (!read_ref(rp, refs[k])) {
+                std::printf("ERROR: cannot read the reference %s\n", rp.c_str());
+                return 1;
+            }
+            if (!own_set)
+                for (const Doc& r : refs[k]) docs[k].push_back(Doc{r.name, r.tokens, {}});
+            bool same = refs[k].size() == docs[k].size();
+            for (size_t i = 0; same && i < docs[k].size(); ++i)
+                same = refs[k][i].name == docs[k][i].name && refs[k][i].tokens == docs[k][i].tokens;
+            if (!same) {
+                std::printf("ERROR: the reference %s holds other documents\n", rp.c_str());
+                return 1;
+            }
+        }
         for (const Doc& d : docs[k]) longest = std::max(longest, d.tokens.size());
         if (!force_dir.empty()) {
             const std::string fp = (std::filesystem::path(force_dir) / (sets[k] + ".experts")).string();
@@ -218,19 +244,6 @@ int main(int argc, char** argv) {
                 std::printf("ERROR: cannot read the experts %s (or they belong to other documents)\n", fp.c_str());
                 return 1;
             }
-        }
-        if (ref_dir.empty()) continue;
-        const std::string rp = (std::filesystem::path(ref_dir) / (sets[k] + ".bin")).string();
-        if (!read_ref(rp, refs[k])) {
-            std::printf("ERROR: cannot read the reference %s\n", rp.c_str());
-            return 1;
-        }
-        bool same = refs[k].size() == docs[k].size();
-        for (size_t i = 0; same && i < docs[k].size(); ++i)
-            same = refs[k][i].name == docs[k][i].name && refs[k][i].tokens == docs[k][i].tokens;
-        if (!same) {
-            std::printf("ERROR: the reference %s holds other documents\n", rp.c_str());
-            return 1;
         }
     }
 

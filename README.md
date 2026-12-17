@@ -14,9 +14,11 @@ thing: run this one model on this one chip as fast as the memory can deliver its
   other engine we have measured for this model on this machine ([Speed](#speed)).
 - **Lightweight.** The whole server is an 8 MB download: one program, with no Python, no runtime and no CUDA
   libraries to install. It loads the model in 10 to 15 seconds. (The model itself is a separate 45 GB download.)
-- **No shortcuts on quality.** The model is not shrunk to get these numbers: its experts are read exactly as NVIDIA
-  shipped them, and every other saving has to pass a quality gate against the full-precision model
-  ([Fast without shrinking the model](#fast-without-shrinking-the-model)).
+- **Measured against the original model.** Against Qwen's original BF16 model, run by llama.cpp, Nibbler's output
+  differs by a mean KL divergence of 0.064 on prose and 0.027 on code, with 89.8 % and 95.7 % the same most likely
+  token. That is closer than llama.cpp gets with the same NVIDIA NVFP4 weights (0.076 and 0.030). The experts are read
+  exactly as NVIDIA shipped them, and every other saving has to pass a quality gate. Most of the distance is NVIDIA's
+  4-bit format itself ([Accuracy against the original BF16 model](#accuracy-against-the-original-bf16-model)).
 - **Made for coding agents.** It speaks the OpenAI and Anthropic APIs, with tool calls, thinking, pictures, videos
   (with FFmpeg installed), a context of up to 1M tokens, several requests at once and a cache for long conversations ([Features](#features)).
 - **Yours alone.** It runs entirely on the laptop, with no cloud and no account, and it answers only this computer
@@ -55,8 +57,10 @@ A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbl
 ## Contents
 
 - **What it is:** [Features](#features)
-- **Why it is fast:** [Speed](#speed) · [Benchmarks](BENCHMARKS.md) · [Fast without shrinking the model](#fast-without-shrinking-the-model) ·
+- **Why it is fast:** [Speed](#speed) · [Benchmarks](BENCHMARKS.md) ·
   [How it gets its speed](#how-it-gets-its-speed) · [How it is measured](#how-it-is-measured)
+- **How accurate it is:** [Accuracy against the original BF16 model](#accuracy-against-the-original-bf16-model) ·
+  [Fast without shrinking the model](#fast-without-shrinking-the-model)
 - **Run it:** [Requirements](#requirements) · [Install](#install) · [API compatibility](#api-compatibility) ·
   [Pictures and video](#pictures-and-video)
 - **Work on it:** [Running it from the repository](#running-it-from-the-repository) ·
@@ -74,8 +78,10 @@ A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbl
 - **Several requests at once:** 8 slots by default (up to 32), 572 tok/s in total with 8.
 - **Conversation cache:** an agent sends its whole conversation with every request; Nibbler reads only the new
   tokens, for several conversations at once.
-- **Quality checked:** every 4-bit or 8-bit shortcut passes a gate against the full-precision model
-  ([Fast without shrinking the model](#fast-without-shrinking-the-model)).
+- **Quality checked:** every 4-bit or 8-bit shortcut passes a gate against the same model run without shortcuts
+  ([Fast without shrinking the model](#fast-without-shrinking-the-model)), and the whole server is measured against
+  Qwen's original BF16 model on a third-party engine
+  ([Accuracy against the original BF16 model](#accuracy-against-the-original-bf16-model)).
 
 **For coding agents**
 
@@ -189,6 +195,129 @@ The rewrite and edit tests are fast because the answer mostly copies the prompt.
 prompt lookup, up to 31 tokens per round, instead of the 7 of the DFlash drafter; with wide copy rounds on, up to
 127 once a copy is confirmed.
 
+## Accuracy against the original BF16 model
+
+How far is what Nibbler computes from the model Qwen released? This test answers it the way quantizations are usually
+compared, with llama.cpp's `llama-perplexity --kl-divergence` measures, and with a reference that Nibbler does not
+compute itself: **Qwen's original BF16 model, run by llama.cpp**. Every engine reads the same tokens, and for every
+position we compare the probability each one gives to every next token with the BF16 model's.
+
+```
+Distance from the BF16 model: mean KL divergence, lower is closer     (wikitext-2, █ = 0.002)
+  llama.cpp, NVIDIA NVFP4                 ██████████████████████████████████████ 0.0764
+  Nibbler 0.4.2, writing (as served)      ████████████████████████████████ 0.0637
+  Nibbler 0.4.2, reading a prompt         ███████████████████████████ 0.0535
+  Nibbler without its own shortcuts       █████████████████████████ 0.0504
+
+Distance from the BF16 model: mean KL divergence, lower is closer     (code, █ = 0.001)
+  llama.cpp, NVIDIA NVFP4                 ██████████████████████████████ 0.0299
+  Nibbler 0.4.2, writing (as served)      ████████████████████████████ 0.0275
+  Nibbler 0.4.2, reading a prompt         ███████████████████████ 0.0228
+  Nibbler without its own shortcuts       ████████████████████ 0.0197
+```
+
+**What it shows:**
+
+- **Nibbler runs NVIDIA's NVFP4 model closer to the original than llama.cpp does.** With every shortcut the server
+  uses, Nibbler is at 0.0637 (prose) and 0.0275 (code); llama.cpp with the same NVIDIA weights, converted to GGUF, at
+  0.0764 and 0.0299. It picks the same most likely token as the BF16 model more often (89.8 % against 88.8 % on prose,
+  95.7 % against 95.7 % on code: equal within the error there), and its perplexity is closer (+0.8 % against +1.5 % on
+  prose, +0.6 % against +0.8 % on code).
+- **Nibbler's own shortcuts cost 0.013 (prose) and 0.008 (code)** in mean KL divergence: from 0.0504 / 0.0197
+  without them to 0.0637 / 0.0275 with them. That is 1.2 and 0.7 points of same top token and 0.4 % and 0.3 %
+  perplexity. They are what makes it fast ([How it gets its speed](#how-it-gets-its-speed)).
+- **Most of the distance is NVIDIA's 4-bit checkpoint itself.** Without any shortcut, Nibbler still differs from the
+  BF16 model by 0.0504 / 0.0197: mostly the NVFP4 format as NVIDIA quantized it, which every engine running this
+  checkpoint inherits (llama.cpp's own run of it is further away still), plus the rounding of Nibbler's arithmetic
+  (16-bit inputs to the 4-bit products). Nibbler runs NVIDIA's NVFP4 because its kernels are built for that format (FP4 decoded in
+  registers straight into the tensor cores); it does not run GGUF files. NVIDIA reports its checkpoint level with
+  BF16 on GPQA Diamond (86.7 against 86.5); this test measures the next-token distributions, which is stricter.
+- **Reading a prompt is closer than writing** (0.0535 against 0.0637 on prose). Prompts of 4,096 tokens and more are
+  read on the 8-bit path, whose dense matrices are 8-bit, with the two-term 4-bit expert inputs; writing uses the
+  4-bit dense matrices, which read fewer bytes per token.
+- **The 8-bit conversation cache (`--kv8`, an option that holds twice the context in the same memory) changes
+  nothing measurable at these lengths:** 0.0639 against 0.0637 on prose, 0.0274 against 0.0275 on code. Its effect at
+  long contexts is not measured here.
+
+**Every number** (16,376 positions per text; ± is one standard error over the positions; "same top" is how often
+the most likely next token is the BF16 model's; Δp is the change in the probability of the true next token):
+
+*wikitext-2 (prose), BF16 perplexity 6.5085*
+
+| Engine and form | Mean KLD | Median | 99 % | 99.9 % | Same top | Perplexity | ln(PPL / PPL BF16) | RMS Δp |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Nibbler 0.4.2, writing (as served) | 0.0637 ± 0.0014 | 0.0240 | 0.672 | 2.26 | 89.79 ± 0.24 % | 6.5627 | +0.0083 ± 0.0036 | 6.87 % |
+| Nibbler 0.4.2, writing, with `--kv8` | 0.0639 ± 0.0013 | 0.0243 | 0.671 | 2.23 | 89.90 ± 0.24 % | 6.5520 | +0.0067 ± 0.0036 | 6.83 % |
+| Nibbler 0.4.2, reading a prompt | 0.0535 ± 0.0012 | 0.0192 | 0.585 | 2.01 | 90.70 ± 0.23 % | 6.5388 | +0.0047 ± 0.0033 | 6.50 % |
+| Nibbler without its own shortcuts | 0.0504 ± 0.0012 | 0.0175 | 0.550 | 2.19 | 91.00 ± 0.22 % | 6.5386 | +0.0046 ± 0.0032 | 6.12 % |
+| llama.cpp, NVIDIA NVFP4 as GGUF | 0.0764 ± 0.0015 | 0.0284 | 0.811 | 2.52 | 88.76 ± 0.25 % | 6.6032 | +0.0145 ± 0.0037 | 7.54 % |
+
+*Code (Nibbler's own C++ and CUDA sources), BF16 perplexity 1.9849*
+
+| Engine and form | Mean KLD | Median | 99 % | 99.9 % | Same top | Perplexity | ln(PPL / PPL BF16) | RMS Δp |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Nibbler 0.4.2, writing (as served) | 0.0275 ± 0.0007 | 0.0015 | 0.322 | 0.93 | 95.71 ± 0.16 % | 1.9972 | +0.0062 ± 0.0023 | 5.71 % |
+| Nibbler 0.4.2, writing, with `--kv8` | 0.0274 ± 0.0006 | 0.0015 | 0.318 | 0.95 | 95.84 ± 0.16 % | 1.9960 | +0.0056 ± 0.0022 | 5.62 % |
+| Nibbler 0.4.2, reading a prompt | 0.0228 ± 0.0007 | 0.0012 | 0.253 | 0.71 | 96.00 ± 0.15 % | 1.9924 | +0.0038 ± 0.0021 | 5.09 % |
+| Nibbler without its own shortcuts | 0.0197 ± 0.0005 | 0.0011 | 0.227 | 0.65 | 96.44 ± 0.14 % | 1.9904 | +0.0028 ± 0.0019 | 4.75 % |
+| llama.cpp, NVIDIA NVFP4 as GGUF | 0.0299 ± 0.0007 | 0.0017 | 0.346 | 1.25 | 95.65 ± 0.16 % | 2.0003 | +0.0077 ± 0.0024 | 5.76 % |
+
+**How it was measured** (2026-12-17; the scripts and steps are in [`tools/kld/`](tools/kld/README.md)):
+
+- **The reference.** [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) as Qwen published it (revision
+  c93e56b, 33 BF16 safetensors files, 105.8 GB), converted to a BF16 GGUF with llama.cpp's own converter
+  (`convert_hf_to_gguf.py --outtype bf16`, b13358) and run by `llama-perplexity` of the llama.cpp b13358 release for
+  Windows on Arm with CUDA: `-c 4096 --chunks 8 -fa on --kl-divergence-base`. The model does not fit the 64 GB the GPU
+  gets, so `--fit on --fit-target 10240` moved part of the experts to the CPU and `-ot per_layer_token_embd=CPU` kept
+  the n-gram table in system memory; that changes where it computes, not the BF16 weights.
+- **The texts.** *Prose:* `wiki.test.raw` of wikitext-2-raw-v1 (llama.cpp's usual download), the text most published
+  KL-divergence tables use. *Code:* Nibbler's own C++ and CUDA sources (`src/`, the files in path order, 463 KB),
+  written in December 2026, after the model was released, so it cannot have seen them. Each is cut into 8 chunks of
+  4,096 tokens by llama.cpp's tokenizer; as llama.cpp does, only the second half of each chunk is scored, so every
+  scored position has at least 2,048 tokens before it: 16,376 positions per text.
+- **The same tokens for every engine.** llama.cpp ran the same command on its NVFP4 GGUF file (on the GPU,
+  `-ngl 99`). Nibbler read exactly the token ids llama.cpp scored, taken from the reference file, through the quality
+  gate's scoring program (`tests/gate/gate_run`: one slot, no drafter, every position's distribution).
+- **Nibbler's forms.** The engine of release 0.4.2 (no engine change since), NVIDIA's checkpoint
+  [nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) (4 files, 43.7 GB) and the public
+  dense side file, as the installer sets them up.
+  - *Writing (as served):* exactly the precision groups the server uses by default (gdn, attn_q, attn_k, attn_o,
+    shared, hc, head, moe_y, moe_a8, dense_a8, dense_w4), each position computed the way decoding computes it.
+  - *With `--kv8`:* the same plus the 8-bit conversation cache, an option that is off by default.
+  - *Reading a prompt:* the same groups computed the way prompts of 4,096 tokens and more are read (the 8-bit prompt
+    path with the two-term 4-bit expert inputs, both on by default).
+  - *Without its own shortcuts:* NVIDIA's checkpoint as shipped, the experts in NVFP4 and everything else in BF16,
+    with Nibbler's kernels: the reference of Nibbler's own quality gate.
+- **llama.cpp's candidate.** llama.cpp b13358 with NVIDIA's checkpoint converted to GGUF by its own converter (the
+  experts in llama.cpp's NVFP4 type, the rest in BF16, 61.9 GB), run with the same command on the GPU.
+- **The measures,** as llama.cpp defines them. KL divergence KL(BF16 ‖ X) per position, summed over the tokens
+  to which the BF16 model gives a log-probability above -16. Same top: the most likely token is the BF16 model's.
+  Perplexity of the true next tokens. llama.cpp stores the reference's log-probabilities as 16-bit values, so its
+  BF16 perplexity on the scored positions is 6.5085 (6.5159 over the whole run).
+- **Checked against llama.cpp itself.** Our script (`tools/kld/kld.py`) gives the same numbers as llama.cpp's own
+  `--kl-divergence` run for its NVFP4 file on the prose text: mean KL divergence 0.07643 against 0.07647, median 0.02839
+  against 0.02838, 99 % 0.8105 against 0.8104, same top 88.76 % in both.
+- **One approximation, for Nibbler only.** Nibbler's scoring program returns its probabilities of the BF16 model's
+  256 most likely tokens and of everything else together, so its KL divergence is computed over that partition. On
+  llama.cpp's NVFP4 run, the same partition gives 1.5-2.5 % less than the full vocabulary (0.0746 instead of 0.0764
+  on prose, 0.0295 instead of 0.0299 on code). Nibbler's mean KL divergences may therefore be up to about 3 % higher than shown, 0.065
+  instead of 0.064 on prose; the order does not change.
+
+**What this test does not cover:**
+
+- **Basalt.** Its server returns at most 20 log-probabilities, and only for the tokens it writes itself, not for a
+  given text, so it cannot be measured this way.
+- **Long contexts.** The chunks are 4,096 tokens long. How each engine holds up at 128K or 1M tokens is not measured
+  here (Nibbler's own gate checks its shortcuts on 34,860 positions of chat, code and agent traffic, against its
+  unshortened engine).
+- **Answers to tasks.** No benchmark of right answers (GPQA, LiveCodeBench) was run through Nibbler; the numbers above
+  are next-token distributions, which every answer is drawn from.
+- **Drafting.** It does not change the distribution: every drafted token is checked by the full model, and sampled
+  requests use speculative sampling, so the writing form above is what drafted answers are drawn from too.
+- **The error bars** treat positions as independent; neighbouring positions are not, so the true uncertainty is
+  somewhat larger. The differences between Nibbler and llama.cpp NVFP4 on prose (0.013 against a standard error of
+  about 0.002) is far outside it.
+
 ## Fast without shrinking the model
 
 **How other engines often get their numbers.** Some other engines reach their speed records for this model by making
@@ -200,11 +329,13 @@ that costs in answer quality.
 
 - **The experts stay as shipped.** The routed experts, the bulk of the model, are read in the checkpoint's own
   4-bit NVFP4, byte for byte. Nothing is re-quantized below what NVIDIA shipped.
-- **Every lossy step must pass a quality gate** against the full-precision model, on 34,860 positions of chat, code,
-  copy and agent traffic (95 % bounds): KL divergence at most 0.005 per change (0.02 for all together), the same top
-  choice on at least 99.9 % of the positions where the full model is sure, and at most +0.003 nats of next-token loss
-  per change. As shipped, all changes together measure a mean KL divergence of 0.017 and agree with the full model's
-  top choice on 99.88 % of those positions. The gate turned down 4-bit hyper-connection weights, 4-bit expert
+- **Every lossy step must pass a quality gate** against the same model run without shortcuts (NVIDIA's checkpoint as
+  shipped: the experts in NVFP4, everything else in BF16), on 34,860 positions of chat, code, copy and agent traffic
+  (95 % bounds): KL divergence at most 0.005 per change (0.02 for all together), the same top choice on at least
+  99.9 % of the positions where that model is sure, and at most +0.003 nats of next-token loss per change. As shipped,
+  all changes together measure a mean KL divergence of 0.017 and agree with its top choice on 99.88 % of those
+  positions. (Against Qwen's original BF16 model, on a third-party engine:
+  [Accuracy against the original BF16 model](#accuracy-against-the-original-bf16-model).) The gate turned down 4-bit hyper-connection weights, 4-bit expert
   activations, dynamic expert skipping and 8-bit attention value and output weights in the middle layers; a
   selection shared by many rows was not built either, because it misses 6-32 % of the attention weight.
 - **Drafting does not change the answer.** The full model checks every drafted token: greedy answers are the same
@@ -213,7 +344,7 @@ that costs in answer quality.
   16-bit index copy and the conversation cache are checked bit for bit against the plain path.
 - **What does cost precision is opt-in and documented.** A few options for faster prompt reading trade a little
   precision; they are off by default, and their measured cost is written next to them. One is on by default because
-  it moves long prompts *closer* to the full-precision model: the two-term 4-bit expert inputs for prompts of 4,096
+  it moves long prompts *closer* to the model without shortcuts: the two-term 4-bit expert inputs for prompts of 4,096
   tokens and more (KL divergence 0.0115 against 0.0185 without it, and reading about 4-5 % faster).
 
 The speed comes from engineering for one chip instead: kernels that stream the 4-bit weights at the GPU's read
@@ -322,7 +453,7 @@ The full suite has 48 test runs of about a minute each, and it runs before every
 
 **The quality gate.** Every lossy change (8-bit or 4-bit weights, 8-bit activations, approximate head) must pass
 the gate in `tests/gate`. The gate replays 35 documents, 34,860 positions of chat, code, copy and agent traffic,
-and compares each candidate against the full-precision reference:
+and compares each candidate against the engine without shortcuts (NVIDIA's checkpoint as shipped):
 - KL divergence;
 - top-1 agreement;
 - the change in log-likelihood of the true next token, with bootstrap 95 % bounds and a budget per change and for
