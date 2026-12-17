@@ -22,11 +22,7 @@ writing tests' speeds; "peak" is the fastest test. How the numbers are judged (n
 
 ## Nibbler 0.4.2: writing code
 
-2026-12-17, server 0.4.2 (commit 37437a8), the user's run on the Nibbler App's Benchmark page.
-
-<p align="center">
-  <img src="docs/readme/benchmark-writing-2026-12-17.png" alt="The Nibbler App's benchmark, writing code: 411.4 tok/s average; the 15 tests from C++ new code (223.6 tok/s) to JS think, then code (181.8 tok/s)" width="100%">
-</p>
+2026-12-17, server 0.4.2 (commit 37437a8), the user's run of the Nibbler App's benchmark.
 
 ```
 Nibbler 0.4.2, the 15 writing tests       (█ = 20 tok/s)
@@ -56,11 +52,21 @@ Nibbler 0.4.2, the 15 writing tests       (█ = 20 tok/s)
 ## Nibbler 0.4.2: prefill
 
 Prefill is reading the prompt before the first token is written: an agent's whole conversation, a file, a long
-document. 2026-12-17, server 0.4.2 (commit 37437a8), the user's run on the Nibbler App's Benchmark page.
+document. 2026-12-17, server 0.4.2 (commit 37437a8), the user's run of the Nibbler App's benchmark.
 
-<p align="center">
-  <img src="docs/readme/benchmark-prefill-2026-12-17.png" alt="The Nibbler App's benchmark, reading a long prompt: 7,048 tok/s average, 8,047 peak; from 7,688 tok/s at 4K to 5,093 tok/s at 1M tokens" width="100%">
-</p>
+```
+Nibbler 0.4.2, prefill: reading a prompt of source code     (█ = 200 tok/s)
+  4K tokens    ██████████████████████████████████████ 7,688
+  8K tokens    ████████████████████████████████████████ 8,020
+  16K tokens   ████████████████████████████████████████ 8,047
+  32K tokens   ███████████████████████████████████████ 7,867
+  64K tokens   ███████████████████████████████████████ 7,783
+  128K tokens  ████████████████████████████████████ 7,247
+  192K tokens  █████████████████████████████████ 6,618
+  256K tokens  ███████████████████████████████ 6,242
+  512K tokens  █████████████████████████████ 5,875
+  1M tokens    █████████████████████████ 5,093
+```
 
 - **Mean of the 10 reads: 7,048.** Fastest: **8,047** on the 16K prompt. A 1M-token prompt (982,090 tokens) is read
   in 192.9 s, 5,093 tokens a second.
@@ -71,12 +77,16 @@ document. 2026-12-17, server 0.4.2 (commit 37437a8), the user's run on the Nibbl
 ## Nibbler 0.4.2: several requests at once
 
 The C# new-code request sent 1, 2, 4 and 8 times at the same moment, as an agent with helpers sends them. 2026-12-17,
-server 0.4.2, the user's run on the Nibbler App's Benchmark page, with the prefill run's settings and 8 slots (the
+server 0.4.2, the user's run of the Nibbler App's benchmark, with the prefill run's settings and 8 slots (the
 server's default).
 
-<p align="center">
-  <img src="docs/readme/benchmark-atonce-8slots-2026-12-17.png" alt="The Nibbler App's benchmark, several requests at once with 8 slots: 1 at once 262 tok/s, 2 at once 419, 4 at once 466, 8 at once 572, all requests together" width="100%">
-</p>
+```
+Nibbler 0.4.2, the same request sent N times at once        (█ = 20 tok/s)
+  1 at once  █████████████ 262                    ~264 tok/s each
+  2 at once  █████████████████████ 419            ~210 tok/s each
+  4 at once  ███████████████████████ 466          ~121 tok/s each
+  8 at once  █████████████████████████████ 572    ~76 tok/s each
+```
 
 - **All requests together:** 262 with 1, 419 with 2, 466 with 4, 572 with 8 (peak 662). Each of 8 writes 75.6 tok/s.
 

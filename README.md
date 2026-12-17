@@ -109,7 +109,7 @@ A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbl
 All numbers are tokens per second, as each server's own timings report them, on this machine with nothing else
 running, all three with the same coding speed test ([How it is measured](#how-it-is-measured)) and the same 4-bit
 model. Nibbler was measured on 2026-12-10 with the server defaults and on 2026-12-17 as server 0.4.2 with its speed
-options; Basalt 0.8.0 and llama.cpp b13358 on 2026-12-17. Every number, with a screenshot of the app's benchmark:
+options; Basalt 0.8.0 and llama.cpp b13358 on 2026-12-17. Every number, with charts for every test:
 **[Benchmarks](BENCHMARKS.md)**.
 
 ```
@@ -162,8 +162,8 @@ The full run:
 - **Nibbler 0.4.2, speed options:** 2026-12-17, server 0.4.2 (commit 37437a8), the app's benchmark with 128K
   context, 4 slots, wide copy rounds at 128, the 16-bit index copy (Key16) and the 8-bit prompt path with the chunked
   GDN scan and the two-term 4-bit experts. Prefill in a second run the same day with 1M context, the 8-bit
-  conversation cache and every prompt on the 8-bit path with all its options ([Benchmarks](BENCHMARKS.md) has both
-  screenshots and the reads at every length). Requests at once in a third run with 8 slots. Rewrites and edits gain from wide copy rounds; new code, tests and
+  conversation cache and every prompt on the 8-bit path with all its options ([Benchmarks](BENCHMARKS.md) has the
+  reads at every length). Requests at once in a third run with 8 slots. Rewrites and edits gain from wide copy rounds; new code, tests and
   thinking never take a wide pass, and their differences from the defaults run are within the run-to-run noise below.
 - **Nibbler, defaults:** 2026-12-10, master 114d7d9, server defaults, 192K context, 8 slots.
 - **Basalt 0.8.0:** the fastest engine for this model on this machine before Nibbler. Its own pack of RadixArk's
