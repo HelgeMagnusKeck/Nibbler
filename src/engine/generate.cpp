@@ -19,6 +19,9 @@ constexpr int kChunkMin = kMaxWindow;
 constexpr int kSkipDrafterRows = 8;
 constexpr double kSkipDrafterAcceptance = 0.8;
 constexpr int32_t kThinkEnd = 248069;   // </think>
+// Wide copy rounds (core.h kMaxWide): a lookup round that kept all of at least this many drafts makes the next 16+
+// match a confirmed one (lookup.h WindowPolicy), the only class that may grow a round past 32 rows.
+constexpr int kConfirmDrafts = 15;
 
 }  // namespace
 
@@ -47,6 +50,10 @@ bool Generator::begin(std::span<const int32_t> prompt, const GenConfig& cfg, std
     }
     rs_ = spec == 1 && dflash_ && cfg_.sampling.temperature > 0.0f;
     have_drafts_ = have_alt_ = false;
+    wide_ = core_.wide_rows();
+    confirmed_ = plan_confirmed_ = false;
+    runs_.clear();
+    run_age_ = 0;
     lookup_.clear();
     if (prompt.empty()) {
         if (error) *error = "empty prompt";
@@ -141,16 +148,38 @@ Generator::Proposal Generator::propose(int max_rows, const RoundCost* cost_in) {
             d_flash = best_dflash(calib_, cost, sampled, q, max_drafts, true, &v_flash);
         }
     }
+    // wide copy rounds: lookup drafts may fill up to the wide rows (not when the request itself narrowed its rounds)
+    const bool wide = wide_ > 0 && cfg_.wide && max_rows > kMaxWindow && cfg_.max_window >= kMaxWindow;
+    const int max_look = wide ? std::max(0, std::min({std::min(max_rows, wide_) - 1, budget - 1})) : max_drafts;
+    const bool confirmed = wide && confirmed_;
     if (cfg_.draft) {
         match_ = lookup_.find();
-        d_look = policy_.drafts(match_.length, std::min(match_.avail, max_drafts), cost, dflash_, &v_look);
+        // Only a confirmed copy may grow past 32 rows (README "Wide round policy"); the plain 16+ class once did too
+        // (master 0a02a0a: right after an edit its learnt ~0.99 sent a 128-row round that kept 1-20 tokens).
+        d_look = policy_.drafts(match_.length, std::min(match_.avail, max_drafts), cost, dflash_, &v_look, confirmed);
     }
     // (rs: v_flash is judged from q_1 alone, so the choice does not depend on d_1)
     if (d_flash > 0 && (d_look == 0 || v_flash >= v_look)) p.source = kSourceDflash, p.drafts = d_flash, p.leaves = l_flash;
     else if (d_look > 0) p.source = kSourceLookup, p.drafts = d_look;
     // the drafter block runs unless a long, reliable lookup copy makes its drafts unlikely to be wanted next round
-    p.drafter = dflash_ && !(p.source == kSourceLookup && p.drafts + 1 >= kSkipDrafterRows &&
-                             policy_.acceptance(match_.length) >= kSkipDrafterAcceptance);
+    auto skip_drafter = [&] {
+        return p.source == kSourceLookup && p.drafts + 1 >= kSkipDrafterRows &&
+               policy_.acceptance(match_.length, confirmed) >= kSkipDrafterAcceptance;
+    };
+    p.drafter = dflash_ && !skip_drafter();
+    // A confirmed copy that the 32-row rule takes with a full window: 64 or 128 rows when the copy's expected length
+    // (CopyRuns: the age of this run, the runs this request has finished) saves time against 32-row rounds at the
+    // learnt round costs.
+    if (confirmed && p.source == kSourceLookup && p.drafts >= std::min(match_.avail, max_drafts) &&
+        p.drafts >= kConfirmDrafts) {
+        const int d_max = std::min(match_.avail, max_look);
+        const int w = wide_rows(runs_, run_age_, d_max, std::min(max_rows, wide_), cost, p.drafter);
+        if (w > kMaxWindow) {
+            p.drafts = std::min(d_max, w - 1);
+            p.drafter = dflash_ && !skip_drafter();
+        }
+    }
+    p.confirmed = confirmed && p.source == kSourceLookup;
     stat_dstar_ = -1;
     if (p.source == kSourceDflash && core_.expert_stats() && !rs_) {   // measurement: offer every draft, log the rule's
         stat_dstar_ = p.drafts, p.drafts = std::min(max_drafts, kDraftCount), p.leaves = 0;
@@ -162,7 +191,7 @@ Generator::Proposal Generator::propose(int max_rows, const RoundCost* cost_in) {
         p.leaves_always = tree_ == 2 && have_alt_;
     }
     else if (p.source == kSourceLookup) {
-        const double a = policy_.acceptance(match_.length);
+        const double a = policy_.acceptance(match_.length, confirmed);
         for (int j = 0; j < p.drafts; ++j) c *= a, p.chance[j] = c;
     }
     return p;
@@ -172,6 +201,7 @@ WindowIn Generator::plan(const Proposal& p, int drafts, int leaves) {
     plan_ = p;
     plan_drafts_ = std::clamp(drafts, 0, p.drafts);
     plan_leaves_ = 0;
+    plan_confirmed_ = p.confirmed;
     plan_alt_ = have_drafts_ && have_alt_;
     rows_.assign(1, anchor_);
     forced_round_ = forced_pending() > 0;
@@ -210,7 +240,7 @@ WindowIn Generator::plan(const Proposal& p, int drafts, int leaves) {
 
 bool Generator::round(bool want_info, Round* out, std::string* error) {
     *out = Round{};
-    const Proposal p = propose(kMaxWindow, nullptr);
+    const Proposal p = propose(wide_ > 0 ? wide_ : kMaxWindow, nullptr);
     if (p.budget <= 0) {
         if (error) *error = "nothing left to generate (max_tokens or context)";
         return false;
@@ -311,7 +341,14 @@ bool Generator::finish(const WindowOut& o, int row0, double ms, bool observe, bo
             std::fflush(f);
         }
     }
-    if (source == kSourceLookup) policy_.update(match_.length, d, out->accepted, rejected);
+    if (source == kSourceLookup) policy_.update(match_.length, d, out->accepted, rejected, plan_confirmed_);
+    confirmed_ = source == kSourceLookup && d >= kConfirmDrafts && out->accepted == d;
+    // the copy run (CopyRuns): its age grows with every full lookup round; a refused draft ends it
+    if (confirmed_) run_age_ += e;
+    else {
+        if (run_age_ > 0 && source == kSourceLookup && rejected) runs_.observe(run_age_ + out->accepted);
+        run_age_ = 0;
+    }
     if (source == kSourceDflash)   // a kept leaf: the first draft was refused
         calib_.update(sampled, std::span<const float>(drafts_q_, kDraftCount), d, o.taken ? 0 : out->accepted,
                       rejected || o.taken);

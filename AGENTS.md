@@ -88,9 +88,18 @@ Never create links or copies of the model files.
   rewriting a file 520-832, editing a file 520-544, writing tests 236-311, think then code 184-191, the 15 writing tests
   272 on average; reading 4K / 32K / 128K tokens 6,070 / 6,232 / 5,826 tok/s; 1 / 2 / 4 / 8 requests at once
   256 / 344 / 451 / 589 tok/s in total. On new code a round takes about 18 ms and keeps about 4.1 tokens.
-- The engines it was measured against, same machine, same model: Basalt 0.7.1 (2026-12-08) new code 145-159 tok/s,
-  rewriting 246-271, reading 5,845 / 6,421 / 6,243, 4 at once 303. llama.cpp (Q6 + DFlash 2): 78-82, 92-100, about
-  2,000, 157. Neither runs any more.
+- **With the speed options** (server 0.4.2, 37437a8, the user's speed test, 2026-12-17; 128K, 4 slots, wide copy
+  rounds 128, Key16, the 8-bit prompt path with GDNC and k4x2; BENCHMARKS.md): new code 224-257 tok/s, rewriting a
+  file 563-1,249, editing 543-575, writing tests 235-289, think then code 174-182; mean of the 15 speeds 411
+  (2026-12-10: 377), all tokens over writing time 255 (272). Prefill (same day, 1M context, kv8, the 8-bit prompt path
+  with all its options): 4K 7,688 / 8K 8,020 / 16K 8,047 / 32K 7,867 / 64K 7,783 / 128K 7,247 / 192K 6,618 / 256K
+  6,242 / 512K 5,875 / 1M 5,093 tok/s, mean 7,048. At once (8 slots): 1 / 2 / 4 / 8 262 / 419 / 466 / 572.
+- The engines it was measured against, same machine, same model (2026-12-17, the app's tests by script,
+  `tools/appbench.py`): Basalt 0.8.0 (1M context, 8 at once) new code 149-166 tok/s,
+  rewriting 291-358, editing 284-314, mean of the 15 writing speeds 214, reading 4K / 32K / 128K / 1M 7,571 / 7,198 /
+  7,301 / 4,051 (Nibbler ahead at most lengths, behind at 8K and 128K-256K), 1 / 4 / 8 at once 155 / 370 / 481. llama.cpp b13358 (NVIDIA NVFP4 as GGUF +
+  DFlash 2, 256K): new code 57-58, rewriting 74-81, mean 64, reading about 2,000-2,600, 4 at once 138; no 512K or 1M
+  with the drafter in a 64 GiB share. Neither runs except for such measurements.
 - The speed drifts about 10 % between GPU sessions: compare builds only in A B B A runs within one session.
 
 ## Layout

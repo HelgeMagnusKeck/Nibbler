@@ -9,6 +9,10 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <cstdlib>
+#include <cstring>
+#include <type_traits>
+
 namespace fp4::qsa {
 namespace {
 
@@ -122,6 +126,11 @@ __device__ __forceinline__ uint8_t* layer_block(const Layer& L, int state, int p
     const int page = L.pages[(size_t)state * L.ld_pages + (pos >> 8)];
     return L.pool + (size_t)page * page_bytes(L.kv8) + (size_t)L.layer * layer_bytes(L.kv8);
 }
+// Key16 (qsa.h): the copy's layer block of the page that holds position pos
+__device__ __forceinline__ uint8_t* k16_block(const Layer& L, int state, int pos) {
+    const int page = L.pages[(size_t)state * L.ld_pages + (pos >> 8)];
+    return L.ikey16 + (size_t)page * kK16Page + (size_t)L.layer * kK16Layer;
+}
 
 // ---- kv8 (qsa.h): int8 codes times a power-of-two scale per group of values, exactly a bf16 -----------------------
 // The exponent of a group with largest magnitude a: the smallest e with a <= 127 2^e, at least -100 (bit arithmetic,
@@ -189,6 +198,53 @@ __device__ __forceinline__ void kv8_decode16(uint4 d, int e, uint4& lo, uint4& h
     }
     lo = make_uint4(o[0], o[1], o[2], o[3]);
     hi = make_uint4(o[4], o[5], o[6], o[7]);
+}
+
+// ---- f16 forms of the group keys (bound, bound2, Key16) -------------------------------------------------------
+__device__ __forceinline__ uint32_t f16_bits(float x) {   // RN, f16 subnormals -> 0
+    const uint32_t h = __half_as_ushort(__float2half_rn(x));
+    return (h & 0x7c00u) ? h : 0u;
+}
+__device__ __forceinline__ float f16_val(uint32_t h) { return __half2float(__ushort_as_half((unsigned short)h)); }
+// f16(lo), f16(hi) rounded to nearest in one word (lo in the low half), each half with a zero exponent (f16
+// subnormal, +-0) set to +0: f16_bits of both. y = (h & 0x7c007c00) + 0x7c007c00 has bit 15 of a half set iff its
+// exponent is nonzero (no carry between the halves); prmt replicates bits 15 and 31 over their halves.
+__device__ __forceinline__ uint32_t f16x2_bits(float lo, float hi) {
+    uint32_t h, m;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(h) : "f"(hi), "f"(lo));
+    const uint32_t y = (h & 0x7c007c00u) + 0x7c007c00u;
+    asm("prmt.b32 %0, %1, %1, 0xBB99;" : "=r"(m) : "r"(y));
+    return h & m;
+}
+
+// Key16: a group key held 4 dims per lane (lane l: dims 4 l .. 4 l + 3) into its copy at group gs of a layer block:
+// the f16 values in fragment order (dims 16 kk + 2 t' + 8 hf, + 1 at word 2 (8 t' + kk) + hf: lane l's pairs are
+// t' = 2 (l & 1) and + 1, kk = l >> 2, hf = (l >> 1) & 1), B1 = |k| and B2 = |dk| + 2^-14 (|k| + |dk|), every sum and
+// root rounded up (bound2's convert, the same formula; any order of the rounded-up sums gives values >= the real ones).
+__device__ __forceinline__ void put_key16(const float (&m)[4], uint8_t* blk, int gs, int lane) {
+    const uint32_t hb[2] = {f16x2_bits(m[0], m[1]), f16x2_bits(m[2], m[3])};
+    float a = 0.f, d = 0.f;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const __half2 h2 = *reinterpret_cast<const __half2*>(&hb[c >> 1]);
+        const float dx = __fsub_rn(m[c], (c & 1) ? __high2float(h2) : __low2float(h2));
+        a = __fmaf_ru(m[c], m[c], a);
+        d = __fmaf_ru(dx, dx, d);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        a = __fadd_ru(a, __shfl_xor_sync(kFull, a, o));
+        d = __fadd_ru(d, __shfl_xor_sync(kFull, d, o));
+    }
+    const int kk = lane >> 2, tp = 2 * (lane & 1), hf = (lane >> 1) & 1;
+    uint32_t* kw = reinterpret_cast<uint32_t*>(blk + (size_t)gs * 256);
+    kw[(tp * 8 + kk) * 2 + hf] = hb[0];
+    kw[((tp + 1) * 8 + kk) * 2 + hf] = hb[1];
+    if (lane == 0) {
+        const float b1 = __fsqrt_ru(__fadd_ru(a, 0x1p-100f)), dn = __fsqrt_ru(__fadd_ru(d, 0x1p-100f));
+        const float b2 = __fmaf_ru(0x1p-14f, __fadd_ru(b1, dn), dn);
+        *reinterpret_cast<float2*>(blk + kK16Norms + (size_t)gs * 8) = make_float2(b1, b2);
+    }
 }
 
 // Cells of a row: T = pos + 1 tokens; dense while its complete groups cg <= budget.
@@ -295,10 +351,12 @@ __global__ void __launch_bounds__(32 * kPrepWarps) prep_kernel(const Layer L, in
         const int g = pos >> 2;
         if (row.anchor >= 0) {
             store_f32(reinterpret_cast<float*>(L.leaf_kv + kLeafKg) + (size_t)r * kIdxDim + 4 * lane, m);
+            if (L.ikey16) put_key16(m, L.ikey16 + (size_t)L.ikey16_leaf * kK16Page + (size_t)L.layer * kK16Layer, r, lane);
             return;
         }
         uint8_t* blk = layer_block(L, row.state, pos);
         store_f32(reinterpret_cast<float*>(blk + layer_kg(L.kv8)) + (size_t)(g & 63) * kIdxDim + 4 * lane, m);
+        if (L.ikey16) put_key16(m, k16_block(L, row.state, pos), g & 63, lane);
     }
 }
 
@@ -1239,11 +1297,6 @@ struct BdShared {
     uint32_t m1, m2;                      // largest B1, B2 of the slice (f32 bits, >= 0)
 };
 
-__device__ __forceinline__ uint32_t f16_bits(float x) {   // RN, f16 subnormals -> 0
-    const uint32_t h = __half_as_ushort(__float2half_rn(x));
-    return (h & 0x7c00u) ? h : 0u;
-}
-__device__ __forceinline__ float f16_val(uint32_t h) { return __half2float(__ushort_as_half((unsigned short)h)); }
 
 __device__ __forceinline__ void mma_f16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
@@ -1424,6 +1477,601 @@ __global__ void __launch_bounds__(32 * kBdWarps, 2) bound_kernel(const Layer L, 
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// bound2_kernel (2026-12-17): the same mma and norms, one error term per (row, group) instead of one per head.
+// ncu showed bound_kernel limited by its instructions (~3.6 per pair and warp: per 32-group block a warp issued ~900,
+// 380 of them in the per-pair epilogue, 270 converting keys, 100 fetching them, 160 mma). The bound:
+//   E_h = a'_h B1 + a_h B2 + 2^-100 (bound_kernel's per-head error), sum_h E_h = A1 B1 + A2 B2 + 4 2^-100 with
+//   A1 = sum_h a'_h, A2 = sum_h a_h of the row (the same rounded-up A1, A2 that go to histogram words 252, 253).
+//   E = RU(RU(A1 B1 + 2^-98) + A2 B2) >= sum_h E_h (every value rounded up, all terms >= 0).
+//   r_h = relu(d_h) >= relu(D_h) - E_h (relu is monotone and 1-Lipschitz, |D_h - d_h| <= E_h), so
+//   sum_h r_h >= R - E with R = sum_h relu(D_h) (exact). P = the RD sum of the relu(D_h) <= R (rounding down, any
+//   order). s = the exact path's RN sum of the r_h >= (1 - 2^-24)^3 sum_h r_h >= c sum_h r_h, c = 1 - 2^-22.
+//   x = RD(c P - E) <= c P - E <= c (P - E) (E >= 0) <= c max(0, sum_h r_h) <= s; lo = max(x, +0) <= s (s >= 0).
+//   lb = lo rounded to f16 toward zero (= down, lo >= +0; RZ saturates at 65504 <= lo) <= s.
+// A NaN or infinite D_h or norm (infinite f16 inputs, NaN keys): max(NaN, 0) = +0 for a head (relu(d_h) >= 0 - E_h
+// holds), and P - E is then NaN or -inf (an infinite D needs an infinite f16 input, whose norm makes E infinite), so
+// lo = +0 (max returns +0 for NaN, negative values and -0: PTX max, +0 > -0).
+// The upper bound U(lb) = N (1 + 2^-19) + W of pick_kernel holds unchanged: s <= (1 + 2^-22) sum_h r_h and
+// r_h <= relu(D_h) + E_h give s <= (1 + 2^-22) (R + sum_h E_h); R <= P (1 - 2^-23)^-3 (RD error per addition, no
+// absolute term: sums of floats in the subnormal range are exact); x >= (c P - E) (1 - 2^-23) - 2^-149 when c P >= E,
+// so c P <= E + (lo + 2^-149) (1 + 2^-22) in both cases. Then s <= (1 + 2^-22)^2 k (lo + 2^-149) +
+// (1 + 2^-22) (1 + k) E with k = (1 - 2^-23)^-3 / c < 1 + 2^-20, and lo < N, E <= (A1 M1 + A2 M2 + 2^-98)(1 + 2^-22.9):
+// s < N (1 + 2^-19) + (2 + 2^-18) (A1 M1 + A2 M2) + 2^-96 <= U(lb).
+// Looser than the per-head bound where a head is below its E_h (relu(D_h - E_h) = 0 there, here -E_h is subtracted):
+// a few more uncertain candidates, the same selection (pick's proof needs only lb <= s <= U(lb)).
+// Instructions: the 4 heads' terms cost 4 max + 3 add + 2 fma for E + 1 fma + 1 max per pair; f16 conversion and the
+// 4-byte store per two groups (a lane holds two adjacent groups of a row: the 16-group tile's ldmatrix row m holds
+// group 2 (m & 7) + (m >> 3), so accumulator rows g and g + 8 are groups 2 g and 2 g + 1); the histogram by red.shared
+// from one row address; key rows padded to 272 B instead of swizzled (ldmatrix addresses are immediates;
+// 8 consecutive rows hit 8 different 16-byte bank groups); a lane fetches and converts 64 B of one group (one page
+// lookup, the norm reduced over 8 lanes), f16 rounding of two values at once with the subnormal flush on both halves.
+constexpr int kBdPitch = kIdxDim + 8;   // f16 per key row in shared memory (272 B)
+constexpr int kBdHistPitch = 65;       // histogram words per row: the 4 rows a warp instruction counts into sit in
+                                        // different banks (64: same bank, ncu 4.05M -> 2.72M conflicts per 256K tile)
+
+// kSt key stages: 2 = one __syncthreads per block (2026-12-17 first form); 3 = a ring with full / empty mbarriers
+// per stage (form 2, below): every warp arrives, none waits for the whole CTA at a block's end.
+template <int kSt> struct Bd2Shared {
+    uint16_t key[kSt][kBdBlock][kBdPitch];   // f16 group keys, block group gi at row pr (bound2_kernel)
+    float4 bn[kSt][kBdBlock / 2];            // groups 2 i, 2 i + 1 of the block: B1, B2, B1, B2
+    uint32_t hist[kBdRows][kBdHistPitch];    // counts of lb's top byte, 2 x 16 bits per word
+    unsigned long long full[kSt], empty[kSt];   // ring barriers (kSt > 2): one arrival per warp
+    uint32_t m1, m2;                         // largest B1, B2 of the slice (f32 bits, >= 0)
+};
+
+// CTA-scope mbarriers of the bound ring: arrive releases this thread's (after __syncwarp: its warp's) shared
+// accesses before it; the wait acquires them.
+__device__ __forceinline__ void bd_bar_init(unsigned long long* b, uint32_t count) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(count) : "memory");
+}
+__device__ __forceinline__ void bd_bar_arrive(unsigned long long* b) {
+    asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(smem_u32(b)) : "memory");
+}
+// One arrival on b once every cp.async this thread issued before has landed (counted in the barrier's arrivals).
+__device__ __forceinline__ void bd_bar_cp_arrive(unsigned long long* b) {
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_u32(b)) : "memory");
+}
+__device__ __forceinline__ void bd_bar_wait(unsigned long long* b, uint32_t parity) {
+    const uint32_t a = smem_u32(b);
+    uint32_t ok;
+    do {
+        asm volatile(
+            "{\n .reg .pred p;\n mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%1], %2;\n"
+            " selp.u32 %0, 1, 0, p;\n}"
+            : "=r"(ok)
+            : "r"(a), "r"(parity)
+            : "memory");
+    } while (!ok);
+}
+
+// two lb values >= +0 to f16 toward zero (= rounded down), lo in the low half
+__device__ __forceinline__ uint32_t f16x2_rz(float lo, float hi) {
+    uint32_t h;
+    asm("cvt.rz.satfinite.f16x2.f32 %0, %1, %2;" : "=r"(h) : "f"(hi), "f"(lo));
+    return h;
+}
+// lb's count into the row's histogram at shared address row (word lb >> 9, half (lb >> 8) & 1)
+__device__ __forceinline__ void hist_add(uint32_t row, uint32_t lb) {
+    asm volatile("red.shared.add.u32 [%0], %1;" ::"r"(row + ((lb >> 7) & 0x1fcu)), "r"((lb & 0x100u) ? 0x10000u : 1u)
+                 : "memory");
+}
+
+// Form 2 (kSt = 3, 2026-12-17): ncu of kSt = 2 showed the kernel latency-bound (tensor-pipe throttle, short
+// scoreboard, barrier stalls; the tensor pipe ~50 % busy): the block-end __syncthreads makes all 8 warps run their
+// mma at the same time, then all their epilogues and conversions. With 3 stages and conversion 2 blocks ahead, warp
+// w converts block b + 2 into the stage of block b - 1 once every warp has finished block b - 1 (empty), and starts
+// block b once every warp has converted it (full): warps may drift up to a block apart, one warp's mma beside
+// another's epilogue. The same values in the same order: the same bounds bit for bit.
+// Form 3 (kPre, 2026-12-17): the group keys come as f16 bits with their B1, B2 from L.kg16, which kg16_kernel wrote
+// once per chunk with convert()'s arithmetic (the same lanes, order and roundings: the same bits). Each CTA no
+// longer loads 512 B of f32 per group and converts it (per 256-row tile every group 4 times, once per 64-row CTA);
+// cp.async puts 256 B per group straight into the stage, the copies arrive on the stage's full barrier
+// (cp.async.mbarrier.arrive), and no prefetch registers are live across the mma. M1, M2: the norms of the block's
+// groups from the stage (groups past gb with the values convert() gives zero keys, as in forms 1, 2).
+template <int kSt, bool kPre = false>
+__global__ void __launch_bounds__(32 * kBdWarps, 2) bound2_kernel(const Layer L, int rb, int re) {
+    static_assert(kSt == 2 || kSt == 3);
+    static_assert(!kPre || kSt == 3);
+    pdl_trigger();
+    __shared__ __align__(16) Bd2Shared<kSt> sh;
+    __shared__ int s_cg, s_state;
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, t = lane & 3;
+    // lane (g, t): B fragments of row 8 w + g; results of rows 8 w + 2 t, + 1
+    const int r = rb + kBdRows * blockIdx.x + 8 * w + g;
+    Row row;
+    const bool found = r < re && find_row(L.slots, L.max_slots, r, row);
+    const int cg = found ? (row.pos + 1) >> 2 : 0;
+    const int on = cg > L.budget ? cg : 0;   // groups of row 8 w + g that get bounds
+    if (tid == 0) {
+        s_cg = 0, sh.m1 = 0, sh.m2 = 0;
+        if constexpr (kSt > 2)
+            for (int i = 0; i < kSt; ++i)
+                bd_bar_init(&sh.full[i], kPre ? 32 * kBdWarps : kBdWarps), bd_bar_init(&sh.empty[i], kBdWarps);
+    }
+    __syncthreads();
+    if (on && t == 0) atomicMax(&s_cg, cg), s_state = row.state;   // the rows of a prompt chunk are one slot
+    __syncthreads();
+    const int cg_max = s_cg;
+    // slice edges even (4-byte stores of two groups), the last one cg_max
+    auto edge = [&](int y) { return y == (int)gridDim.y ? cg_max : (int)((long long)cg_max * y / gridDim.y) & ~1; };
+    const int ga = edge(blockIdx.y), gb = edge(blockIdx.y + 1);
+    const int lim0 = min(gb, __shfl_sync(kFull, on, 8 * t)), lim1 = min(gb, __shfl_sync(kFull, on, 8 * t + 4));
+    pdl_wait();
+    if (cg_max <= L.budget || ga >= gb) return;
+    for (int i = tid; i < kBdRows * kBdHistPitch; i += 32 * kBdWarps) (&sh.hist[0][0])[i] = 0;
+    uint32_t qf[kIdxHeads][8][2];
+    float ra1[2], ra2[2];   // A1, A2 of rows 8 w + 2 t + j
+    {
+        const float* qp = L.iq + (size_t)r * kIdxHeads * kIdxDim + 2 * t;
+        float a1 = 0.f, a2 = 0.f;
+#pragma unroll
+        for (int h = 0; h < kIdxHeads; ++h) {
+            float ss = 0x1p-100f, sd = 0x1p-100f;
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk)
+#pragma unroll
+                for (int hf = 0; hf < 2; ++hf) {
+                    const float2 v = on ? *reinterpret_cast<const float2*>(qp + h * kIdxDim + 16 * kk + 8 * hf)
+                                        : make_float2(0.f, 0.f);
+                    const uint32_t h0 = f16_bits(v.x), h1 = f16_bits(v.y);
+                    const float d0 = __fsub_rn(v.x, f16_val(h0)), d1 = __fsub_rn(v.y, f16_val(h1));
+                    ss = __fmaf_ru(v.y, v.y, __fmaf_ru(v.x, v.x, ss));
+                    sd = __fmaf_ru(d1, d1, __fmaf_ru(d0, d0, sd));
+                    qf[h][kk][hf] = h0 | (h1 << 16);
+                }
+            for (int o = 1; o <= 2; o <<= 1) {
+                ss = __fadd_ru(ss, __shfl_xor_sync(kFull, ss, o));
+                sd = __fadd_ru(sd, __shfl_xor_sync(kFull, sd, o));
+            }
+            const float dn = __fsqrt_ru(sd), an = __fadd_ru(__fsqrt_ru(ss), dn);
+            a1 = h ? __fadd_ru(a1, dn) : dn;
+            a2 = h ? __fadd_ru(a2, an) : an;
+        }
+        if (t == 0 && on && blockIdx.y == 0) {
+            uint32_t* hw = L.hist + (size_t)(r - rb) * 256 + kNormWord;
+            hw[0] = __float_as_uint(a1);
+            hw[1] = __float_as_uint(a2);
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {   // every lane of row g holds its A1, A2
+            ra1[j] = __shfl_sync(kFull, a1, 8 * t + 4 * j);
+            ra2[j] = __shfl_sync(kFull, a2, 8 * t + 4 * j);
+        }
+    }
+    const int32_t* pages = L.pages + (size_t)s_state * L.ld_pages;
+    const uint8_t* kgbase = L.pool + (size_t)L.layer * layer_bytes(L.kv8) + layer_kg(L.kv8);
+    // fetch and convert: lane (jg, c8) holds dims 4 c8 + 32 i .. + 3 (i = 0..3) of the block's group gi = w + 8 jg,
+    // kept at physical row pr (ldmatrix row m of a 16-group tile holds group 2 (m & 7) + (m >> 3))
+    const int c8 = lane & 7, gi = w + 8 * (lane >> 3);
+    const int pr = (gi & ~15) + ((gi & 15) >> 1) + 8 * (gi & 1);
+    float4 kv[4];
+    auto fetch = [&](int b) {
+        if constexpr (kPre) return;
+        const int gg = ga + kBdBlock * b + gi;
+        if (gg < gb) {
+            const float4* p = reinterpret_cast<const float4*>(kgbase + (size_t)pages[gg >> 6] * page_bytes(L.kv8) +
+                                                              (size_t)(gg & 63) * kIdxDim * 4) + c8;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) kv[i] = __ldg(p + 8 * i);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) kv[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    // kPre: block b's keys and norms by cp.async into its stage, then this thread's arrival on full when they land.
+    // Thread tid copies 16-byte pieces tid and tid + 256 of the block's 32 x 256 B keys (piece c: group c >> 4 at
+    // its physical row) and threads 0..15 the norms of groups 2 tid, 2 tid + 1; pieces past gb are zero-filled.
+    const uint8_t* k16 = L.kg16;
+    const uint8_t* kn16 = L.kg16 + (size_t)L.ld_scores * 256;
+    auto issue = [&](int b) {
+        const int st = b % kSt, g0 = ga + kBdBlock * b;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int c = tid + 32 * kBdWarps * k, gq = c >> 4, gg = g0 + gq;
+            const int pq = (gq & ~15) + ((gq & 15) >> 1) + 8 * (gq & 1);
+            cp_async16(smem_u32(&sh.key[st][pq][0]) + 16 * (c & 15), k16 + (size_t)min(gg, gb - 1) * 256 + 16 * (c & 15),
+                       gg < gb);
+        }
+        if (tid < kBdBlock / 2)
+            cp_async16(smem_u32(&sh.bn[st][tid]), kn16 + (size_t)min(g0 + 2 * tid, gb - 1) * 8, g0 + 2 * tid < gb);
+        bd_bar_cp_arrive(&sh.full[st]);
+    };
+    // kPre: the largest B1, B2 bits of the blocks warp w read (blocks b with b % 8 == w; one group per lane)
+    uint32_t pm1 = 0, pm2 = 0;
+    auto norms_max = [&](int b) {
+        const int gg = ga + kBdBlock * b + lane;
+        float b1, b2;
+        if (gg < gb) {
+            const float2 v = reinterpret_cast<const float2*>(&sh.bn[b % kSt][0])[lane];
+            b1 = v.x, b2 = v.y;
+        } else {   // convert() of a zero key
+            b1 = __fsqrt_ru(__fadd_ru(0.f, 0x1p-100f));
+            const float dn = __fsqrt_ru(__fadd_ru(0.f, 0x1p-100f));
+            b2 = __fmaf_ru(0x1p-14f, __fadd_ru(b1, dn), dn);
+        }
+        pm1 = max(pm1, __float_as_uint(b1));
+        pm2 = max(pm2, __float_as_uint(b2));
+    };
+    auto convert = [&](int b) {
+        if constexpr (kPre) return;
+        const int st = b % kSt;
+        uint8_t* krow = reinterpret_cast<uint8_t*>(&sh.key[st][pr][0]) + 8 * c8;
+        float a = 0.f, d = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float x[4] = {kv[i].x, kv[i].y, kv[i].z, kv[i].w};
+            const uint32_t hb[2] = {f16x2_bits(x[0], x[1]), f16x2_bits(x[2], x[3])};
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const __half2 h2 = *reinterpret_cast<const __half2*>(&hb[c >> 1]);
+                const float dx = __fsub_rn(x[c], (c & 1) ? __high2float(h2) : __low2float(h2));
+                a = __fmaf_ru(x[c], x[c], a);
+                d = __fmaf_ru(dx, dx, d);
+            }
+            *reinterpret_cast<uint2*>(krow + 64 * i) = make_uint2(hb[0], hb[1]);
+        }
+#pragma unroll
+        for (int o = 1; o <= 4; o <<= 1) {   // over the group's 8 lanes, rounded up
+            a = __fadd_ru(a, __shfl_xor_sync(kFull, a, o));
+            d = __fadd_ru(d, __shfl_xor_sync(kFull, d, o));
+        }
+        if (c8 == 0) {
+            const float b1 = __fsqrt_ru(__fadd_ru(a, 0x1p-100f)), dn = __fsqrt_ru(__fadd_ru(d, 0x1p-100f));
+            const float b2 = __fmaf_ru(0x1p-14f, __fadd_ru(b1, dn), dn);
+            *reinterpret_cast<float2*>(reinterpret_cast<float*>(&sh.bn[st][0]) + 2 * gi) = make_float2(b1, b2);
+            atomicMax(&sh.m1, __float_as_uint(b1));   // NaN bits order above +inf: W becomes NaN, every group a
+            atomicMax(&sh.m2, __float_as_uint(b2));   // candidate (pick_kernel)
+        }
+    };
+    const uint32_t hrow = smem_u32(&sh.hist[8 * w + 2 * t][0]);   // row 8 w + 2 t + j: hrow + 4 kBdHistPitch j
+    const int nb = (gb - ga + kBdBlock - 1) / kBdBlock;
+    auto arrive = [&](unsigned long long* bar) {   // this warp's shared accesses of a stage are done
+        __syncwarp();
+        if (lane == 0) bd_bar_arrive(bar);
+    };
+    auto produce = [&](int b) {   // block b into its stage (fetched before unless kPre), arrival on its full barrier
+        if constexpr (kPre) {
+            issue(b);
+        } else {
+            convert(b);
+            arrive(&sh.full[b % kSt]);
+        }
+    };
+    if constexpr (kSt > 2) {
+        for (int i = 0; i < kSt - 1 && i < nb; ++i) {
+            fetch(i);
+            produce(i);
+        }
+    } else {
+        fetch(0);
+        convert(0);
+    }
+    __syncthreads();   // also the zeroed histogram
+    uint16_t* out = reinterpret_cast<uint16_t*>(L.scores) + (size_t)(r - rb - g + 2 * t) * 2 * L.ld_scores;
+    // ldmatrix: lane l gives the address of physical row (l & 7) + 8 ((l >> 3) & 1), dims 8 (l >> 4) + 16 kk ..
+    const uint32_t aoff = (uint32_t)(((lane & 7) + 8 * ((lane >> 3) & 1)) * kBdPitch * 2 + 16 * (lane >> 4));
+    constexpr int la = kSt - 1;   // blocks converted ahead
+    for (int b = 0; b < nb; ++b) {
+        if (b + la < nb) fetch(b + la);
+        const int st = b % kSt, g0 = ga + kBdBlock * b;
+        if constexpr (kSt > 2) bd_bar_wait(&sh.full[st], (uint32_t)(b / kSt) & 1u);
+        if constexpr (kPre)
+            if ((b & (kBdWarps - 1)) == w) norms_max(b);
+        const uint32_t kbase = smem_u32(&sh.key[st][0][0]) + aoff;
+#pragma unroll 1
+        for (int mt = 0; mt < kBdBlock / 16; ++mt) {
+            if (g0 + 16 * mt >= gb) break;
+            float acc[kIdxHeads][4] = {};
+            const uint32_t abase = kbase + mt * 16 * kBdPitch * 2;
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                uint32_t a[4];
+                ldsm_x4(a, abase + 32 * kk);
+#pragma unroll
+                for (int h = 0; h < kIdxHeads; ++h) mma_f16(acc[h], a, qf[h][kk][0], qf[h][kk][1]);
+            }
+            // acc[h][e]: group gp + (e >> 1), row 8 w + 2 t + (e & 1)
+            const int gp = g0 + 16 * mt + 2 * g;
+            const float4 bb = sh.bn[st][8 * mt + g];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                float lo[2];
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const int e = j + 2 * k;
+                    float p = fmaxf(acc[0][e], 0.f);
+#pragma unroll
+                    for (int h = 1; h < kIdxHeads; ++h) p = __fadd_rd(p, fmaxf(acc[h][e], 0.f));
+                    const float E = __fmaf_ru(ra2[j], k ? bb.w : bb.y, __fmaf_ru(ra1[j], k ? bb.z : bb.x, 0x1p-98f));
+                    lo[k] = fmaxf(__fmaf_rd(p, 1.f - 0x1p-22f, -E), 0.f);
+                }
+                const uint32_t pk = f16x2_rz(lo[0], lo[1]);
+                const int lim = j ? lim1 : lim0;
+                if (gp + 1 < lim) {
+                    *reinterpret_cast<uint32_t*>(out + (size_t)j * 2 * L.ld_scores + gp) = pk;
+                    hist_add(hrow + 4 * kBdHistPitch * j, pk & 0xffffu);
+                    hist_add(hrow + 4 * kBdHistPitch * j, pk >> 16);
+                } else if (gp < lim) {
+                    out[(size_t)j * 2 * L.ld_scores + gp] = (uint16_t)pk;
+                    hist_add(hrow + 4 * kBdHistPitch * j, pk & 0xffffu);
+                }
+            }
+        }
+        if constexpr (kSt == 2) {
+            if (b + 1 < nb) convert(b + 1);
+            __syncthreads();
+        } else {
+            arrive(&sh.empty[st]);
+            if (b + la < nb) {   // into the stage of block b - 1, once every warp is done with it
+                const int s2 = (b + la) % kSt;
+                if (b >= 1) bd_bar_wait(&sh.empty[s2], (uint32_t)((b - 1) / kSt) & 1u);
+                produce(b + la);
+            }
+        }
+    }
+    if constexpr (kPre) {
+        pm1 = __reduce_max_sync(kFull, pm1);
+        pm2 = __reduce_max_sync(kFull, pm2);
+        if (lane == 0) atomicMax(&sh.m1, pm1), atomicMax(&sh.m2, pm2);
+    }
+    if constexpr (kSt > 2) __syncthreads();
+    for (int i = tid; i < kBdRows * 64; i += 32 * kBdWarps) {
+        const uint32_t n = sh.hist[i >> 6][i & 63];
+        const int rs = kBdRows * blockIdx.x + (i >> 6);
+        if (n & 0xffffu) atomicAdd(L.hist + (size_t)rs * 256 + 2 * (i & 63), n & 0xffffu);
+        if (n >> 16) atomicAdd(L.hist + (size_t)rs * 256 + 2 * (i & 63) + 1, n >> 16);
+    }
+    // M1, M2 of this slice into the rows that select (the row's histogram words 254, 255)
+    if (t == 0 && on) {
+        uint32_t* hw = L.hist + (size_t)(r - rb) * 256 + kNormWord + 2;
+        atomicMax(hw, sh.m1);
+        atomicMax(hw + 1, sh.m2);
+    }
+}
+
+// kg16_kernel (bound form 3, 2026-12-17): the f16 group keys and their B1, B2 of the chunk's slot, groups 0 .. G - 1
+// with G = (pos0 + nrows) / 4 (the groups of the chunk's last row), into L.kg16 ([ld_scores][128] f16, then
+// [ld_scores][2] f32): bound2_kernel's convert() per group, the same lanes (c8: dims 4 c8 + 32 i ..), sums in the same
+// order, the same 8-lane reduction, so the same bits. Nothing when no row selects (G <= budget). The prompt chunk is
+// one slot (as bound2_kernel assumes). Memory-bound: 512 B read, 264 B written per group.
+__global__ void __launch_bounds__(32 * kBdWarps) kg16_kernel(const Layer L) {
+    pdl_trigger();
+    int G = 0, state = 0;
+    for (int i = 0; i < L.max_slots; ++i) {
+        const Slot s = L.slots[i];
+        if (s.nrows > 0) {
+            G = (s.pos0 + s.nrows) >> 2, state = s.state;
+            break;
+        }
+    }
+    pdl_wait();   // prep wrote the chunk's group keys (and bound must see prep done when this kernel ends)
+    if (G <= L.budget) return;
+    const int tid = threadIdx.x, lane = tid & 31, c8 = lane & 7, gi = tid >> 3;
+    const int32_t* pages = L.pages + (size_t)state * L.ld_pages;
+    const uint8_t* kgbase = L.pool + (size_t)L.layer * layer_bytes(L.kv8) + layer_kg(L.kv8);
+    float2* norms = reinterpret_cast<float2*>(L.kg16 + (size_t)L.ld_scores * 256);
+    for (int g0 = kBdBlock * blockIdx.x; g0 < G; g0 += kBdBlock * gridDim.x) {
+        const int gg = g0 + gi;
+        float4 kv[4];
+        if (gg < G) {
+            const float4* p = reinterpret_cast<const float4*>(kgbase + (size_t)pages[gg >> 6] * page_bytes(L.kv8) +
+                                                              (size_t)(gg & 63) * kIdxDim * 4) + c8;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) kv[i] = __ldg(p + 8 * i);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) kv[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        uint8_t* krow = L.kg16 + (size_t)gg * 256 + 8 * c8;
+        float a = 0.f, d = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float x[4] = {kv[i].x, kv[i].y, kv[i].z, kv[i].w};
+            const uint32_t hb[2] = {f16x2_bits(x[0], x[1]), f16x2_bits(x[2], x[3])};
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const __half2 h2 = *reinterpret_cast<const __half2*>(&hb[c >> 1]);
+                const float dx = __fsub_rn(x[c], (c & 1) ? __high2float(h2) : __low2float(h2));
+                a = __fmaf_ru(x[c], x[c], a);
+                d = __fmaf_ru(dx, dx, d);
+            }
+            if (gg < G) *reinterpret_cast<uint2*>(krow + 64 * i) = make_uint2(hb[0], hb[1]);
+        }
+#pragma unroll
+        for (int o = 1; o <= 4; o <<= 1) {   // over the group's 8 lanes, rounded up
+            a = __fadd_ru(a, __shfl_xor_sync(kFull, a, o));
+            d = __fadd_ru(d, __shfl_xor_sync(kFull, d, o));
+        }
+        if (c8 == 0 && gg < G) {
+            const float b1 = __fsqrt_ru(__fadd_ru(a, 0x1p-100f)), dn = __fsqrt_ru(__fadd_ru(d, 0x1p-100f));
+            norms[gg] = make_float2(b1, __fmaf_ru(0x1p-14f, __fadd_ru(b1, dn), dn));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// bound16_kernel (Key16, 2026-12-17): the lower bounds of decode windows from the f16 copy of the group keys (qsa.h),
+// for pick_kernel, which then selects exactly what score + select select. score reads each slot's f32 keys (512 B per
+// group) once per batch of up to 8 rows; this reads 264 B per group once per pass of up to 32 rows of a slot: at 1M
+// positions 66 MB per layer instead of 128 MB per 8 rows. The bound is bound2's (proof above bound2_kernel): the same
+// f16 rounding of q and of the keys, the same norms (B1, B2 come with the copy, computed by prep from the f32 key with
+// the same formula), the same mma chains (8 k-steps per head, in order) and lb = RZ_f16(max(RD(c P - E), 0)). The
+// per-pair error terms need only that every norm is >= its real value, whatever order the rounded-up sums took. The
+// row's A1, A2 and the largest B1, B2 of the slot's groups go to histogram words 252-255 as in the prompt tiles, so
+// U(lb) and pick are unchanged.
+// Grid kB16X CTAs x 8 warps, each CTA a slice of every selecting slot's 16-group tiles. Per pass of up to 32 rows of a
+// slot the CTA puts the rows' f16 B fragments (4 row blocks of 8) into shared memory; a warp takes a tile, its lane
+// (g, t) loads groups 2 g and 2 g + 1 (mma rows g and g + 8: the accumulators of q-row 2 t + j are the adjacent groups,
+// one 4-byte store of both bounds) as 4 x 16 bytes each straight into its A fragments (the copy's fragment order),
+// then each row block takes 32 mma and the epilogue of bound2. A leaf entry (anchor > 0) that closes its group reads
+// that group's copy from block ikey16_leaf (prep put it at the leaf's window row). Groups past the slot's last row's
+// count in its last tile are loaded (same page) but neither stored nor counted.
+constexpr int kB16Warps = 8, kB16X = 96, kB16Rows = 32;
+
+struct B16Shared {
+    uint2 qf[kB16Rows / 8][kIdxHeads][8][32];   // B fragments [row block][head][k-step][lane]: (b0, b1)
+    float a1[kB16Rows], a2[kB16Rows];           // the rows' A1, A2 (rounded up)
+    uint32_t hist[kB16Rows][kBdHistPitch];      // counts of lb's top byte, 2 x 16 bits per word
+    uint32_t m1, m2;                            // largest B1, B2 of the slice's groups (f32 bits, >= 0)
+};
+
+__global__ void __launch_bounds__(32 * kB16Warps, 2) bound16_kernel(const Layer L) {
+    pdl_trigger();
+    __shared__ __align__(16) B16Shared sh;
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, t = lane & 3;
+    Slot my_slot{};   // lane i holds slot i (max_slots <= 32), read before the wait (Slot contract)
+    if (lane < L.max_slots) my_slot = L.slots[lane];
+    pdl_wait();
+    const uint8_t* leafblk = L.ikey16 + (size_t)L.ikey16_leaf * kK16Page + (size_t)L.layer * kK16Layer;
+    for (int si = 0; si < L.max_slots; ++si) {
+        const int nrows = __shfl_sync(kFull, my_slot.nrows, si), row0 = __shfl_sync(kFull, my_slot.row0, si),
+                  pos0 = __shfl_sync(kFull, my_slot.pos0, si), state = __shfl_sync(kFull, my_slot.state, si),
+                  anchor = __shfl_sync(kFull, my_slot.anchor, si);
+        const int cg_max = (pos0 + nrows) >> 2;   // groups of the slot's last row
+        if (nrows <= 0 || cg_max <= L.budget) continue;
+        const int nt = (cg_max + 15) >> 4;
+        const int ta = (int)((long long)nt * blockIdx.x / gridDim.x), tb = (int)((long long)nt * (blockIdx.x + 1) / gridDim.x);
+        if (ta >= tb) continue;
+        const bool first = ta == 0;   // this CTA holds tile 0: it writes the rows' A1, A2
+        const int leaf_g = anchor > 0 && (pos0 & 3) == 3 ? pos0 >> 2 : -1;
+        const int32_t* pages = L.pages + (size_t)state * L.ld_pages;
+        const int i0 = max(0, 4 * (L.budget + 1) - 1 - pos0);   // the slot's first row that selects
+        for (int c0 = i0; c0 < nrows; c0 += kB16Rows) {
+            const int nr = min(kB16Rows, nrows - c0), nrb = (nr + 7) >> 3;
+            __syncthreads();   // the last pass is done with the shared memory
+            for (int i = tid; i < kB16Rows * kBdHistPitch; i += 32 * kB16Warps) (&sh.hist[0][0])[i] = 0;
+            if (tid == 0) sh.m1 = 0, sh.m2 = 0;
+            // q fragments and norms, a warp per row (rows of the last block past nr: zeros). Lane l holds dims
+            // 4 l .. 4 l + 3 of each head: k-step kk = l >> 2, pairs t' = 2 (l & 1) and + 1, half hf = (l >> 1) & 1
+            for (int i = w; i < 8 * nrb; i += kB16Warps) {
+                const bool on = i < nr;
+                const int r = row0 + c0 + i, kk = lane >> 2, tp = 2 * (lane & 1), hf = (lane >> 1) & 1;
+                float a1 = 0.f, a2 = 0.f;
+#pragma unroll
+                for (int h = 0; h < kIdxHeads; ++h) {
+                    const float4 v = on ? *reinterpret_cast<const float4*>(L.iq + ((size_t)r * kIdxHeads + h) * kIdxDim + 4 * lane)
+                                        : make_float4(0.f, 0.f, 0.f, 0.f);
+                    const float x[4] = {v.x, v.y, v.z, v.w};
+                    const uint32_t hb[2] = {f16x2_bits(x[0], x[1]), f16x2_bits(x[2], x[3])};
+                    float ss = 0x1p-100f, sd = 0x1p-100f;
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        const __half2 h2 = *reinterpret_cast<const __half2*>(&hb[c >> 1]);
+                        const float dx = __fsub_rn(x[c], (c & 1) ? __high2float(h2) : __low2float(h2));
+                        ss = __fmaf_ru(x[c], x[c], ss);
+                        sd = __fmaf_ru(dx, dx, sd);
+                    }
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) {
+                        ss = __fadd_ru(ss, __shfl_xor_sync(kFull, ss, o));
+                        sd = __fadd_ru(sd, __shfl_xor_sync(kFull, sd, o));
+                    }
+                    const float dn = __fsqrt_ru(sd), an = __fadd_ru(__fsqrt_ru(ss), dn);
+                    a1 = h ? __fadd_ru(a1, dn) : dn;
+                    a2 = h ? __fadd_ru(a2, an) : an;
+                    uint2* qrow = &sh.qf[i >> 3][h][kk][4 * (i & 7)];
+                    reinterpret_cast<uint32_t*>(&qrow[tp])[hf] = hb[0];
+                    reinterpret_cast<uint32_t*>(&qrow[tp + 1])[hf] = hb[1];
+                }
+                if (lane == 0) {
+                    sh.a1[i] = a1, sh.a2[i] = a2;
+                    if (on && first) {
+                        uint32_t* hw = L.hist + (size_t)r * 256 + kNormWord;
+                        hw[0] = __float_as_uint(a1);
+                        hw[1] = __float_as_uint(a2);
+                    }
+                }
+            }
+            __syncthreads();
+            uint32_t m1 = 0, m2 = 0;
+            for (int ti = ta + w; ti < tb; ti += kB16Warps) {
+                const int gp = 16 * ti + 2 * g;   // this lane's groups gp, gp + 1 (mma rows g, g + 8)
+                uint4 ka[2][4];
+                float2 nb[2];
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const int gg = gp + k;
+                    if (gg == leaf_g) {
+                        const uint4* src = reinterpret_cast<const uint4*>(leafblk + (size_t)row0 * 256 + 64 * t);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) ka[k][i] = __ldcg(src + i);
+                        nb[k] = __ldcg(reinterpret_cast<const float2*>(leafblk + kK16Norms + (size_t)row0 * 8));
+                    } else {
+                        const uint8_t* blk = L.ikey16 + (size_t)pages[gg >> 6] * kK16Page + (size_t)L.layer * kK16Layer;
+                        const uint4* src = reinterpret_cast<const uint4*>(blk + (size_t)(gg & 63) * 256 + 64 * t);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) ka[k][i] = __ldg(src + i);
+                        nb[k] = __ldg(reinterpret_cast<const float2*>(blk + kK16Norms + (size_t)(gg & 63) * 8));
+                    }
+                    if (gg < cg_max) {   // NaN bits order above +inf: W becomes NaN, every group a candidate (pick)
+                        m1 = max(m1, __float_as_uint(nb[k].x));
+                        m2 = max(m2, __float_as_uint(nb[k].y));
+                    }
+                }
+                for (int rbk = 0; rbk < nrb; ++rbk) {
+                    float acc[kIdxHeads][4] = {};
+#pragma unroll
+                    for (int kk = 0; kk < 8; ++kk) {
+                        const uint4 v = ka[0][kk >> 1], u = ka[1][kk >> 1];
+                        const uint32_t a[4] = {(kk & 1) ? v.z : v.x, (kk & 1) ? u.z : u.x, (kk & 1) ? v.w : v.y,
+                                               (kk & 1) ? u.w : u.y};
+#pragma unroll
+                        for (int h = 0; h < kIdxHeads; ++h) {
+                            const uint2 b = sh.qf[rbk][h][kk][lane];
+                            mma_f16(acc[h], a, b.x, b.y);
+                        }
+                    }
+                    // acc[h][e]: group gp + (e >> 1), q-row 8 rbk + 2 t + (e & 1)
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int i = 8 * rbk + 2 * t + j;
+                        if (i >= nr) continue;
+                        const int lim = (pos0 + c0 + i + 1) >> 2;
+                        const float ra1 = sh.a1[i], ra2 = sh.a2[i];
+                        float lo[2];
+#pragma unroll
+                        for (int k = 0; k < 2; ++k) {
+                            const int e = j + 2 * k;
+                            float p = fmaxf(acc[0][e], 0.f);
+#pragma unroll
+                            for (int h = 1; h < kIdxHeads; ++h) p = __fadd_rd(p, fmaxf(acc[h][e], 0.f));
+                            const float E = __fmaf_ru(ra2, nb[k].y, __fmaf_ru(ra1, nb[k].x, 0x1p-98f));
+                            lo[k] = fmaxf(__fmaf_rd(p, 1.f - 0x1p-22f, -E), 0.f);
+                        }
+                        const uint32_t pk = f16x2_rz(lo[0], lo[1]);
+                        uint16_t* out = reinterpret_cast<uint16_t*>(L.scores) + (size_t)(row0 + c0 + i) * 2 * L.ld_scores;
+                        const uint32_t hrow = smem_u32(&sh.hist[i][0]);
+                        if (gp + 1 < lim) {
+                            *reinterpret_cast<uint32_t*>(out + gp) = pk;
+                            hist_add(hrow, pk & 0xffffu);
+                            hist_add(hrow, pk >> 16);
+                        } else if (gp < lim) {
+                            out[gp] = (uint16_t)pk;
+                            hist_add(hrow, pk & 0xffffu);
+                        }
+                    }
+                }
+            }
+            m1 = __reduce_max_sync(kFull, m1);
+            m2 = __reduce_max_sync(kFull, m2);
+            if (lane == 0) atomicMax(&sh.m1, m1), atomicMax(&sh.m2, m2);
+            __syncthreads();
+            for (int i = tid; i < nr * 64; i += 32 * kB16Warps) {
+                const uint32_t n = sh.hist[i >> 6][i & 63];
+                uint32_t* hr = L.hist + (size_t)(row0 + c0 + (i >> 6)) * 256 + 2 * (i & 63);
+                if (n & 0xffffu) atomicAdd(hr, n & 0xffffu);
+                if (n >> 16) atomicAdd(hr + 1, n >> 16);
+            }
+            if (tid < nr) {   // M1, M2 of this slice into the rows' histogram words 254, 255
+                uint32_t* hw = L.hist + (size_t)(row0 + c0 + tid) * 256 + kNormWord + 2;
+                atomicMax(hw, sh.m1);
+                atomicMax(hw + 1, sh.m2);
+            }
+        }
+    }
+}
+
 // The exact score of one group by 8 lanes (c = lane & 7; sq: the row's index queries in shared memory): score_kernel's
 // chains (chain l = dims 4 l .. 4 l + 3, mul + 3 FMA) and its butterfly's tree over them (level 1 adds chains l and
 // l + 16, then distances 8, 4, 2, 1). Lane c holds the chains c + 8 m (m = 0..3) and builds levels 1 and 2 alone
@@ -1513,6 +2161,16 @@ __device__ __forceinline__ void class_bounds(uint32_t lkey, float w, SelShared& 
     }
     __syncthreads();
 }
+// The first lb x with U(x) >= l, by class_bounds' search (U(0x7bff) = +inf, so there is one). Call with a full warp.
+__device__ __forceinline__ uint32_t first_ub(float l, float w) {
+    const int lane = threadIdx.x & 31;
+    int c = 0;
+    for (int span = 32768; span > 1; span >>= 5) {
+        const int step = span >> 5, xc = c + step * (lane + 1) - 1;
+        c += step * (__ffs(__ballot_sync(kFull, xc > 0x7bff || ub_of((uint32_t)xc, w) >= l)) - 1);
+    }
+    return (uint32_t)c;
+}
 __device__ __forceinline__ int cand_class(uint32_t lb, uint32_t c_lo, uint32_t s_lo) {
     return lb < c_lo ? 0 : lb >= s_lo ? 2 : 1;
 }
@@ -1556,21 +2214,149 @@ __device__ __noinline__ int gather_global(const uint16_t* row, int cg, uint32_t 
                       [&](int j) { return b + j; }, cidx, uidx, sh, nu);
 }
 
+// The same in one pass over the row (2026-12-16), for deep rows. The forms above read a deep row's bounds two or
+// three times with one 2-byte load per thread and step (above 32,768 groups: ~250 dependent loads per pass at 1M
+// positions, one CTA per SM, so latency-bound at a few GB/s). Here the CTA streams the row once in waves of 8,192
+// bounds (16 bytes per thread, kWaveIn waves in flight) and keeps only the set S = {g : lb_g >= c0} in shared memory,
+// in group order (per wave: each warp's count, one barrier, a scan of the 32 counts), where
+//   B  = L's top byte, from the histogram bound_kernel counted (round 1 of the radix select, as before),
+//   c0 = the first lb with U(lb) >= f16(B << 8), the smallest value of bin B.
+// S holds every candidate (L >= f16(B << 8) and U is non-decreasing, so U(lb) >= L implies lb >= c0) and every group
+// of bin B and above (U(lb) >= f16(lb), so c0 <= B << 8). So round 2 (L's low byte, counting bin B's members of S),
+// the classes (class_bounds) and the compaction of the candidates in group order need only S: L, the candidates and
+// their classes are exactly those of the other forms. If S has more than kWaveCap groups it returns -1 with the
+// histogram untouched and the caller runs another form: at once if the bins above c0's already hold more (the
+// histogram), else after the pass. (The count of the bins from c0's up is no good test: c0's own bin is mostly below
+// c0. tprompt, 512K: |S| 1,772 per row, that count 6,429, up to 8,877.) The 16-byte loads need ld_scores to be a
+// multiple of 4 floats (the strides' contract; the engine's is).
+constexpr int kWaveCap = 8192;   // S entries in shared memory: groups in whist, bounds in PickTail::slb
+constexpr int kWaveIn = 4;       // waves of loads in flight (4 x 16 bytes per thread)
+constexpr int kWaveLen = 8 * kSelThreads;
+
+__device__ __noinline__ int gather_wave(const uint16_t* row, int cg, uint32_t k_in, float w, int32_t* cidx,
+                                        uint16_t* uidx, uint32_t* sidx, uint16_t* slb, SelShared& sh, float* lf,
+                                        int* nu) {
+    const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    if (tid < 32) {
+        pick_bin(sh.hist, k_in, &sh.bin, &sh.k);
+        __syncwarp();
+        const uint32_t c0 = first_ub(f16_val(sh.bin << 8), w);
+        uint32_t n = 0;
+        for (int b = (int)(c0 >> 8) + 1 + lane; b < kNormWord; b += 32) n += sh.hist[b];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) n += __shfl_xor_sync(kFull, n, o);
+        if (lane == 0) sh.c_lo = c0, sh.cnt = n;
+    }
+    __syncthreads();
+    const uint32_t bin = sh.bin, k1 = sh.k, c0 = sh.c_lo, bound = sh.cnt;
+    __syncthreads();   // every thread has read them (a fallback form writes them again)
+    if (bound > (uint32_t)kWaveCap) return -1;
+    uint32_t* tot = reinterpret_cast<uint32_t*>(sh.scan);   // [2][32]: the warps' counts of a wave, by its parity
+    const int nw = (cg + kWaveLen - 1) / kWaveLen;
+    auto load = [&](int wv) {
+        const int g = wv * kWaveLen + 8 * tid;
+        if (g + 8 <= cg) return __ldcg(reinterpret_cast<const uint4*>(row + g));
+        uint32_t p[4] = {0u, 0u, 0u, 0u};
+        for (int i = 0; i < 8 && g + i < cg; ++i) p[i >> 1] |= (uint32_t)__ldcg(row + g + i) << (16 * (i & 1));
+        return make_uint4(p[0], p[1], p[2], p[3]);
+    };
+    uint4 buf[kWaveIn];
+#pragma unroll
+    for (int d = 0; d < kWaveIn; ++d) buf[d] = d < nw ? load(d) : make_uint4(0u, 0u, 0u, 0u);
+    uint32_t base = 0;
+    for (int w0 = 0; w0 < nw; w0 += kWaveIn) {
+#pragma unroll
+        for (int d = 0; d < kWaveIn; ++d) {
+            const int wv = w0 + d;
+            if (wv >= nw) break;   // the same for every thread
+            const uint32_t x[4] = {buf[d].x, buf[d].y, buf[d].z, buf[d].w};
+            if (wv + kWaveIn < nw) buf[d] = load(wv + kWaveIn);
+            const int g = wv * kWaveLen + 8 * tid;
+            uint32_t m = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) m |= (uint32_t)(g + i < cg && ((x[i >> 1] >> (16 * (i & 1))) & 0xffffu) >= c0) << i;
+            const uint32_t cnt = __popc(m);
+            uint32_t incl = cnt;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const uint32_t t = __shfl_up_sync(kFull, incl, o);
+                if (lane >= o) incl += t;
+            }
+            if (lane == 31) tot[32 * (wv & 1) + wp] = incl;
+            __syncthreads();
+            const uint32_t wt = tot[32 * (wv & 1) + lane];
+            uint32_t wi = wt;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const uint32_t t = __shfl_up_sync(kFull, wi, o);
+                if (lane >= o) wi += t;
+            }
+            uint32_t p = base + __shfl_sync(kFull, wi - wt, wp) + incl - cnt;
+            base += __shfl_sync(kFull, wi, 31);
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                if ((m >> i) & 1u) {
+                    if (p < (uint32_t)kWaveCap) sidx[p] = (uint32_t)(g + i), slb[p] = (uint16_t)(x[i >> 1] >> (16 * (i & 1)));
+                    ++p;
+                }
+        }
+    }
+    if (base > (uint32_t)kWaveCap) return -1;   // the same for every thread; the histogram is untouched
+    // round 2: L's low byte from bin B's members of S
+    const int ns = (int)base;
+    if (tid < 256) sh.hist[tid] = 0;
+    __syncthreads();
+    for (int i = tid; i < ns; i += kSelThreads) {
+        const uint32_t x = slb[i];
+        if ((x >> 8) == bin) atomicAdd(&sh.hist[x & 255u], 1u);
+    }
+    __syncthreads();
+    if (tid < 32) pick_bin(sh.hist, k1, &sh.bin, &sh.k);
+    __syncthreads();
+    const uint32_t lkey = (bin << 8) | sh.bin;
+    *lf = f16_val(lkey);
+    class_bounds(lkey, w, sh);
+    const uint32_t c_lo = sh.c_lo, s_lo = sh.s_lo;
+    // thread t's S entries 8 t .. 8 t + 7 into registers: compact writes cidx (= sidx) and uidx (over slb) only after
+    // its first barrier
+    constexpr int P = kWaveCap / kSelThreads;
+    const int b = tid * P, n = max(0, min(P, ns - b));
+    uint32_t gi[P], lv[P];
+#pragma unroll
+    for (int j = 0; j < P; ++j) gi[j] = j < n ? sidx[b + j] : 0u, lv[j] = j < n ? slb[b + j] : 0u;
+    return compact<P>(n, [&](int j) { return cand_class(lv[j], c_lo, s_lo); }, [&](int j) { return (int)gi[j]; },
+                      cidx, uidx, sh, nu);
+}
+
 // pick_kernel: CTA x for row rb + x (tile scratch row x). Candidates from the bounds, the exact scores of the
 // uncertain ones, the selection. For the tests the scratch row keeps the bounds (f16 lb at u16 index g) and, from
 // float ld_scores / 2 on if it fits, the candidate count, L, W, then (group, exact score or ~0 for a sure one) per
 // candidate. A row with more than kCand candidates scores every group exactly (over the whole scratch row) and
-// selects as select_kernel does.
-__global__ void __launch_bounds__(kSelThreads) pick_kernel(const Layer L, int rb) {
+// selects as select_kernel does. Wave (2026-12-16): rows with more than wave_min groups try gather_wave first; the
+// form without it is the pick of 2026-12-09 (set_pick_wave_min(-1)), kept for A/B runs in one binary.
+struct PickTail {   // after the gather: the page table, the uncertain candidates' positions and scores; during
+    union {         // gather_wave: the bounds of S
+        struct {
+            int32_t spg[kPickPages];    // the row's page table
+            uint16_t uidx[kCand];       // positions in cidx of the uncertain candidates
+            uint32_t usc[kSelThreads];  // their exact scores (up to kSelThreads of them)
+        } a;
+        uint16_t slb[kWaveCap];
+    };
+};
+
+template <bool Wave>
+__global__ void __launch_bounds__(kSelThreads) pick_kernel(const Layer L, int rb, int wave_min) {
     pdl_trigger();
     const int rs = blockIdx.x, r = rb + rs, tid = threadIdx.x;
     Row row;
     const bool found = find_row(L.slots, L.max_slots, r, row);
     __shared__ SelShared sh;
     __shared__ __align__(16) float sq[kIdxHeads][kIdxDim];
-    __shared__ int32_t spg[kPickPages];   // the row's page table
-    __shared__ uint16_t uidx[kCand];      // positions in cidx of the uncertain candidates
-    __shared__ uint32_t usc[kSelThreads];  // their exact scores (up to kSelThreads of them)
+    __shared__ __align__(16) PickTail pt;
+    int32_t* const spg = pt.a.spg;
+    uint16_t* const uidx = pt.a.uidx;
+    uint32_t* const usc = pt.a.usc;
     __shared__ float s_w;
     pdl_wait();
     if (!found) return;
@@ -1581,7 +2367,9 @@ __global__ void __launch_bounds__(kSelThreads) pick_kernel(const Layer L, int rb
     const int32_t* pages = L.pages + (size_t)row.state * L.ld_pages;
     for (int i = tid; i < kIdxHeads * kIdxDim; i += kSelThreads)
         (&sq[0][0])[i] = L.iq[(size_t)r * kIdxHeads * kIdxDim + i];
-    for (int i = tid; i <= min(cg >> 6, kPickPages - 1); i += kSelThreads) spg[i] = pages[i];
+    const bool wave = Wave && cg > wave_min;   // gather_wave keeps S's bounds where spg goes: load it after
+    if (!wave)
+        for (int i = tid; i <= min(cg >> 6, kPickPages - 1); i += kSelThreads) spg[i] = pages[i];
     if (tid < 256) {
         const uint32_t v = __ldcg(L.hist + (size_t)rs * 256 + tid);
         sh.hist[tid] = tid < kNormWord ? v : 0u;
@@ -1597,12 +2385,16 @@ __global__ void __launch_bounds__(kSelThreads) pick_kernel(const Layer L, int rb
     const uint16_t* krow = reinterpret_cast<const uint16_t*>(L.scores + (size_t)rs * L.ld_scores);
     const uint32_t kb = (uint32_t)L.budget;
     float lf;
-    int nc, nu;
-    if (cg <= 4 * kSelThreads) nc = gather_body<4>(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
+    int nc = -1, nu;
+    if (wave) nc = gather_wave(krow, cg, kb, w, cidx, uidx, reinterpret_cast<uint32_t*>(cidx), pt.slb, sh, &lf, &nu);
+    if (nc >= 0) {
+    } else if (cg <= 4 * kSelThreads) nc = gather_body<4>(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
     else if (cg <= 8 * kSelThreads) nc = gather_body<8>(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
     else if (cg <= 16 * kSelThreads) nc = gather_body<16>(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
     else if (cg <= 32 * kSelThreads) nc = gather_body<32>(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
     else nc = gather_global(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
+    if (wave)   // the page table now (no thread reads S's bounds any more; the barrier below orders it)
+        for (int i = tid; i <= min(cg >> 6, kPickPages - 1); i += kSelThreads) spg[i] = pages[i];
     const bool all = nc > kCand;
     const int n = all ? cg : nu;   // groups scored exactly: every group, or the uncertain candidates
     if (all && tid < 256) sh.hist[tid] = 0;
@@ -1618,11 +2410,14 @@ __global__ void __launch_bounds__(kSelThreads) pick_kernel(const Layer L, int rb
     if (keep && tid == 0) list[0] = (uint32_t)nc, list[1] = __float_as_uint(lf), list[2] = __float_as_uint(w);
     // 4 groups per warp and step, 8 lanes each (lane c reads 16 bytes at 16 (c + 8 m): 128 contiguous bytes per m)
     const int lane = tid & 31, c = lane & 7;
+    // a leaf (decode windows, Key16) that closes its group reads that group's key from leaf_kv (README "Leaves")
+    const int leaf_g = row.anchor >= 0 && (row.pos & 3) == 3 ? row.pos >> 2 : -1;
     for (int i0 = 4 * (tid >> 5); i0 < n; i0 += 4 * (kSelThreads / 32)) {
         const int i = i0 + (lane >> 3), g = i < n ? (all ? i : cidx[uidx[i]] & 0x7fffffff) : 0;
         const int pg = (g >> 6) < kPickPages ? spg[g >> 6] : pages[g >> 6];
         const float4* kp =
-            reinterpret_cast<const float4*>(kgbase + (size_t)pg * page_bytes(L.kv8) + (size_t)(g & 63) * kIdxDim * 4) + c;
+            g == leaf_g ? reinterpret_cast<const float4*>(L.leaf_kv + kLeafKg + (size_t)row.row0 * kIdxDim * 4) + c
+                        : reinterpret_cast<const float4*>(kgbase + (size_t)pg * page_bytes(L.kv8) + (size_t)(g & 63) * kIdxDim * 4) + c;
         float4 kk[4];
 #pragma unroll
         for (int m = 0; m < 4; ++m) kk[m] = __ldg(kp + 8 * m);
@@ -1907,7 +2702,8 @@ __device__ __forceinline__ void store_sel_u(const Layer& L, int r, int j, int w,
 
 // kv8: the same pieces in the same halves, through registers (Stage8, one piece at a time): each piece is loaded one
 // step before the half it goes to is free and decoded into it then (KB of z after the QK steps from A, VA after
-// those from B, VB after the softmax, KA of z + 1 after PV tiles 0-1), 5 barriers per chunk.
+// those from B, VB after the softmax, KA of z + 1 after PV tiles 0-1), 5 barriers per chunk. Since 2026-12-16 the
+// engine runs prompt_sel8 (below) for kv8; this one only with NIBBLER_SEL8=old.
 template <bool KV8>
 __global__ void __launch_bounds__(32 * kSplitWarps) prompt_sel_kernel(const Layer L) {
     pdl_trigger();
@@ -2102,6 +2898,400 @@ __global__ void __launch_bounds__(32 * kSplitWarps) prompt_sel_kernel(const Laye
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// kv8 rows that select, rebuilt (prompt_sel8, 2026-12-16). The arithmetic of prompt_sel: the same 64-cell chunks in
+// the row's order, the same QK chains (k-steps 0..15 ascending, q hi and lo), softmax, PV chains (tiles ascending, P
+// hi then lo) and merge, on the same decoded values, so the same bits. What changed is how the cells reach the mma:
+// - Warp w only ever reads its own K tile (cells 16 w .. 16 w + 15, all dims) and its own V slice (dims 64 w .. 64 w
+//   + 63 = V exponent group w, all 64 cells). So each warp streams its own four pieces per chunk (K dims 0-127, K dims
+//   128-255, V cells 0-31, V cells 32-63; 2 KB of codes plus their exponent words each), as stored, by cp.async
+//   through a private ring of 3 slots, two pieces ahead, synced by cp.async.wait_group and __syncwarp. No register
+//   staging, no bf16 copy; the only CTA barriers are the softmax's two per chunk (was 5).
+// - Each lane decodes exactly the values of its own mma A fragments, once, from the codes in shared memory: PRMT to
+//   the f32 2^23 + b, one exact FFMA (kv8_decode16's), and the two bf16 halves joined by a PRMT of the upper halves
+//   instead of a conversion (the values are exact bf16, so that is RN).
+// - PV's mma rows are dims 64 w + 8 g + 2 jj (row g) and that + 1 (row g + 8) instead of 16 m + g and + 8: a lane's
+//   8 dims of a cell are then 8 adjacent bytes (one 64-bit load per cell). An mma output depends only on its own row,
+//   column and accumulator (lab/mma), so which dims share an mma changes no bit; the epilogue stores them where they
+//   belong.
+// - 31.5 KB of shared memory and at most 168 registers (q stays in registers): 3 CTAs, 12 warps per SM (was 8).
+// A16 (Layer::a16, the engine's prompt_a16; docs/research/basalt-0.8-attention.md R2): q rounded once to bf16 and P
+// once to bf16 (the eager reference's own precision) instead of hi + lo pairs, so one mma per k-step for QK and for
+// PV; the softmax in the log2 domain, log2(e) / 16 folded into the score scale, ex2.approx instead of expf (chunk
+// exponents and merge factors alike). Same pieces, chunks, tiles and merge order. Not the bits of attend / the
+// windows: prompt chunks only, by design.
+constexpr int kSel8Ctas = 3;                                   // CTAs per SM the kernel is built for (registers)
+constexpr uint32_t kSel8Codes = 2048;                           // codes of one piece
+constexpr uint32_t kSel8Slot = kSel8Codes + 32 * 4;             // + one exponent word per cell (up to 32 cells)
+constexpr uint32_t kSel8Warp = 3 * kSel8Slot;                   // a warp's ring: 3 slots, 6,528 B
+constexpr size_t kSel8Smem = (size_t)kSplitWarps * kSel8Warp;   // 26,112 B dynamic
+
+struct Sel8Shared {
+    float mx[kSplitWarps][8];
+    float y[kSplitWarps][8];
+    uint4 pf[kSplitWarps][32];   // tile w's P fragments, lane by lane (one 16-byte load per tile in PV; A16: .x, .y)
+};
+
+// ---- A16 pieces (prompt_sel8_kernel<true>) ----
+constexpr float kLog2eScale = 0.0625f * 1.44269504088896341f;   // 1/sqrt(256) x log2(e), rounded once to f32
+__device__ __forceinline__ float ex2a(float x) {   // 2^x, MUFU (ex2.approx: about 2 ulp), -inf -> +0
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+// q of one row and key/value head j as single bf16 B fragments (load_qfrag's layout, hi only).
+struct QFrag16 {
+    uint32_t h[16][2];
+};
+__device__ __forceinline__ void load_qfrag16(const float* q8, int lane, QFrag16& f) {
+    const float* p = q8 + (lane >> 2) * kDim + 2 * (lane & 3);
+#pragma unroll
+    for (int kk = 0; kk < 16; ++kk) {
+        const float2 a = *reinterpret_cast<const float2*>(p + 16 * kk);
+        const float2 b = *reinterpret_cast<const float2*>(p + 16 * kk + 8);
+        f.h[kk][0] = pack_bf16(a.x, a.y);
+        f.h[kk][1] = pack_bf16(b.x, b.y);
+    }
+}
+// tile_exp in the log2 domain (s, m0, m1 already times log2 e): e = 2^(s - m), P as one bf16 fragment pair.
+__device__ __forceinline__ void tile_exp16(const float (&s)[4], int i, int n, int lane, float m0, float m1, float& y0,
+                                           float& y1, uint32_t& p0, uint32_t& p1) {
+    const int c = 16 * i + (lane >> 2);
+    const bool v0 = c < n, v1 = c + 8 < n;
+    const float e0 = v0 ? ex2a(__fsub_rn(s[0], m0)) : 0.f, e1 = v0 ? ex2a(__fsub_rn(s[1], m1)) : 0.f;
+    const float e2 = v1 ? ex2a(__fsub_rn(s[2], m0)) : 0.f, e3 = v1 ? ex2a(__fsub_rn(s[3], m1)) : 0.f;
+    y0 = __fadd_rn(e0, e2);
+    y1 = __fadd_rn(e1, e3);
+#pragma unroll
+    for (int o = 4; o < 32; o <<= 1) {
+        y0 = __fadd_rn(y0, __shfl_xor_sync(kFull, y0, o));
+        y1 = __fadd_rn(y1, __shfl_xor_sync(kFull, y1, o));
+    }
+    p0 = mov_t(pack_bf16(e0, e1));   // -> head g: cells 2t, 2t + 1
+    p1 = mov_t(pack_bf16(e2, e3));   //            cells 2t + 8, 2t + 9
+}
+__device__ __forceinline__ void merge_factors16(float& M, float mz, float& a, float& b) {   // log2 domain
+    const float Mn = fmaxf(M, mz);
+    a = ex2a(__fsub_rn(M, Mn));
+    b = ex2a(__fsub_rn(mz, Mn));
+    M = Mn;
+}
+
+__device__ __forceinline__ void cp_async4(uint32_t dst, const void* src, bool ok) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(dst), "l"(src), "r"(ok ? 4 : 0));
+}
+__device__ __forceinline__ uint32_t ld_sh32(const uint8_t* p) { return *reinterpret_cast<const uint32_t*>(p); }
+__device__ __forceinline__ uint2 ld_sh64(const uint8_t* p) { return *reinterpret_cast<const uint2*>(p); }
+__device__ __forceinline__ int ld_sh8(const uint8_t* p) { return *reinterpret_cast<const signed char*>(p); }
+
+// The decode of kv8_decode16 for one value: byte (selector 0x7540 + k picks byte k of w) -> f32 2^23 + b ->
+// (2^23 + b) s + c with c = -(2^23 + 128) s, exact.
+__device__ __forceinline__ float dec8(uint32_t w, uint32_t sel, float s, float c) {
+    return __fmaf_rn(__uint_as_float(__byte_perm(w, 0x4B000000u, sel)), s, c);
+}
+// Byte k (0..7, a constant after unrolling) of 8 codes.
+__device__ __forceinline__ float dec8b(const uint2& v, int k, float s, float c) {
+    return dec8(k < 4 ? v.x : v.y, 0x7540u + (uint32_t)(k & 3), s, c);
+}
+// Two values that are exact bf16 (held as f32) into one bf16x2, lo in the low half: their upper halves. The same
+// bits as pack_bf16 (RN of an exact value).
+__device__ __forceinline__ uint32_t pack_hi(float lo, float hi) {
+    return __byte_perm(__float_as_uint(lo), __float_as_uint(hi), 0x7632u);
+}
+// The scale pair of a group: s = 2^e, c = -(2^23 + 128) s; cells past the row get s = 0 (their codes are zero-filled
+// bytes): fma(f, 0, -0) = +0, the value the other kv8 paths give them.
+__device__ __forceinline__ void kv8_scale(int e, bool ok, float& s, float& c) {
+    s = ok ? pow2f(e) : 0.f;
+    c = __fmul_rn(-8388736.f, s);
+}
+
+// QK k-steps 8 H .. 8 H + 7 of the warp's tile from its K piece at sp ([16 cells][128 B], 16-byte pieces swizzled
+// by (cell & 7), then the 16 cells' K exponent words): the A fragments of qk_half (rows g, g + 8; dims 16 kk + 2 t,
+// + 1 in a[0], a[1] and + 8 in a[2], a[3]), decoded from the lane's own bytes, into the same two chains. selA, selB
+// pick bytes 2 (t & 1) and + 1 of a word.
+// A16 (QF = QFrag16): one chain, ah only.
+template <int H, bool A16, class QF>
+__device__ __forceinline__ void qk8(const uint8_t* sp, const QF& f, int w, int n, int lane, uint32_t selA,
+                                    uint32_t selB, float (&ah)[4], float (&al)[4]) {
+    const int g = lane >> 2, t = lane & 3;
+    float sa[2], ca[2], sb[2], cb[2];   // rows g, g + 8: groups 2 H, 2 H + 1
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        kv8_scale(ld_sh8(sp + kSel8Codes + 4 * g + 2 * H + u), 16 * w + g < n, sa[u], ca[u]);
+        kv8_scale(ld_sh8(sp + kSel8Codes + 4 * (g + 8) + 2 * H + u), 16 * w + g + 8 < n, sb[u], cb[u]);
+    }
+    const uint8_t* rp = sp + g * 128 + 4 * (t >> 1);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int o = (k ^ g) << 4, u = k >> 2;
+        const uint32_t x0 = ld_sh32(rp + o), x2 = ld_sh32(rp + o + 8);
+        const uint32_t y0 = ld_sh32(rp + 1024 + o), y2 = ld_sh32(rp + 1024 + o + 8);
+        uint32_t a[4];
+        a[0] = pack_hi(dec8(x0, selA, sa[u], ca[u]), dec8(x0, selB, sa[u], ca[u]));
+        a[1] = pack_hi(dec8(y0, selA, sb[u], cb[u]), dec8(y0, selB, sb[u], cb[u]));
+        a[2] = pack_hi(dec8(x2, selA, sa[u], ca[u]), dec8(x2, selB, sa[u], ca[u]));
+        a[3] = pack_hi(dec8(y2, selA, sb[u], cb[u]), dec8(y2, selB, sb[u], cb[u]));
+        mma_bf16(ah, a, f.h[8 * H + k][0], f.h[8 * H + k][1]);
+        if constexpr (!A16) mma_bf16(al, a, f.l[8 * H + k][0], f.l[8 * H + k][1]);
+    }
+}
+
+// PV of chunk tile KB from the warp's V piece at sp ([32 cells][64 B]: cell cl at 64 (cl ^ ((cl >> 1) & 1)), then
+// the 32 cells' V exponent words): o[jj] += V^T P over cells 16 KB .. 16 KB + 15 for the mma rows dims 64 w + 8 g +
+// 2 jj (row g) and + 1 (row g + 8). The lane's cells 2 t, 2 t + 1, 2 t + 8, 2 t + 9 of the tile, one 8-byte load
+// each (dims 64 w + 8 g .. + 7: byte 2 jj is row g's dim, 2 jj + 1 row g + 8's).
+// A16: P in pp.x, pp.y only, one mma per jj.
+template <int KB, bool A16>
+__device__ __forceinline__ void pv8(const uint8_t* sp, const uint4& pp, int w, int n, int lane, float (&o)[4][4]) {
+    const int g = lane >> 2, t = lane & 3;
+    uint2 v[4];
+    float s[4], c[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d = (i & 1) + 8 * (i >> 1), cl = 16 * (KB & 1) + 2 * t + d;
+        v[i] = ld_sh64(sp + 64 * (cl ^ ((cl >> 1) & 1)) + 8 * g);
+        kv8_scale(ld_sh8(sp + kSel8Codes + 4 * cl + w), 16 * KB + 2 * t + d < n, s[i], c[i]);
+    }
+#pragma unroll
+    for (int jj = 0; jj < 4; ++jj) {
+        uint32_t a[4];
+        a[0] = pack_hi(dec8b(v[0], 2 * jj, s[0], c[0]), dec8b(v[1], 2 * jj, s[1], c[1]));           // row g, cells 2t, 2t+1
+        a[1] = pack_hi(dec8b(v[0], 2 * jj + 1, s[0], c[0]), dec8b(v[1], 2 * jj + 1, s[1], c[1]));   // row g + 8
+        a[2] = pack_hi(dec8b(v[2], 2 * jj, s[2], c[2]), dec8b(v[3], 2 * jj, s[3], c[3]));           // row g, cells + 8
+        a[3] = pack_hi(dec8b(v[2], 2 * jj + 1, s[2], c[2]), dec8b(v[3], 2 * jj + 1, s[3], c[3]));
+        mma_bf16(o[jj], a, pp.x, pp.y);
+        if constexpr (!A16) mma_bf16(o[jj], a, pp.z, pp.w);
+    }
+}
+
+// A selecting row's u from prompt_sel8's accumulators: warp w's rows are dims 64 w + 8 g + 2 jj (acc[jj][hh]) and
+// + 1 (acc[jj][2 + hh]), heads 8 j + 2 t + hh. A lane thus holds 8 adjacent dims d0 .. d0 + 7 (d0 = 64 w + 8 g) of each
+// of its two heads: their gates come as two 16-byte loads and u goes out as one 16-byte store (out16) or two (f32),
+// instead of one 2- or 4-byte access per value 32 bytes apart (8 requests per sector; 2026-12-16). The values and
+// their roundings are store_u's. Alignment: d0 is a multiple of 8, and every caller's ld_q, ld_out and ld_out16 is a
+// multiple of 8 (12,352 / 8,192 / 9,856 and 4,096) on buffers aligned to 256 bytes.
+__device__ __forceinline__ void store_sel8_u(const Layer& L, int r, int j, int w, int lane, const float (&acc)[4][4],
+                                             float L0, float L1) {
+    const int g = lane >> 2, t = lane & 3, d0 = 64 * w + 8 * g;
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+        const int h = 8 * j + 2 * t + hh;
+        const float l = hh ? L1 : L0;
+        const float4* gp = reinterpret_cast<const float4*>(L.q + (size_t)r * L.ld_q + 512 * h + kDim + d0);
+        const float4 ga = gp[0], gb = gp[1];
+        const float gv[8] = {ga.x, ga.y, ga.z, ga.w, gb.x, gb.y, gb.z, gb.w};
+        float u[8];
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) {
+            u[2 * jj] = gate_out(acc[jj][hh], l, gv[2 * jj]);
+            u[2 * jj + 1] = gate_out(acc[jj][2 + hh], l, gv[2 * jj + 1]);
+        }
+        const size_t c = (size_t)kDim * h + d0;
+        if (L.out16) {
+            uint32_t p[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                uint32_t lo, hi;
+                if (L.out16_h) {   // f16(bf16(u)), as store_u
+                    lo = __half_as_ushort(__float2half_rn(__bfloat162float(__float2bfloat16_rn(u[2 * i]))));
+                    hi = __half_as_ushort(__float2half_rn(__bfloat162float(__float2bfloat16_rn(u[2 * i + 1]))));
+                } else {
+                    lo = __bfloat16_as_ushort(__float2bfloat16_rn(u[2 * i]));
+                    hi = __bfloat16_as_ushort(__float2bfloat16_rn(u[2 * i + 1]));
+                }
+                p[i] = lo | (hi << 16);
+            }
+            *reinterpret_cast<uint4*>(L.out16 + (size_t)r * L.ld_out16 + c) = make_uint4(p[0], p[1], p[2], p[3]);
+        } else {
+            float4* op = reinterpret_cast<float4*>(L.out + (size_t)r * L.ld_out + c);
+            op[0] = make_float4(u[0], u[1], u[2], u[3]);
+            op[1] = make_float4(u[4], u[5], u[6], u[7]);
+        }
+    }
+}
+
+// Pieces: 4 z + k (k 0, 1: K dims 128 k .. of the warp's tile; 2, 3: V of cells 32 (k - 2) ..) lives in slot
+// (z + k) % 3 of the warp's ring and is loaded when the piece 3 before it has been read, so two are always in flight.
+// Offsets: chunk z's cell offsets in s_off[z % 3], computed by threads 0..63 during chunk z - 2 (the page entry
+// loaded at the chunk's start, the position from sel one chunk before that) and stored before barrier 1: the first
+// piece that needs them (KA(z)) is loaded after QK of chunk z - 1.
+template <bool A16>
+__global__ void __launch_bounds__(32 * kSplitWarps, kSel8Ctas) prompt_sel8_kernel(const Layer L) {
+    pdl_trigger();
+    extern __shared__ __align__(128) uint8_t dsm[];
+    __shared__ Sel8Shared sh;
+    __shared__ long long s_off[3][kChunk];
+    __shared__ long long s_eo[3][kChunk];
+    const int r = blockIdx.x, j = blockIdx.y, tid = threadIdx.x, lane = tid & 31, w = tid >> 5, t = lane & 3;
+    Row row;
+    const bool found = find_row(L.slots, L.max_slots, r, row);
+    pdl_wait();
+    if (!found || row_dense(row.pos, L.budget)) return;
+    const int ncells = row_cells(row.pos, L.budget), cg = (row.pos + 1) >> 2;
+    const int nch = (ncells + kChunk - 1) / kChunk;
+    const int32_t* pages = L.pages + (size_t)row.state * L.ld_pages;
+    const int32_t* sel = L.sel + (size_t)r * kBudget;
+    // threads 0..63: the position of their cell of chunk zz (cells past the row: the chunk's cell 0, a valid address)
+    auto cell_pos = [&](int zz) {
+        const int c0 = zz * kChunk, nn = min(kChunk, ncells - c0);
+        return sel_cell(sel, c0 + (tid < nn ? tid : 0), L.budget, cg);
+    };
+    auto put_offsets = [&](int b, int p, int page) {   // as cell_offsets8
+        const long long base = (long long)page * (long long)kPageBytes8 + (long long)L.layer * (long long)kLayerBytes8;
+        const long long ci = (long long)j * kPageTokens + (p & (kPageTokens - 1));
+        s_off[b][tid] = base + ci * (long long)kCell8;
+        s_eo[b][tid] = base + (long long)kLayerKe8 + ci * kKv8Exps;
+    };
+    int p_next = 0;   // threads 0..63: their cell's position in chunk z + 2
+    if (tid < kChunk) {
+        const int p0 = cell_pos(0);
+        put_offsets(0, p0, pages[p0 >> 8]);
+        if (nch > 1) {
+            const int p1 = cell_pos(1);
+            put_offsets(1, p1, pages[p1 >> 8]);
+        }
+        if (nch > 2) p_next = cell_pos(2);
+    }
+    __syncthreads();
+    const uint32_t ring = smem_u32(dsm) + w * kSel8Warp;
+    const uint8_t* ringp = dsm + w * kSel8Warp;
+    auto issue = [&](int zz, int k, int b, int slot) {   // piece 4 zz + k (offsets in buffer b) into a slot
+        if (zz < nch) {
+            const int nn = min(kChunk, ncells - zz * kChunk);
+            const uint32_t dst = ring + slot * kSel8Slot;
+            if (k < 2) {
+#pragma unroll
+                for (int i0 = 0; i0 < 4; ++i0) {
+                    const int i = lane + 32 * i0, rl = i >> 3, cc = i & 7, sc = 16 * w + rl;
+                    cp_async16(dst + rl * 128 + ((cc ^ (rl & 7)) << 4), L.pool + s_off[b][sc] + 128 * k + 16 * cc, sc < nn);
+                }
+                if (lane < 16)
+                    cp_async4(dst + kSel8Codes + 4 * lane, L.pool + s_eo[b][16 * w + lane], 16 * w + lane < nn);
+            } else {
+#pragma unroll
+                for (int i0 = 0; i0 < 4; ++i0) {
+                    const int i = lane + 32 * i0, cl = i >> 2, c = i & 3, sc = 32 * (k - 2) + cl;
+                    cp_async16(dst + 64 * (cl ^ ((cl >> 1) & 1)) + 16 * c,
+                               L.pool + s_off[b][sc] + kLayerV8 + 64 * w + 16 * c, sc < nn);
+                }
+                cp_async4(dst + kSel8Codes + 4 * lane, L.pool + s_eo[b][32 * (k - 2) + lane] + (kLayerVe8 - kLayerKe8),
+                          32 * (k - 2) + lane < nn);
+            }
+        }
+        cp_commit();   // a group per piece, empty ones too: wait_group<2> below always means "this piece"
+    };
+    auto arrive = [] {   // the oldest piece in flight is in its slot, for every lane of the warp
+        cp_wait<2>();
+        __syncwarp();
+    };
+    std::conditional_t<A16, QFrag16, QFrag> f;
+    if constexpr (A16) load_qfrag16(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+    else load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+    const uint32_t selA = 0x7540u + 2 * (t & 1), selB = selA + 1;
+    issue(0, 0, 0, 0);
+    issue(0, 1, 0, 1);
+    issue(0, 2, 0, 2);
+    float acc[4][4];
+#pragma unroll
+    for (int m = 0; m < 4; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
+    float M0 = -INFINITY, M1 = -INFINITY, L0 = 0.f, L1 = 0.f;
+    for (int z = 0, z0 = 0; z < nch; ++z, z0 = z0 == 2 ? 0 : z0 + 1) {
+        const int z1 = z0 == 2 ? 0 : z0 + 1, z2 = z1 == 2 ? 0 : z1 + 1;   // z % 3, (z + 1) % 3, (z + 2) % 3
+        const int c0 = z * kChunk, n = min(kChunk, ncells - c0), nt = (n + 15) >> 4;
+        const bool offs = tid < kChunk && z + 2 < nch;
+        int pg = 0;
+        if (offs) pg = pages[p_next >> 8];   // used after QK
+        float ah[4] = {0.f, 0.f, 0.f, 0.f}, al[4] = {0.f, 0.f, 0.f, 0.f}, s[4];
+        arrive();   // KA(z), slot z % 3
+        if (w < nt) qk8<0, A16>(ringp + z0 * kSel8Slot, f, w, n, lane, selA, selB, ah, al);
+        __syncwarp();
+        issue(z, 3, z0, z0);   // VB(z)
+        arrive();   // KB(z), slot (z + 1) % 3
+        if (w < nt) qk8<1, A16>(ringp + z1 * kSel8Slot, f, w, n, lane, selA, selB, ah, al);
+        __syncwarp();
+        issue(z + 1, 0, z1, z1);   // KA(z + 1)
+        if (offs) {
+            put_offsets(z2, p_next, pg);
+            p_next = z + 3 < nch ? cell_pos(z + 3) : 0;
+        }
+        const int t2 = 2 * t;
+        if (w < nt) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                s[e] = A16 ? __fmul_rn(ah[e], kLog2eScale) : __fmul_rn(__fadd_rn(ah[e], al[e]), 0.0625f);
+            float a0 = -INFINITY, a1 = -INFINITY;
+            tile_max(s, w, n, lane, a0, a1);
+            a0 = max_over_g(a0), a1 = max_over_g(a1);
+            if (lane < 4) sh.mx[w][t2] = a0, sh.mx[w][t2 + 1] = a1;
+        }
+        __syncthreads();   // maxima in; offsets of chunk z + 2 in
+        float o[4][4], m0, m1, l0, l1;
+        m0 = sh.mx[0][t2], m1 = sh.mx[0][t2 + 1];
+        for (int i = 1; i < nt; ++i) m0 = fmaxf(m0, sh.mx[i][t2]), m1 = fmaxf(m1, sh.mx[i][t2 + 1]);
+        if (w < nt) {
+            float y0, y1;
+            if constexpr (A16) {
+                uint2 p;
+                tile_exp16(s, w, n, lane, m0, m1, y0, y1, p.x, p.y);
+                reinterpret_cast<uint2*>(&sh.pf[w][0])[lane] = p;
+            } else {
+                uint32_t p[4];
+                tile_exp(s, w, n, lane, m0, m1, y0, y1, p);
+                sh.pf[w][lane] = make_uint4(p[0], p[1], p[2], p[3]);
+            }
+            if (lane < 4) sh.y[w][t2] = y0, sh.y[w][t2 + 1] = y1;
+        }
+        __syncthreads();   // tile sums and P fragments in
+        l0 = sh.y[0][t2], l1 = sh.y[0][t2 + 1];
+        for (int i = 1; i < nt; ++i) l0 = __fadd_rn(l0, sh.y[i][t2]), l1 = __fadd_rn(l1, sh.y[i][t2 + 1]);
+#pragma unroll
+        for (int m = 0; m < 4; ++m) o[m][0] = o[m][1] = o[m][2] = o[m][3] = 0.f;
+        // tile kb's P fragments of this lane (A16: the 8-byte pair in .x, .y)
+        auto pfrag = [&](int kb) {
+            if constexpr (A16) {
+                const uint2 p = reinterpret_cast<const uint2*>(&sh.pf[kb][0])[lane];
+                return make_uint4(p.x, p.y, 0u, 0u);
+            } else {
+                return sh.pf[kb][lane];
+            }
+        };
+        arrive();   // VA(z), slot (z + 2) % 3
+        {
+            const uint8_t* sp = ringp + z2 * kSel8Slot;
+            pv8<0, A16>(sp, pfrag(0), w, n, lane, o);
+            if (nt > 1) pv8<1, A16>(sp, pfrag(1), w, n, lane, o);
+        }
+        __syncwarp();
+        issue(z + 1, 1, z1, z2);   // KB(z + 1)
+        arrive();   // VB(z), slot z % 3
+        {
+            const uint8_t* sp = ringp + z0 * kSel8Slot;
+            if (nt > 2) pv8<2, A16>(sp, pfrag(2), w, n, lane, o);
+            if (nt > 3) pv8<3, A16>(sp, pfrag(3), w, n, lane, o);
+        }
+        __syncwarp();
+        issue(z + 1, 2, z1, z0);   // VA(z + 1)
+        float a0, b0, a1, b1;
+        if constexpr (A16) {
+            merge_factors16(M0, m0, a0, b0);
+            merge_factors16(M1, m1, a1, b1);
+        } else {
+            merge_factors(M0, m0, a0, b0);
+            merge_factors(M1, m1, a1, b1);
+        }
+        L0 = merge_one(L0, l0, a0, b0);
+        L1 = merge_one(L1, l1, a1, b1);
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            acc[m][0] = merge_one(acc[m][0], o[m][0], a0, b0);
+            acc[m][1] = merge_one(acc[m][1], o[m][1], a1, b1);
+            acc[m][2] = merge_one(acc[m][2], o[m][2], a0, b0);
+            acc[m][3] = merge_one(acc[m][3], o[m][3], a1, b1);
+        }
+    }
+    store_sel8_u(L, r, j, w, lane, acc, L0, L1);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // commit: CTA (slot, layer). TAIL entry q mod 4 <- rwin row of position q for the kept positions q >= pos0 of the
 // new open group; entries of positions < pos0 are already right (same group, same entry).
 __global__ void __launch_bounds__(kIdxDim) commit_kernel(const Commit C) {
@@ -2121,6 +3311,16 @@ __global__ void __launch_bounds__(kIdxDim) commit_kernel(const Commit C) {
     if (take < 0 || n2 < n + 2) return;
     // the kept leaf's K, V cells and (if it closes its group) group key into the pool at n + 1
     const int p = n + 1;
+    if (C.ikey16 && (p & 3) == 3) {   // Key16: the leaf's copy (window row take) into its page's block
+        const uint8_t* src = C.ikey16 + (size_t)C.ikey16_leaf * kK16Page + (size_t)layer * kK16Layer;
+        uint8_t* dst = C.ikey16 + (size_t)C.pages[(size_t)state * C.ld_pages + (p >> 8)] * kK16Page + (size_t)layer * kK16Layer;
+        const int gs = (p >> 2) & 63;
+        if (d < 64)
+            reinterpret_cast<uint32_t*>(dst + (size_t)gs * 256)[d] = __ldcg(reinterpret_cast<const uint32_t*>(src + (size_t)take * 256) + d);
+        else if (d < 66)
+            reinterpret_cast<float*>(dst + kK16Norms + (size_t)gs * 8)[d - 64] =
+                __ldcg(reinterpret_cast<const float*>(src + kK16Norms + (size_t)take * 8) + (d - 64));
+    }
     const uint8_t* lk = C.leaf_kv + (size_t)layer * C.leaf_layer_stride;
     uint8_t* blk = C.pool + (size_t)C.pages[(size_t)state * C.ld_pages + (p >> 8)] * page_bytes(C.kv8) +
                    (size_t)layer * layer_bytes(C.kv8);
@@ -2176,7 +3376,8 @@ cudaError_t big_smem() {
         cudaError_t r = cudaSuccess;
         for (const void* k : {(const void*)attend_kernel<false>, (const void*)prompt_dense_kernel<false>,
                               (const void*)prompt_sel_kernel<false>, (const void*)attend_kernel<true>,
-                              (const void*)prompt_dense_kernel<true>, (const void*)prompt_sel_kernel<true>}) {
+                              (const void*)prompt_dense_kernel<true>, (const void*)prompt_sel_kernel<true>,
+                              (const void*)prompt_sel8_kernel<false>, (const void*)prompt_sel8_kernel<true>}) {
             if (r == cudaSuccess) r = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, kChunkBytes);
             if (r == cudaSuccess)   // the most shared memory: 2 CTAs of 32 KB per SM (prompt 16-20% faster, measured)
                 r = cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
@@ -2185,6 +3386,36 @@ cudaError_t big_smem() {
     }();
     return e;
 }
+
+// kv8 rows that select run prompt_sel8 unless NIBBLER_SEL8=old picks the kernel of 2026-12-09 (prompt_sel<true>):
+// both give the same bits, so one binary can A/B them and compare their dumps. Read once.
+bool sel8_old() {
+    static const bool old = [] {
+        const char* e = std::getenv("NIBBLER_SEL8");
+        return e != nullptr && std::strcmp(e, "old") == 0;
+    }();
+    return old;
+}
+
+int g_wave_min = kPickWaveMin;   // set_pick_wave_min (tests)
+int g_bound_form = -1;
+
+}   // namespace
+
+// bound's form: 0 bound_kernel (2026-12-09), 1 bound2_kernel<2> (2026-12-17, one barrier per block), 2
+// bound2_kernel<3> (2026-12-17, mbarrier ring), 3 bound2_kernel<3, true> after kg16_kernel (needs Layer::kg16).
+// NIBBLER_BOUND_FORM=<0..3> sets it for A/B runs (read once; set_bound_form for tests); the same selections in every
+// form, the same bounds in forms 1-3.
+int bound_form() {
+    if (g_bound_form < 0) {
+        const char* e = std::getenv("NIBBLER_BOUND_FORM");
+        const int f = e ? std::atoi(e) : kBoundFormDefault;
+        g_bound_form = f >= 0 && f <= 3 ? f : kBoundFormDefault;
+    }
+    return g_bound_form;
+}
+
+namespace {
 
 cudaError_t score_rows(const Layer& L, int rows_cap, int rb, int re, cudaStream_t s, bool pdl) {
     // rows per batch from the bucket: only the registers and the reduction's lane mapping change, not the sums
@@ -2225,8 +3456,13 @@ cudaError_t merge(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
 
 cudaError_t forward(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
     cudaError_t e = prep(L, rows_cap, s, pdl);
-    if (e == cudaSuccess) e = score(L, rows_cap, s, pdl);
-    if (e == cudaSuccess) e = select(L, rows_cap, s, pdl);
+    if (L.ikey16) {   // Key16: bounds from the copy, exact scores of the uncertain candidates only (the same selection)
+        if (e == cudaSuccess) e = bound16(L, rows_cap, s, pdl);
+        if (e == cudaSuccess) e = pick(L, rows_cap, s, pdl);
+    } else {
+        if (e == cudaSuccess) e = score(L, rows_cap, s, pdl);
+        if (e == cudaSuccess) e = select(L, rows_cap, s, pdl);
+    }
     if (e == cudaSuccess) e = attend(L, rows_cap, s, pdl);
     if (e == cudaSuccess) e = merge(L, rows_cap, s, pdl);
     return e;
@@ -2236,23 +3472,55 @@ cudaError_t prompt(const Layer& L, int rows_cap, int tile_rows, cudaStream_t s, 
     if (tile_rows <= 0 || rows_cap <= 0) return cudaErrorInvalidValue;
     cudaError_t e = big_smem();
     if (e == cudaSuccess) e = launch(prep_kernel, dim3(rows_cap), dim3(32 * kPrepWarps), 0, s, pdl, L, tile_rows);
+    const int bf = bound_form() == 3 && L.kg16 == nullptr ? 2 : bound_form();
+    if (e == cudaSuccess && bf == 3)   // up to 1,024 CTAs of 32 groups, a grid-stride loop beyond (1M: 8 per CTA)
+        e = launch(kg16_kernel, dim3(L.ld_scores < 1024 * kBdBlock ? (L.ld_scores + kBdBlock - 1) / kBdBlock : 1024),
+                   dim3(32 * kBdWarps), 0, s, pdl, L);
     for (int t0 = 0; t0 < rows_cap && e == cudaSuccess; t0 += tile_rows) {
         const int nt = rows_cap - t0 < tile_rows ? rows_cap - t0 : tile_rows;
         // slices of the groups: about 2 CTAs per SM, and < 65,536 groups per slice (16-bit histogram counts)
-        const int nrb = (nt + kBdRows - 1) / kBdRows, ns0 = kBdCtas / nrb, ns1 = (L.ld_scores >> 16) + 1;
+        // (bound2's even slice edges add up to one group at each end: at most ceil(ld / ns) + 1 <= 65,535)
+        const int nrb = (nt + kBdRows - 1) / kBdRows, ns0 = kBdCtas / nrb, ns1 = L.ld_scores / 65534 + 1;
         const int ns = ns0 > ns1 ? ns0 : ns1;
-        e = launch(bound_kernel, dim3(nrb, ns), dim3(32 * kBdWarps), 0, s, pdl, L, t0, t0 + nt);
-        if (e == cudaSuccess) e = launch(pick_kernel, dim3(nt), dim3(kSelThreads), 0, s, pdl, L, t0);
+        e = launch(bf == 3   ? bound2_kernel<3, true>
+                   : bf == 2 ? bound2_kernel<3>
+                   : bf == 1 ? bound2_kernel<2>
+                             : bound_kernel,
+                   dim3(nrb, ns), dim3(32 * kBdWarps), 0, s, pdl, L, t0, t0 + nt);
+        if (e == cudaSuccess)
+            e = g_wave_min >= 0 ? launch(pick_kernel<true>, dim3(nt), dim3(kSelThreads), 0, s, pdl, L, t0, g_wave_min)
+                                : launch(pick_kernel<false>, dim3(nt), dim3(kSelThreads), 0, s, pdl, L, t0, 0);
     }
     if (e == cudaSuccess)
         e = launch(L.kv8 ? prompt_dense_kernel<true> : prompt_dense_kernel<false>,
                    dim3((rows_cap + kPromptWarps - 1) / kPromptWarps, kKvHeads), dim3(32 * kPromptWarps), kChunkBytes, s,
                    pdl, L);
-    if (e == cudaSuccess)
-        e = launch(L.kv8 ? prompt_sel_kernel<true> : prompt_sel_kernel<false>, dim3(rows_cap, kKvHeads),
-                   dim3(32 * kSplitWarps), kChunkBytes / 2, s, pdl, L);
+    if (e == cudaSuccess) e = prompt_sel(L, rows_cap, s, pdl);
     return e;
 }
+
+cudaError_t prompt_sel(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
+    if (const cudaError_t e = big_smem(); e != cudaSuccess) return e;
+    if (L.kv8 && L.a16)   // prompt_a16 (only prompt_sel8 has the A16 form; NIBBLER_SEL8=old does not apply)
+        return launch(prompt_sel8_kernel<true>, dim3(rows_cap, kKvHeads), dim3(32 * kSplitWarps), kSel8Smem, s, pdl, L);
+    if (L.kv8 && !sel8_old())
+        return launch(prompt_sel8_kernel<false>, dim3(rows_cap, kKvHeads), dim3(32 * kSplitWarps), kSel8Smem, s, pdl, L);
+    return launch(L.kv8 ? prompt_sel_kernel<true> : prompt_sel_kernel<false>, dim3(rows_cap, kKvHeads),
+                  dim3(32 * kSplitWarps), kChunkBytes / 2, s, pdl, L);
+}
+
+cudaError_t bound16(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
+    (void)rows_cap;   // the slot table says which rows select
+    return launch(bound16_kernel, dim3(kB16X), dim3(32 * kB16Warps), 0, s, pdl, L);
+}
+
+cudaError_t pick(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
+    return g_wave_min >= 0 ? launch(pick_kernel<true>, dim3(rows_cap), dim3(kSelThreads), 0, s, pdl, L, 0, g_wave_min)
+                           : launch(pick_kernel<false>, dim3(rows_cap), dim3(kSelThreads), 0, s, pdl, L, 0, 0);
+}
+
+void set_pick_wave_min(int groups) { g_wave_min = groups; }
+void set_bound_form(int form) { g_bound_form = form; }
 
 cudaError_t commit(const Commit& C, cudaStream_t s, bool pdl) {
     return launch(commit_kernel, dim3(C.max_slots, kLayers), dim3(kIdxDim), 0, s, pdl, C);

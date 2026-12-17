@@ -1,17 +1,19 @@
 # Writes Nibbler's README scoreboard (stats.svg): the best numbers of the latest speed test, as flat tiles on the
 # banner's dark band, each keyed by its series colour as on the dashboard (writing blue, reading orange).
-# The numbers are the user's speed test of 2026-12-10 (master 114d7d9); change them here and run it again.
+# The numbers are the user's speed tests: writing 2026-12-17 (server 0.4.2, 37437a8, the speed options; BENCHMARKS.md), new code,
+# prefill and 8 at once 2026-12-17 (server 0.4.2); change them here and run it
+# again (python docs/readme/stats.py docs/readme/stats.svg).
 import sys
 from xml.sax.saxutils import escape
 
 out = sys.argv[1]
 TILES = [  # big number, unit, what, detail, series
-    ("832", "tok/s", "rewriting a C++ file", "prompt lookup: up to 31 drafts per round", "write"),
-    ("544", "tok/s", "editing a file like an agent", "a few changes, then the whole file back", "write"),
-    ("257", "tok/s", "writing new code, one request", "about 3x llama.cpp, 1.6x Basalt", "write"),
-    ("589", "tok/s", "8 requests at once, in total", "peak 676 tok/s", "write"),
-    ("6,232", "tok/s", "reading a 32K-token prompt", "peak 6,476 tok/s", "read"),
-    ("272", "tok/s", "average of 15 writing tests", "C++, C# and JS", "write"),
+    ("1,249", "tok/s", "rewriting a C++ file", "3.5x Basalt, 15x llama.cpp", "write"),
+    ("575", "tok/s", "editing a file like an agent", "1.8x Basalt, 7x llama.cpp", "write"),
+    ("264", "tok/s", "writing new code, one request", "1.6x Basalt, 4.5x llama.cpp", "write"),
+    ("572", "tok/s", "8 requests at once, in total", "1.2x Basalt, 4.3x llama.cpp", "write"),
+    ("8,047", "tok/s", "prefill, reading a prompt", "5,093 tok/s at 1M tokens, 1.26x Basalt", "read"),
+    ("411", "tok/s", "mean speed of 15 writing tests", "1.9x Basalt, 6.4x llama.cpp", "write"),
 ]
 SERIES = {"write": "#338ced", "read": "#e76624"}   # src/server/dashboard.html --write, --read
 BAND, SURFACE, INK, INK2 = "#111111", "#191919", "#efefef", "#9c9c9c"

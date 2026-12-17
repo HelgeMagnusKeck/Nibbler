@@ -9,6 +9,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 
 #include "src/chat/chat.h"
 #include "src/gpu/result.h"
@@ -94,6 +95,9 @@ struct RequestSpec {
     // must lie in one of them, and the prompt must end at least 4 tokens after the last (the generation prompt always
     // does); submit() refuses a list that breaks these rules.
     std::span<const MediaRows> media;
+    // The request's cache_salt (2026-12-17): the conversation cache only shares cells between requests with the same
+    // salt. Empty: no salt (requests without one share with each other, never with salted ones).
+    std::string_view cache_salt;
 };
 
 enum class FinishReason : uint8_t {
@@ -180,6 +184,43 @@ struct Settings {
     int32_t max_context = 524288;
     int32_t slots = 8;
     double kv_gib = 0;              // the KV pool (the conversation cache) in GiB; 0: auto, from the free GPU share
+    int32_t prompt_chunk = 0;       // largest prompt chunk in rows; 0: the engine's default (8,192). 16,384 reads long
+                                    // prompts in half as many chunks for ~1.2 GB more GPU memory (the KV pool gets less)
+    bool kv8 = false;               // the conversation cache as 8-bit codes (kStageKv8, gate-passed): long prompts read
+                                    // faster and twice the context fits, writing speed about the same (2026-12-16)
+    bool prompt_r16 = false;        // long prompts' chunks keep the hyper-connection streams in BF16 (CoreOptions::
+                                    // prompt_r16): reads long prompts faster, changes the numbers slightly; false: the
+                                    // engine's default (off; NIBBLER_PROMPT_R16=1 turns it on)
+    bool prompt_a16 = false;        // long prompts' attention with q and P at 16 bits (CoreOptions::prompt_a16; needs
+                                    // kv8): the 8-bit prompt chunks only; false: the engine's default (off unless
+                                    // NIBBLER_PROMPT_A16=1)
+    bool prompt_gdnc = false;       // prompt chunks run the GDN scan in chunked form on tensor cores (CoreOptions::
+                                    // prompt_gdnc, gate-passed 2026-12-16): the 8-bit prompt chunks only (reads of
+                                    // prompt_k8_min tokens and more); false: the engine's default (off unless
+                                    // NIBBLER_PROMPT_GDNC=1)
+    int32_t prompt_k4x2 = -1;       // the 8-bit prompt chunks run the routed experts with two 4-bit terms per
+                                    // activation (CoreOptions::prompt_k4x2): reads long prompts faster, closer to
+                                    // 16-bit than 8-bit inputs; 1 on, 0 off, -1: the engine's default (on unless
+                                    // NIBBLER_PROMPT_K4X2=0)
+    int32_t copy_wide = -1;         // wide copy rounds (CoreOptions::wide): after a confirmed copy from the prompt a
+                                    // one-slot round may verify up to this many rows (0 off, 64, 128): with 128
+                                    // rewrites and edits +8-61 %, other writing unchanged; greedy the same tokens,
+                                    // sampled the same distribution (2026-12-17); -1: NIBBLER_COPY_WIDE, else off
+    int32_t snap_stride = -1;       // snapshots along long reads (BatchConfig::snap_stride, 2026-12-17): a snapshot
+                                    // every this many tokens of a read and where a prompt leaves the cached prefix, so
+                                    // a new question about the same long document resumes near its end (0 off);
+                                    // -1: NIBBLER_SNAP_STRIDE, else off
+    double host_cache_gib = -1;     // the conversation cache's host tier (CoreOptions::host_cache_gib): GiB of pinned
+                                    // Windows RAM for conversations evicted from the GPU pool, copied back instead of
+                                    // read again, same tokens (2026-12-17); 0 off; -1: NIBBLER_HOST_CACHE_GIB, else off
+    bool qsa_key16 = false;         // Key16 (CoreOptions::qsa_key16): an f16 copy of the attention index keys (660 B
+                                    // per token inside the KV pool) from which decode selects the same keys with fewer
+                                    // bytes: faster writing at long context, same tokens (2026-12-17); false: the
+                                    // engine's default (off unless NIBBLER_QSA_KEY16=1)
+    int32_t prompt_k8_min = -1;     // prompts of this many tokens and more read on the 8-bit path (CoreOptions::
+                                    // prompt_k8_min; 0: every prompt): lower reads short prompts faster, writing speed
+                                    // about the same (2026-12-16); -1: the engine's default (4,096, or
+                                    // NIBBLER_PROMPT_K8_MIN)
 };
 
 // The model view (GET /api/routes, src/server/README.md "Model view"): per token a decode round ran through the model,

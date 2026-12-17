@@ -24,6 +24,7 @@ struct Params {
     uint8_t* hq;         // [slots][512] lane order
     uint8_t* hs;         // [slots][16]
     void* y;
+    float sx, sh, r6h;   // k4x2 (kK4): the units of x and h, RN(1 / (6 sh)); hq = h's k4x2 rows, xq = x's (hs, xs unused)
 };
 
 struct Prep {
@@ -34,6 +35,10 @@ struct Prep {
     Job job;
 };
 constexpr int kSmem = kOffPrep + 2 * static_cast<int>(sizeof(Prep));
+// k4x2 (kK4): no LUTs and no h maxima; the B scale ring holds 4 steps (64 columns x 32 B: both terms' block scales).
+constexpr int kOffRB4 = kOffRA + 2 * 2048;
+constexpr int kOffPrep4 = kOffRB4 + 2 * 2048;
+constexpr int kSmem4 = kOffPrep4 + 2 * static_cast<int>(sizeof(Prep));
 
 constexpr int kGu = 8, kDn = 16;
 __device__ __forceinline__ bool empty(const Job& j) { return j.aux < 0; }
@@ -44,6 +49,8 @@ __device__ __forceinline__ bool down(const Job& j) { return j.aux >= 0 && (j.aux
 // as W4A8, h as MXFP8 rows; E2 gate+up only, h stored as f16 (as ExpertFusedT stores it) for the A16 down product
 // that follows (ExpertDnGatedT): its CTAs start as this kernel's CTAs leave (PDL, no PDL wait) and wait per tile for
 // qdone as the down jobs here do.
+// K4 (MoeLayer::a4, moe_a8.cuh "k4x2"): x and h as two NVFP4 terms, both products on mxf4nvf4 with the weights as
+// stored (no transcode, no LUT); h is quantised in the gate+up epilogue inside the warp (MI = 2: one block per warp).
 // SIM (tests only, kern_moe_tests storea8): the cost of weights stored pre-converted instead of transcoded, H4 only:
 // bit 0 the down weights as int8 + exponent bytes, bit 1 the gate+up weights as E4M3 + UE8M0. Such weights take
 // 2x the code bytes: the kernel loads every A chunk twice (the second time from the neighbouring step) and reads a
@@ -51,11 +58,13 @@ __device__ __forceinline__ bool down(const Job& j) { return j.aux >= 0 && (j.aux
 template <int YF, int W, int MI, int MINB, int FORM, int SIM = 0>
 __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
     static_assert(W * MI == 8);
+    static_assert(FORM != kK4 || MI == 2, "k4x2: a warp's m16 tiles must be one 16-unit block of h");
     constexpr int kNT = 32 * W;
     extern __shared__ __align__(16) uint8_t sm[];
     ptx::pdl_trigger();
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, t = lane & 3;
-    if (tid < 64) reinterpret_cast<uint2*>(sm + kOffLut)[tid] = lut_entry(static_cast<uint32_t>(tid));
+    if constexpr (FORM != kK4)
+        if (tid < 64) reinterpret_cast<uint2*>(sm + kOffLut)[tid] = lut_entry(static_cast<uint32_t>(tid));
     if constexpr (FORM == kH4)
         for (int i = tid; i < kLut8; i += kNT) reinterpret_cast<uint2*>(sm + kOffLut8)[i] = lut8_entry(i);
     ptx::pdl_wait();
@@ -85,7 +94,7 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
     auto ksteps = [](const Job& j) { return empty(j) || (j.aux & 1) ? kMoeInner / 64 : kMoeHidden / 64; };
 
     const uint32_t sbase = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
-    Prep* prep = reinterpret_cast<Prep*>(sm + kOffPrep);
+    Prep* prep = reinterpret_cast<Prep*>(sm + (FORM == kK4 ? kOffPrep4 : kOffPrep));
     auto prepare = [&](int j) {
         if (tid >= 64) return;
         Prep& pp = prep[j & 1];
@@ -97,10 +106,12 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
             if (c < q.nend) {
                 if (jb.aux & 1) {
                     const size_t slot = static_cast<size_t>(q.base + c);
-                    bq = p.hq + slot * kHRow, bs = p.hs + slot * kHScale;
+                    if constexpr (FORM == kK4) bq = p.hq + slot * kA4H, bs = bq + kMoeInner;
+                    else bq = p.hq + slot * kHRow, bs = p.hs + slot * kHScale;
                 } else {
                     const size_t tok = static_cast<size_t>(p.spair[q.base + c] >> 3);
-                    bq = p.xq + tok * kXRow, bs = p.xs + tok * kXScale;
+                    if constexpr (FORM == kK4) bq = p.xq + tok * kA4X, bs = bq + kMoeHidden;
+                    else bq = p.xq + tok * kXRow, bs = p.xs + tok * kXScale;
                 }
             }
             if (tid < 8) {
@@ -158,7 +169,12 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
             const uint8_t* as = pp.as[q >> 4];
             saok[i] = as != nullptr, sasrc[i] = saok[i] ? as + (q & 15) * 16 : safe;
         }
-        if (tid < 64) {
+        if constexpr (FORM == kK4) {   // column tid / 2, half tid % 2 of its 32 scale bytes per 4 steps
+            if (tid < 128) {
+                const uint8_t* bs = pp.bs[tid >> 1];
+                sbok = bs != nullptr, sbsrc = sbok ? bs + (tid & 1) * 16 : safe;
+            }
+        } else if (tid < 64) {
             const uint8_t* bs = pp.bs[tid];
             sbok = bs != nullptr, sbsrc = sbok ? bs : safe;
         }
@@ -180,9 +196,11 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
                 const int q = tid + i * kNT;
                 if (q < 128) tilecore::cp16(sbase + kOffRA + (lgA & 1) * 2048 + q * 16, sasrc[i] + (lst >> 2) * 256, saok[i]);
             }
+            if constexpr (FORM == kK4)   // the activations' scales ride in the A ring's slot cadence
+                if (tid < 128) tilecore::cp16(sbase + kOffRB4 + (lgA & 1) * 2048 + tid * 16, sbsrc + (lst >> 2) * 32, sbok);
             ++lgA;
         }
-        if ((lst & 7) == 0) {
+        if (FORM != kK4 && (lst & 7) == 0) {
             if (tid < 64) tilecore::cp16(sbase + kOffRB + (lgB & 1) * 1024 + tid * 16, sbsrc + (lst >> 3) * 16, sbok);
             ++lgB;
         }
@@ -312,6 +330,48 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
         if ((st0 & 7) == 6) ++cgB;
     };
 
+    // k4x2: two K steps st0, st0 + 1 (st0 even) from stage slots s0, s1; per step and n8 tile term 0's mma, then term
+    // 1's. The weight scale word of lane (g, t): rows g (t even) / g + 8 (t odd), blocks 0..3 of the step, from the K3
+    // scale order (chunks 2 g, 2 g + 1 hold (g, b), (g, b + 2), (g + 8, b), (g + 8, b + 2) for b = 0, 1).
+    auto compute2_k4 = [&](int s0, int s1, int st0) {
+        tilecore::sfor<2>([&](auto uu) {
+            constexpr int u = decltype(uu)::value;
+            const int st = st0 + u;
+            const uint8_t* As = sm + (u ? s1 : s0) * kStage;
+            const uint8_t* Bs = As + kABytes;
+            const uint8_t* ra = sm + kOffRA + (cgA & 1) * 2048 + (st & 3) * 4;
+            const uint8_t* rb = sm + kOffRB4 + (cgA & 1) * 2048 + (st & 3) * 8;
+            uint32_t A[MI][4], sa[MI];
+#pragma unroll
+            for (int mi = 0; mi < MI; ++mi) {
+                const int tl = w * MI + mi;
+                const uint4 wv = *reinterpret_cast<const uint4*>(As + tl * 512 + lane * 16);
+                A[mi][0] = wv.x, A[mi][1] = wv.y, A[mi][2] = wv.z, A[mi][3] = wv.w;
+                const uint32_t w0 = *reinterpret_cast<const uint32_t*>(ra + tl * 256 + 2 * g * 16);
+                const uint32_t w1 = *reinterpret_cast<const uint32_t*>(ra + tl * 256 + (2 * g + 1) * 16);
+                sa[mi] = __byte_perm(w0, w1, (t & 1) ? 0x7362u : 0x5140u);
+            }
+            auto mmas = [&](auto nn) {
+                constexpr int NN = decltype(nn)::value;
+#pragma unroll
+                for (int ni = 0; ni < NN; ++ni) {
+                    const uint4 bv = *reinterpret_cast<const uint4*>(Bs + (ni * 8 + g) * 64 + t * 16);
+                    const uint2 sb = *reinterpret_cast<const uint2*>(rb + (ni * 8 + g) * 32);
+#pragma unroll
+                    for (int mi = 0; mi < MI; ++mi) mma_fp4(cur[mi][ni], A[mi], bv.x, bv.y, sa[mi], sb.x);
+#pragma unroll
+                    for (int mi = 0; mi < MI; ++mi) mma_fp4(cur[mi][ni], A[mi], bv.z, bv.w, sa[mi], sb.y);
+                }
+            };
+            if (na >= kNI) mmas(std::integral_constant<int, kNI>{});
+            else tilecore::sfor<kNI>([&](auto k) {
+                if constexpr (decltype(k)::value > 0)
+                    if (na == decltype(k)::value) mmas(k);
+            });
+            if ((st & 3) == 3) ++cgA;
+        });
+    };
+
     prepare(0);
     __syncthreads();
     safe = p.gc;   // any valid address: zero-filling copies read nothing
@@ -349,14 +409,40 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
                 tilecore::cp_commit();
             }
             const int s0 = slot, s1 = slot + 1 == kST ? 0 : slot + 1;
-            if (FORM == kH4 && down(jb)) compute2_i8(s0, s1, st);
+            if constexpr (FORM == kK4) compute2_k4(s0, s1, st);
+            else if (FORM == kH4 && down(jb)) compute2_i8(s0, s1, st);
             else compute2(s0, s1, st);
             slot = s1 + 1 == kST ? 0 : s1 + 1;
             prep_next();
         }
         if (!empty(jb)) {
-            if (jb.aux & 1) {   // down: y = c_d sum, by pair
-                const float sc = p.d2[q.e];
+            if (YF == kMoeYf16 && (jb.aux & 1)) {
+                // down, f16 y (2026-12-16): the same values (to_f16(c_d sum), as y_store), stored by other lanes. A lane
+                // holds rows g and g + 8 of columns 2 t, 2 t + 1; one 2-byte store per value wrote 16 of a column's 32
+                // bytes per instruction (every sector asked for twice). Here lane (g, t) gathers rows 2 g, 2 g + 1 of
+                // column 2 t + pp from lanes (2 g mod 8, t) and the next (low halves for g < 4, high ones above) and
+                // stores them as one word: per instruction 4 columns x 32 bytes, whole sectors.
+                const float sc = FORM == kK4 ? __fmul_rn(p.d2[q.e], p.sh) : p.d2[q.e];
+                uint16_t* y16 = static_cast<uint16_t*>(p.y);
+                const int src = ((2 * g) & 7) * 4 + t;
+                const uint32_t sel = g < 4 ? 0x5410u : 0x7632u;
+#pragma unroll
+                for (int ni = 0; ni < kNI; ++ni)
+#pragma unroll
+                    for (int pp = 0; pp < 2; ++pp) {
+                        const int c = jb.n0 + ni * 8 + 2 * t + pp;
+                        const bool ok = c < q.nend;
+                        const size_t o = ok ? static_cast<size_t>(p.spair[q.base + c]) * kMoeHidden + 16 * (jb.m16_0 + w * MI) + 2 * g : 0;
+#pragma unroll
+                        for (int mi = 0; mi < MI; ++mi) {
+                            const uint32_t own = static_cast<uint32_t>(to_f16(sc * cur[mi][ni][pp])) |
+                                                 static_cast<uint32_t>(to_f16(sc * cur[mi][ni][pp + 2])) << 16;   // rows g, g + 8
+                            const uint32_t x = __shfl_sync(0xffffffffu, own, src), z = __shfl_sync(0xffffffffu, own, src + 4);
+                            if (ok) *reinterpret_cast<uint32_t*>(y16 + o + 16 * mi) = __byte_perm(x, z, sel);
+                        }
+                    }
+            } else if (jb.aux & 1) {   // down: y = c_d sum, by pair
+                const float sc = FORM == kK4 ? __fmul_rn(p.d2[q.e], p.sh) : p.d2[q.e];
 #pragma unroll
                 for (int ni = 0; ni < kNI; ++ni)
 #pragma unroll
@@ -370,6 +456,58 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
                             y_store(p.y, o + 16 * mi + 8, YF, sc * cur[mi][ni][pp + 2]);
                         }
                     }
+            } else if constexpr (FORM == kK4) {
+                // gate+up, k4x2: h = f16(silu(c g) (c u)), c = weight_scale_2 sx, as two NVFP4 terms with unit sh. The
+                // warp's 2 m16 tiles are units 16 w .. 16 w + 15 of down's K step m: one 16-value block per column, held
+                // by the lanes of one t (g = unit, mi = which half), so the block maxima are 3 shuffles. A lane packs
+                // its 8 nibbles of n8 tile ni (k = 4 term + 2 pp + mi) into one word, and an 8 x 8 nibble transpose
+                // among the lanes of one t gives lane g the word k = g: 8 units of one (column, term, half).
+                const float sc = __fmul_rn(p.g2[q.e], p.sx);
+                const int m = jb.m16_0 >> 3;
+                const int tm = g >> 2, pc = (g >> 1) & 1, hm = g & 1;   // this lane's word after the transpose
+                const int woff = m * 64 + 16 * ((2 * w + hm) & 3) + 4 * (w >> 1) + 8 * tm;
+                const int soff = kMoeInner + (m >> 2) * 32 + (m & 3) * 8 + 4 * (g >> 1) + w;   // g < 4: term g / 2, pp g % 2
+#pragma unroll
+                for (int ni = 0; ni < kNI; ++ni) {
+                    float v[2][2];   // [pp][mi]
+#pragma unroll
+                    for (int pp = 0; pp < 2; ++pp)
+#pragma unroll
+                        for (int mi = 0; mi < MI; ++mi) v[pp][mi] = h16r(silu(sc * cur[mi][ni][pp]) * (sc * cur[mi][ni][pp + 2]));
+                    uint32_t nib = 0, kbs = 0;
+#pragma unroll
+                    for (int term = 0; term < 2; ++term) {
+                        float a0 = fmaxf(fabsf(v[0][0]), fabsf(v[0][1])), a1 = fmaxf(fabsf(v[1][0]), fabsf(v[1][1]));
+#pragma unroll
+                        for (int o = 4; o <= 16; o <<= 1) {
+                            a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, o));
+                            a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o));
+                        }
+                        float q0, i0, q1, i1;
+                        kbs |= (k4_scale(a0, p.sh, p.r6h, q0, i0) | k4_scale(a1, p.sh, p.r6h, q1, i1) << 8) << (16 * term);
+                        const uint32_t c = e2m1x4(__fmul_rn(v[0][0], i0), __fmul_rn(v[0][1], i0), __fmul_rn(v[1][0], i1),
+                                                  __fmul_rn(v[1][1], i1));
+                        nib |= c << (16 * term);
+                        if (term == 0) {
+                            k4_residual(c, q0, v[0][0], v[0][1]);
+                            k4_residual(c >> 8, q1, v[1][0], v[1][1]);
+                        }
+                    }
+                    // transpose: after the stage of bit b, lane g holds at nibble k what lane g ^ (bit b of g ^ k) held
+                    // at nibble k ^ (that bit): element (g, k) moves to (k, g).
+                    {
+                        uint32_t y = __shfl_xor_sync(0xffffffffu, nib, 4);
+                        nib = (g & 1) ? (nib & 0xF0F0F0F0u) | ((y >> 4) & 0x0F0F0F0Fu) : (nib & 0x0F0F0F0Fu) | ((y << 4) & 0xF0F0F0F0u);
+                        y = __shfl_xor_sync(0xffffffffu, nib, 8);
+                        nib = (g & 2) ? (nib & 0xFF00FF00u) | ((y >> 8) & 0x00FF00FFu) : (nib & 0x00FF00FFu) | ((y << 8) & 0xFF00FF00u);
+                        y = __shfl_xor_sync(0xffffffffu, nib, 16);
+                        nib = (g & 4) ? (nib & 0xFFFF0000u) | (y >> 16) : (nib & 0x0000FFFFu) | (y << 16);
+                    }
+                    const int c = jb.n0 + ni * 8 + 2 * t + pc;
+                    if (c < q.nend) *reinterpret_cast<uint32_t*>(p.hq + static_cast<size_t>(q.base + c) * kA4H + woff) = nib;
+                    const int cs = jb.n0 + ni * 8 + 2 * t + (g & 1);
+                    if (g < 4 && cs < q.nend) p.hq[static_cast<size_t>(q.base + cs) * kA4H + soff] = static_cast<uint8_t>(kbs >> (8 * g));
+                }
             } else if constexpr (FORM == kE2) {   // gate+up, E2: h = f16(silu(c g) (c u)) by slot, as ExpertFusedT
                 const float sc = p.g2[q.e];
                 uint16_t* h16 = reinterpret_cast<uint16_t*>(p.hq);

@@ -10,12 +10,46 @@
 #   start-nibbler.ps1 -KvGib 4         memory for the conversation cache in GiB; 0 (default): auto, 4 GiB plus the free
 #                                      GPU share above the model and a reserve, at most 16 (64 GB share: 16); less than
 #                                      4 when even that does not fit (a 32 GB share with the image support: 3.7)
+#   start-nibbler.ps1 -ModelDir <dir>  another checkpoint folder (e.g. NVIDIA's 4 shards); drafter and W4 from the root
 #   start-nibbler.ps1 -W4File <path>   another dense W4 side file (dense-nvfp4.safetensors), e.g. this machine's own
+#   start-nibbler.ps1 -PromptChunk 16384  long prompts in 16K chunks (maybe 1-2 % faster reading, ~1.2 GB more GPU memory)
+#   start-nibbler.ps1 -Kv8             the conversation cache as 8-bit codes (long prompts read faster, writing about the same)
+#   start-nibbler.ps1 -PromptR16       prompts on the 8-bit path (4,096 tokens and more, -PromptK8Min) keep the model's
+#                                      inner streams in 16-bit while read (~5 % faster reading, numbers change slightly)
+#   start-nibbler.ps1 -PromptGdnc      prompts on the 8-bit path read with the GDN scan in chunked form on tensor cores
+#                                      (--prompt-gdnc; ~4-5 % faster reading, numbers change slightly)
+#   start-nibbler.ps1 -NoPromptK4x2    prompts on the 8-bit path run the routed experts' inputs in 8-bit
+#                                      (--no-prompt-k4x2; the server's default since 0.4.2 is two 4-bit terms:
+#                                      ~4-5 % faster reading, numbers closer to 16-bit)
+#   start-nibbler.ps1 -PromptA16       with -Kv8: prompts on the 8-bit path attend with 16-bit q and weights
+#                                      (--prompt-a16; ~1-2 % faster reading at 32K, numbers change slightly)
+#   start-nibbler.ps1 -PromptK8Min 0   prompts of this many tokens and more read on the 8-bit path (--prompt-k8-min;
+#                                      default 4096, 0: every prompt): short prompts read 10-20 % faster, writing
+#                                      about the same
+#   start-nibbler.ps1 -CopyWide 128    after a confirmed copy from the prompt, one request's round may verify up to
+#                                      this many rows (--copy-wide; 0 off, 64, 128): with 128 rewrites and edits
+#                                      8-61 % faster, other writing unchanged; greedy output the same
+#   start-nibbler.ps1 -SnapStride 8192 long reads also keep a snapshot every this many tokens and where a prompt
+#                                      leaves the cached prefix (--snap-stride; 0 off): a new question about the same
+#                                      long document resumes near its end instead of reading it again
+#   start-nibbler.ps1 -HostCacheGib 8  keep conversations the GPU cache evicts in this many GiB of Windows RAM (pinned,
+#                                      taken at start; --host-cache-gib; 0 off): a later turn copies them back instead
+#                                      of reading the prompt again, the same tokens
+#   start-nibbler.ps1 -QsaKey16        decode selects the attention's keys from a 16-bit copy of the index keys
+#                                      (--qsa-key16; +660 B per token inside the KV pool): faster writing at long
+#                                      context, the same tokens
 # Installed by installer\install.ps1 (bin\nibbler.exe next to this script): that nibbler.exe, the model files in
 # models\, the defaults from settings.json (the options above still win), the log in logs\nibbler-<port>.log.
 # settings.json keys, as the Nibbler app's settings page writes them: port, ctx, slots, listen, apiKey, kvGib, w4File,
 # promptK8 ("on"/"off"), alias, images (false: --no-vision), imageMaxPixels, imageCacheMib, imageFetch (false:
-# --no-image-fetch), thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists), buildInfo;
+# --no-image-fetch), thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists), buildInfo,
+# promptChunk (16384: long prompts in 16K chunks, ~1.2 GB more GPU memory; absent or 0: the server's 8,192), kv8 (true:
+# the conversation cache as 8-bit codes), promptR16 (true: long prompts' inner streams in 16-bit, --prompt-r16),
+# promptGdnc (true: prompts read with the GDN scan in chunked form, --prompt-gdnc), promptK4x2 (false: --no-prompt-k4x2; on by default),
+# promptA16 (true: --prompt-a16), promptK8Min (tokens, --prompt-k8-min;
+# absent: the server's 4,096), copyWide (rows, --copy-wide; absent or 0: off), snapStride (tokens, --snap-stride;
+# absent or 0: off), hostCacheGib (GiB of Windows RAM, --host-cache-gib; absent or 0: off),
+# qsaKey16 (true: --qsa-key16);
 # a key that is absent leaves the server default.
 param(
     [string]$Build = '',        # a folder under build\; empty: the newest build that has bin\nibbler.exe
@@ -30,6 +64,29 @@ param(
                                 # %LOCALAPPDATA%\Nibbler\models; empty: the build's development folders (src/model/paths.h)
     [string]$W4File = '',       # the dense W4 side file (dense-nvfp4.safetensors) instead of the models root's (--w4-file);
                                 # installed: settings.json "w4File", as the Nibbler app passes it
+    [string]$ModelDir = '',     # another checkpoint folder (--model-dir) instead of the models root's qwen4-nvfp4
+    [int]$PromptChunk = 0,      # largest prompt chunk (--prompt-chunk): 16384 reads long prompts faster for ~1.2 GB more GPU memory;
+                                # 0: the server's default (8,192); installed: settings.json "promptChunk"
+    [switch]$Kv8,               # the conversation cache as 8-bit codes (--kv8): long prompts read faster, writing about
+                                # the same; installed: settings.json "kv8": true
+    [switch]$PromptR16,         # long prompts keep the hyper-connection streams in 16-bit (--prompt-r16): faster reading,
+                                # slightly other numbers; installed: settings.json "promptR16": true
+    [switch]$PromptGdnc,        # prompts read with the GDN scan in chunked form on tensor cores (--prompt-gdnc, under
+                                # test); installed: settings.json "promptGdnc": true
+    [switch]$NoPromptK4x2,      # prompts' routed experts with 8-bit inputs, not two 4-bit terms (--no-prompt-k4x2;
+                                # the server's default is on); installed: settings.json "promptK4x2": false
+    [switch]$PromptA16,         # with kv8: prompts' attention with 16-bit q and weights (--prompt-a16); installed:
+                                # settings.json "promptA16": true
+    [int]$PromptK8Min = -1,     # prompts of this many tokens and more read on the 8-bit path (--prompt-k8-min; 0: every
+                                # prompt); -1: the server's default (4,096); installed: settings.json "promptK8Min"
+    [int]$CopyWide = -1,        # wide copy rounds: 0 off, 64 or 128 rows (--copy-wide); -1: the server's default (off);
+                                # installed: settings.json "copyWide"
+    [int]$SnapStride = -1,      # snapshots along long reads every this many tokens (--snap-stride; 0 off); -1: the
+                                # server's default (off); installed: settings.json "snapStride"
+    [double]$HostCacheGib = -1, # host tier of the conversation cache in GiB of Windows RAM (--host-cache-gib); 0 off,
+                                # -1: the server's default (off); installed: settings.json "hostCacheGib"
+    [switch]$QsaKey16,          # decode selects from a 16-bit copy of the attention index keys (--qsa-key16): faster
+                                # writing at long context, same tokens; installed: settings.json "qsaKey16": true
     [switch]$Fake,              # tests only: the fake engine (no GPU, no weights; it still reads the tokenizer)
     [switch]$Minimized          # the server window starts minimized
 )
@@ -68,6 +125,17 @@ if ($Installed) {
         foreach ($h in @($s.allowedHosts)) { if ($h) { $more += ' --allowed-host ' + (Q ([string]$h)) } }
         foreach ($o in @($s.trustedOrigins)) { if ($o) { $more += ' --trusted-origin ' + (Q ([string]$o)) } }
         if ($s.buildInfo) { $more += ' --build-info ' + (Q ([string]$s.buildInfo)) }
+        if (-not $PSBoundParameters.ContainsKey('PromptChunk') -and $null -ne $s.promptChunk) { $PromptChunk = [int]$s.promptChunk }
+        if (-not $PSBoundParameters.ContainsKey('Kv8') -and $s.kv8 -eq $true) { $Kv8 = $true }
+        if (-not $PSBoundParameters.ContainsKey('PromptR16') -and $s.promptR16 -eq $true) { $PromptR16 = $true }
+        if (-not $PSBoundParameters.ContainsKey('PromptGdnc') -and $s.promptGdnc -eq $true) { $PromptGdnc = $true }
+        if (-not $PSBoundParameters.ContainsKey('NoPromptK4x2') -and $s.promptK4x2 -eq $false) { $NoPromptK4x2 = $true }
+        if (-not $PSBoundParameters.ContainsKey('PromptA16') -and $s.promptA16 -eq $true) { $PromptA16 = $true }
+        if (-not $PSBoundParameters.ContainsKey('CopyWide') -and "$($s.copyWide)".Trim() -ne '') { $CopyWide = [int]$s.copyWide }
+        if (-not $PSBoundParameters.ContainsKey('SnapStride') -and "$($s.snapStride)".Trim() -ne '') { $SnapStride = [int]$s.snapStride }
+        if (-not $PSBoundParameters.ContainsKey('QsaKey16') -and $s.qsaKey16 -eq $true) { $QsaKey16 = $true }
+        if (-not $PSBoundParameters.ContainsKey('PromptK8Min') -and "$($s.promptK8Min)".Trim() -ne '') { $PromptK8Min = [int]$s.promptK8Min }
+        if (-not $PSBoundParameters.ContainsKey('HostCacheGib') -and "$($s.hostCacheGib)".Trim() -ne '') { $HostCacheGib = [double]$s.hostCacheGib }
     }
     if ($Build) { Write-Host "-Build is for the repository; this is an installation ($PSScriptRoot)." -ForegroundColor Red; exit 1 }
     $exe = Join-Path $PSScriptRoot 'bin\nibbler.exe'
@@ -114,12 +182,25 @@ $shell = if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { '
 $serverArgs = "--port $Port --ctx $Ctx --slots $Slots --host $Listen"
 if ($ApiKey) { $serverArgs += " --api-key $(Q $ApiKey)" }
 if ($KvGib -gt 0) { $serverArgs += ' --kv-gib ' + $KvGib.ToString([Globalization.CultureInfo]::InvariantCulture) }
+if ($PromptChunk -gt 0) { $serverArgs += ' --prompt-chunk ' + $PromptChunk }
+if ($Kv8) { $serverArgs += ' --kv8' }
+if ($PromptR16) { $serverArgs += ' --prompt-r16' }
+if ($PromptGdnc) { $serverArgs += ' --prompt-gdnc' }
+if ($NoPromptK4x2) { $serverArgs += ' --no-prompt-k4x2' }
+if ($PromptA16) { $serverArgs += ' --prompt-a16' }
+if ($CopyWide -gt 0) { $serverArgs += ' --copy-wide ' + $CopyWide }
+if ($SnapStride -gt 0) { $serverArgs += ' --snap-stride ' + $SnapStride }
+if ($QsaKey16) { $serverArgs += ' --qsa-key16' }
+if ($PromptK8Min -ge 0) { $serverArgs += ' --prompt-k8-min ' + $PromptK8Min }
+if ($HostCacheGib -gt 0) { $serverArgs += ' --host-cache-gib ' + $HostCacheGib.ToString([Globalization.CultureInfo]::InvariantCulture) }
 # the fake engine takes only the tokenizer's folder; the real one the models root (qwen4-nvfp4, dflash2, w4)
 if ($Fake) { $serverArgs = '--fake ' + $serverArgs; if ($Installed) { $serverArgs += ' --model-dir ' + (Q (Join-Path $models 'qwen4-nvfp4')) } }
 elseif ($Installed) { $serverArgs += ' --models ' + (Q $models) }
 if (-not $Installed -and $Models) {
     if ($Fake) { $serverArgs += ' --model-dir ' + (Q (Join-Path $Models 'qwen4-nvfp4')) } else { $serverArgs += ' --models ' + (Q $Models) }
 }
+# Another checkpoint folder (e.g. NVIDIA's 4-shard copy) with the models root's drafter and side file, for A/B runs
+if ($ModelDir -and -not $Fake) { $serverArgs += ' --model-dir ' + (Q $ModelDir) }
 # A missing side file is not fatal, as in the Nibbler app: the server then reads the models root's own W4 file
 if ($W4File -and -not $Fake) {
     if (Test-Path -LiteralPath $W4File -PathType Leaf) { $serverArgs += ' --w4-file ' + (Q $W4File) }
@@ -130,8 +211,8 @@ $title = "Nibbler server :$Port"
 # The window's command: its title, the server with its output also in the log
 # -PromptK8 sets NIBBLER_PROMPT_K8 in the server's window only; empty leaves whatever this shell has
 $envSet = switch ($PromptK8) { 'on' { "`$env:NIBBLER_PROMPT_K8 = '1'; " } 'off' { "`$env:NIBBLER_PROMPT_K8 = '0'; " } default { '' } }
-# On top of the window, like a login banner: the brain mark and the word NIBBLER (banner.ps1, as the README's), then one line about this
-# server. Only on the screen, not in the log; a banner that fails does not stop the server.
+# On top of the window, like a login banner: the word NIBBLER and the tagline (banner.ps1, as the README's), then one
+# line about this server. Only on the screen, not in the log; a banner that fails does not stop the server.
 $ctxText = if ($Ctx % 1024 -eq 0) { "$($Ctx / 1024)K" } else { "$Ctx" }
 $info = "port $Port  |  $ctxText context  |  $Slots slots  |  $buildName  |  $env:COMPUTERNAME"
 if ($PromptK8) { $info += "  |  8-bit prompt path $PromptK8" }

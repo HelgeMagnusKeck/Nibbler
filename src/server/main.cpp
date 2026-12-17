@@ -54,6 +54,47 @@ void usage() {
         "  --ctx N                context (524288)\n"
         "  --slots N              requests at once (8)\n"
         "  --kv-gib G             memory for the conversation cache in GiB (0: auto, 4..16 from the free GPU share)\n"
+        "  --prompt-chunk N       largest prompt chunk: 8192 (default) or 16384 (long prompts read in half as many\n"
+        "                         chunks, maybe 1-2 %% faster, ~1.2 GB more GPU memory taken from the conversation cache)\n"
+        "  --kv8                  the conversation cache as 8-bit codes: long prompts read faster and twice the context\n"
+        "                         fits; writing speed about the same (default: 16-bit)\n"
+        "  --prompt-r16           prompts read on the 8-bit path (4,096 tokens and more, see --prompt-k8-min) keep\n"
+        "                         the model's inner streams in 16-bit while they are read: reads them ~5 %% faster,\n"
+        "                         changes the numbers slightly (default: 32-bit)\n"
+        "  --prompt-gdnc          prompts read on the 8-bit path (4,096 tokens and more, see --prompt-k8-min) run\n"
+        "                         the GDN scan in chunked form on tensor cores (16 tokens at a time, 16-bit operands):\n"
+        "                         reads them ~4-5 %% faster, changes the numbers slightly (default: the exact\n"
+        "                         token-by-token scan)\n"
+        "  --prompt-k4x2          prompts read on the 8-bit path (4,096 tokens and more, see --prompt-k8-min) run\n"
+        "                         the routed experts' inputs as two 4-bit terms each (both products on the 4-bit\n"
+        "                         tensor rate, the weights as stored): reads them faster, closer to 16-bit than\n"
+        "                         8-bit inputs (default: on)\n"
+        "  --no-prompt-k4x2       prompts read on the 8-bit path run the routed experts' inputs in 8-bit, as servers\n"
+        "                         up to 0.4.1 did by default\n"
+        "  --prompt-a16           with --kv8: prompts read on the 8-bit path (4,096 tokens and more, see\n"
+        "                         --prompt-k8-min) run their attention with 16-bit q and weights (one tensor-core\n"
+        "                         product instead of two): changes the numbers slightly (default: off)\n"
+        "  --prompt-k8-min N      prompts of N tokens and more are read on the 8-bit path (default 4096; 0: every\n"
+        "                         prompt). 0 read the writing tests' ~1K-token prompts 13-21 %% faster with writing\n"
+        "                         speed about the same (2026-12-16); --prompt-r16, --prompt-gdnc and\n"
+        "                         --prompt-k4x2 follow it\n"
+        "  --copy-wide N          after a confirmed copy from the prompt, a round of one request may verify up to\n"
+        "                         N rows (0 off, 64, 128; default off): with 128 rewrites and edits 8-61 %% faster,\n"
+        "                         new code, tests and thinking unchanged (2026-12-17); greedy output the same,\n"
+        "                         sampled output distributed the same; +0.6 GB GPU memory\n"
+        "  --snap-stride N        long prompts also keep a snapshot every N tokens (whole prompt chunks) and where\n"
+        "                         they leave the cached prefix: a new conversation about the same long document\n"
+        "                         resumes near its end (104K-token document, new question: 15.5 s -> 0.9 s, a third\n"
+        "                         question 0.03 s); 0 off (default); reads give the same tokens on and off (a\n"
+        "                         resumed read rounds like any cache hit); no extra GPU memory\n"
+        "  --host-cache-gib N     keep conversations the GPU cache evicts in N GiB of Windows RAM (pinned, taken at\n"
+        "                         start; 0 off, the default): a later turn copies them back instead of reading the\n"
+        "                         whole prompt again (47K tokens: 72 ms to the first token instead of 6.3 s, 120K:\n"
+        "                         89 ms instead of 17.8 s); the same tokens. 1 GiB holds ~92K tokens with --kv8\n"
+        "                         (~49K without) plus 74 MB per snapshot, up to 4 per conversation\n"
+        "  --qsa-key16            writing picks the attended groups from a 16-bit copy of the index keys (the same\n"
+        "                         groups, the same tokens): +4 %% at 128K tokens, +16 %% at 512K, +30 %% at 1M; the copy\n"
+        "                         takes 660 bytes per token inside --kv-gib (5 %% fewer tokens fit; default off)\n"
         "  --build-info TEXT      /props build_info (\"basalt-compatible nibbler <version>\": llmtop reads /metrics then)\n"
         "  --late-system-as-user  system messages after the first become user turns (Basalt's choice)\n"
         "  --answer-room N        tokens of a thinking request's cap kept for the answer (-1 Basalt's rule, 0 off)\n"
@@ -81,6 +122,17 @@ int main(int argc, char** argv) {
     fp4::model::ModelFlags mf;
     bool fake = false;
     double kv_gib = 0;   // --kv-gib: 0 = auto
+    int prompt_chunk = 0;   // --prompt-chunk: 0 = the engine's default
+    bool kv8 = false;       // --kv8
+    bool prompt_r16 = false;   // --prompt-r16
+    bool prompt_gdnc = false;   // --prompt-gdnc
+    int prompt_k4x2 = -1;       // --prompt-k4x2 1, --no-prompt-k4x2 0, -1: the engine's default (on)
+    bool prompt_a16 = false;    // --prompt-a16
+    int copy_wide = -1;         // --copy-wide: -1 = the engine's default (off or NIBBLER_COPY_WIDE)
+    double host_cache_gib = -1; // --host-cache-gib: -1 = the engine's default (off or NIBBLER_HOST_CACHE_GIB)
+    bool qsa_key16 = false;     // --qsa-key16
+    int prompt_k8_min = -1;     // --prompt-k8-min: -1 = the engine's default (4,096 or NIBBLER_PROMPT_K8_MIN)
+    int snap_stride = -1;       // --snap-stride: -1 = the engine's default (off or NIBBLER_SNAP_STRIDE)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const bool has = i + 1 < argc;
@@ -97,6 +149,18 @@ int main(int argc, char** argv) {
         else if (a == "--ctx" && has) fo.n_ctx = std::atoi(next().c_str());
         else if (a == "--slots" && has) fo.slots = std::atoi(next().c_str());
         else if (a == "--kv-gib" && has) kv_gib = std::atof(next().c_str());
+        else if (a == "--prompt-chunk" && has) prompt_chunk = std::atoi(next().c_str());
+        else if (a == "--kv8") kv8 = true;
+        else if (a == "--prompt-r16") prompt_r16 = true;
+        else if (a == "--prompt-gdnc") prompt_gdnc = true;
+        else if (a == "--prompt-k4x2") prompt_k4x2 = 1;
+        else if (a == "--no-prompt-k4x2") prompt_k4x2 = 0;
+        else if (a == "--prompt-a16") prompt_a16 = true;
+        else if (a == "--copy-wide" && has) copy_wide = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--host-cache-gib" && has) host_cache_gib = std::max(0.0, std::atof(next().c_str()));
+        else if (a == "--qsa-key16") qsa_key16 = true;
+        else if (a == "--prompt-k8-min" && has) prompt_k8_min = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--snap-stride" && has) snap_stride = std::max(0, std::atoi(next().c_str()));
         else if (a == "--build-info" && has) cfg.build_info = next();
         else if (a == "--late-system-as-user") cfg.late_system_as_user = true;
         else if (a == "--answer-room" && has) cfg.answer_room = std::atoi(next().c_str());
@@ -188,6 +252,17 @@ int main(int argc, char** argv) {
         es.max_context = fo.n_ctx;
         es.slots = fo.slots;
         es.kv_gib = kv_gib;
+        es.prompt_chunk = prompt_chunk;
+        es.kv8 = kv8;
+        es.prompt_r16 = prompt_r16;
+        es.prompt_gdnc = prompt_gdnc;
+        es.prompt_k4x2 = prompt_k4x2;
+        es.prompt_a16 = prompt_a16;
+        es.prompt_k8_min = prompt_k8_min;
+        es.copy_wide = copy_wide;
+        es.snap_stride = snap_stride;
+        es.host_cache_gib = host_cache_gib;
+        es.qsa_key16 = qsa_key16;
         auto e = fp4::Engine::open(es);
         if (!e) {
             std::fprintf(stderr, "nibbler: the engine did not start: %s\n", e.error().message.c_str());

@@ -5,6 +5,7 @@
 // R' = R + w y again for its d range and stores it). Down and up prefetch the next sub-chunk's R and y rows into L2,
 // so prep's DRAM reads overlap their tensor work. Each row gets the bits of the M1 and window kernels: the same
 // per-value functions (common.cuh) and the same reduction trees, walked in the order in which those kernels add.
+// Read::R16 (prompt_r16) is the exception: BF16 streams in prep and up (template flag R16), other bits by design.
 #include "src/kern/hc/common.cuh"
 
 namespace fp4::hc::detail {
@@ -32,8 +33,10 @@ constexpr int kPfDown = 128;
 // and DRAM would otherwise idle. Thread `part` of `nparts` takes every nparts-th KB.
 __device__ __forceinline__ void prefetch_rows(const Read& a, int r0, int r1, int part, int nparts) {
     if (r0 >= r1 || a.src == Source::kEmbed) return;
-    const size_t rb = (size_t)(r1 - r0) * kWidth * 4, yb = a.src == Source::kFold ? (size_t)(r1 - r0) * kHidden * 4 : 0;
-    const uint8_t* rp = reinterpret_cast<const uint8_t*>(a.R + (size_t)r0 * kWidth);
+    const size_t es = a.R16 ? 2 : 4;   // prompt_r16: BF16 streams
+    const size_t rb = (size_t)(r1 - r0) * kWidth * es, yb = a.src == Source::kFold ? (size_t)(r1 - r0) * kHidden * 4 : 0;
+    const uint8_t* rp = a.R16 ? reinterpret_cast<const uint8_t*>(a.R16 + (size_t)r0 * kWidth)
+                              : reinterpret_cast<const uint8_t*>(a.R + (size_t)r0 * kWidth);
     const uint8_t* yp = reinterpret_cast<const uint8_t*>(a.y + (size_t)r0 * kHidden);
     constexpr size_t kPf = 1024;
     for (size_t o = (size_t)part * kPf; o < rb + yb; o += (size_t)nparts * kPf)
@@ -48,28 +51,48 @@ __device__ __forceinline__ void ldcg8(const float* p, float (&v)[8]) {
                  : "l"(p));
 }
 
+// 16 bytes (8 BF16 stream values, prompt_r16) in one load, at L2. p must be 16-byte aligned.
+__device__ __forceinline__ uint4 ldcg16(const uint16_t* p) {
+    uint4 v;
+    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+// prompt_r16's fold of one value (hc.h Read::R16): R' = bf16(fma(w, bf16(y), R)), R already BF16. prep and up both
+// take it, so they agree on every bit of R'.
+__device__ __forceinline__ float fold16(float w, float y, float r) { return round_bf16(__fmaf_rn(w, round_bf16(y), r)); }
+
 // The 8 stream values at flat index i (a multiple of 8) of row j: the values of source4(a, j, i) and source4(a, j, i + 4),
 // with R and y read by 32-byte loads (two 16-byte loads 32 bytes apart per lane fetch every 32-byte sector twice).
+// R16 (prompt_r16): R from the BF16 streams (one 16-byte load), the fold of fold16.
+template <bool R16>
 __device__ __forceinline__ void source8(const Read& a, int j, int i, float (&x)[8]) {
     if (a.src == Source::kEmbed) {
         const float4 xa = source4(a, j, i), xb = source4(a, j, i + 4);
         x[0] = xa.x, x[1] = xa.y, x[2] = xa.z, x[3] = xa.w, x[4] = xb.x, x[5] = xb.y, x[6] = xb.z, x[7] = xb.w;
         return;
     }
-    ldcg8(a.R + (size_t)j * kWidth + i, x);
+    if constexpr (R16) {
+        const uint4 u = ldcg16(a.R16 + (size_t)j * kWidth + i);
+        const uint32_t uw[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) x[2 * k] = bf_lo(uw[k]), x[2 * k + 1] = bf_hi(uw[k]);
+    } else {
+        ldcg8(a.R + (size_t)j * kWidth + i, x);
+    }
     if (a.src == Source::kFold) {
         const float w = ldcg(a.w_in + j * 4 + i / kHidden);
         float y[8];
         ldcg8(a.y + (size_t)j * kHidden + i % kHidden, y);
 #pragma unroll
-        for (int k = 0; k < 8; ++k) x[k] = __fmaf_rn(w, y[k], x[k]);
+        for (int k = 0; k < 8; ++k) x[k] = R16 ? fold16(w, y[k], x[k]) : __fmaf_rn(w, y[k], x[k]);
     }
 }
 
 // ---- prep: one CTA per row, warp w takes norm slices w, w + 8, .. (each as one warp of the window kernel's phase 0).
 constexpr int kPrepThreads = 256;
 
-template <bool E4>
+template <bool E4, bool R16>
 __global__ void __launch_bounds__(kPrepThreads) prep_kernel(const Read a, const int base, const int ncap) {
     __shared__ float psq[kCtas], upart[kCtas][4], scale[4];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, tid = threadIdx.x;
@@ -85,10 +108,15 @@ __global__ void __launch_bounds__(kPrepThreads) prep_kernel(const Read a, const 
         float ss = 0.f, u[4] = {0.f, 0.f, 0.f, 0.f};
         if (lane < o1 - o0) {
             float x[8];
-            source8(a, j, fi, x);
+            source8<R16>(a, j, fi, x);
             if (a.src == Source::kEmbed) {   // each value is read and written by this lane only (fold: up stores R')
-                float4* rp = reinterpret_cast<float4*>(a.R + (size_t)j * kWidth + fi);
-                rp[0] = make_float4(x[0], x[1], x[2], x[3]), rp[1] = make_float4(x[4], x[5], x[6], x[7]);
+                if constexpr (R16) {   // embedding values are BF16: exact
+                    *reinterpret_cast<uint4*>(a.R16 + (size_t)j * kWidth + fi) =
+                        make_uint4(pack_bf16(x[0], x[1]), pack_bf16(x[2], x[3]), pack_bf16(x[4], x[5]), pack_bf16(x[6], x[7]));
+                } else {
+                    float4* rp = reinterpret_cast<float4*>(a.R + (size_t)j * kWidth + fi);
+                    rp[0] = make_float4(x[0], x[1], x[2], x[3]), rp[1] = make_float4(x[4], x[5], x[6], x[7]);
+                }
             }
             const Octet o = octet<E4>(x, a.m.norm, a.m.inject, fi);
             *reinterpret_cast<uint4*>(xg + fi) = make_uint4(o.xg[0], o.xg[1], o.xg[2], o.xg[3]);
@@ -386,6 +414,11 @@ constexpr int kUpY = kUpS + kUpCols * 16;                           // fold: y [
 constexpr int kUpW = kUpY + kUpCols * kUpD * 4;
 constexpr int kUpStage = kUpW + kUpCols * 16;
 constexpr int kUpSmem = 2 * kUpStage;                               // 93,184 B
+// prompt_r16 (Read::R16): R' staged as BF16 in the same region, row stride kUpR16Stride words; stream c's 44 d at
+// bytes 88 c .. 88 c + 87 of the row (8-byte aligned: the cp.async pieces are 8 bytes, 4 d); rows 2 apart lie 24
+// banks apart. A warp's own 4 d are one 8-byte piece per stream: words 22 c + 2 warp + {0, 1}.
+constexpr int kUpR16Stride = 2 * kUpD + 4;                          // 92 words
+static_assert(kUpR16Stride <= kUpRStride, "the BF16 rows fit the f32 region");
 
 // 16 bytes to global memory with an L2 eviction policy.
 __device__ __forceinline__ void st16_hint(void* p, float4 v, uint64_t pol) {
@@ -393,8 +426,18 @@ __device__ __forceinline__ void st16_hint(void* p, float4 v, uint64_t pol) {
                  "l"(pol)
                  : "memory");
 }
+// 8 bytes (4 BF16 stream values, prompt_r16) to global memory with an L2 eviction policy.
+__device__ __forceinline__ void st8_hint(void* p, uint2 v, uint64_t pol) {
+    asm volatile("st.global.L2::cache_hint.v2.b32 [%0], {%1,%2}, %3;" ::"l"(p), "r"(v.x), "r"(v.y), "l"(pol) : "memory");
+}
+// 8 bytes by cp.async (.ca: the only form below 16 bytes) with an L2 eviction policy.
+__device__ __forceinline__ void cp_async8_hint(void* smem, const void* gmem, uint64_t pol) {
+    asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 8, %2;" ::"r"((uint32_t)__cvta_generic_to_shared(smem)),
+                 "l"(gmem), "l"(pol)
+                 : "memory");
+}
 
-template <bool E4>
+template <bool E4, bool R16>
 __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const int base, const int ncap) {
     extern __shared__ __align__(16) uint8_t su[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
@@ -467,8 +510,12 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
             for (int e = tid; e < kUpCols * 4 * rch; e += kUpThreads) {
                 const int rc = e / rch, ch = e - rc * rch, row = rc >> 2, c = rc & 3;
                 const int j = base + min(kUpCols * tile + row, live - 1);
-                cp_async16_hint(sb + kUpLo + (row * kUpRStride + c * kUpD) * 4 + 16 * ch,
-                                a.R + (size_t)j * kWidth + c * kHidden + d0 + 4 * ch, ef);
+                if constexpr (R16)   // 4 d of BF16 per piece: 8 bytes
+                    cp_async8_hint(sb + kUpLo + row * kUpR16Stride * 4 + (c * kUpD + 4 * ch) * 2,
+                                   a.R16 + (size_t)j * kWidth + c * kHidden + d0 + 4 * ch, ef);
+                else
+                    cp_async16_hint(sb + kUpLo + (row * kUpRStride + c * kUpD) * 4 + 16 * ch,
+                                    a.R + (size_t)j * kWidth + c * kHidden + d0 + 4 * ch, ef);
             }
             if (tid < kUpCols)
                 cp_async16(sb + kUpS + 16 * tid, scale + 4 * min(kUpCols * tile + tid, live - 1));
@@ -492,19 +539,27 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
         load(tile + 1);
         prefetch_next(tile);
         const uint8_t* sb = su + (tile & 1) * kUpStage;
-        const float* sr = reinterpret_cast<const float*>(sb + kUpLo);
         const float* ss = reinterpret_cast<const float*>(sb + kUpS);
         if (fold) {
             uint8_t* sbw = su + (tile & 1) * kUpStage;
             for (int e = tid; e < kUpCols * 4 * rch; e += kUpThreads) {
                 const int rc = e / rch, ch = e - rc * rch, row = rc >> 2, c = rc & 3, jl = kUpCols * tile + row;
-                float4* rp = reinterpret_cast<float4*>(sbw + kUpLo + (row * kUpRStride + c * kUpD) * 4 + 16 * ch);
                 const float4 y = *reinterpret_cast<const float4*>(sbw + kUpY + (row * kUpD + 4 * ch) * 4);
                 const float w = reinterpret_cast<const float*>(sbw + kUpW)[4 * row + c];
-                float4 r = *rp;
-                r = make_float4(__fmaf_rn(w, y.x, r.x), __fmaf_rn(w, y.y, r.y), __fmaf_rn(w, y.z, r.z), __fmaf_rn(w, y.w, r.w));
-                *rp = r;
-                if (jl < live) st16_hint(a.R + (size_t)(base + jl) * kWidth + c * kHidden + d0 + 4 * ch, r, ef);
+                if constexpr (R16) {   // fold16, the bits of prep's source8<true>; R' stays BF16 in place
+                    uint2* rp = reinterpret_cast<uint2*>(sbw + kUpLo + row * kUpR16Stride * 4 + (c * kUpD + 4 * ch) * 2);
+                    const uint2 u = *rp;
+                    const uint2 r = make_uint2(pack_bf16(fold16(w, y.x, bf_lo(u.x)), fold16(w, y.y, bf_hi(u.x))),
+                                               pack_bf16(fold16(w, y.z, bf_lo(u.y)), fold16(w, y.w, bf_hi(u.y))));
+                    *rp = r;
+                    if (jl < live) st8_hint(a.R16 + (size_t)(base + jl) * kWidth + c * kHidden + d0 + 4 * ch, r, ef);
+                } else {
+                    float4* rp = reinterpret_cast<float4*>(sbw + kUpLo + (row * kUpRStride + c * kUpD) * 4 + 16 * ch);
+                    float4 r = *rp;
+                    r = make_float4(__fmaf_rn(w, y.x, r.x), __fmaf_rn(w, y.y, r.y), __fmaf_rn(w, y.z, r.z), __fmaf_rn(w, y.w, r.w));
+                    *rp = r;
+                    if (jl < live) st16_hint(a.R + (size_t)(base + jl) * kWidth + c * kHidden + d0 + 4 * ch, r, ef);
+                }
             }
         }
         float d4[4][4];
@@ -530,32 +585,75 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
                 }
         }
         if (fold) __syncthreads();   // every R' value of the tile is folded
+        uint32_t ev[4][2];   // the lane's output word of row 8 n + 2 t + h: f32 bits (g < 4) or a 16-bit pair (g >= 4)
 #pragma unroll
         for (int n = 0; n < 4; ++n)
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const int r = 8 * n + 2 * t + h, jl = kUpCols * tile + r;
-                const float* rr = sr + r * kUpRStride + dl;
-                const float part = mixed_half(d4[n][h], d4[n][2 + h], rr[mc * kUpD], rr[(mc + 2) * kUpD], ss[4 * r + mc],
-                                              ss[4 * r + mc + 2], glo, ghi);
+                const int r = 8 * n + 2 * t + h;
+                float rlo, rhi;   // R' of streams mc and mc + 2 at this lane's d
+                if constexpr (R16) {
+                    const uint16_t* rr = reinterpret_cast<const uint16_t*>(sb + kUpLo) + r * kUpR16Stride * 2 + dl;
+                    rlo = bf(rr[mc * kUpD]), rhi = bf(rr[(mc + 2) * kUpD]);
+                } else {
+                    const float* rr = reinterpret_cast<const float*>(sb + kUpLo) + r * kUpRStride + dl;
+                    rlo = rr[mc * kUpD], rhi = rr[(mc + 2) * kUpD];
+                }
+                const float part = mixed_half(d4[n][h], d4[n][2 + h], rlo, rhi, ss[4 * r + mc], ss[4 * r + mc + 2], glo, ghi);
                 const float other = __shfl_xor_sync(0xffffffffu, part, 16);
-                // Lanes g and g + 4 both hold the value of d = md (fadd is commutative): g < 4 store it as f32, g >= 4
-                // round it and store the 16-bit forms as pairs (d, d + 1) with the neighbour lane g ^ 1.
+                // Lanes g and g + 4 both hold the value of d = md (fadd is commutative): g < 4 give it as f32, g >= 4
+                // round it and give the 16-bit forms as pairs (d, d + 1) with the neighbour lane g ^ 1.
                 const float v = mixed_join(part, other);
                 const float nb = __shfl_xor_sync(0xffffffffu, v, 4);
-                const size_t o = (size_t)(base + jl) * kHidden + md;
-                if (act && jl < live) {
-                    if (g < 4) {
-                        if (a.mixed) a.mixed[o] = v;
-                    } else {
-                        const bool even = (g & 1) == 0;   // even g: d = md is the pair's low half
-                        const float lo = even ? v : nb, hi = even ? nb : v;
-                        uint16_t* x16 = even ? a.mixed_bf16 : a.mixed_f16;   // even g stores bf16, odd g f16
-                        if (x16)
-                            *reinterpret_cast<uint32_t*>(x16 + (o & ~(size_t)1)) = even ? pack_x<false>(lo, hi) : pack_x<true>(lo, hi);
+                const bool even = (g & 1) == 0;   // even g: d = md is the pair's low half, bf16; odd g: f16
+                const float lo = even ? v : nb, hi = even ? nb : v;
+                ev[n][h] = g < 4 ? __float_as_uint(v) : even ? pack_x<false>(lo, hi) : pack_x<true>(lo, hi);
+            }
+        // The tile's mixed values leave through shared memory (2026-12-16): a warp holds only 4 adjacent d of a row, so
+        // its own stores were 16 of the 32 bytes of an f32 sector and 8 of a 16-bit one, every sector asked for 2 or 4
+        // times. Staged in the R' slots of this warp's own 4 d (read by no other warp; this warp's reads are behind the
+        // __syncwarp): row r's f32 value of d at word r kUpRStride + dl (stream 0's slot), its bf16 pairs at r kUpRStride
+        // + kUpD + 4 warp + {0, 1} and f16 pairs at + {2, 3} (stream 1's slot). Then thread (row, quad) = (tid / 11,
+        // tid % 11) stores 16 bytes f32, 8 bf16 and 8 f16 of 4 adjacent d: whole sectors but at the CTA's edges. Same
+        // values and words as before, only other stores.
+        // R16: the warp's own 8-byte piece of each stream (kUpR16Stride): f32 of d 4 warp + 0, 1 in stream 0's piece,
+        // + 2, 3 in stream 1's, the bf16 pairs in stream 2's, the f16 pairs in stream 3's.
+        __syncwarp();
+        uint32_t* sw = reinterpret_cast<uint32_t*>(su + (tile & 1) * kUpStage + kUpLo);
+        constexpr int kSw = R16 ? kUpR16Stride : kUpRStride;
+        int ew;
+        if constexpr (R16)
+            ew = g < 4 ? 22 * (g >> 1) + 2 * warp + (g & 1) : 22 * (2 + (g & 1)) + 2 * warp + ((g >> 1) & 1);
+        else
+            ew = g < 4 ? dl : kUpD + 4 * warp + ((g >> 1) & 1) + 2 * (g & 1);
+#pragma unroll
+        for (int n = 0; n < 4; ++n)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) sw[(8 * n + 2 * t + h) * kSw + ew] = ev[n][h];
+        __syncthreads();   // every warp's words are in; the stage is refilled only after the next tile's barrier
+        static_assert(kUpThreads == kUpCols * kUpWarps, "one (row, quad) per thread");
+        {
+            const int row = tid / kUpWarps, qd = tid - row * kUpWarps, jl = kUpCols * tile + row;
+            if (qd < dn / 4 && jl < live) {   // quads of active warps only (the last CTA has 6)
+                const uint32_t* srow = sw + row * kSw;
+                const size_t o = (size_t)(base + jl) * kHidden + d0 + 4 * qd;
+                if constexpr (R16) {
+                    if (a.mixed) {
+                        const uint2 f01 = *reinterpret_cast<const uint2*>(srow + 2 * qd);
+                        const uint2 f23 = *reinterpret_cast<const uint2*>(srow + 22 + 2 * qd);
+                        *reinterpret_cast<uint4*>(a.mixed + o) = make_uint4(f01.x, f01.y, f23.x, f23.y);
                     }
+                    if (a.mixed_bf16) *reinterpret_cast<uint2*>(a.mixed_bf16 + o) = *reinterpret_cast<const uint2*>(srow + 44 + 2 * qd);
+                    if (a.mixed_f16) *reinterpret_cast<uint2*>(a.mixed_f16 + o) = *reinterpret_cast<const uint2*>(srow + 66 + 2 * qd);
+                } else {
+                    if (a.mixed) *reinterpret_cast<float4*>(a.mixed + o) = *reinterpret_cast<const float4*>(srow + 4 * qd);
+                    if (a.mixed_bf16)
+                        *reinterpret_cast<uint2*>(a.mixed_bf16 + o) = *reinterpret_cast<const uint2*>(srow + kUpD + 4 * qd);
+                    if (a.mixed_f16)
+                        *reinterpret_cast<uint2*>(a.mixed_f16 + o) = *reinterpret_cast<const uint2*>(srow + kUpD + 4 * qd + 2);
                 }
             }
+        }
     }
 }
 
@@ -563,8 +661,10 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
 
 cudaError_t setup_chunk() {
     cudaError_t e;
-    if ((e = cudaFuncSetAttribute(up_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kUpSmem)) != cudaSuccess) return e;
-    if ((e = cudaFuncSetAttribute(up_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kUpSmem)) != cudaSuccess) return e;
+    using UpK = void (*)(Read, int, int);
+    const UpK ups[] = {up_kernel<false, false>, up_kernel<true, false>, up_kernel<false, true>, up_kernel<true, true>};
+    for (UpK k : ups)
+        if ((e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, kUpSmem)) != cudaSuccess) return e;
     if ((e = cudaFuncSetAttribute(down_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, Dn<false>::kSmem)) != cudaSuccess)
         return e;
     return cudaFuncSetAttribute(down_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, Dn<true>::kSmem);
@@ -579,16 +679,21 @@ size_t chunk_workspace_bytes(int) { return detail::kCwBytes; }
 cudaError_t read_chunk(const Read& r, int ncap, cudaStream_t stream, bool pdl) {
     using namespace detail;
     if (ncap < 1) return cudaErrorInvalidValue;
+    // prompt_r16 (Read::R16): BF16 streams in prep and up; down and lo never touch R (their prefetch takes R16's bytes)
+    const bool e4 = r.m.fmt == WFmt::kE4m3;
+    auto prep = r.R16 ? (e4 ? prep_kernel<true, true> : prep_kernel<false, true>)
+                      : (e4 ? prep_kernel<true, false> : prep_kernel<false, false>);
+    auto up = r.R16 ? (e4 ? up_kernel<true, true> : up_kernel<false, true>) : (e4 ? up_kernel<true, false> : up_kernel<false, false>);
     cudaError_t e;
     for (int base = 0; base < ncap; base += kSub) {
         const int n = ncap - base < kSub ? ncap - base : kSub;
-        if ((e = launch(HC_FMT(r, prep_kernel), dim3(n), kPrepThreads, 0, stream, pdl, r, base, ncap)) != cudaSuccess) return e;
+        if ((e = launch(prep, dim3(n), kPrepThreads, 0, stream, pdl, r, base, ncap)) != cudaSuccess) return e;
         const int dsmem = r.m.fmt == WFmt::kE4m3 ? Dn<true>::kSmem : Dn<false>::kSmem;
         if ((e = launch(HC_FMT(r, down_kernel), dim3(kRank / kDnRows, 2 * kSegs, (n + kDnCols - 1) / kDnCols), kDnThreads, dsmem,
                         stream, pdl, r, base, ncap)) != cudaSuccess)
             return e;
         if ((e = launch(HC_FMT(r, lo_kernel), dim3(n), 256, 0, stream, pdl, r, base, ncap)) != cudaSuccess) return e;
-        if ((e = launch(HC_FMT(r, up_kernel), dim3(kUpCtas), kUpThreads, kUpSmem, stream, pdl, r, base, ncap)) != cudaSuccess) return e;
+        if ((e = launch(up, dim3(kUpCtas), kUpThreads, kUpSmem, stream, pdl, r, base, ncap)) != cudaSuccess) return e;
     }
     return cudaSuccess;
 }

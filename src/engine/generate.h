@@ -37,6 +37,7 @@ struct GenConfig {
     bool draft = true;                  // prompt-lookup drafts
     bool dflash = true;                 // DFlash 2 drafts (when the core has the drafter); both false: one row
     int max_window = kMaxWindow;        // rows per decode round, 1..32
+    bool wide = true;                   // wide copy rounds (core.h kMaxWide) when the core has them and max_window is 32
     int prompt_window = kMaxWindow;     // rows per prompt window, 1..32 (prompts the chunk path does not take)
     bool prompt_chunks = true;          // read prompts through the chunk path (design A16) when the core has it
     ThinkConfig think;                  // M8: the thinking's ends (off unless think.thinking)
@@ -53,7 +54,7 @@ struct GenConfig {
 inline constexpr int kSourceNone = 0, kSourceDflash = 1, kSourceLookup = 2;
 
 struct Round {
-    std::vector<int32_t> tokens;        // emitted this round (1..32); the last one is the new anchor
+    std::vector<int32_t> tokens;        // emitted this round (1..32, up to 128 in a wide copy round); the last one is the new anchor
     std::vector<StepResult> info;       // per emitted token, when asked for
     int rows = 0;                       // window rows (1 + drafts + leaves)
     int drafts = 0, accepted = 0;       // drafts offered and kept (a kept leaf counts as a kept draft)
@@ -87,17 +88,20 @@ public:
     struct Proposal {
         int source = kSourceNone;
         int drafts = 0;                     // the slot's own best number of drafts (single-slot E/T rule)
-        double chance[kMaxWindow]{};        // chance[j]: draft j + 1 is kept (all before it kept)
+        double chance[kMaxWide]{};          // chance[j]: draft j + 1 is kept (all before it kept)
         bool drafter = false;               // run the DFlash 2 block for the next round
         int budget = 0;                     // tokens this round may emit (0: the request is done)
         int leaves = 0;                     // the draft tree: leaves this slot would add (with >= 1 draft)
         double leaf_chance[kMaxLeaves]{};   // leaf k is the target's draw (all exclusive with draft 1); 0 = tree off
         bool leaves_always = false;         // tree = 2 (tests): every round with >= 1 draft gets both leaves
+        bool confirmed = false;             // lookup drafts judged by the confirmed class (wide copy rounds)
         int forced = 0;                     // forced rows after the anchor (ThinkControl; such a round has no drafts).
                                             // The caller may lower it to fit the window; below forced_pending() the
                                             // drafter block must be off (the round's last choice is then replaced)
     };
-    // cost: the round cost table to judge with (null: the generator's own); max_rows: rows this slot may use.
+    // cost: the round cost table to judge with (null: the generator's own); max_rows: rows this slot may use. Above
+    // kMaxWindow (wide copy rounds, core.h kMaxWide; only with Core::wide_rows() > 0) only lookup drafts may use the
+    // extra rows; DFlash drafts and forced rows stay within 32.
     Proposal propose(int max_rows, const RoundCost* cost);
     // leaves < 0: the proposal's own (when drafts >= 1); the window then holds drafts + 1 + leaves rows of this slot.
     WindowIn plan(const Proposal& p, int drafts, int leaves = -1);
@@ -132,6 +136,11 @@ private:
     int32_t drafts_[kDraftCount]{};
     float drafts_q_[kDraftCount]{};
     int stat_dstar_ = -1;               // NIBBLER_TRIM_STATS: the rule's own draft count (all drafts are offered)
+    int wide_ = 0;                      // Core::wide_rows(): rows a wide copy round may have (0: off)
+    bool confirmed_ = false;            // the last round was a lookup round that kept all of >= kConfirmDrafts drafts
+    bool plan_confirmed_ = false;       // the round in flight judged its lookup drafts by the confirmed class
+    CopyRuns runs_;                     // wide copy rounds: the copy runs this request has finished
+    int run_age_ = 0;                   // tokens of the current copy run (full lookup rounds since the last break)
     int32_t alt_[kDraftAlt]{};          // the first draft's alternatives (WindowOut::alt) for the same anchor
     float alt_q_[kDraftAlt]{};
     bool have_alt_ = false;

@@ -140,6 +140,7 @@ struct Request {
     std::vector<int32_t> stop_ids;
     int32_t top_logprobs = -1;
     engine::ThinkConfig think;
+    std::string salt;                        // RequestSpec::cache_salt
     Sink* sink = nullptr;
     std::atomic<bool> cancel{false};
     Clock::time_point submitted;
@@ -186,6 +187,7 @@ public:
         r->max_tokens = spec.max_tokens;
         r->stop_ids.assign(spec.stop_ids.begin(), spec.stop_ids.end());
         r->top_logprobs = std::min(spec.top_logprobs, kMaxTopLogprobs);
+        r->salt.assign(spec.cache_salt);
         if (think_control_ && spec.think.thinking) {
             engine::ThinkConfig& t = r->think;
             t.thinking = true;
@@ -234,8 +236,18 @@ private:
         o.slots = std::clamp(settings_.slots, 1, engine::kMaxWindowSlots);
         o.max_context = std::max(256, settings_.max_context / 256 * 256);
         o.kv_gib = settings_.kv_gib > 0 ? settings_.kv_gib : 0.0;   // 0: auto (core.cpp kKvAuto*)
-        // stage-2 groups: the gated set (core.h kStageServe) unless NIBBLER_STAGE2 / NIBBLER_STAGE choose
-        o.stage2 = (std::getenv("NIBBLER_STAGE2") || std::getenv("NIBBLER_STAGE")) ? -1 : static_cast<int>(engine::kStageServe);
+        if (settings_.prompt_chunk > 0) o.prompt_chunk = settings_.prompt_chunk;   // Core::open refuses a non-bucket
+        if (settings_.prompt_r16) o.prompt_r16 = 1;   // else -1: NIBBLER_PROMPT_R16 decides (default off)
+        if (settings_.prompt_gdnc) o.prompt_gdnc = 1;   // else -1: NIBBLER_PROMPT_GDNC decides (off by default)
+        if (settings_.prompt_k4x2 >= 0) o.prompt_k4x2 = settings_.prompt_k4x2;   // else NIBBLER_PROMPT_K4X2 (on by default)
+        if (settings_.prompt_a16) o.prompt_a16 = 1;     // else -1: NIBBLER_PROMPT_A16 decides (off by default)
+        if (settings_.copy_wide >= 0) o.wide = settings_.copy_wide;   // else -1: NIBBLER_COPY_WIDE decides (off by default)
+        if (settings_.host_cache_gib >= 0) o.host_cache_gib = settings_.host_cache_gib;   // else NIBBLER_HOST_CACHE_GIB (off)
+        if (settings_.qsa_key16) o.qsa_key16 = 1;     // else -1: NIBBLER_QSA_KEY16 decides (off by default)
+        if (settings_.prompt_k8_min >= 0) o.prompt_k8_min = settings_.prompt_k8_min;   // else NIBBLER_PROMPT_K8_MIN / 4,096
+        // stage-2 groups: the gated set (core.h kStageServe; NIBBLER_KV8 adds or drops kv8) unless NIBBLER_STAGE2 /
+        // NIBBLER_STAGE choose
+        o.stage2 = (std::getenv("NIBBLER_STAGE2") || std::getenv("NIBBLER_STAGE")) ? -1 : static_cast<int>(engine::serve_stage2() | (settings_.kv8 ? engine::kStageKv8 : 0u));
         o.snapshots = kDefaultSnapshots;
         if (const char* e = std::getenv("NIBBLER_SNAPSHOTS")) o.snapshots = std::clamp(std::atoi(e), 0, 4096);
         o.chunk_parts = o.slots > 1;
@@ -248,7 +260,17 @@ private:
         }
         n_ctx_ = std::min(core_->max_context(), core_->kv_tokens());
         cache_ = std::make_unique<engine::ConvCache>(*core_);
-        batch_ = std::make_unique<engine::Batch>(*core_, cache_.get(), engine::BatchConfig{});
+        engine::BatchConfig bc;
+        // snapshots along long reads (README "Snapshots along long reads"): the setting, else NIBBLER_SNAP_STRIDE, else off
+        bc.snap_stride = settings_.snap_stride;
+        if (bc.snap_stride < 0) {
+            const char* e = std::getenv("NIBBLER_SNAP_STRIDE");
+            bc.snap_stride = e && *e ? std::max(0, std::atoi(e)) : 0;
+        }
+        if (bc.snap_stride > 0 && core_->prompt_chunk() > 0)
+            std::printf("engine: snap_stride %d (snapshots every %d tokens of a long read, and at the cached prefix's end)\n",
+                        bc.snap_stride, (bc.snap_stride + core_->prompt_chunk() - 1) / core_->prompt_chunk() * core_->prompt_chunk());
+        batch_ = std::make_unique<engine::Batch>(*core_, cache_.get(), bc);
         batch_->set_routes(&routes_);
         trace_.open();
         ready.set_value(std::string());
@@ -304,6 +326,7 @@ private:
         cfg.spec = std::getenv("NIBBLER_SPEC") ? -1 : 1;
         b.want_info = r->top_logprobs >= 0;
         b.route_tag = r->id;
+        b.salt = r->salt;
         r->fin.prompt_tokens = static_cast<int32_t>(r->ids.size());
         const auto t0 = Clock::now();
         b.cancelled = [r] { return r->cancel.load(std::memory_order_relaxed); };

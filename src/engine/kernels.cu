@@ -7,6 +7,7 @@
 #include "src/gpu/kernels.cuh"
 #include "src/gpu/philox.cuh"
 #include "src/kern/draft/draft.h"
+#include "src/kern/qsa/qsa.h"
 #include "src/load/fragment.h"
 
 namespace fp4::engine {
@@ -208,7 +209,9 @@ __device__ int32_t spec_row(const AcceptSlot& p, int keep, float sum, int32_t d,
     return draw(id, z, keep, total, gpu::philox_uniform(draw_pos, 2, anchor, p.seed_lo, p.seed_hi));
 }
 
-// One CTA (one warp) per slot of the window: lane j chooses row j's token, lane 0 walks the rows.
+// One CTA (one warp) per slot of the window: lane l chooses the tokens of rows l, l + 32, .. (a wide copy round has up
+// to kAcceptRows rows; every row's draw is keyed by its own position, so which lane takes it changes no bit), lane 0
+// walks the rows.
 __global__ void __launch_bounds__(32) accept_kernel(AcceptArgs a) {
     gpu::pdl_trigger();
     __shared__ AcceptSlot p;
@@ -225,7 +228,7 @@ __global__ void __launch_bounds__(32) accept_kernel(AcceptArgs a) {
         for (int i = lane; i < static_cast<int>(sizeof(AcceptSlot) / 4); i += 32) dst[i] = src[i];
     }
     __syncwarp();
-    const int nrows = p.nrows;
+    const int nrows = min(p.nrows, kAcceptRows);
     if (nrows <= 0) return;
     AcceptOut& o = a.out[blockIdx.x];
     const int nleaf = p.mode == kAcceptMatch ? p.nleaf : 0, nchain = nrows - nleaf;
@@ -234,29 +237,29 @@ __global__ void __launch_bounds__(32) accept_kernel(AcceptArgs a) {
     const kern::DraftQ* dq = p.spec == kSpecRs && p.mode == kAcceptMatch && p.temperature > 0.0f && a.qtab
                                  ? static_cast<const kern::DraftQ*>(a.qtab) + p.state
                                  : nullptr;
-    if (lane < nrows) {
-        const int row = p.row0 + lane;
-        const bool leaf = lane >= nchain;   // a leaf sits at position pos0 + 1, like row 1
-        const int pos = leaf ? p.pos0 + 1 : p.pos0 + lane;
+    for (int j = lane; j < nrows; j += 32) {
+        const int row = p.row0 + j;
+        const bool leaf = j >= nchain;   // a leaf sits at position pos0 + 1, like row 1
+        const int pos = leaf ? p.pos0 + 1 : p.pos0 + j;
         const int32_t* hist = a.history + static_cast<size_t>(p.state) * a.ld_history;
         const int32_t* tid = a.top_id + static_cast<size_t>(row) * kAcceptCand;
         const float* tz = a.top_logit + static_cast<size_t>(row) * kAcceptCand;
-        const bool has_next = !leaf && lane + 1 < nchain;
+        const bool has_next = !leaf && j + 1 < nchain;
         const int32_t d = has_next ? a.ids[row + 1] : -1;
-        const bool rs = dq && has_next && lane < kern::kDraftDrafts && dq->on && dq->pos == p.pos0 && dq->draft[lane] == d;
+        const bool rs = dq && has_next && j < kern::kDraftDrafts && dq->on && dq->pos == p.pos0 && dq->draft[j] == d;
         if (rs) {
             float sum = 0.0f;
             int32_t g = a.argmax[row], kept = 0;
-            const int keep = dist(p, a.argmax[row], tid, tz, hist, pos, -1, cid[lane], cz[lane], cpr[lane], &sum, &g);
-            t[lane] = spec_row(p, keep, sum, d, dq->id[lane], dq->q[lane], static_cast<uint32_t>(pos + 1), cid[lane],
-                               cz[lane], cpr[lane], &kept);
-            go[lane] = kept;
+            const int keep = dist(p, a.argmax[row], tid, tz, hist, pos, -1, cid[j], cz[j], cpr[j], &sum, &g);
+            t[j] = spec_row(p, keep, sum, d, dq->id[j], dq->q[j], static_cast<uint32_t>(pos + 1), cid[j], cz[j], cpr[j],
+                            &kept);
+            go[j] = kept;
         } else {
-            t[lane] = choose(p, a.argmax[row], tid, tz, hist, pos, leaf ? a.ids[row] : -1, static_cast<uint32_t>(pos + 1),
-                             cid[lane], cz[lane], cpr[lane]);
-            go[lane] = has_next && d == t[lane];
+            t[j] = choose(p, a.argmax[row], tid, tz, hist, pos, leaf ? a.ids[row] : -1, static_cast<uint32_t>(pos + 1),
+                          cid[j], cz[j], cpr[j]);
+            go[j] = has_next && d == t[j];
         }
-        o.choice[lane] = t[lane];
+        o.choice[j] = t[j];
     }
     __syncwarp();
     if (lane != 0) return;
@@ -434,6 +437,34 @@ cudaError_t tap_rows(const float* src, uint16_t* dst, int ldd, const int32_t* nr
 }
 
 namespace {
+// snapshot_tail: CTA = layer, thread = index key dimension. Same selection as qsa's commit for a read ending at p, and
+// the entries that commit would not touch keep the slot's values, so the snapshot's TAIL is whole.
+__global__ void __launch_bounds__(qsa::kIdxDim) snapshot_tail_kernel(const int32_t* snap, const int32_t* pos0p,
+                                                                     const int32_t* state, const float* tail,
+                                                                     const float* rwin, size_t rwin_stride, float* dst) {
+    gpu::pdl_trigger();
+    gpu::pdl_wait();
+    const int k = *snap;
+    if (k <= 0) return;
+    const int layer = blockIdx.x, d = threadIdx.x, pos0 = *pos0p, p = pos0 + k;
+    const float* t = tail + static_cast<size_t>(*state) * qsa::kTailFloats + static_cast<size_t>(layer) * 4 * qsa::kIdxDim;
+    const float* rw = rwin + static_cast<size_t>(layer) * rwin_stride;
+    float* o = dst + static_cast<size_t>(layer) * 4 * qsa::kIdxDim;
+    for (int e = 0; e < 4; ++e) {
+        const int q = (p & ~3) + e;
+        o[e * qsa::kIdxDim + d] = q >= pos0 && q < p ? rw[static_cast<size_t>(q - pos0) * qsa::kIdxDim + d]
+                                                     : t[e * qsa::kIdxDim + d];
+    }
+}
+}  // namespace
+
+cudaError_t snapshot_tail(const int32_t* snap, const int32_t* pos0, const int32_t* state, const float* tail,
+                          const float* rwin, size_t rwin_stride, float* dst, cudaStream_t s) {
+    return gpu::launch_pdl(snapshot_tail_kernel, dim3(qsa::kLayers), dim3(qsa::kIdxDim), 0, s, snap, pos0, state, tail,
+                           rwin, rwin_stride, dst);
+}
+
+namespace {
 // hess_accum: one CTA (8 warps) per 128 x 128 tile (ti <= tj) of H; 32 rows of X per step through shared memory
 // (rows past the live count as zeros); warp w owns the 64 x 32 piece (w / 4, w % 4) as 4 x 2 wmma accumulators.
 constexpr int kHt = 128, kHr = 32, kHld = kHt + 8;
@@ -495,6 +526,27 @@ cudaError_t hess_accum(const uint16_t* x, int ld, int K, const int32_t* nrows, i
     const int T = K / kHt;
     return gpu::launch_pdl(hess_kernel, dim3(T * (T + 1) / 2), dim3(256), 0, s,
                            reinterpret_cast<const __nv_bfloat16*>(x), ld, K, nrows, ncap, H, count);
+}
+
+namespace {
+// dump_iq: CTA x takes chunk row x * 64 + the offset to the next position that is a multiple of 64; 128 threads x
+// one float4 = the row's 4 x 128 index queries.
+__global__ void __launch_bounds__(128) dump_iq_kernel(const float* iq, const int32_t* nrows, int ncap,
+                                                      const int32_t* pos0p, float* dst, int dst_rows) {
+    gpu::pdl_trigger();
+    gpu::pdl_wait();
+    const int pos0 = *pos0p, n = min(ncap, *nrows);
+    const int r = blockIdx.x * 64 + ((64 - (pos0 & 63)) & 63);
+    if (r >= n || (pos0 + r) / 64 >= dst_rows) return;
+    const float4 v = reinterpret_cast<const float4*>(iq + static_cast<size_t>(r) * 512)[threadIdx.x];
+    reinterpret_cast<float4*>(dst + static_cast<size_t>((pos0 + r) / 64) * 512)[threadIdx.x] = v;
+}
+}  // namespace
+
+cudaError_t dump_iq(const float* iq, const int32_t* nrows, int ncap, const int32_t* pos0, float* dst, int dst_rows,
+                    cudaStream_t s) {
+    if (ncap < 1) return cudaErrorInvalidValue;
+    return gpu::launch_pdl(dump_iq_kernel, dim3(ncap / 64 + 1), dim3(128), 0, s, iq, nrows, ncap, pos0, dst, dst_rows);
 }
 
 cudaError_t hash_ring(const uint16_t* kv, const int32_t* tag, int ring, int lo, int hi, unsigned long long* acc,

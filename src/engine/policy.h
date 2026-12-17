@@ -19,6 +19,10 @@ namespace fp4::engine {
 // prior over the rounds of any slot count: the machine's state scales every entry alike). With many slots a row costs
 // 2-3x what it costs one slot (more experts in the union, more attention), which the one-slot table with an offset
 // does not see. set_slots(1) (the default) is the one-slot rule above, unchanged.
+//
+// Wide copy rounds (core.h kMaxWide, one slot): a round of more than 32 rows costs the 32-row round (prior + its form's
+// offset) plus the extra of its bucket (64 or 128 rows: a prior, measured, plus an offset learnt from the wide rounds
+// alone), so the narrow forms' offsets never see a wide round.
 class RoundCost {
 public:
     double ms(int rows, bool drafter) const;
@@ -35,6 +39,8 @@ private:
     int slots_ = 1;
     double scale_[2] = {1.0, 1.0};
     int seen_multi_[2]{};
+    double wide_off_[2]{};   // per wide bucket (64, 128)
+    int wide_seen_[2]{};
 };
 
 // f_class(q): the chance that a DFlash draft is accepted given the one before it was, by the walk's share q.

@@ -13,6 +13,8 @@
 //                             8,192 rows
 //   kern_moe_tests storea8    the routed stage of H4 with transcoded vs stored (simulated) weights, 4,096 / 8,192 rows
 //   kern_moe_tests reala8     decode (speed real, y f16): A16, H4, E2, E1, two rounds
+//   kern_moe_tests promptk4   prompt_k4x2 (MoeLayer::a4): y vs a host emulation of the same arithmetic, layers 0 and 20
+//   kern_moe_tests speedk4    the routed stage and the block, H4 vs k4x2, at 4,096 / 8,192 / 16,384 rows (A B B A)
 #include "src/kern/moe/moe.h"
 #include "src/kern/prod/prod.h"
 #include "tests/kern/prod/kt.h"
@@ -55,7 +57,7 @@ Weights load_layer(const kt::Ckpt& ck, int layer) {
     w.L.sh_down = w.dev(ck.read(P + "shared_expert.down_proj.weight"));
     std::vector<uint8_t> guc(256 * kMoeGuCodeBytes), gus(256 * kMoeGuScaleBytes), dnc(256 * kMoeDnCodeBytes),
         dns(256 * kMoeDnScaleBytes);
-    std::vector<float> s2g(256), s2d(256);
+    std::vector<float> s2g(256), s2d(256), isg(256), isd(256);
     std::atomic<int> bad{0};
     kt::parallel_for(256, [&](int e) {
         const std::string X = P + "experts." + std::to_string(e) + ".";
@@ -70,9 +72,16 @@ Weights load_layer(const kt::Ckpt& ck, int layer) {
         s2g[e] = ck.scalar_f32(X + "gate_proj.weight_scale_2");
         s2d[e] = ck.scalar_f32(X + "down_proj.weight_scale_2");
         if (ck.scalar_f32(X + "up_proj.weight_scale_2") != s2g[e]) ++bad;
+        isg[e] = ck.scalar_f32(X + "gate_proj.input_scale");
+        isd[e] = ck.scalar_f32(X + "down_proj.input_scale");
+        if (ck.scalar_f32(X + "up_proj.input_scale") != isg[e]) ++bad;
     });
+    w.L.sx = isg[0], w.L.sh = isd[0];   // k4x2 units (S04 3.4: one value per layer)
+    for (int e = 1; e < 256; ++e)
+        if (isg[e] != isg[0] || isd[e] != isd[0]) ++bad;
     if (bad) {
-        std::printf("FAIL layer %d: %d experts with gate scale_2 != up scale_2\n", layer, bad.load());
+        std::printf("FAIL layer %d: %d experts with gate scale_2 != up scale_2 or input scales not one per layer\n", layer,
+                    bad.load());
         g_fail = 1;
     }
     w.L.gu_codes = w.dev(guc), w.L.gu_scales = w.dev(gus), w.L.dn_codes = w.dev(dnc), w.L.dn_scales = w.dev(dns);
@@ -677,6 +686,184 @@ void prompt_a8(const kt::Ckpt& ck, int layer, int N, bool timing, int v = 1, int
     W.release();
 }
 
+// ---- prompt_k4x2 (MoeLayer::a4, moe_a8.cuh "k4x2") ------------------------------------------------------------
+double e2m1_rn_host(float a) {   // RN to E2M1 (ties to the even code), satfinite, sign kept
+    const float x = std::fabs(a);
+    const double r = x <= 0.25f ? 0 : x < 0.75f ? 0.5 : x <= 1.25f ? 1 : x < 1.75f ? 1.5 : x <= 2.5f ? 2 : x < 3.5f ? 3 : x <= 5.f ? 4 : 6;
+    return a < 0 ? -r : r;
+}
+// v (f32 values) in blocks of 16 as two NVFP4 terms, the kernel's arithmetic: eff = c0 k0 + c1 k1 (the mma's operand
+// values, without the unit s).
+void k4_round(std::vector<double>& v, float s) {
+    const float r6 = 1.0f / (6.0f * s);
+    for (size_t b = 0; b < v.size(); b += 16) {
+        float r[16];
+        double eff[16] = {};
+        for (int i = 0; i < 16; ++i) r[i] = static_cast<float>(v[b + i]);
+        for (int term = 0; term < 2; ++term) {
+            float m = 0;
+            for (float x : r) m = std::max(m, std::fabs(x));
+            const double kv = e4m3_rn(static_cast<double>(m * r6));
+            const float q = static_cast<float>(kv) * s;
+            const float inv = q > 0 ? 1.0f / q : 0.0f;
+            for (int i = 0; i < 16; ++i) {
+                const double cv = e2m1_rn_host(r[i] * inv);
+                eff[i] += cv * kv;
+                r[i] = std::fma(static_cast<float>(-cv), q, r[i]);
+            }
+        }
+        for (int i = 0; i < 16; ++i) v[b + i] = eff[i];
+    }
+}
+
+// moe_prompt with L.a4 against the host emulation of y for the pairs of the first 16 rows (layer's own input scales),
+// the block against A16 and H4 (for information); timing: the routed stage and the block, H4 vs k4x2, A B B A.
+void prompt_k4(const kt::Ckpt& ck, int layer, int N, bool check, bool timing) {
+    Weights W = load_layer(ck, layer);
+    W.L.yfmt = kMoeYf16;   // as served (moe_y)
+    std::printf("INFO layer %d: input_scale gate/up %.6g, down %.6g\n", layer, W.L.sx, W.L.sh);
+    const Fixture f = read_fixture(layer);
+    std::vector<float> hx(static_cast<size_t>(N) * 2048);
+    kt::Rng r{991 + static_cast<uint64_t>(layer)};
+    for (int i = 0; i < N; ++i) {
+        float* row = &hx[static_cast<size_t>(i) * 2048];
+        const int kind = i < 32 ? 0 : r.below(4);
+        const float* src = &f.x[static_cast<size_t>(r.below(f.R)) * 2048];
+        for (int k = 0; k < 2048; ++k) {
+            if (i < 32) row[k] = f.x[static_cast<size_t>(i) * 2048 + k];
+            else if (kind == 0) row[k] = src[k];
+            else if (kind == 1) row[k] = src[k] * static_cast<float>(1.0 + 1e-3 * r.gauss());
+            else row[k] = static_cast<float>(r.gauss() * 1.16);
+        }
+    }
+    float* x = kt::dev_upload(hx);
+    float *outa, *outb;
+    const size_t no = static_cast<size_t>(N) * 2048;
+    CK(cudaMalloc(&outa, no * 4));
+    CK(cudaMalloc(&outb, no * 4));
+    void* pm;
+    CK(cudaMalloc(&pm, moe_prompt_scratch_bytes(N, kMoeYf16)));
+    const MoePromptScratch ps = moe_prompt_scratch(pm, N, kMoeYf16);
+    MoeLayer L8 = W.L, L4 = W.L;
+    L8.a8 = 2, L8.a8form = kMoeA8H4;
+    L4.a4 = 1;
+    if (check) {
+        CK(moe_prompt(W.L, x, 2048, outa, 2048, N, nullptr, ps, nullptr, false));
+        const std::vector<float> o16 = kt::dev_download(outa, no);
+        CK(moe_prompt(L8, x, 2048, outa, 2048, N, nullptr, ps, nullptr, false));
+        const std::vector<float> o8 = kt::dev_download(outa, no);
+        CK(moe_prompt(L4, x, 2048, outb, 2048, N, nullptr, ps, nullptr, false));
+        CK(cudaDeviceSynchronize());
+        const std::vector<float> o4 = kt::dev_download(outb, no);
+        const std::vector<int> idx = kt::dev_download(ps.idx, static_cast<size_t>(N) * 8);
+        const std::vector<uint16_t> yg = kt::dev_download(reinterpret_cast<const uint16_t*>(ps.y), static_cast<size_t>(N) * 8 * 2048);
+        {
+            double d4 = 0, d8 = 0, r2 = 0;
+            int bad = 0;
+            for (size_t i = 0; i < no; ++i) {
+                d4 += (static_cast<double>(o4[i]) - o16[i]) * (static_cast<double>(o4[i]) - o16[i]);
+                d8 += (static_cast<double>(o8[i]) - o16[i]) * (static_cast<double>(o8[i]) - o16[i]);
+                r2 += static_cast<double>(o16[i]) * o16[i];
+                bad += !std::isfinite(o4[i]);
+            }
+            std::printf("INFO layer %d N=%d: block output vs A16: k4x2 rel. rms %.4g, H4 %.4g; %d non-finite k4x2 values\n", layer,
+                        N, std::sqrt(d4 / r2), std::sqrt(d8 / r2), bad);
+            if (bad) g_fail = 1;
+        }
+        {   // the same call twice gives the same bits (no race between the h quantiser and the down jobs)
+            CK(moe_prompt(L4, x, 2048, outa, 2048, N, nullptr, ps, nullptr, false));
+            CK(cudaDeviceSynchronize());
+            const std::vector<float> o4b = kt::dev_download(outa, no);
+            size_t d = 0;
+            for (size_t i = 0; i < no; ++i) d += std::memcmp(&o4[i], &o4b[i], 4) != 0;
+            std::printf("CHECK layer %d k4x2 N=%d: a second call gives the same bits: %zu differing values: %s\n", layer, N, d,
+                        d ? "FAIL" : "ok");
+            if (d) g_fail = 1;
+        }
+        const std::string P = "model.language_model.layers." + std::to_string(layer) + ".mlp.experts.";
+        constexpr int kRows = 16;
+        std::vector<std::vector<int>> by(256);
+        for (int p = 0; p < kRows * 8; ++p) by[idx[p]].push_back(p);
+        std::vector<int> used;
+        for (int e = 0; e < 256; ++e)
+            if (!by[e].empty()) used.push_back(e);
+        std::vector<double> err2(kRows * 8, 0), ref2(kRows * 8, 0), emax(kRows * 8, 0);
+        kt::parallel_for(static_cast<int>(used.size()), [&](int ui) {
+            const int e = used[ui];
+            const std::string X = P + std::to_string(e) + ".";
+            const std::vector<float> wg = dequant(ck.read(X + "gate_proj.weight"), ck.read(X + "gate_proj.weight_scale"), 512, 2048);
+            const std::vector<float> wu = dequant(ck.read(X + "up_proj.weight"), ck.read(X + "up_proj.weight_scale"), 512, 2048);
+            const std::vector<float> wd = dequant(ck.read(X + "down_proj.weight"), ck.read(X + "down_proj.weight_scale"), 2048, 512);
+            const float scg = ck.scalar_f32(X + "gate_proj.weight_scale_2") * W.L.sx;   // RN f32, as the kernel
+            const float scd = ck.scalar_f32(X + "down_proj.weight_scale_2") * W.L.sh;
+            for (int p : by[e]) {
+                std::vector<double> xv(2048), h(512);
+                for (int k = 0; k < 2048; ++k) xv[k] = kt::f16_round(hx[static_cast<size_t>(p / 8) * 2048 + k]);
+                k4_round(xv, W.L.sx);
+                for (int u = 0; u < 512; ++u) {
+                    double gs = 0, us = 0;
+                    for (int k = 0; k < 2048; ++k) gs += wg[static_cast<size_t>(u) * 2048 + k] * xv[k], us += wu[static_cast<size_t>(u) * 2048 + k] * xv[k];
+                    const float gv = scg * static_cast<float>(gs), uv = scg * static_cast<float>(us);
+                    h[u] = kt::f16_round(gv / (1.0f + std::exp(-gv)) * uv);
+                }
+                k4_round(h, W.L.sh);
+                for (int o = 0; o < 2048; ++o) {
+                    double sum = 0;
+                    for (int j = 0; j < 512; ++j) sum += wd[static_cast<size_t>(o) * 512 + j] * h[j];
+                    const double want = scd * sum, got = kt::f16_to_f(yg[static_cast<size_t>(p) * 2048 + o]);
+                    err2[p] += (got - want) * (got - want), ref2[p] += want * want;
+                    emax[p] = std::max(emax[p], std::fabs(got - want));
+                }
+            }
+        });
+        double worst = 0, sum_e = 0, sum_r = 0, worst_max = 0;
+        for (int p = 0; p < kRows * 8; ++p) {
+            worst = std::max(worst, std::sqrt(err2[p] / ref2[p]));
+            worst_max = std::max(worst_max, emax[p] / std::sqrt(ref2[p] / 2048));
+            sum_e += err2[p], sum_r += ref2[p];
+        }
+        const bool ok = std::sqrt(sum_e / sum_r) < 1e-3 && worst < 3e-3;
+        std::printf("CHECK layer %d k4x2 y of %d pairs (%zu experts) vs host emulation of the same arithmetic: rel. rms %.3g "
+                    "(worst pair %.3g, max error %.3g of the pair's rms): %s\n",
+                    layer, kRows * 8, used.size(), std::sqrt(sum_e / sum_r), worst, worst_max, ok ? "ok" : "FAIL");
+        if (!ok) g_fail = 1;
+        std::fflush(stdout);
+    }
+    if (timing) {   // H4 (A) vs k4x2 (B), A B B A twice per size; the routed stage (x quantiser + kernel) x 4 per graph
+        for (int n : {4096, 8192, 16384}) {
+            if (n > N) continue;
+            std::vector<double> st[2], bl[2];
+            const int order[8] = {0, 1, 1, 0, 0, 1, 1, 0};
+            for (int a : order) {
+                const MoeLayer& La = a ? L4 : L8;
+                CK(moe_prompt(La, x, 2048, outa, 2048, n, nullptr, ps, nullptr, false));
+                const kt::Timing ts = kt::time_graph([&](cudaStream_t s) {
+                    for (int k = 0; k < 4; ++k) CK(moe_prompt_routed(La, n, ps, s));
+                }, 5);
+                const kt::Timing tb = kt::time_graph([&](cudaStream_t s) {
+                    for (int k = 0; k < 2; ++k) CK(moe_prompt(La, x, 2048, outa, 2048, n, nullptr, ps, s, true));
+                }, 5);
+                st[a].push_back(1000.0 * ts.best_ms / 4), bl[a].push_back(1000.0 * tb.best_ms / 2);
+            }
+            for (int a = 0; a < 2; ++a) {
+                std::string ss, sb;
+                for (double v : st[a]) ss += std::to_string(static_cast<int>(v + 0.5)) + " ";
+                for (double v : bl[a]) sb += std::to_string(static_cast<int>(v + 0.5)) + " ";
+                std::printf("SPEED layer %d N=%-5d %s routed stage best %8.1f us (runs: %s), block best %8.1f us (runs: %s)\n", layer, n,
+                            a ? "k4x2" : "H4  ", *std::min_element(st[a].begin(), st[a].end()), ss.c_str(),
+                            *std::min_element(bl[a].begin(), bl[a].end()), sb.c_str());
+            }
+            const double s8 = *std::min_element(st[0].begin(), st[0].end()), s4 = *std::min_element(st[1].begin(), st[1].end());
+            const double b8 = *std::min_element(bl[0].begin(), bl[0].end()), b4 = *std::min_element(bl[1].begin(), bl[1].end());
+            std::printf("SPEED layer %d N=%-5d k4x2 vs H4: routed stage %+.1f %%, block %+.1f %% (%.2f vs %.2f us per row)\n", layer, n,
+                        100.0 * (s4 / s8 - 1), 100.0 * (b4 / b8 - 1), b4 / n, b8 / n);
+            std::fflush(stdout);
+        }
+    }
+    for (void* p : {static_cast<void*>(x), static_cast<void*>(outa), static_cast<void*>(outb), pm}) CK(cudaFree(p));
+    W.release();
+}
+
 // Time per layer call: a graph of 40 calls, each with its own copy of the dense weights (router, gate vector,
 // shared expert) and its own rows (so its own routing), all over the 256 experts of one layer.
 // clustered ("speed real"): the rows of a call share one random vector and come in groups of 4 around a second one
@@ -776,6 +963,8 @@ int main(int argc, char** argv) {
     if (mode == "reala8")   // decode: A16, H4, E2, E1 (y f16 in all), interleaved
         for (int r = 0; r < 2; ++r)
             speed(ck, true, 0), speed(ck, true, 2), speed(ck, true, 2, kMoeA8E2), speed(ck, true, 2, kMoeA8E1);
+    if (mode == "promptk4") prompt_k4(ck, 0, 1024, true, false), prompt_k4(ck, 20, 1024, true, false);
+    if (mode == "speedk4") prompt_k4(ck, 0, 16384, false, true);
     if (mode == "all" || mode == "speed") speed(ck, false);
     if (mode == "all" || mode == "speed" || mode == "real") speed(ck, true);
     std::printf("%s\n", g_fail ? "FAILED" : "all checks ok");

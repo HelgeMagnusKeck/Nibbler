@@ -20,3 +20,23 @@ target_link_libraries(engine_media_tests PRIVATE fp4_engine CUDA::cudart)
 add_executable(engine_vision_probe vision_probe.cpp)
 target_link_libraries(engine_vision_probe PRIVATE fp4_engine fp4_json CUDA::cudart)
 target_compile_definitions(engine_vision_probe PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
+
+# engine_wide_tests: wide copy rounds (src/engine/README "Wide copy rounds") - on a Core with 128-row rounds, every
+# request's tokens and the slot's state equal those of the same request in rounds of at most 32 rows, greedy and
+# sampled, through Generator::round and engine::Batch. Loads the model: run through tools\gpu.ps1.
+add_executable(engine_wide_tests wide_tests.cpp ../forward/common.h)
+target_link_libraries(engine_wide_tests PRIVATE fp4_engine fp4_json fp4_text)
+target_compile_definitions(engine_wide_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
+
+# engine_salt_tests: RequestSpec::cache_salt through fp4::Engine - different salts never share cached cells
+# (Finish::cached_tokens 0), the same salt and unsalted repeats do, greedy replies equal cold and cached. Loads the
+# model: run through tools\gpu.ps1.
+add_executable(engine_salt_tests salt_tests.cpp)
+target_link_libraries(engine_salt_tests PRIVATE fp4_engine fp4_text)
+
+# engine_hostcache_tests: the conversation cache's host tier (src/engine/README "Host tier"): copy rates (no model);
+# a conversation resumed from pinned Windows RAM gives the same tokens and state as one resumed from the GPU pool;
+# time to first token and the decode speed of another request while a restore runs. Loads the model (except copy).
+add_executable(engine_hostcache_tests hostcache_tests.cpp ../forward/common.h)
+target_link_libraries(engine_hostcache_tests PRIVATE fp4_engine fp4_json fp4_text CUDA::cudart)
+target_compile_definitions(engine_hostcache_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")

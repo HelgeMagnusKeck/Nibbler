@@ -271,6 +271,7 @@ struct DraftDebug {
     const float* l0_q;       // [s][8][16][128] Q after norm and RoPE
     const float* l0_att;     // [s][8][2048]
     const float* commit_c;   // [row][2048] c of the last commit (C3)
+    const float* lattice;    // [s][7][16 pp][16 c] the selector's full lattice: row e's scores given predecessor pp
 };
 DraftDebug draft_debug(const void* scratch, int slots = kDraftScratchSlots);   // slots: as in draft_scratch_bytes
 

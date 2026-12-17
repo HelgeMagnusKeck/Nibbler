@@ -7,7 +7,7 @@ only when the owner decides to publish.
 
 ```powershell
 pwsh -File tools\release\build-release.ps1     # build\relbuild\bin\nibbler.exe: NIBBLER_RELEASE, no private strings
-pwsh -File tools\release\package.ps1 -Version 0.3.0   # side file and tokenizer from NIBBLER_MODELS, else the
+pwsh -File tools\release\package.ps1 -Version 0.4.2   # side file and tokenizer from NIBBLER_MODELS, else the
                                                 # installed %LOCALAPPDATA%\Nibbler\models (-SideFile, -TokenizerDir)
 ```
 
@@ -68,6 +68,6 @@ development folders, give `-ModelDir <models>\qwen4-nvfp4` (an installed Nibbler
   `installer\models.json`, then package again. `"source": "bundled"` in models.json would put a file into the zip
   instead (`package.ps1 -SideFile`).
 - **Licenses:**
-  - The checkpoint (`RadixArk/Qwen4-35B-A3B-NVFP4`) and the drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`) are
+  - The checkpoints (`nvidia/Qwen4-35B-A3B-NVFP4`, `RadixArk/Qwen4-35B-A3B-NVFP4`) and the drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`) are
     Apache-2.0. The installer downloads them from their own repositories; they are never re-hosted.
   - `THIRD-PARTY-NOTICES.md` carries their notice.

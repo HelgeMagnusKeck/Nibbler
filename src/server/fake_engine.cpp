@@ -35,6 +35,7 @@ struct Job {
     int32_t max_tokens = 0;
     std::vector<int32_t> stop_ids;
     int32_t top_logprobs = -1;
+    std::string salt;   // RequestSpec::cache_salt: the cache matches only conversations with the same one
 
     // RequestSpec::think, copied when the engine honours it.
     bool in_think = false;
@@ -145,7 +146,8 @@ struct FakeEngine::Impl {
     // Launch thread only.
     std::deque<std::unique_ptr<Job>> queue;
     std::vector<std::unique_ptr<Job>> rows;
-    std::deque<std::vector<int32_t>> conversations;   // prompt + reply of finished requests, newest first
+    // prompt + reply of finished requests with their cache_salt, newest first
+    std::deque<std::pair<std::string, std::vector<int32_t>>> conversations;
 
     mutable std::shared_mutex snap_mu;
     StatusSnapshot snap;
@@ -303,10 +305,11 @@ struct FakeEngine::Impl {
         j.cycle_tokens = n - np;
     }
 
-    int32_t cached_prefix(const std::vector<int32_t>& prompt) {
+    int32_t cached_prefix(const std::vector<int32_t>& prompt, const std::string& salt) {
         size_t best = 0;
         for (size_t c = 0; c < conversations.size(); ++c) {
-            const auto& conv = conversations[c];
+            if (conversations[c].first != salt) continue;   // different salts never share cells
+            const auto& conv = conversations[c].second;
             const size_t n = std::min(conv.size(), prompt.size());
             size_t i = 0;
             while (i < n && conv[i] == prompt[i]) ++i;
@@ -335,7 +338,7 @@ struct FakeEngine::Impl {
             std::vector<int32_t> conv = j.prompt;
             for (int32_t id : j.written)
                 if (id != kImEnd && id != kEndOfText) conv.push_back(id);
-            conversations.push_front(std::move(conv));
+            conversations.emplace_front(j.salt, std::move(conv));
             while (conversations.size() > static_cast<size_t>(std::max(1, opt.cache_conversations))) conversations.pop_back();
         }
         {
@@ -577,7 +580,7 @@ struct FakeEngine::Impl {
                 queue.pop_front();
                 Job& j = *rows[r];
                 j.slot = static_cast<int32_t>(r);
-                j.cached = cached_prefix(j.prompt);
+                j.cached = cached_prefix(j.prompt, j.salt);
                 j.processed = j.cached;
                 j.t_prefill = mono_ms();
             }
@@ -717,6 +720,8 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
     j->max_tokens = spec.max_tokens;
     j->stop_ids.assign(spec.stop_ids.begin(), spec.stop_ids.end());
     j->top_logprobs = std::min(spec.top_logprobs, kMaxTopLogprobs);
+    j->salt.assign(spec.cache_salt);
+    seen.cache_salt.assign(spec.cache_salt);
     if (impl_->opt.think_control) {
         const ThinkControl& t = spec.think;
         j->in_think = t.thinking;

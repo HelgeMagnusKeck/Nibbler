@@ -19,7 +19,13 @@ Interface: `ple.h`. A pass is four launches, all PDL-ready, graph-capturable, no
 - Table: the 128 shards joined in numeric order, 160,003,584 rows x 128 B (19.07 GiB), `cudaHostAlloc(Mapped)`;
   row `g` is at `128 g`. Consts (`m`, `P`, `O`, `scale`) are read from the checkpoint's three I64 tensors and
   `weight_scale` (the tests check them against spec 06 4.0).
-- `gather` depends only on the ids (spec 06 7.1): it may run on a graph branch beside layer 0.
+- `gather` depends only on the ids (spec 06 7.1): it may run on a graph branch beside layer 0. The prompt chunks
+  do that since 2026-12-16 (src/engine README "PLE gather beside layer 0") with `gather_grid(a, ncap, ctas)`: a
+  persistent grid of up to `ctas` CTAs x 128 threads, each CTA taking groups of 4 rows, every thread with its 4
+  table loads in flight before it converts them. Hash, load and conversion are the same device functions as
+  `gather_rows` (`table_row`, `store_part`), so `e` (and `g`) get the same bits; only the row-to-CTA mapping
+  differs. Not yet in `kern_ple_tests` (a check against `gather_rows` on the fixture rows would be cheap) and not
+  yet measured on its own.
 - `mix` reads R = the streams after layer 0's MoE block without its write, plus `y`, `w_in` = that block's output
   and the `w_out` of layer 0's MoE read (or `y = nullptr` if R already holds H); it writes `H'` into R, so layer
   1's attention read is `hc::Source::kStreams`.
@@ -35,6 +41,27 @@ Interface: `ple.h`. A pass is four launches, all PDL-ready, graph-capturable, no
   writes this sub-chunk's N into the ring, `kConv` recomputes the row's values (cheaper than storing them) and
   applies the conv; no grid barrier. Rows of one slot must come in position order, so that each sub-chunk finds
   the taps the earlier ones wrote. A small ring only means more sub-chunks (tested with `ring_rows` 14 and 19).
+
+## Prompt ring (2026-12-16, built in 09588c7 / readgap7; tested exact, no A/B of its own)
+
+With the slot's 48-row ring a prompt chunk goes in sub-chunks of 39 rows, two kernels each: 422 small kernels for an
+8,192-row chunk (docs/research/basalt-0.8-pipeline.md 4.7). `Mix::pring`, `pring_rows` (optional, read only by
+`mix_rows` above 32 rows) give the chunk a ring of its own: the engine's is 1,033 rows (33.8 MB, one per engine, only
+with the prompt path), so the chunk goes in sub-chunks of 1,024 rows, 2 kernels each, plus one copy kernel: 17 kernels
+per 8,192 rows, 3 for a chunk up to 1,024.
+- `kRing` writes N to `pring[pos % pring_rows]`; `kConv` reads a tap at a position >= `rows[0].pos` from the prompt
+  ring and an earlier one (the last 9 positions before the chunk) from the slot's ring, which the chunk does not
+  write until its end. The same N values meet the same arithmetic: same bits.
+- `ring_out_kernel` (grid `ring_rows`, after the last sub-chunk) copies the chunk's last `ring_rows` positions (those
+  >= `rows[0].pos`) into the slot's ring, which then holds exactly what the sub-chunks through it would have left
+  (decode, snapshots and the test hashes read it as before).
+- Needs one sequence per call with consecutive positions and `pring_rows >= ring_rows` (else
+  `cudaErrorInvalidValue`); the engine's chunks are one slot's consecutive rows.
+- Engine: `NIBBLER_PLE_RING=0` (read once at start-up) allocates no prompt ring and keeps the old sub-chunks.
+- Expected gain (research note estimate): ~2-5 ms per 8,192-row chunk, +0.2-0.4 % on reads; a 4,096-row chunk
+  goes from 212 to 9 kernels, so 4K, 32K and 128K reads should gain about alike per token. Not measured A B B A
+  against `NIBBLER_PLE_RING=0`; readgap7 passed `forward_tests prompt identity short long` (57), and the readgap8
+  profile gives the PLE mix 1.0 us per token of exclusive time (docs/research/basalt-0.8-plan.md).
 
 ## Arithmetic (f32, design A5; rows independent of the window)
 
@@ -90,3 +117,20 @@ bandwidth); it is latency-bound (two reductions, a grid barrier, the ring reads)
   CTA would help.
 - Chunk K/V (`prod_rows_tiles`, src/kern/prod) is not measured here.
 - The mix kernel could load the taps of committed positions before its barrier (about 1 us).
+
+## Memory access (2026-12-16, built in 09588c7; tested exact, no speed number of its own)
+
+`mix_kernel` read R, y, K, V and the conv taps with two 16-byte loads 16 bytes apart per lane (32 bytes between
+lanes: every 32-byte sector asked for twice, the case hc's prep fixed on 2026-12-09) and stored N and H' the same
+way. Now `load8` is one `ld.global.cg.v8.f32` (32 bytes, L2 only as before) and `store8` one `st.global.v8.f32`
+(plain 32-byte stores assemble here, docs/spec/10-gpu-instructions.md). Same values. Every address is 32-byte
+aligned (8 channels per thread from row starts of 8,192 / 2,048 floats; engine arena and cudaMalloc give 256 bytes).
+Covered by `kern_ple_tests` (window, 32-row and prompt-chunk calls bit for bit against decode). Not changed: the
+gather's two 16-byte stores per thread (latency-bound on the host table, 4 KB per row).
+
+## BF16 streams in K8 prompt chunks (prompt_r16, 2026-12-16, built in c0b03a0, engine option off by default; measured: reads +4.9-5.2 %)
+
+`Mix::R16` (set by the engine only in the K8 prompt chunks with `CoreOptions::prompt_r16`; hc README "BF16 streams"):
+the streams are BF16 [rows][8192] instead of f32. H = bf16(fma(w_in, bf16(y), R)), the fold of hc's chunk read
+(`fold16`, so layer 1's read sees what it would have folded itself), the rest in f32 as before, H' rounded once (RN)
+when stored. A deliberate change of the numbers; nullptr keeps every bit as before (windows, the NVFP4 chunks).

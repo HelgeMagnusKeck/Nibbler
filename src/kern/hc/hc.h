@@ -84,6 +84,12 @@ struct Read {
     // always writes the f32 rows.
     uint16_t* mixed_bf16 = nullptr;
     uint16_t* mixed_f16 = nullptr;
+    // read_chunk only (prompt_r16, 2026-12-16; read() and read_window() ignore it): the streams as BF16 bits
+    // [rows][8192] (16-byte aligned) in place of R, which is then not touched. A deliberate change of the numbers, as
+    // the PyTorch model keeps R in BF16: the fold is R' = bf16(fma(w_in, bf16(y), R)) (y stays f32 in memory and is
+    // rounded where it is read, the bits a BF16 store of y would give), kEmbed stores the embedding values (exact in
+    // BF16); every stored stream value is rounded once (RN) and xg, the norms, inject and the mix use the rounded R'.
+    uint16_t* R16 = nullptr;
 };
 
 // Scratch of one chain of reads: the grid barrier word and the partial sums. Zero it once at start-up; reads that
@@ -110,7 +116,8 @@ cudaError_t window_kernel_launch(const Read& r, int ncap, cudaStream_t stream, b
 // Prompt chunks (design A16): one read of up to ncap rows (any ncap >= 1: the chunk buckets 64 .. 4,096), the live
 // count from r.nrows (clamped to ncap), the same bits per row as read_window. r.work: chunk_workspace_bytes(ncap)
 // bytes of device scratch (no zeroing needed; one per chunk in flight). A few kernels per call (README). r.R and r.y
-// must be 32-byte aligned (the prep kernel reads 8 f32 per load).
+// must be 32-byte aligned (the prep kernel reads 8 f32 per load), r.R16 16-byte aligned. With r.R16 the rows have
+// the prompt_r16 bits (Read::R16), not those of read_window.
 size_t chunk_workspace_bytes(int ncap);
 cudaError_t read_chunk(const Read& r, int ncap, cudaStream_t stream, bool pdl = true);
 

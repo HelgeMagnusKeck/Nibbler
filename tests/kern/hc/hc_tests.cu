@@ -6,14 +6,19 @@
 //   kern_hc_tests [quick] [nochunk] everything (nochunk: without the prompt-chunk path)
 //   kern_hc_tests prof <rows> [m1] three plain reads of the fold case (for Nsight Compute)
 //   kern_hc_tests nocheck          only the speeds (no checks)
-//   kern_hc_tests chunkspeed        only the speed of the prompt-chunk path (no checks; for Nsight Systems)
+//   kern_hc_tests chunkspeed [r16] [rows=N] [plain]   only the speed of the prompt-chunk path (no checks; for Nsight Systems);
+//                                   r16: with BF16 streams (Read::R16) and the engine's outputs (bf16 + f16 rows, no
+//                                   f32 rows); rows: rows per read (default 4,096); plain: only
+//                                   the graph without PDL
 //   kern_hc_tests embspeed          only the speed of layer 0's embedding read (kEmbed), without and with Read::emb_x
 //   kern_hc_tests dump <file> / cmpdump <file>   every case's outputs on the three paths, written by one build and
 //                                   compared byte for byte by another (cmpdump also with Read::emb_x set)
 //   add e4m3 to any of them: the stage-2 weight format (hc.h WFmt): the conversion against its host reference, the
 //   same identity checks on E4M3 modules, the error against float64 and against the stage-1 (BF16) kernels, speed
 //   add --model-dir <checkpoint folder> where the checkpoint is not at fixture.h's default path
-// The checks include virtual ids (hc.h): rows reading staged rows Read::emb_x against the same content in the table.
+// The checks include virtual ids (hc.h): rows reading staged rows Read::emb_x against the same content in the table,
+// and prompt_r16 (hc.h Read::R16): 640 rows in one chunk equal the same rows shuffled in 128-row chunks, R' equals the
+// host's BF16 fold, embed and plain equal the f32 chunk path, fold and final are compared with it (dump: R16 too).
 #include <algorithm>
 #include <cstdlib>
 #include <random>
@@ -296,17 +301,121 @@ int compare_sections(const std::vector<Section>& got, const std::vector<Section>
     return bad;
 }
 
+// ---- prompt_r16 (hc.h Read::R16): read_chunk with BF16 streams. Logical row r takes input row r % kInRows of a case,
+// its streams rounded to BF16 (rows from kInRows on: R and y scaled by 0.75, so they differ from the first copy).
+constexpr int kR16Rows = 640;   // more than one sub-chunk of 256 and of 512 rows
+uint16_t host_bf16(float v) {
+    const __nv_bfloat16 h = __float2bfloat16_rn(v);
+    return *reinterpret_cast<const uint16_t*>(&h);
+}
+float host_bf(uint16_t b) {
+    const uint32_t u = (uint32_t)b << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+struct R16Bufs {
+    uint16_t *R, *xb, *xh;
+    float *y, *w, *mixed;
+    int32_t *nrows, *ids;
+    void* cwork;
+};
+struct Out16 {
+    std::vector<uint16_t> R, xb, xh;
+    std::vector<float> mixed, w;
+};
+struct In16 {   // host inputs of the kR16Rows logical rows
+    std::vector<uint16_t> R;
+    std::vector<float> y, w;
+    std::vector<int32_t> ids;
+};
+In16 make_in16(const Inputs& in, int in_rows) {
+    In16 h;
+    h.R.assign((size_t)kR16Rows * hc::kWidth, 0), h.y.assign((size_t)kR16Rows * hc::kHidden, 0.f), h.w.assign(kR16Rows * 4, 0.f);
+    h.ids.assign(kR16Rows, 0);
+    for (int r = 0; r < kR16Rows; ++r) {
+        const int f = r % in_rows;
+        const float k = r < in_rows ? 1.f : 0.75f;
+        if (in.hasR)
+            for (int i = 0; i < hc::kWidth; ++i) h.R[(size_t)r * hc::kWidth + i] = host_bf16(in.R0[(size_t)f * hc::kWidth + i] * k);
+        if (in.hasY) {
+            for (int i = 0; i < hc::kHidden; ++i) h.y[(size_t)r * hc::kHidden + i] = in.y[(size_t)f * hc::kHidden + i] * k;
+            for (int i = 0; i < 4; ++i) h.w[r * 4 + i] = in.w[f * 4 + i];
+        }
+        if (!in.ids.empty()) h.ids[r] = in.ids[f];
+    }
+    return h;
+}
+// Logical rows `rows` (buffer row j = rows[j]) in calls of `per_call` rows, each call read_chunk(ncap) on its own
+// slice of the buffers. w_in aliases w_out (as in the engine); y and mixed are apart (the engine's cY and cX).
+Out16 run16(const R16Bufs& b, const hc::Module& m, hc::Source src, const uint16_t* emb, const In16& h,
+            const std::vector<int>& rows, int per_call, int ncap) {
+    const int n = (int)rows.size();
+    std::vector<uint16_t> hR((size_t)n * hc::kWidth);
+    std::vector<float> hy((size_t)n * hc::kHidden), hw(n * 4);
+    std::vector<int32_t> hid(n);
+    for (int j = 0; j < n; ++j) {
+        const int r = rows[j];
+        std::memcpy(&hR[(size_t)j * hc::kWidth], &h.R[(size_t)r * hc::kWidth], hc::kWidth * 2);
+        std::memcpy(&hy[(size_t)j * hc::kHidden], &h.y[(size_t)r * hc::kHidden], hc::kHidden * 4);
+        std::memcpy(&hw[j * 4], &h.w[r * 4], 16);
+        hid[j] = h.ids[r];
+    }
+    CK(cudaMemcpy(b.R, hR.data(), hR.size() * 2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(b.y, hy.data(), hy.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(b.w, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(b.ids, hid.data(), hid.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemset(b.mixed, 0xFF, (size_t)kR16Rows * hc::kHidden * 4));
+    CK(cudaMemset(b.xb, 0xFF, (size_t)kR16Rows * hc::kHidden * 2));
+    CK(cudaMemset(b.xh, 0xFF, (size_t)kR16Rows * hc::kHidden * 2));
+    std::vector<int32_t> counts;
+    for (int j0 = 0; j0 < n; j0 += per_call) counts.push_back(std::min(per_call, n - j0));
+    CK(cudaMemcpy(b.nrows, counts.data(), counts.size() * 4, cudaMemcpyHostToDevice));
+    for (size_t k = 0; k < counts.size(); ++k) {
+        const size_t j0 = k * (size_t)per_call;
+        hc::Read rd{};
+        rd.m = m, rd.src = src, rd.R = nullptr, rd.R16 = b.R + j0 * hc::kWidth, rd.y = b.y + j0 * hc::kHidden;
+        rd.w_in = b.w + j0 * 4, rd.w_out = b.w + j0 * 4, rd.emb = emb, rd.ids = b.ids + j0, rd.ids_stride = 1;
+        rd.mixed = b.mixed + j0 * hc::kHidden, rd.mixed_bf16 = b.xb + j0 * hc::kHidden, rd.mixed_f16 = b.xh + j0 * hc::kHidden;
+        rd.nrows = b.nrows + k, rd.work = b.cwork;
+        CK(hc::read_chunk(rd, ncap, nullptr, true));
+    }
+    CK(cudaDeviceSynchronize());
+    Out16 o;
+    o.R = fix::to_host(b.R, (size_t)n * hc::kWidth);
+    o.mixed = fix::to_host(b.mixed, (size_t)n * hc::kHidden);
+    o.xb = fix::to_host(b.xb, (size_t)n * hc::kHidden);
+    o.xh = fix::to_host(b.xh, (size_t)n * hc::kHidden);
+    o.w = fix::to_host(b.w, (size_t)n * 4);
+    return o;
+}
+// Rows of o (rows 0..n-1) whose R16, mixed, bf16, f16 or (with inject) w bits differ from rows ref_rows of ref.
+int differ16(const Out16& o, int n, const Out16& ref, const std::vector<int>& ref_rows, bool inject) {
+    int bad = 0;
+    for (int j = 0; j < n; ++j) {
+        const size_t r = (size_t)ref_rows[j], H = hc::kHidden, W = hc::kWidth;
+        bool ok = std::memcmp(&o.R[j * W], &ref.R[r * W], W * 2) == 0 && same_bits(&o.mixed[j * H], &ref.mixed[r * H], H) &&
+                  std::memcmp(&o.xb[j * H], &ref.xb[r * H], H * 2) == 0 && std::memcmp(&o.xh[j * H], &ref.xh[r * H], H * 2) == 0;
+        if (inject) ok = ok && same_bits(&o.w[j * 4], &ref.w[r * 4], 4);
+        bad += !ok;
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const bool prof = argc > 2 && std::strcmp(argv[1], "prof") == 0;
-    bool quick = false, chunks = true, cspeed = false, e4 = false, nocheck = false, embspeed = false;
+    bool quick = false, chunks = true, cspeed = false, e4 = false, nocheck = false, embspeed = false, r16 = false, plain = false;
+    int cs_rows = 4096;                // chunkspeed rows=N
     const char* dump_path = nullptr;   // dump <file> / cmpdump <file>
     bool cmpdump = false;
     for (int i = 1; i < argc; ++i) {
         quick |= std::strcmp(argv[i], "quick") == 0, chunks &= std::strcmp(argv[i], "nochunk") != 0,
             cspeed |= std::strcmp(argv[i], "chunkspeed") == 0, e4 |= std::strcmp(argv[i], "e4m3") == 0,
-            nocheck |= std::strcmp(argv[i], "nocheck") == 0, embspeed |= std::strcmp(argv[i], "embspeed") == 0;
+            nocheck |= std::strcmp(argv[i], "nocheck") == 0, embspeed |= std::strcmp(argv[i], "embspeed") == 0,
+            r16 |= std::strcmp(argv[i], "r16") == 0, plain |= std::strcmp(argv[i], "plain") == 0;
+        if (std::strncmp(argv[i], "rows=", 5) == 0) cs_rows = std::max(1, std::atoi(argv[i] + 5));
         if (i + 1 < argc && (std::strcmp(argv[i], "dump") == 0 || std::strcmp(argv[i], "cmpdump") == 0))
             dump_path = argv[i + 1], cmpdump = argv[i][0] == 'c';
     }
@@ -351,6 +460,16 @@ int main(int argc, char** argv) {
     CK(cudaMemset(b.cwork, 0, hc::chunk_workspace_bytes(kChunkRows)));
     CK(cudaMalloc(&b.xb, (size_t)b.cap * hc::kHidden * 2));
     CK(cudaMalloc(&b.xh, (size_t)b.cap * hc::kHidden * 2));
+    R16Bufs b16{};   // prompt_r16 checks and dump
+    CK(cudaMalloc(&b16.R, (size_t)kR16Rows * hc::kWidth * 2));
+    CK(cudaMalloc(&b16.xb, (size_t)kR16Rows * hc::kHidden * 2));
+    CK(cudaMalloc(&b16.xh, (size_t)kR16Rows * hc::kHidden * 2));
+    CK(cudaMalloc(&b16.y, (size_t)kR16Rows * hc::kHidden * 4));
+    CK(cudaMalloc(&b16.mixed, (size_t)kR16Rows * hc::kHidden * 4));
+    CK(cudaMalloc(&b16.w, kR16Rows * 16));
+    CK(cudaMalloc(&b16.nrows, kR16Rows * 4));
+    CK(cudaMalloc(&b16.ids, kR16Rows * 4));
+    CK(cudaMalloc(&b16.cwork, hc::chunk_workspace_bytes(kR16Rows)));
 
     // Embedding table in mapped host memory, as the engine keeps it (A9); only the rows the tests use are filled.
     const size_t emb_bytes = (size_t)hc::kVocab * hc::kHidden * 2;
@@ -541,6 +660,10 @@ int main(int argc, char** argv) {
                     run(b, *cases[c].m, cases[c].src, emb_d, iota(W32), inputs[c], {Path::window, W32, false, true}));
             put_out(s, nm + " chunk",
                     run(b, *cases[c].m, cases[c].src, emb_d, iota(kChunkRows), inputs[c], {Path::chunk, kChunkRows}));
+            const Out16 o16 = run16(b16, *cases[c].m, cases[c].src, emb_d, make_in16(inputs[c], kChunkRows), iota(kR16Rows),
+                                    kR16Rows, kR16Rows);
+            put(s, nm + " r16 R", o16.R), put(s, nm + " r16 mixed", o16.mixed), put(s, nm + " r16 w", o16.w);
+            put(s, nm + " r16 bf16", o16.xb), put(s, nm + " r16 f16", o16.xh);
         }
         return s;
     };
@@ -727,6 +850,58 @@ int main(int argc, char** argv) {
         ck.check(xbad + rbad == 0, "%-5s prompt chunk 16-bit rows: bf16 and f16 equal the RN rounding of the f32 rows "
                  "(320 rows, 77 shuffled, 77 without f32 rows: %d values differ; R, w, f32 rows untouched: %d differ)",
                  c.name, xbad, rbad);
+    }
+    // prompt_r16 (hc.h Read::R16): 640 rows in one chunk (sub-chunks of either size and a partial one) against the same
+    // rows shuffled, 80 per call in 128-row chunks: every bit of R', mixed, the 16-bit rows and w equal. R' against
+    // the host's fold16 (bf16(fma(w, bf16(y), R))), the embedding bits or the input; the 16-bit rows the RN rounding of
+    // the f32 rows. Embed and plain take the same stream values as the f32 path, so their outputs equal the f32 chunk
+    // path's bit for bit; fold and final differ by the BF16 roundings of y and R' (printed, loose bound).
+    for (int ci = 0; ci < (chunks && !nocheck && !cspeed ? 4 : 0); ++ci) {
+        const Case& c = cases[ci];
+        const bool inj = c.wref != nullptr;
+        const In16 h = make_in16(inputs[ci], kChunkRows);
+        const Out16 all = run16(b16, *c.m, c.src, emb_d, h, iota(kR16Rows), kR16Rows, kR16Rows);
+        std::vector<int> sh = iota(kR16Rows);
+        std::shuffle(sh.begin(), sh.end(), rng);
+        const int bad = differ16(run16(b16, *c.m, c.src, emb_d, h, sh, 80, 128), kR16Rows, all, sh, inj);
+        size_t rbad = 0, xbad = 0;
+        for (int r = 0; r < kR16Rows; ++r) {
+            for (int i = 0; i < hc::kWidth; ++i) {
+                const size_t k = (size_t)r * hc::kWidth + i;
+                uint16_t want = h.R[k];
+                if (c.src == hc::Source::kFold)
+                    want = host_bf16(std::fmaf(h.w[r * 4 + i / hc::kHidden], host_bf(host_bf16(h.y[(size_t)r * hc::kHidden + i % hc::kHidden])),
+                                               host_bf(h.R[k])));
+                if (c.src == hc::Source::kEmbed) want = emb_h[(size_t)h.ids[r] * hc::kHidden + i % hc::kHidden];
+                rbad += all.R[k] != want;
+            }
+            for (int d = 0; d < hc::kHidden; ++d) {
+                const size_t k = (size_t)r * hc::kHidden + d;
+                const __half hh = __float2half_rn(all.mixed[k]);
+                xbad += all.xb[k] != host_bf16(all.mixed[k]) || all.xh[k] != *reinterpret_cast<const uint16_t*>(&hh);
+            }
+        }
+        // The f32 chunk path on the first kChunkRows rows with the BF16 stream values as f32 input.
+        Inputs in32 = inputs[ci];
+        if (in32.hasR)
+            for (size_t k = 0; k < (size_t)kChunkRows * hc::kWidth; ++k) in32.R0[k] = host_bf(h.R[k]);
+        const Out o32 = run(b, *c.m, c.src, emb_d, iota(kChunkRows), in32, {Path::chunk, kChunkRows});
+        double worst = 0, wworst = 0;
+        int fdiff = 0;
+        for (int r = 0; r < kChunkRows; ++r) {
+            std::vector<double> ref(o32.mixed.begin() + (size_t)r * hc::kHidden, o32.mixed.begin() + (size_t)(r + 1) * hc::kHidden);
+            worst = std::max(worst, rms_rel(&all.mixed[(size_t)r * hc::kHidden], ref.data(), hc::kHidden));
+            if (inj)
+                for (int i = 0; i < 4; ++i) wworst = std::max(wworst, (double)std::fabs(all.w[r * 4 + i] - o32.w[r * 4 + i]));
+            fdiff += !same_bits(&all.mixed[(size_t)r * hc::kHidden], &o32.mixed[(size_t)r * hc::kHidden], hc::kHidden) ||
+                     (inj && !same_bits(&all.w[r * 4], &o32.w[r * 4], 4));
+        }
+        const bool exact = c.src != hc::Source::kFold;
+        ck.check(bad == 0 && rbad == 0 && xbad == 0 && (exact ? fdiff == 0 : worst < 5e-2),
+                 "%-5s prompt_r16: %d rows in one chunk vs shuffled in 128-row chunks (%d rows differ); R' vs host (%zu "
+                 "differ); 16-bit rows vs RN of f32 (%zu differ); vs the f32 chunk path on %d rows: %d rows differ, mixed RMS "
+                 "of the difference at most %.2e of the row RMS, w at most %.2e apart (%s)", c.name, kR16Rows, bad, rbad,
+                 xbad, kChunkRows, fdiff, worst, wworst, exact ? "must be equal" : "bound 5e-2");
     }
     // Virtual ids (hc.h, design vision 2.2): a read whose rows carry ids kVocab + k (k: a staged row of Read::emb_x,
     // device memory, in a shuffled order) must equal bit for bit the same read with those rows' content placed at
@@ -948,7 +1123,7 @@ int main(int argc, char** argv) {
     }
     // Prompt chunks: 4,096 rows of the fold case (the test rows repeated), one module per read, several reads.
     if (chunks && !embspeed) {
-        const int kRows = 4096;
+        const int kRows = cs_rows;
         float *R, *yx, *w;
         int32_t* nr;
         void* cw;
@@ -957,15 +1132,28 @@ int main(int argc, char** argv) {
         CK(cudaMalloc(&w, (size_t)kRows * 16));
         CK(cudaMalloc(&nr, 4));
         CK(cudaMalloc(&cw, hc::chunk_workspace_bytes(kRows)));
+        // r16: BF16 streams (the f32 rows rounded) and the engine's outputs, bf16 + f16 rows without f32 rows
+        uint16_t *R16 = nullptr, *xb = nullptr, *xh = nullptr;
+        std::vector<uint16_t> r16h;
+        if (r16) {
+            CK(cudaMalloc(&R16, (size_t)kRows * hc::kWidth * 2));
+            CK(cudaMalloc(&xb, (size_t)kRows * hc::kHidden * 2));
+            CK(cudaMalloc(&xh, (size_t)kRows * hc::kHidden * 2));
+            const std::vector<float> rf = fix::to_host(b.R, (size_t)b.cap * hc::kWidth);
+            r16h.resize(rf.size());
+            for (size_t k = 0; k < rf.size(); ++k) r16h[k] = host_bf16(rf[k]);
+        }
         for (int r0 = 0; r0 < kRows; r0 += b.cap) {
             const int n = std::min(b.cap, kRows - r0);
             CK(cudaMemcpy(R + (size_t)r0 * hc::kWidth, b.R, (size_t)n * hc::kWidth * 4, cudaMemcpyDeviceToDevice));
             CK(cudaMemcpy(yx + (size_t)r0 * hc::kHidden, b.yx, (size_t)n * hc::kHidden * 4, cudaMemcpyDeviceToDevice));
             CK(cudaMemcpy(w + (size_t)r0 * 4, b.w, (size_t)n * 16, cudaMemcpyDeviceToDevice));
+            if (r16) CK(cudaMemcpy(R16 + (size_t)r0 * hc::kWidth, r16h.data(), (size_t)n * hc::kWidth * 2, cudaMemcpyHostToDevice));
         }
         CK(cudaMemcpy(nr, &kRows, 4, cudaMemcpyHostToDevice));
         const int kReads = 4;
         for (const bool pdl : {true, false}) {
+            if (pdl && plain) continue;   // plain: only the graph without PDL (per-kernel times in Nsight Systems)
             cudaGraph_t gr;
             cudaGraphExec_t ge;
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
@@ -973,16 +1161,22 @@ int main(int argc, char** argv) {
                 hc::Read rd{};
                 rd.m = mods[i % kCopies], rd.src = hc::Source::kFold, rd.R = R, rd.y = yx, rd.w_in = w;
                 rd.mixed = yx, rd.w_out = w, rd.nrows = nr, rd.work = cw;
+                if (r16) rd.R = nullptr, rd.R16 = R16, rd.mixed = nullptr, rd.mixed_bf16 = xb, rd.mixed_f16 = xh;
                 CK(hc::read_chunk(rd, kRows, st, pdl));
             }
             CK(cudaStreamEndCapture(st, &gr));
             CK(cudaGraphInstantiate(&ge, gr, 0));
             auto t = fix::time_ms([&] { CK(cudaGraphLaunch(ge, st)); }, 5, st);
             const double us = t.first * 1e3 / kReads;
-            std::printf("RESULT hc chunk  rows %d  %-5s  best %8.1f us per read (%.3f us per row)  median %8.1f us\n", kRows,
-                        pdl ? "PDL" : "graph", us, us / kRows, t.second * 1e3 / kReads);
+            std::printf("RESULT hc chunk%s rows %d  %-5s  best %8.1f us per read (%.3f us per row)  median %8.1f us\n",
+                        r16 ? " r16" : "", kRows, pdl ? "PDL" : "graph", us, us / kRows, t.second * 1e3 / kReads);
             CK(cudaGraphExecDestroy(ge));
             CK(cudaGraphDestroy(gr));
+        }
+        if (r16) {
+            CK(cudaFree(R16));
+            CK(cudaFree(xb));
+            CK(cudaFree(xh));
         }
         CK(cudaFree(R));
         CK(cudaFree(yx));

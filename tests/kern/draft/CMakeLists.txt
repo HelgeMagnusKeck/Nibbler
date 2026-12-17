@@ -17,7 +17,8 @@ add_executable(think_probe think_probe.cpp)
 target_link_libraries(think_probe PRIVATE fp4_engine fp4_text)
 # batch_probe: several requests at once through engine::Batch (up to 16): total tok/s, drafts kept, rows per round
 # (speed), the round-time table T(slots, rows) of the batch planner (rounds), and decode after a long prompt (long:
-# raw/14 of tests/golden). Loads the model.
+# raw/14 of tests/golden); lattice / cutdata: the inputs of tools/treecut (src/engine README "Tree cut after layer 5").
+# Loads the model.
 add_executable(batch_probe batch_probe.cpp)
 target_link_libraries(batch_probe PRIVATE fp4_engine fp4_text fp4_json)
 target_compile_definitions(batch_probe PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")

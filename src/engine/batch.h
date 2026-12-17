@@ -41,6 +41,11 @@ struct BatchConfig {
     int snapshot_root_min = 256;    // the end of the first turn is a snapshot point only this far into the prompt
     bool slot_costs = true;         // the planner's round cost T(slots, rows) per slot count (M8); false: the one-slot
                                     // table T(rows) with one learnt offset (M6)
+    int snap_stride = 0;            // > 0 (2026-12-17, off by default; README "Snapshots along long reads"): a long
+                                    // read also takes a snapshot every this many tokens (rounded up to whole prompt
+                                    // chunks, at the chunk ends the read has anyway) and one where the prompt leaves
+                                    // the longest cached prefix (kForkMin or more past the restart point), so a new
+                                    // question about the same long document resumes near its end instead of re-reading it
 };
 
 inline constexpr int kDoneCancelled = -1, kDoneError = -2;
@@ -81,6 +86,7 @@ struct BatchRequest {
     std::function<bool()> cancelled;          // polled before every step
     std::function<void(int slot)> prompt_read;   // tests: the prompt is read (slot holds prompt[0 .. P-2])
     uint64_t route_tag = 0;                   // the model view: RouteRecord::request of this request's routes
+    std::string salt;                         // cache_salt: the cache matches only conversations with the same salt
 };
 
 class Batch {
@@ -119,6 +125,8 @@ private:
     struct Running;
     void admit();
     bool start_read(int s, std::string* error);
+    bool prepare_read(int s, bool wait, std::string* error);
+    bool open_read(int s, std::string* error);
     bool prompt_slice(bool alone, std::string* error);
     bool read_piece(Running& r, bool alone, std::string* error);
     bool decode_round(std::string* error);

@@ -47,6 +47,14 @@ cudaError_t tap_rows(const float* src, float* dst, int ldd, const int32_t* nrows
 cudaError_t tap_rows(const float* src, uint16_t* dst, int ldd, const int32_t* nrows, int ncap, const int32_t* row_off,
                      int dst_rows, cudaStream_t s);
 
+// A conversation snapshot inside a prompt chunk (README "Snapshot inside the chunk"): the TAIL a read that ended at
+// p = *pos0 + *snap would leave. dst[layer][e] = the chunk's raw index key of position q = 4 floor(p / 4) + e
+// (rwin + layer * rwin_stride, row q - *pos0) for pos0 <= q < p, else the slot's TAIL entry (tail + *state *
+// qsa::kTailFloats) as it was before the chunk's commit. *snap <= 0: nothing. Launch it before the chunk's qsa::commit
+// (which waits for it before it writes the TAIL). One CTA per layer, PDL.
+cudaError_t snapshot_tail(const int32_t* snap, const int32_t* pos0, const int32_t* state, const float* tail,
+                          const float* rwin, size_t rwin_stride, float* dst, cudaStream_t s);
+
 // ------------------------------------------------------------------------------------------------ the round's accept
 // Design A14 (sample and match) and A11 (k per slot): per slot of the window, every row j samples its own token t_j
 // from its head results (greedy = the head's argmax; sampled = the M1 sampler of sampler.h on the head's top-20, the
@@ -61,7 +69,7 @@ cudaError_t tap_rows(const float* src, uint16_t* dst, int ldd, const int32_t* nr
 // on row 0's token: when d_1 is refused, a leaf whose id the residual draw gave is taken (its row draws t_1 as always);
 // the token itself is the rule's, so leaves change no distribution.
 
-inline constexpr int kAcceptRows = 32;    // rows of the largest window bucket
+inline constexpr int kAcceptRows = 128;   // rows of the largest window bucket (a wide copy round, core.h kMaxWide)
 inline constexpr int kAcceptCand = 20;    // candidates per row from the head (core.h kTopK)
 inline constexpr int kAcceptStops = 16;   // stop ids per slot besides the two end tokens
 
@@ -165,6 +173,12 @@ cudaError_t score_select(const ScoreArgs& a, cudaStream_t s);
 // tiles on and above the diagonal (H's lower tiles are left alone). *count += the rows read (u64). PDL.
 cudaError_t hess_accum(const uint16_t* x, int ld, int K, const int32_t* nrows, int ncap, float* H,
                        unsigned long long* count, cudaStream_t s);
+
+// QSA pruning study (NIBBLER_DUMP_QSA, debug): the index queries ([ncap][4][128] f32, chunk row r at position *pos0
+// + r) of every row r < min(ncap, *nrows) whose position is a multiple of 64 -> dst + (position / 64) * 512, rows
+// beyond dst_rows skipped. PDL.
+cudaError_t dump_iq(const float* iq, const int32_t* nrows, int ncap, const int32_t* pos0, float* dst, int dst_rows,
+                    cudaStream_t s);
 
 // Tests: adds sum_i mix(salt + i, word_i) over `words` 32-bit words at p to *acc (u64; order-free integer sum, so
 // the result is deterministic). A fingerprint of state buffers for the bit-identity tests.

@@ -19,6 +19,12 @@ struct Point {
 constexpr Point kRound[] = {{1, 20.4},  {2, 22.3},  {3, 23.4},  {4, 24.0},  {5, 24.6},  {6, 25.9},
                            {7, 26.8},  {8, 27.9},  {12, 30.5}, {16, 32.4}, {24, 40.9}, {32, 41.3}};
 constexpr double kDrafterMs = 2.0;
+// Wide copy rounds: ms over the 32-row round of a 64- / 128-row bucket (RoundCost::ms; README "Wide copy rounds":
+// server rounds of the benchmark's edits and rewrites, 2026-12-17, with the head's screen once for all rows and the
+// K8 tiles from 33 rows: 32 rows 36 ms, 128 rows 76 ms, medians; 64 rows from Core::profile, 46.6 against 30.4 ms).
+// Each request learns its own offset from its first wide round on.
+constexpr double kWideExtra[2] = {19.0, 40.0};
+int wide_bucket(int rows) { return rows <= 64 ? 0 : 1; }
 constexpr double kOffsetWeight = 0.15;      // EWMA weight of a new round's offset
 
 // Prior survival by the walk's share q (bin centre), worth kPriorWeight rounds; counts decay beyond kMemory.
@@ -94,6 +100,10 @@ double RoundCost::prior_slots(int n, int rows, bool drafter) {
 // The Generator's RoundCost starts fresh with every request. (Several slots: the Batch's scales live across requests.)
 double RoundCost::ms(int rows, bool drafter) const {
     if (slots_ > 1) return std::max(1.0, prior_slots(slots_, std::max(rows, slots_), drafter) * scale_[drafter]);
+    if (rows > 32) {
+        const int b = wide_bucket(rows);
+        return ms(32, drafter) + std::max(0.0, kWideExtra[b] + wide_off_[b]);
+    }
     const int f = drafter ? 1 : 0;
     const double o = seen_[f] || !seen_[1 - f] ? offset_[f] : offset_[1 - f];
     return std::max(1.0, prior(rows, drafter) + o);
@@ -105,6 +115,13 @@ void RoundCost::observe(int rows, bool drafter, double ms) {
         const double r = ms / prior_slots(slots_, std::max(rows, slots_), drafter);
         double& s = scale_[drafter];
         s = seen_multi_[drafter]++ ? s + kOffsetWeight * (r - s) : r;
+        return;
+    }
+    if (rows > 32) {
+        const int b = wide_bucket(rows);
+        const double d = ms - RoundCost::ms(32, drafter) - kWideExtra[b];
+        double& o = wide_off_[b];
+        o = wide_seen_[b]++ ? o + kOffsetWeight * (d - o) : d;
         return;
     }
     const double d = ms - prior(rows, drafter);

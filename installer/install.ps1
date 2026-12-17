@@ -6,6 +6,8 @@
 #   install.ps1 -Target D:\Nibbler       another folder
 #   install.ps1 -Source E:\LLM [-Link]   model files from a folder (found by file name, checked by sha256);
 #                                        -Link: hard links instead of copies when the folder is on the same drive
+#   install.ps1 -Checkpoint radixark     which quantized checkpoint (models.json "checkpoints": nvidia, the default, or
+#                                        radixark); without it the one already installed is kept
 #   install.ps1 -Port 8086               the server's port (kept in settings.json)
 #   install.ps1 -NoShortcuts             no Start Menu or desktop shortcuts; -DesktopShortcuts: Start/Stop on the desktop
 #   install.ps1 -Autostart               start Nibbler (minimized) when this user signs in to Windows; asked otherwise
@@ -17,6 +19,7 @@ param(
     [string]$Target = '',
     [string]$Source = '',
     [switch]$Link,
+    [string]$Checkpoint = '',
     [int]$Port = 0,
     [switch]$NoShortcuts,
     [switch]$DesktopShortcuts,
@@ -172,6 +175,24 @@ $Files = @($Manifest.files)
 if (-not $Target) { $Target = Join-Path $env:LOCALAPPDATA 'Nibbler' }
 $TargetFull = (Get-FullPath $Target).TrimEnd('\')
 $ModelsDir = Join-Path $TargetFull 'models'
+# The checkpoint: models.json's "checkpoints" offers more than one for the folder checkpoints.dir ("files" lists the
+# first one for installers that do not know the choice). -Checkpoint, else the one whose files are already there,
+# else checkpoints.default. Its files replace those of checkpoints.dir in "files".
+$Choice = $null
+if ($Manifest.checkpoints) {
+    $cp = $Manifest.checkpoints
+    $choices = @($cp.choices)
+    $complete = @($choices | Where-Object {
+        @($_.files | Where-Object {
+            $i = Get-Item -LiteralPath (Join-Path $ModelsDir ("{0}\{1}" -f $_.dir, $_.name)) -ErrorAction SilentlyContinue
+            -not ($i -and $i.Length -eq [int64]$_.size) }).Count -eq 0 })
+    if ($Checkpoint) {
+        $Choice = $choices | Where-Object { $_.id -eq $Checkpoint } | Select-Object -First 1
+        if (-not $Choice) { Stop-Install ("-Checkpoint {0}: models.json offers {1}" -f $Checkpoint, (($choices | ForEach-Object { $_.id }) -join ', ')) }
+    } elseif ($complete.Count) { $Choice = $complete[0] }
+    else { $Choice = $choices | Where-Object { $_.id -eq $cp.default } | Select-Object -First 1 }
+    if ($Choice) { $Files = @($Files | Where-Object { $_.dir -ne $cp.dir }) + @($Choice.files) }
+} elseif ($Checkpoint) { Stop-Install "-Checkpoint: this package's models.json offers no choice of checkpoint" }
 $TotalBytes = [int64]0; foreach ($f in $Files) { $TotalBytes += [int64]$f.size }
 if ($Package) { Say ("Version {0}, into {1}" -f $Package.version, $TargetFull) } else { Say "Into $TargetFull" }
 
@@ -367,6 +388,7 @@ Say ("  settings.json: port {0}, context {1}, {2} slots, listening on {3}{4}" -f
 # ---- The model files ----------------------------------------------------------------------------------------------
 Say ''
 Say ("Model files ({0} files, {1})" -f $Files.Count, (GB $TotalBytes)) White
+if ($Choice) { Say ("  checkpoint {0} ({1}); another: install.ps1 -Checkpoint <{2}>" -f $Choice.name, $Choice.id, (($Manifest.checkpoints.choices | ForEach-Object { $_.id }) -join '|')) }
 $CacheFile = Join-Path $ModelsDir '.verified.json'
 $Cache = @{}
 if (Test-Path -LiteralPath $CacheFile) {
@@ -510,9 +532,11 @@ foreach ($f in $Files) {
     if ($got) { Set-Cached $key $dest $sha; $counts.got++ } else { $Bad += $key }
     Save-Cache
 }
-# The server loads every *.safetensors in these folders: anything else there (an older version's file) must go
+# The server loads every *.safetensors in these folders: anything else there (an older version's file, the other
+# checkpoint's shards) must go, but only once every file of this one is in place, so a failed download or switch
+# leaves the files that worked (as the app's ModelInstaller does)
 $known = @{}; foreach ($f in $Files) { $known[('{0}\{1}' -f $f.dir, $f.name).ToLowerInvariant()] = $true }
-foreach ($d in @($Files | ForEach-Object { [string]$_.dir } | Sort-Object -Unique)) {
+foreach ($d in @($Files | Where-Object { $Bad.Count -eq 0 } | ForEach-Object { [string]$_.dir } | Sort-Object -Unique)) {
     foreach ($x in @(Get-ChildItem -LiteralPath (Join-Path $ModelsDir $d) -File -ErrorAction SilentlyContinue |
                      Where-Object { $_.Name -like '*.safetensors' -or $_.Name -like '*.safetensors.part' })) {
         $rel = ('{0}\{1}' -f $d, $x.Name).ToLowerInvariant()
@@ -522,7 +546,9 @@ foreach ($d in @($Files | ForEach-Object { [string]$_.dir } | Sort-Object -Uniqu
         }
     }
 }
-foreach ($k in @($Cache.Keys)) { if (-not $known.ContainsKey(($k -replace '/', '\').ToLowerInvariant())) { $Cache.Remove($k) } }
+if ($Bad.Count -eq 0) {
+    foreach ($k in @($Cache.Keys)) { if (-not $known.ContainsKey(($k -replace '/', '\').ToLowerInvariant())) { $Cache.Remove($k) } }
+}
 Save-Cache
 
 # ---- Shortcuts ----------------------------------------------------------------------------------------------------

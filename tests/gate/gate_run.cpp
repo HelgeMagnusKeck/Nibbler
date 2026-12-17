@@ -13,6 +13,9 @@
 // --stage takes the groups of NIBBLER_STAGE2 (gdn, attn, attn_q, attn_k, attn_v, attn_o, shared, hc, head); the
 // engine variable NIBBLER_GATE_LAYERS=a-b moves the attn parts and the shared expert to model layers a..b.
 //
+// Engine variable of the D3 emulation (tests/gate/README.md "D3 again"; score mode, NIBBLER_SCORE_FORM=prompt):
+// NIBBLER_GATE_DFAKE=[mx8|i8g32|cp][w|bf], the K8 chunk products' rows (and with w / bf their weights) emulated.
+//
 // --force <dir>: forced routing, every position uses the routed experts of <dir>/<set>.experts (the reference's,
 // written by every run): the gate's precise form (tests/gate/README.md).
 //

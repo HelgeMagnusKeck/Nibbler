@@ -12,6 +12,7 @@ f32 outputs and give `out_proj` its f32 input r. Library `fp4_kern_gdn`, header 
 | `window(L, s)` | (32 heads, max_slots) x 384 | per slot: loads S[h] once into the registers of 8 consumer warps, replays the slot's pending rows (Lazy commit, below) and writes S, then runs THE step for its own rows in order, then the gated RMS norm r = o * rsqrt(mean(o^2) + 1e-6) * norm.weight * sigmoid(z). 4 producer warps stage the rows into shared memory and do the norm. Writes S and hist for its own rows only for `kInPlace` slots |
 | `commit(L, s)` | (32 heads, max_slots) x 384 | per non-in-place slot: replays rows 0..keep-1 from staging with the same step, writes S, hist <- last three of (hist, m_0..m_{keep-1}). keep = 0 is a no-op. The engine no longer uses it (lazy commit); tests and timing do |
 | `chunk(L, s)` | (32 heads, max_slots) x 384, clusters of 2 | the prompt path (design A16, milestone M3): prep fused into an in-place window. Per slot, every row: conv, gates, step, r; then S and hist. Reads m, z, b, a directly; no staging, no qs |
+| `chunk_wy(L, s)` | (32 heads, max_slots) x 384, clusters of 2, 95 KB dynamic shared memory | chunk()'s job in chunked (WY) form on tensor cores, 16 rows per step, f16 operands, f32 sums and state; not bit-identical (engine `prompt_gdnc`, default off; "Chunked form on tensor cores" below) |
 
 ### The step
 
@@ -153,9 +154,9 @@ A16's ~2 us per token is below even that.
 - Chunk: the producers were the limit (consumers waited 26-35% at FULL): every `__fdiv_rn` (in each sigmoid) has a
   slow-path branch, and each branch ends a block the scheduler cannot overlap, so the 32 sigmoids of a tile ran as
   serial latency chains. Now branch-free (below) and done for all 8 rows at once: 0.81-0.98 -> 0.50-0.56 us per token.
-- Not done: only 32 of the 48 SMs work (one value head per CTA; the norm needs the whole head); the q, k conv is done
-  by both CTAs of a key head (could be shared through DSMEM); 8 producer warps (512 threads caps registers at 128, the
-  consumers use ~127).
+- Not done: only 32 of the 48 SMs work (one value head per CTA; the norm needs the whole head); the q, k conv was done
+  by both CTAs of a key head (shared through DSMEM since 2026-12-16, "q / k once per key head"); 8 producer warps
+  (512 threads caps registers at 128, the consumers use ~127).
 - The scan kernels compute the FULL / EMPTY barrier ids (`kBarFull + b`) in a register, so ptxas reserves all 16
   named barriers (`EIATTR_NUM_BARRIERS 16`; src/kern/prod README "Barriers"). That alone allows one CTA per SM, but
   384 threads x 127-168 registers (49-64 K of the SM's 64 K) allow only one anyway: constant ids would change
@@ -197,6 +198,135 @@ and the 32 that find no free SM hold 2/3 of the work until the scan ends: nothin
 row order instead, without the cross-job cp.async pipeline (its cost not measured apart); the scan on all 48 SMs
 was tried before (branch pr-gdn, "Chunk on all SMs" there: +0.5 %, within noise).
 
+## q / k once per key head (2026-12-16, built in 09588c7 / readgap7; tested exact, no speed number of its own)
+
+The two CTAs of a `chunk()` cluster (value heads 2 kh and 2 kh + 1) used to compute the same q and k of key head kh
+twice: producer warps 0 and 1 of each ran the conv, SiLU and L2 norm. Now (docs/research/basalt-0.8-gdn.md R3) warp 0
+of cluster rank 0 computes q and warp 1 of rank 1 computes k; each stores its rows into its own stage and into the
+sibling's (DSMEM, `st.shared::cluster`). The sibling's warp of the same index waits instead of computing, then arrives
+on FULL as before, so the consumers and the rest of the pipeline are unchanged. Per stage two mbarriers per CTA: `in`
+(32 releasing arrivals, one per sender lane after its stores; the receiver waits with acquire, parity = (t / 2) & 1)
+and `back` (one arrival from the sibling's receiver after its EMPTY barrier, only for tiles that will be refilled, so
+no arrival reaches a CTA that has left; the sender waits on it before it overwrites the sibling's stage). The
+barriers are initialised before a cluster barrier at the start of the kernel.
+- Exact: the same functions on the same values (conv weights and hist of key head kh, the same m rows) in the CTA
+  that computes them; the other CTA receives the bits. On readgap7 `kern_gdn_tests check` (PASS 4,062) and
+  `forward_tests prompt identity short long` (PASS 57) showed no difference (docs/research/basalt-0.8-plan.md).
+- Expected gain: one of the three conv + L2 producer jobs per CTA is gone (producers ~16.5 % of the scan's issue
+  slots, research note estimate 0.3-1 us per token). Not measured on its own: an A B B A against
+  `NIBBLER_GDN_KSHARE=0` is not recorded.
+- `NIBBLER_GDN_KSHARE=0` (read once, at the first `chunk()` call) launches the old form.
+
+## Chunked form on tensor cores (2026-12-16, built in 1e158b5, measured; engine `prompt_gdnc`, default off)
+
+docs/research/basalt-0.8-gdn.md R1, plan step 2 item C. `chunk_wy()` takes the same `Layer` and `Slot` table as
+`chunk()` (outputs r / out16, o_debug, S, hist, the snapshot inside the chunk, the progress words of the row-gated
+out_proj) and the same launch contract (S loaded before the wait, clusters of 2 for hist), but
+runs the delta rule in the chunk form of spec 02 4.4: runs of 16 rows, per run and value head from the state S0 at its
+start, with G_t = dec_0 .. dec_t and P[t][s] = dec_{s+1} .. dec_t (products of dec, never quotients; 0 above the
+diagonal):
+
+- X_Q = Q S0, X_K = K S0 (one product [Q; K] S0, 32 x 128 x 128); R = V - diag(G) X_K;
+- D = T R with T = (I + A)^-1 diag(beta), A[t][s] = beta_t P[t][s] (k_t . k_s) for s < t: forward substitution in f32;
+- O = diag(G) X_Q + M D with M[t][s] = P[t][s] (q_t . k_s) for s <= t;
+- S = G_15 S0 + K^T diag(P[15][.]) D, accumulated into the f32 state by the mma itself (the state is never rounded,
+  only the operands of its increment).
+
+Layout: one CTA per value head (32 CTAs, as `chunk()`), 8 consumer warps own the state transposed (S^T[j][i], warp w
+the value columns 16 w .. 16 w + 15) as f32 accumulators of m16n8 tiles, 64 floats per thread. A pair of accumulator
+tiles is exactly the A fragment of an m16k16 product, so the state turns into its f16 operand with 32 conversions per
+run and no shuffles. Per run and warp: 32 mma for [Q; K] S0, 2 for D, 2 for O, 16 for the update (m16n8k16 f16, f32
+sums); q and k by ldmatrix, K^T by ldmatrix.trans. 4 producer warps: warps 0..2 run conv + SiLU (+ L2 norm, as f16)
+of q, k, v from a 3-stage cp.async ring of m rows (8 rows per stage, so two stages are always in flight), warp 3 the
+gates and P; then warp 0 builds M (QK^T on mma), warp 1 T (KK^T on mma, the solve in f32 on 16 lanes); all four do
+the gated RMS norm of the run before last (z loaded before they wait) and r leaves once, as bf16 (out16) or f32.
+Everything per run stays in shared memory (two stages: q, k as f16, v and o as f32, T, M, P, G, beta); nothing goes
+through DRAM but m, z in and r out.
+
+- Padded rows of the last run get q = k = v = 0, beta = 0, dec = 1: d = 0 and they change neither the state nor any
+  row. The snapshot (Slot::snap = k) is the run's state after row k - 1: G_k S0 + K^T diag(P[k][.]) D, 16 more mma
+  into temporaries, once per chunk; its hist as in `chunk()`.
+- Why f16, not BF16: the same mma rate, 10 instead of 7 mantissa bits. Ranges: |S| <= ~1.2, q and k are normalised, R
+  and D are of the size of v (spec 02 4.7). `split` (NIBBLER_GDNC_SPLIT=1, read once; the test runs both) adds the
+  rounding rest of S0 as a second f16 operand (hi + lo): the reads of the state become nearly f32-exact for 32 more
+  mma per run and warp. Default off until the gate says it is needed.
+- Not exact: a read with it is no longer bit-identical to `chunk()` or to decoding, and differs from a read cut into
+  other chunks (the run grid starts at each chunk's first row). The same launch gives the same bits (fixed fragment
+  and summation orders). Decode, windows and commits keep the serial scan.
+- Cost model (estimates): the products are ~0.9 M multiply-adds per run and head, under ~1.4 us per run on the tensor
+  cores of one SM; the producers issue ~2,000 instructions per warp and run. The floor is the bytes: m, z in and r out
+  = 56 KB per row and layer (0.84 ms per 4,096-row layer at 272 GB/s).
+  Against `chunk()`'s 2.25-2.6 ms per 4,096-row layer that is ~1.4-1.7 ms less scan, of which the row-gated out_proj
+  gives back part (it overlapped the long scan on the 16 free SMs). Expected 5-9 us per token of ~160 (3-6 % read
+  speed), as the research note. Measured (src/engine README "GDN scan in chunked form"): 18.7 -> 8.5 us per token
+  for 30 layers at 4,096 rows; reads A B B A +3.6-5.1 % (`prompt_r16` on both sides); the gate passes against F.
+- Built: 168 registers, 60 bytes of spill stores in the producer path (the conv weights, reloaded a few times per run),
+  none in the consumers' run. `kern_gdn_tests wy`: below.
+
+Test (`kern_gdn_tests wy`, part of the default run): the fixtures' real rows in a shuffled order, from the FP64
+reference state after 96 tokens, lengths 16, 37, 300, 1,000 and 4,096 with snapshots inside a run (21, 150, 997,
+4,093) and at the end (16), one f16 half and hi + lo: r, o, S and the snapshot's S against
+`chunk()` within 5e-2 of the largest value and 1e-2 rms (relative; errors printed), hist and the snapshot's hist
+bit-identical, no row after the chunk written; the same launch twice bit-identical; two slots and an idle one in one
+launch with progress words (all done, idle state untouched); from S = 0 against the FP64 fixture. Then the prompt
+timing at 1,024 and 4,096 rows: chunk, chunk_wy (one half, hi + lo).
+
+### Value columns over more CTAs: measured, not built (2026-12-17)
+
+The idea (from another engine, whose scan runs 128-256 CTAs of 16-32 value columns each): split each head's value
+columns over 2 or more CTAs so that the scan uses all 48 SMs, not 32. Before building it we measured what it could
+win with throwaway variants of `wy_kernel` (`kern_gdn_tests prompt 4096`, us per token and layer, same session,
+order 0 1 2 3 0):
+
+| variant | us/token/layer |
+| --- | ---: |
+| chunk_wy as built | 0.285, 0.285 |
+| consumers do nothing (no tensor-core work, no state) | 0.271 |
+| producers copy m instead of conv, SiLU, L2 norm, M and T | 0.257 |
+| both: only the loads, the norm and the stores are left | 0.257 |
+
+The kernel is limited by its loads and stores: 64 KB per token and layer in 0.257 us is 249 GB/s, against 284 GB/s
+for a plain read. All of the consumers' work costs 5 % of the kernel, and that 5 % is the most a column split could
+save. That is 0.4 us per token over 30 layers, about 0.3 % of a whole read, well below the 10 % drift between runs. It
+would also cost a lot. One CTA fills an SM: 168 registers x 384 threads use the whole register file, plus 95 KB of
+shared memory. So 64 CTAs would either run in two waves or need half the registers and shared memory each, and 48
+SMs cannot share 64 or 128 equal CTAs evenly. Each slice would also redo the q and k conv, M and T, unless they
+were shared through DSMEM. The out_proj that now runs on the 16 idle SMs behind the scan would lose those SMs too.
+Not built.
+
+### Decode: conv in the in_proj epilogue, not pursued (2026-12-17)
+
+The other engine runs the causal conv and the history update inside its in_proj product. In our decode round the
+conv is not a kernel of its own. It runs in `prep`, together with SiLU, the q/k L2 norm, the gates and the staging
+for the lazy commit, and the history shift runs inside `window` / `commit`. Moving only the conv into the in_proj
+epilogue would not remove any launch. `prep` would still be needed: the L2 norm needs all 128 channels of a head
+after the conv, but an NVFP4 in_proj CTA owns only a slice of them, and the gates and staging remain. Moving the rest
+of prep into the scan was measured on 2026-12-09 (`prep_window`, docs/research/decode-round-profile.md): -14 us per
+round at 1 request, slower with more slots, dropped.
+
+### Wide decode windows: the scan's share, no exact faster form built (2026-12-17)
+
+The engine's wide copy rounds (src/engine README "Wide copy rounds") run `prep` + `window` on 64 or 128 rows. The GDN
+family of such a round (`engine_wide_tests profile approx`, serving stage set; scan only and products only measured by
+dropping the other part from the family graph, a throwaway build) splits as:
+
+| rows | GDN family | prep + window | in_proj + out_proj (+ rounding) |
+| ---: | ---: | ---: | ---: |
+| 32 | 4.3 ms | 1.09 ms | 3.16 ms |
+| 64 | 8.5 ms | 1.97 ms | 6.97 ms (K8 out_proj as two 32-row slices) |
+| 128 | 9.9 ms | 3.81 ms | 6.70 ms |
+
+So the sequential scan is 3.8 of the 9.9 ms at 128 rows (plus the lazy commit's replay of the kept rows in the next
+round), not most of it. Its rows must stay in order: a row's state is the previous row's state after one step, and the
+step's arithmetic (spec 02, S02 order, the fixed summation trees above) is what makes a row's bits independent of W.
+The chunked WY form is faster but not bit-identical (`chunk_wy`, design A2 rejects it for the same reason), so it is out
+for decode windows, where wide and narrow rounds must give the same tokens. The one exact lever left is the value
+column split ("Value columns over more CTAs" above): columns are independent in the step, so 32 heads x 3 column
+slices (96 CTAs, 2 per SM) would use all 48 SMs and could take the scan from ~3.8 to ~2.6 ms at 128 rows (~2 % of the
+round), at the cost of a second kernel layout (the norm needs the whole head: a cluster exchange) and smaller CTAs.
+Not built; the engine instead sends 64-row K8 products to the int8 tiles (products 6.97 -> ~5.0 ms at 64 rows,
+src/engine).
+
 ## Exactness of the prompt path (design A2, A16, section 16)
 
 The design rejects the chunked WY / low-rank form ("breaks F4"): A16 makes the prompt path the token-serial scan, so a
@@ -204,6 +334,11 @@ token's bits do not depend on how the prompt was cut or on whether it was decode
 (tested). The chunked form would not save arithmetic either (same multiply-adds per token); it only moves them onto
 tensor cores (TF32 / BF16), which are not exact: spec 02 4.4 gives FP32 chunk-64 vs FP64 9.5e-7 against 7.0e-7 for
 the recurrent form. Measured distance of this kernel's recurrence to FP64 is in Correctness below.
+
+Because the scan is token-serial, the state after any row of a chunk exists in the registers. `Slot::snap` = k with
+`Layer::snap` (2026-12-16) stores it there after row k - 1 (S) and at the end (hist of rows k - 3 .. k - 1): a
+conversation snapshot inside a chunk (src/engine README "Snapshot inside the chunk"). One warp-uniform compare per row
+in chunk mode; window and commit are not touched.
 
 ## Correctness (`kern_gdn_tests check`, real weights of layers 0 and 1, 96 tokens)
 

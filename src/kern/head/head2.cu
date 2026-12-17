@@ -672,10 +672,11 @@ bool valid_approx(const Head2& m) {
 
 // The approximate head's screen and threshold (Head2::approx): y of every id into out (prod on the f16 rows of prep),
 // the chunk maxima, tau = the approx-th largest y of each row (screened and full rows).
+// screened: y is there already (head2_screen_rows).
 cudaError_t launch_screen(const Head2& m, int ncap, const int* n_live, const Scr& s, float* out, int ldo, int k,
-                          const int* k_row, const int* ex, cudaStream_t st, bool pdl) {
+                          const int* k_row, const int* ex, cudaStream_t st, bool pdl, bool screened = false) {
     cudaError_t e;
-    if ((e = prod(m.screen, XFmt::x16, s.x16, H, out, ldo, ncap, n_live, st, pdl)) != cudaSuccess) return e;
+    if (!screened && (e = prod(m.screen, XFmt::x16, s.x16, H, out, ldo, ncap, n_live, st, pdl)) != cudaSuccess) return e;
     if ((e = go(chunkmax_kernel, dim3(kChunks, ncap), kCmThreads, st, pdl, static_cast<const float*>(out), ldo, ncap, n_live, s)) !=
         cudaSuccess)
         return e;
@@ -728,9 +729,10 @@ cudaError_t head2_convert(void* lm_head, float2* table, cudaStream_t st) {
 }
 
 cudaError_t head2(const Head2& m, XFmt xf, const void* h, int ldh, int ncap, const int* n_live, int k, const int* k_row,
-                  const int* full_rows, const HeadOut& out, int* full_out, void* scratch, cudaStream_t st, bool pdl) {
+                  const int* full_rows, const HeadOut& out, int* full_out, void* scratch, cudaStream_t st, bool pdl,
+                  bool screened) {
     if (!m.planes || !m.table || !h || ncap < 1 || ncap > R || k < 1 || k > kHeadMaxK || !valid_out(out, k) || !scratch ||
-        ldh < H || ldh % 8 || !valid_approx(m))
+        ldh < H || ldh % 8 || !valid_approx(m) || (screened && !m.approx))
         return cudaErrorInvalidValue;
     const Scr s = split(scratch);
     const uint8_t* p = static_cast<const uint8_t*>(m.planes);
@@ -738,7 +740,8 @@ cudaError_t head2(const Head2& m, XFmt xf, const void* h, int ldh, int ncap, con
     const int* ex = m.exact_full ? full_rows : nullptr;   // full rows (logprobs) keep the exact head
     if ((e = launch_prep(xf, h, ldh, ncap, n_live, full_rows, 0, s, st, pdl)) != cudaSuccess) return e;
     if (m.approx) {
-        if ((e = launch_screen(m, ncap, n_live, s, out.logits, out.ldl, k, k_row, ex, st, pdl)) != cudaSuccess) return e;
+        if ((e = launch_screen(m, ncap, n_live, s, out.logits, out.ldl, k, k_row, ex, st, pdl, screened)) != cudaSuccess)
+            return e;
     } else {
         if ((e = launch_pass1<true>(m, ncap, n_live, s, out.logits, out.ldl, st, pdl)) != cudaSuccess) return e;
         if ((e = go(tau_kernel, dim3(ncap), kTauThreads, st, pdl, static_cast<const float*>(out.logits), out.ldl, m.table, ncap,
@@ -755,6 +758,15 @@ cudaError_t head2(const Head2& m, XFmt xf, const void* h, int ldh, int ncap, con
     if ((e = go(rank_kernel, dim3(ncap), kRankThreads, st, pdl, ncap, n_live, k, k_row, s, out, full_out)) != cudaSuccess) return e;
     if ((e = launch_full(m, ncap, n_live, s, out.logits, out.ldl, ex, st, pdl)) != cudaSuccess) return e;
     return head_select_rows(ncap, n_live, s.need, k, out, s.sel, st, pdl);
+}
+
+// prep's f16 rows are cvt.rn of the f32 values, the rounding prod_round_rows(WFmt::nvfp4) does inside prod_rows; and
+// prod_rows gives every row prod's bits. So y equals launch_screen's product row by row.
+cudaError_t head2_screen_rows(const Head2& m, const float* h, int ldh, int ncap, const int* n_live, float* y, int ldy,
+                              uint16_t* x16, cudaStream_t st, bool pdl) {
+    if (!m.approx || !valid_approx(m) || !h || !y || !x16 || ncap < 1 || ldh < H || ldh % 8 || ldy < V || ldy % 4)
+        return cudaErrorInvalidValue;
+    return prod_rows(m.screen, XFmt::f32, h, ldh, y, ldy, ncap, n_live, st, pdl, x16);
 }
 
 cudaError_t head2_full(const Head2& m, XFmt xf, const void* h, int ldh, int ncap, const int* n_live, int k, const HeadOut& out,

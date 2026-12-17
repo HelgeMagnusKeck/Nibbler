@@ -288,6 +288,21 @@ ms, 5,064 -> 5,304 tok/s (-4.5 %); 32,768 tokens 7,113 (6,759) -> 6,956 (6,774) 
 the run-to-run spread is 5 % and more there, one run of each fell by 15 %). Decode (`forward_tests drafted m5`, one
 run each): drafting off 77.5 / 77.4 tok/s, equal (y is 64 KB per decode call).
 
+### The combine inside the next hc read: not done (2026-12-16, analysis only)
+
+Plan item 6 (docs/research basalt-0.8-plan, hc-dense H4) would sum the 8 routed rows and the gated shared row in
+hc's `read_chunk` prep instead of in shared down's epilogue, so the combined row `out` (f32, 8 KB) never goes to
+DRAM. With the same bits it saves no bytes: the combine's last step is fma(sigmoid(z), s, acc) on the shared
+expert's f32 value s, so shared down would have to store s as f32 (8 KB per row) where it stores `out` today, and
+prep would read s where it reads `out`. Per row and MoE read: today y 32 KB (f16 y) + out written 8 + read 8; fused
+s written 8 + y 32 + s read 8. Equal. Basalt saves the round trip because its shared row and block output are BF16
+(not our bits). The fused form would also move the y reads (8 MB per 256-row sub-chunk) into hc's prep, whose
+sub-chunk plan (R 8 MB, y 2 MB, xg 4 MB, 5 MB prefetched for the next sub-chunk, hc README) already fills the 24 MiB
+L2 and whose down and up already carry DRAM time; up re-folds R' from y, so the combined row would need another
+2 MB per sub-chunk in the workspace. Layer 0's output is read by `ple::mix_rows`, not by an hc read. An exact way to
+keep `out` out of DRAM is running shared down per hc sub-chunk (out stays in L2, discarded after up), a change
+of both APIs and of the shared down's grid (64 tiles on 48 SMs per sub-chunk); not attempted.
+
 ## Shared expert as K8 (stage 2, design A6; M9)
 
 `MoeLayer::sh_gu8` / `sh_dn8` (`K8Matrix`, src/kern/prod k8.h): when `sh_gu8.w` is set, the shared expert's gate+up
@@ -586,3 +601,93 @@ H4 5,703 / 5,544 / 6,121 / 6,232 tok/s (medians 5,889 vs 5,912: no clear gain); 
 same build (up to 15 %) is larger than the 4,096-token difference.
 Not tried yet for H4: 128-column tiles (half the transcode per mma), a cheaper code maximum (integer max over the
 nibbles instead of the conversions), fewer registers for the down path.
+
+## Memory access of the prompt path (2026-12-16, built in 09588c7; tested exact, no speed number of its own)
+
+W4A8 down epilogue (`a8::expert_kernel`, f16 y = stage 2 moe_y): a lane holds rows g and g + 8 of two columns, so
+each 2-byte store instruction wrote 16 of a column's 32 bytes (every y sector asked for twice: about 2,048 store
+requests per row and layer for 32 KB of y). Now each lane packs its two f16 values (to_f16 as `y_store`), takes rows
+2 g, 2 g + 1 of one column from two lanes by `__shfl_sync` and stores one 4-byte word: an instruction writes 4 whole
+column sectors (1,024 requests per row and layer, half the store instructions, 4 shuffles per tile pair more). f32 y
+keeps the old stores (already whole sectors). Covered by `kern_moe_tests` (prompt against decode bits, moe_a8 forms)
+and `forward_tests prompt` identity.
+
+Checked, not changed: the x quantiser (`quant_x8`) writes 8-byte codes, 8 lanes fill a 64-byte step block. The H4 h
+codes (4-byte words, 8 bytes per warp and pair of a 64-byte block, filled by 8 warps: 4 requests per sector, ~0.5K
+extra requests per row and layer; fixing it needs a CTA exchange). Shared expert and ExpertFusedT stores go through
+tile_core's epilogue: f32 outputs fill whole sectors (8 rows of a column per instruction), 16-bit h rows half
+sectors completed by the next m16 tile. The combine reads y as 8 adjacent values per column (L1 serves the second
+half).
+
+## k4x2 routed experts in K8 prompt chunks (`MoeLayer::a4`, engine `prompt_k4x2`, 2026-12-16; option, on by default since 2026-12-17)
+
+docs/research/basalt-0.8-experts.md change 1, prompt side only. `moe_prompt()` with `MoeLayer::a4` set runs the routed
+experts with x and h as two NVFP4 terms each, both products on `kind::mxf4nvf4` m16n8k64 with the weights exactly as
+stored (codes and E4M3 scales of the checkpoint, K3 fragment order: no transcode, no LUT). `moe()` ignores it: the
+engine sets it only in its K8 prompt chunks (`CoreOptions::prompt_k4x2`), whose numerics already differ from decode,
+so no decode kernel exists. It takes precedence over `a8` in `moe_prompt()`.
+
+- Arithmetic (moe_a8.cuh "k4x2"): per 16-value block with largest magnitude m and the layer's input_scale s (sx for
+  x, sh for h; one value for all 256 experts, checked at load), r6 = RN(1 / (6 s)) on the host: k = E4M3(m r6) (RN,
+  satfinite), q = k s, inv = RN(1 / q), code = E2M1(v inv) (RN, satfinite), residual RN(v - value(code) q) (one fma);
+  term 1 is the same on term 0's residual. x is the f16 row; h = f16(silu(c g) (c u)) as A16 rounds it. Per K step
+  term 0's mma, then term 1's, one chain over K; the epilogue multiplies by weight_scale_2 s. This is the pr-moe8
+  prototype's a4x2c form except r6 (a product instead of the division m / 6s; ties may round differently).
+- Row form (moe.h `moe_a4_row_bytes`): K code bytes (per step 64 bytes, lane t's 16: term 0 values 8t.., 32+8t..,
+  then term 1), then K / 8 scale bytes (per step term 0's 4 blocks, term 1's 4). x: 2,304 B per row in `s.xq`
+  (`xq4_kernel`, one CTA per row); h: 576 B per slot in `s.h`. The scratch's `xq` is now sized for the larger of the
+  W4A8 and k4x2 rows (2,304 instead of 2,112 B per row).
+- Kernel: `a8::expert_kernel` in form `kK4` (moe_a8_prompt.cuh; same job list, lag, `qdone` waits, 4 warps x 32 rows,
+  64-column tiles, 2 CTAs per SM, 202-204 registers, no stack, 43 KB of shared memory). The activations' block scales
+  (64 columns x 32 B per 4 steps) ride in the A scale ring's cadence. h is quantised in the gate+up epilogue inside the
+  warp: its two m16 tiles are one 16-unit block of down's K step, so the block maximum is 3 shuffles; each lane packs
+  its 8 nibbles of an n8 tile (4 term + 2 pp + mi) and an 8 x 8 nibble transpose among the lanes of one t (3
+  shuffles) gives every lane one 4-byte word of the row. No shared memory, no CTA barrier in the epilogue.
+
+Tests (`kern_moe_tests promptk4`, layers 0 and 20, 1,024 rows): y of the 128 pairs of 16 rows against a host
+emulation of the same arithmetic (float64 sums of the exact operands): rel. rms 2.08e-4 / 2.07e-4 (worst pair 2.2e-4:
+the f16 y rounding, as H4's 2.08e-4); a second call gives the same bits. Block output against A16: rel. rms 0.0126 /
+0.0120 (H4: 0.0402 / 0.0393). `check`, `prompt16`, `prompta8q` pass unchanged (the scratch change).
+
+Speed (`kern_moe_tests speedk4`, layer 0, y f16, H4 and k4x2 in A B B A order twice, best of each run's 5; the routed
+stage = x quantiser + kernel):
+
+| Rows | routed stage H4 | k4x2 | block H4 | k4x2 |
+| --- | --- | --- | --- | --- |
+| 4,096 | 3,112-3,755 us | 3,011-3,046 (-3 % to -19 %) | 5,298-5,384 | 4,608-4,722 (-13 %) |
+| 8,192 | 6,110-7,070 | 4,702-5,170 (-23 %) | 9,209-10,105 | 7,708-8,325 (-16 %) |
+| 16,384 | 12,994-13,069 | 9,812-10,843 (-24.5 %) | 19,009-19,296 | 16,100-16,416 (-15 %) |
+
+(H4's first run at 4,096 rows, on a cool GPU, was 3,112; its other three 3,658-3,755.) In the engine (nsys of
+`forward_tests prompt speed 32768 chunk=16384` with the serving set, kv8, `prompt_r16`, `prompt_gdnc`; exclusive time,
+two reads each): `expert_kernel` 29.7 -> 20.2 us per token, the x quantiser 1.0 in both; the other stages also ran
+5-7 % faster in the k4x2 profile (GPU clock), so about -8 us per token from k4x2.
+
+Engine (`CoreOptions::prompt_k4x2` 1 / 0 / -1 = `NIBBLER_PROMPT_K4X2=1`; server `--prompt-k4x2`, Settings::prompt_k4x2;
+not yet in start-nibbler.ps1 or the app): the K8 chunk graphs (`pk8` in `record_chunk`, reads of `prompt_k8_min`
+tokens and more; score graphs with `NIBBLER_SCORE_FORM=prompt`) pass `moe_prompt` a copy of the layer with `a4` set;
+`describe_layers` fills `sx`, `sh` from the experts' input_scale (the start fails with the option on if a layer's
+experts do not share them). Rows are quantised one by one, so a K8 read does not depend on where its chunks are cut:
+`forward_tests cache k8` passes 59/59 with it on and off (with `NIBBLER_PROMPT_K8_MIN=0`, so the reads are K8).
+
+Reads (`forward_tests prompt speed 4096 32768 chunk=16384`, serving set + kv8, `prompt_r16` and `prompt_gdnc` on,
+median of 3 per run; three series, other agents' GPU jobs ran between the runs, so the spread is 5-10 %):
+
+| Series | H4 (k4x2 off) 4K / 32K tok/s | k4x2 4K / 32K tok/s |
+| --- | --- | --- |
+| A B B A | 7,197 / 6,715 (57 C), 4,670 / 5,884 (outlier) | 7,598 / 6,954, 7,394 / 6,785 (73-76 C) |
+| A B B A B A A B | 7,361 / 7,337 (53 C), 6,968 / 6,485, 7,050 / 6,653, 6,839 / 6,595 | 6,575 / 7,033, 7,203 / 6,950, 7,293 / 6,720, 6,783 / 6,815 |
+| B A A B | 7,165 / 6,782, 6,586 / 6,936 | 7,649 / 7,566 (56 C), 7,610 / 7,254 |
+
+Runs at the same temperature (64-67 C): 32K H4 6,485-6,936, k4x2 6,720-7,254, about +4-5 %; 4K from no gain to
++10 %. The first run of a series is cooler and faster whichever form it is.
+
+Gate (`NIBBLER_SCORE_FORM=prompt`, serving set without kv8, against F, cumulative bounds):
+
+| | forced KLD < 2048 (95 %) | p99 | top-1 decided | forced dNLL (95 %) | free dNLL output (95 %) | safe steps lost |
+| --- | --- | --- | --- | --- | --- | --- |
+| S (k4x2 off) | 0.0185 (0.0221: over 0.02) | 0.182 | 0.99721 | -0.0230 (-0.0191) | -0.0064 (+0.0045) | 0.43 % |
+| k4x2 | 0.0115 (0.0144) | 0.104 | 0.99842 | -0.0127 (-0.0093) | -0.0104 (-0.0010) | 0.36 % |
+| k4x2 + prompt_r16 + prompt_gdnc | 0.0108 (0.0131) | 0.099 | 0.99821 | -0.0111 (-0.0078) | -0.0018 (+0.0065) | 0.41 % |
+
+k4x2 moves the K8 prompt form towards F (KLD -38 %, dNLL nearer 0), as the M-A measurement predicted.

@@ -32,7 +32,7 @@ You do not need to download it by hand. Nibbler's installer (the
 | File | `dense-nvfp4.safetensors`, 764,667,344 bytes |
 | SHA-256 | `5c2bc46f42e4836af9ee2988d58f532e0ede9373112c968990c3d8aa89870417` |
 | Tensors | 780: weights in NVFP4 (E2M1 values, E4M3 scales per 16 values, one FP32 scale per matrix) |
-| Used with | RadixArk/Qwen4-35B-A3B-NVFP4 at commit `7d83fac3c8f038eebf69d6373e332853fb5001a7` |
+| Used with | RadixArk/Qwen4-35B-A3B-NVFP4 at commit `7d83fac3c8f038eebf69d6373e332853fb5001a7`, or nvidia/Qwen4-35B-A3B-NVFP4 at commit `8e5a3e908c39c939720386f56dccabdcc4da79d1` (the same 16-bit layers, byte for byte) |
 
 Nibbler uses 4-bit weights only for the matrices where its quality gate allows them. It reads the others from the
 checkpoint and runs them in 8 bits.

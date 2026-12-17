@@ -11,7 +11,8 @@
 // the flag 0 against today's path (bits). dump / cmpdump: every output of a fixed window and prompt chunk, written by
 // one build and compared byte for byte by another; tprep: prep's time per layer (A B across builds).
 //
-// usage: kern_qsa_tests [check|prompt|rope3|time [ctx]|tprompt [ctx [tile]]|tprep|dump <file>|cmpdump <file>|all]
+// usage: kern_qsa_tests [check|prompt|prompt16|rope3|time [ctx]|tprompt [ctx [tile]]|tsel [ctx ...]|tprep|dump <file>|
+//        cmpdump <file>|all]
 //        (default all; exit 1 on any mismatch)
 #include "src/kern/qsa/qsa.h"
 
@@ -47,6 +48,12 @@ namespace {
 int g_fail = 0;
 // The KV format under test: int8 pages (qsa.h kv8) when NIBBLER_STAGE2 lists kv8, as the engine reads it.
 bool g_kv8 = false;
+// prompt16 / tsel: prompt chunks with Layer::a16 (kv8 rows that select in the A16 form). Their u is checked against
+// float64 within g_u_bound instead of bit for bit against the single rows.
+bool g_a16 = false;
+// u against float64, relative to the row's largest |u|: 1e-4 for the exact forms (q and P as hi + lo); A16 rounds q
+// and P once to bf16 (2^-9 relative each), so 2^-7 (two bf16 half-ulps per operand plus the f32 softmax)
+double g_u_bound = 1e-4;
 
 void check(bool ok, const char* fmt, ...) {
     va_list ap;
@@ -295,14 +302,21 @@ __global__ void late_keep_kernel(qsa::Slot* slots, int n, int keep) {
 }
 
 // ---- GPU state ----------------------------------------------------------------------------------------------------
-constexpr int kRowsCap = 8, kMaxSlots = 8, kMaxStates = 8, kPoolPages = 520, kLdPages = kPoolPages;
-constexpr int kLdScores = 32768, kHistRows = 4094;   // history batches not a multiple of 4: groups straddle them
+// Window rows: 32, as the engine's windows; tdecode 128, as its wide copy rounds (several passes of bound16)
+int g_rows_cap = 32;
+constexpr int kMaxSlots = 8, kMaxStates = 8;
+constexpr int kHistRows = 4094;   // history batches not a multiple of 4: groups straddle them
+// Pool pages (= page table stride) and the score scratch stride: tprompt beyond 131,072 positions raises them (main).
+int g_pool_pages = 520, g_ld_scores = 32768;
+// tdecode (Key16): the pool gets the f16 copy of the group keys (block g_pool_pages: the leaves'), every Layer of the
+// test writes it (prep), and a leaf_kv buffer for the draft tree's leaves
+bool g_key16 = false;
 constexpr int kHistCols = 2 * qsa::kKv + qsa::kIk;    // k | v | ik
 
 struct Gpu {
     uint8_t* pool = nullptr;
     int32_t* pages = nullptr;
-    std::vector<int32_t> h_pages = std::vector<int32_t>((size_t)kMaxStates * kLdPages, -1);
+    std::vector<int32_t> h_pages = std::vector<int32_t>((size_t)kMaxStates * g_pool_pages, -1);
     std::vector<int> free_pages;
     float* tail = nullptr;
     float *proj = nullptr, *hist = nullptr;
@@ -312,36 +326,42 @@ struct Gpu {
     uint32_t* hist_d = nullptr;
     qsa::Slot* slots = nullptr;
     qsa::Slot* slots_hist = nullptr;
+    uint8_t* ikey16 = nullptr;     // Key16 copy (g_key16), (g_pool_pages + 1) blocks
+    uint8_t* leaf_kv = nullptr;  // [10][kLeafKvBytes] (g_key16)
     cudaStream_t s = nullptr;
     LayerData* data[2] = {};
     std::mt19937 rng{12345};
 
     void init(LayerData* L3, LayerData* L23) {
         data[0] = L3, data[1] = L23;
-        CK(cudaMalloc(&pool, (size_t)kPoolPages * qsa::page_bytes(g_kv8)));
+        CK(cudaMalloc(&pool, (size_t)g_pool_pages * qsa::page_bytes(g_kv8)));
         CK(cudaMalloc(&pages, h_pages.size() * 4));
         CK(cudaMalloc(&tail, (size_t)kMaxStates * qsa::kTailFloats * 4));
-        CK(cudaMalloc(&proj, (size_t)kRowsCap * kProj * 4));
+        CK(cudaMalloc(&proj, (size_t)g_rows_cap * kProj * 4));
         CK(cudaMalloc(&hist, (size_t)kHistRows * kHistCols * 4));
-        CK(cudaMalloc(&qn, qsa::scratch_qn(kRowsCap) * 4));
-        CK(cudaMalloc(&iq, qsa::scratch_iq(kRowsCap) * 4));
-        CK(cudaMalloc(&scores, (size_t)kRowsCap * kLdScores * 4));
-        CK(cudaMalloc(&sel, (size_t)kRowsCap * qsa::kBudget * 4));
+        CK(cudaMalloc(&qn, qsa::scratch_qn(g_rows_cap) * 4));
+        CK(cudaMalloc(&iq, qsa::scratch_iq(g_rows_cap) * 4));
+        CK(cudaMalloc(&scores, (size_t)g_rows_cap * g_ld_scores * 4));
+        CK(cudaMalloc(&sel, (size_t)g_rows_cap * qsa::kBudget * 4));
         CK(cudaMalloc(&hist_d, qsa::scratch_hist(kHistRows) * 4));
-        CK(cudaMalloc(&part_o, qsa::scratch_part_o(kRowsCap) * 4));
-        CK(cudaMalloc(&part_ml, qsa::scratch_part_ml(kRowsCap) * 4));
-        CK(cudaMalloc(&rwin, (size_t)qsa::kLayers * qsa::scratch_rwin(kRowsCap) * 4));
+        CK(cudaMalloc(&part_o, qsa::scratch_part_o(g_rows_cap) * 4));
+        CK(cudaMalloc(&part_ml, qsa::scratch_part_ml(g_rows_cap) * 4));
+        CK(cudaMalloc(&rwin, (size_t)qsa::kLayers * qsa::scratch_rwin(g_rows_cap) * 4));
         CK(cudaMalloc(&rwin_hist, (size_t)qsa::kLayers * qsa::scratch_rwin(kHistRows) * 4));
-        CK(cudaMalloc(&out, (size_t)kRowsCap * qsa::kOut * 4));
+        CK(cudaMalloc(&out, (size_t)g_rows_cap * qsa::kOut * 4));
         CK(cudaMalloc(&slots, kMaxSlots * sizeof(qsa::Slot)));
         CK(cudaMalloc(&slots_hist, sizeof(qsa::Slot)));
         CK(cudaStreamCreate(&s));   // blocking: orders the plain cudaMemcpy calls of the test with the kernels
-        CK(cudaMemset(scores, 0xFF, (size_t)kRowsCap * kLdScores * 4));
+        CK(cudaMemset(scores, 0xFF, (size_t)g_rows_cap * g_ld_scores * 4));
+        if (g_key16) {
+            CK(cudaMalloc(&ikey16, (size_t)(g_pool_pages + 1) * qsa::kK16Page));
+            CK(cudaMalloc(&leaf_kv, (size_t)qsa::kLayers * qsa::kLeafKvBytes));
+        }
         reset();
     }
     // Forget all states; pages are handed out again in a fresh random order (the kernels must follow the table).
     void reset() {
-        free_pages.resize(kPoolPages);
+        free_pages.resize(g_pool_pages);
         std::iota(free_pages.begin(), free_pages.end(), 0);
         std::shuffle(free_pages.begin(), free_pages.end(), rng);
         std::fill(h_pages.begin(), h_pages.end(), -1);
@@ -354,7 +374,7 @@ struct Gpu {
             std::exit(1);
         }
         for (int i = 0; i < np; ++i) {
-            h_pages[(size_t)state * kLdPages + i] = free_pages.back();
+            h_pages[(size_t)state * g_pool_pages + i] = free_pages.back();
             free_pages.pop_back();
         }
         CK(cudaMemcpy(pages, h_pages.data(), h_pages.size() * 4, cudaMemcpyHostToDevice));
@@ -372,13 +392,14 @@ struct Gpu {
         L.k = proj + kOffK, L.ld_k = kProj;
         L.v = proj + kOffV, L.ld_v = kProj;
         L.ik = proj + kOffIk, L.ld_ik = kProj;
-        L.pool = pool, L.pages = pages, L.ld_pages = kLdPages, L.tail = tail;
-        L.qn = qn, L.iq = iq, L.scores = scores, L.ld_scores = kLdScores, L.sel = sel, L.hist = hist_d;
+        L.pool = pool, L.pages = pages, L.ld_pages = g_pool_pages, L.tail = tail;
+        L.qn = qn, L.iq = iq, L.scores = scores, L.ld_scores = g_ld_scores, L.sel = sel, L.hist = hist_d;
         L.part_o = part_o, L.part_ml = part_ml;
-        L.rwin = rwin + (size_t)l * qsa::scratch_rwin(kRowsCap);
+        L.rwin = rwin + (size_t)l * qsa::scratch_rwin(g_rows_cap);
         L.out = out, L.ld_out = qsa::kOut;
         L.slots = slots, L.max_slots = kMaxSlots;
         L.kv8 = g_kv8;
+        if (ikey16) L.ikey16 = ikey16, L.ikey16_leaf = g_pool_pages, L.leaf_kv = leaf_kv + (size_t)l * qsa::kLeafKvBytes;
         return L;
     }
     qsa::Commit commit_args(const qsa::Slot* sl, int max_slots, const float* rw, size_t stride) const {
@@ -427,12 +448,12 @@ struct Gpu {
     // One layer block of every pool page, as the host sees it: [page][layer_bytes].
     std::vector<uint8_t> read_layer(int l) const {
         const size_t lb = qsa::layer_bytes(g_kv8);
-        std::vector<uint8_t> h((size_t)kPoolPages * lb);
-        CK(cudaMemcpy2D(h.data(), lb, pool + (size_t)l * lb, qsa::page_bytes(g_kv8), lb, kPoolPages, cudaMemcpyDeviceToHost));
+        std::vector<uint8_t> h((size_t)g_pool_pages * lb);
+        CK(cudaMemcpy2D(h.data(), lb, pool + (size_t)l * lb, qsa::page_bytes(g_kv8), lb, g_pool_pages, cudaMemcpyDeviceToHost));
         return h;
     }
     const uint8_t* block(const std::vector<uint8_t>& lay, int state, int pos) const {
-        return lay.data() + (size_t)h_pages[(size_t)state * kLdPages + pos / qsa::kPageTokens] * qsa::layer_bytes(g_kv8);
+        return lay.data() + (size_t)h_pages[(size_t)state * g_pool_pages + pos / qsa::kPageTokens] * qsa::layer_bytes(g_kv8);
     }
     // A cell's K or V values as BF16 bits: as stored (stage 1), or decoded from kv8's codes (exactly the bf16 values
     // the kernels decode to); byte-equal cells hold equal values.
@@ -454,7 +475,7 @@ struct Gpu {
         return reinterpret_cast<const float*>(block(lay, state, 4 * g) + qsa::layer_kg(g_kv8)) + (size_t)(g % 64) * 128;
     }
     float* kg_dev(int l, int state, int g) const {
-        const int page = h_pages[(size_t)state * kLdPages + 4 * g / qsa::kPageTokens];
+        const int page = h_pages[(size_t)state * g_pool_pages + 4 * g / qsa::kPageTokens];
         return reinterpret_cast<float*>(pool + (size_t)page * qsa::page_bytes(g_kv8) + (size_t)l * qsa::layer_bytes(g_kv8) +
                                         qsa::layer_kg(g_kv8)) + (size_t)(g % 64) * 128;
     }
@@ -475,8 +496,8 @@ WinOut grab(const Gpu& G, int l, int rows) {
     w.qn = G.d2h(G.qn, qsa::scratch_qn(rows));
     w.iq = G.d2h(G.iq, qsa::scratch_iq(rows));
     w.out = G.d2h(G.out, (size_t)rows * qsa::kOut);
-    w.rwin = G.d2h(G.rwin + (size_t)l * qsa::scratch_rwin(kRowsCap), qsa::scratch_rwin(rows));
-    w.scores = G.d2h(G.scores, (size_t)rows * kLdScores);
+    w.rwin = G.d2h(G.rwin + (size_t)l * qsa::scratch_rwin(g_rows_cap), qsa::scratch_rwin(rows));
+    w.scores = G.d2h(G.scores, (size_t)rows * g_ld_scores);
     w.sel.resize((size_t)rows * qsa::kBudget);
     CK(cudaMemcpy(w.sel.data(), G.sel, w.sel.size() * 4, cudaMemcpyDeviceToHost));
     return w;
@@ -548,7 +569,7 @@ void check_window(Gpu& G, int l, int budget, const std::vector<RowSpec>& rows, c
             ++st.selecting;
             for (int h = 0; h < 4; ++h) st.iq.add(&W.iq[(r * 4 + h) * 128], t.iq[h], 128);
             const float* iqg = &W.iq[r * 4 * 128];
-            const float* sc = &W.scores[r * kLdScores];
+            const float* sc = &W.scores[r * g_ld_scores];
             std::vector<double> s64(cg);
             for (int g = 0; g < cg; ++g) {
                 const float* k = G.kg(lay, R.state, g);
@@ -617,7 +638,7 @@ void check_window(Gpu& G, int l, int budget, const std::vector<RowSpec>& rows, c
 
 void print_stats(const char* name, const Stats& st) {
     const bool ok = st.q.max_rel < 1e-5 && st.k_bad == 0 && st.v_bad == 0 && st.r_bad == 0 && st.kg.max_rel < 1e-5 &&
-                    st.iq.max_rel < 1e-5 && st.score_bad == 0 && st.sel_bad == 0 && st.u.max_rel < 1e-4 &&
+                    st.iq.max_rel < 1e-5 && st.score_bad == 0 && st.sel_bad == 0 && st.u.max_rel < g_u_bound &&
                     st.score64.max_rel < 1e-6;
     check(ok,
           "%-34s rows %ld: q %.1e, K %.1e (%ld off), V %ld off, r %ld off, KG %.1e, iq %.1e, scores %ld (%ld off "
@@ -687,7 +708,7 @@ void test_anchor(Gpu& G, const std::map<std::string, Arr>& fx) {
     G.upload_slots(sl);
     for (int budget : {512, 1}) {
         qsa::Layer L = G.layer(0, budget);   // layer slot 0 uses layer 3's norms
-        CK(qsa::forward(L, kRowsCap, G.s));
+        CK(qsa::forward(L, g_rows_cap, G.s));
         CK(cudaStreamSynchronize(G.s));
         const WinOut W = grab(G, 0, 8);
         if (budget == 512) {   // forward() with out16 (an NVFP4 o_proj): u unchanged, out16 = f16(bf16(u)) (store_u)
@@ -695,7 +716,7 @@ void test_anchor(Gpu& G, const std::map<std::string, Arr>& fx) {
             CK(cudaMalloc(&d16, (size_t)8 * qsa::kOut * 2));
             qsa::Layer L16 = L;
             L16.out16 = d16, L16.ld_out16 = qsa::kOut, L16.out16_h = true;
-            CK(qsa::forward(L16, kRowsCap, G.s));
+            CK(qsa::forward(L16, g_rows_cap, G.s));
             CK(cudaStreamSynchronize(G.s));
             const WinOut W2 = grab(G, 0, 8);
             std::vector<uint16_t> h16((size_t)8 * qsa::kOut);
@@ -753,8 +774,8 @@ void test_anchor(Gpu& G, const std::map<std::string, Arr>& fx) {
         if (budget == 1) {
             iq.add(&W.iq[7 * 512], Aiq + 7 * 512, 512);
             const double* s7 = fx.at("A.score7").p<double>();
-            const double es = std::max(std::fabs(W.scores[7 * kLdScores] - s7[0]) / s7[0],
-                                       std::fabs(W.scores[7 * kLdScores + 1] - s7[1]) / s7[1]);
+            const double es = std::max(std::fabs(W.scores[7 * g_ld_scores] - s7[0]) / s7[0],
+                                       std::fabs(W.scores[7 * g_ld_scores + 1] - s7[1]) / s7[1]);
             ok = ok && iq.max_rel < 1e-5 && es < 1e-5 && W.sel[7 * qsa::kBudget] == 1;
             check(ok, "spec 03 4.14 anchors, budget 1 group: q %.1e, K %.1e, V %.1e, r %.1e, KG %.1e, u %.1e (%.1e vs "
                       "an f64 cache), token 7: iq %.1e, scores %.1e, selects group %d (want 1)",
@@ -783,13 +804,16 @@ float half_f(uint32_t h) {
 }
 
 // A prompt tile's score row after the two passes (qsa.cu, bound_kernel and pick_kernel): the f16 lower bounds lb at
-// u16 index g; from float kLdScores / 2 on the candidate count, L, the row's width W, then (group, exact score) per
+// u16 index g; from float g_ld_scores / 2 on the candidate count, L, the row's width W, then (group, exact score) per
 // candidate. A row with too many candidates holds every group's exact score instead. exact: the twin's scores; sel:
 // the row's selection. Counts bounds that miss (lb <= s <= U = the next f16 above lb x (1 + 2^-19) + W, and U < L
 // for every group that is not a candidate), and candidates' scores that differ or selected groups that are not
 // candidates.
 struct TileCheck {
     long rows = 0, cand = 0, exact = 0, all = 0, bad_bound = 0, bad_exact = 0;
+    // pick's one-pass gather (gather_wave): S = {g : lb >= c0}, the count of the histogram bins from c0's up, rows
+    // with |S| over kWaveCap = 8,192 (those take the older gather); host arithmetic in double (statistics only)
+    long s_rows = 0, s_sum = 0, s_max = 0, s_bound_sum = 0, s_over = 0;
 };
 void check_tile_row(const float* row, const float* exact, int cg, const int32_t* sel, TileCheck& c) {
     ++c.rows;
@@ -798,11 +822,29 @@ void check_tile_row(const float* row, const float* exact, int cg, const int32_t*
         return;
     }
     const uint16_t* lb = reinterpret_cast<const uint16_t*>(row);
-    const uint32_t* list = reinterpret_cast<const uint32_t*>(row) + kLdScores / 2;
+    const uint32_t* list = reinterpret_cast<const uint32_t*>(row) + g_ld_scores / 2;
     const uint32_t nc = list[0];
     float L, W;
     std::memcpy(&L, &list[1], 4);
     std::memcpy(&W, &list[2], 4);
+    {
+        std::vector<long> h(256);
+        for (int g = 0; g < cg; ++g) ++h[lb[g] >> 8];
+        int B = 0;
+        for (long acc = 0, b = 255; b >= 0; acc += h[b--])
+            if (acc + h[b] >= qsa::kBudget) {
+                B = (int)b;
+                break;
+            }
+        const double lmin = half_f((uint32_t)B << 8);
+        uint32_t c0 = 0;
+        while (c0 < 0x7bff && (double)half_f(c0 + 1) * (1 + std::ldexp(1.0, -19)) + W < lmin) ++c0;
+        long bound = 0, n = 0;
+        for (int b = (int)(c0 >> 8); b < 256; ++b) bound += h[b];
+        for (int g = 0; g < cg; ++g) n += lb[g] >= c0;
+        ++c.s_rows, c.s_sum += n, c.s_bound_sum += bound, c.s_max = std::max(c.s_max, n);
+        c.s_over += n > 8192;
+    }
     if (nc < (uint32_t)qsa::kBudget || nc > (uint32_t)cg) {
         ++c.bad_exact;
         return;
@@ -881,7 +923,7 @@ void test_case(Gpu& G, const char* name, const std::vector<SlotSpec>& spec, int 
         G.upload_slots(sl);
         G.gen_window(l, sl, seqs);
         const qsa::Layer L = G.layer(l, qsa::kBudget);
-        CK(qsa::forward(L, kRowsCap, G.s));
+        CK(qsa::forward(L, g_rows_cap, G.s));
         CK(cudaStreamSynchronize(G.s));
         WinOut W = grab(G, l, nrows);
         lay = G.read_layer(l);
@@ -902,7 +944,7 @@ void test_case(Gpu& G, const char* name, const std::vector<SlotSpec>& spec, int 
             G.upload_slots(sk);
             late_keep_kernel<<<1, 32, 0, G.s>>>(G.slots, (int)sk.size(), k);
             CK(cudaGetLastError());
-            CK(qsa::commit(G.commit_args(G.slots, kMaxSlots, G.rwin, qsa::scratch_rwin(kRowsCap)), G.s));
+            CK(qsa::commit(G.commit_args(G.slots, kMaxSlots, G.rwin, qsa::scratch_rwin(g_rows_cap)), G.s));
             CK(cudaStreamSynchronize(G.s));
             tail_win[k] = G.d2h(G.tail, tail0.size());
         }
@@ -910,7 +952,7 @@ void test_case(Gpu& G, const char* name, const std::vector<SlotSpec>& spec, int 
         CK(cudaMemcpy(G.tail, tail0.data(), tail0.size() * 4, cudaMemcpyHostToDevice));
         std::vector<uint8_t> junk(qsa::kCellBytes, 0x7F);
         for (const RowSpec& R : rows) {
-            const int page = G.h_pages[(size_t)R.state * kLdPages + R.pos / qsa::kPageTokens];
+            const int page = G.h_pages[(size_t)R.state * g_pool_pages + R.pos / qsa::kPageTokens];
             uint8_t* blk = G.pool + (size_t)page * qsa::page_bytes(g_kv8) + (size_t)l * qsa::layer_bytes(g_kv8);
             const size_t ci = (size_t)R.pos % qsa::kPageTokens;
             for (int j = 0; j < 2; ++j)
@@ -937,7 +979,7 @@ void test_case(Gpu& G, const char* name, const std::vector<SlotSpec>& spec, int 
                 G.upload_slots(one);
                 G.gen_window(l, one, {seqs[si]});
                 CK(qsa::forward(L, 1, G.s));
-                CK(qsa::commit(G.commit_args(G.slots, kMaxSlots, G.rwin, qsa::scratch_rwin(kRowsCap)), G.s));
+                CK(qsa::commit(G.commit_args(G.slots, kMaxSlots, G.rwin, qsa::scratch_rwin(g_rows_cap)), G.s));
                 CK(cudaStreamSynchronize(G.s));
                 const WinOut S = grab(G, l, 1);
                 const int cg = (rows[r].pos + 1) / 4;
@@ -946,7 +988,7 @@ void test_case(Gpu& G, const char* name, const std::vector<SlotSpec>& spec, int 
                             same_bits(&S.rwin[0], &W.rwin[(size_t)r * 128], 128);
                 if (cg > qsa::kBudget)
                     same = same && same_bits(&S.iq[0], &W.iq[(size_t)r * 512], 512) &&
-                           same_bits(&S.scores[0], &W.scores[(size_t)r * kLdScores], cg) &&
+                           same_bits(&S.scores[0], &W.scores[(size_t)r * g_ld_scores], cg) &&
                            std::memcmp(&S.sel[0], &W.sel[(size_t)r * 512], 512 * 4) == 0;
                 diff_rows += !same;
                 // TAIL after i + 1 single rows of this slot = window commit with keep i + 1 (other slots untouched)
@@ -981,6 +1023,7 @@ struct PromptBufs {   // scratch for one prompt chunk of up to kPromptCap rows (
     float *proj = nullptr, *qn = nullptr, *iq = nullptr, *out = nullptr, *rwin = nullptr, *scores = nullptr;
     int32_t* sel = nullptr;
     uint32_t* hist = nullptr;
+    uint8_t* kg16 = nullptr;   // bound form 3's f16 group keys and norms
     void init() {
         if (proj) return;
         CK(cudaMalloc(&proj, (size_t)kPromptCap * kProj * 4));
@@ -989,8 +1032,9 @@ struct PromptBufs {   // scratch for one prompt chunk of up to kPromptCap rows (
         CK(cudaMalloc(&out, (size_t)kPromptCap * qsa::kOut * 4));
         CK(cudaMalloc(&rwin, (size_t)qsa::kLayers * qsa::scratch_rwin(kPromptCap) * 4));
         CK(cudaMalloc(&sel, (size_t)kPromptCap * qsa::kBudget * 4));
-        CK(cudaMalloc(&scores, (size_t)kPromptTileMax * kLdScores * 4));   // one tile of rows
+        CK(cudaMalloc(&scores, (size_t)kPromptTileMax * g_ld_scores * 4));   // one tile of rows
         CK(cudaMalloc(&hist, qsa::scratch_hist(kPromptTileMax) * 4));
+        CK(cudaMalloc(&kg16, qsa::scratch_kg16(g_ld_scores)));
     }
     // Layer l's arguments for a chunk whose projections are in proj (row r = chunk row r).
     qsa::Layer layer(const Gpu& G, int l) const {
@@ -998,6 +1042,8 @@ struct PromptBufs {   // scratch for one prompt chunk of up to kPromptCap rows (
         L.q = proj, L.k = proj + kOffK, L.v = proj + kOffV, L.ik = proj + kOffIk;
         L.qn = qn, L.iq = iq, L.out = out, L.sel = sel, L.scores = scores, L.hist = hist;
         L.part_o = nullptr, L.part_ml = nullptr;   // not used by prompt()
+        L.a16 = g_a16;
+        L.kg16 = kg16;
         L.rwin = rwin + (size_t)l * qsa::scratch_rwin(kPromptCap);
         return L;
     }
@@ -1018,7 +1064,9 @@ template <class T> std::vector<T> d2h_rows(const T* d, int row, int n, size_t pe
 //    midpoint, or untouched.
 // 2: every group group 0 with 1-ulp noise (more candidates than pick_kernel keeps: every group is scored exactly).
 // 3: as 1, with one element near the top of f16 (+-6e4) or beyond it (+-1e5) where 1 leaves keys untouched (m mod 4
-//    = 0): infinite f16 keys and norms; such keys widen every row's bound (W): every group is a candidate.
+//    = 0): infinite f16 keys and norms; such keys widen every row's bound (W): every group is a candidate. (Those
+//    groups are 12 j + 2, all even, so this kind plants only 6e4: kept as it was.)
+// 4: as 3 with 1e5 in every second such group (j odd): infinite f16 keys, W = +inf.
 void plant_keys(Gpu& G, int l, int ng, int kind) {
     const auto lay = G.read_layer(l);
     std::mt19937 rng(1234 + l + kind);
@@ -1035,8 +1083,8 @@ void plant_keys(Gpu& G, int l, int ng, int kind) {
             }
         } else if (m == 1) {
             k = prev;
-        } else if (g / 3 % 4 == 0 && kind == 3) {
-            k[rng() % 128] = ((rng() & 1) ? 1.f : -1.f) * ((g & 1) ? 1e5f : 6e4f);
+        } else if (g / 3 % 4 == 0 && kind >= 3) {
+            k[rng() % 128] = ((rng() & 1) ? 1.f : -1.f) * (((kind == 4 ? g / 12 : g) & 1) ? 1e5f : 6e4f);
         } else if (g / 3 % 4 == 1) {
             for (int i = 0; i < 32; ++i) k[rng() % 128] = std::ldexp((float)(rng() % 1000) - 500.f, -30);
         } else if (g / 3 % 4 == 2) {
@@ -1107,10 +1155,12 @@ void test_prompt(Gpu& G, const char* name, int seq, int p0, int np, int tile, in
         // the last tile's scores are still in the tile scratch: the exact ones must equal the single rows' scores bit
         // for bit, the others' bounds hold them
         const int last_t0 = (np - 1) / tile * tile;
-        const std::vector<float> tile_scores = d2h_rows(g_pb.scores, 0, np - last_t0, kLdScores);
+        const std::vector<float> tile_scores = d2h_rows(g_pb.scores, 0, np - last_t0, g_ld_scores);
         TileCheck tc;
         // each checked row alone: TAIL as a single row at p would see it, then forward(1 row)
         long diff_rows = 0;
+        Err a16_vs_exact;   // A16 rows: u against the exact form's (the single row's) u
+        long a16_rows = 0;
         const qsa::Layer L1 = G.layer(l, qsa::kBudget);
         for (size_t k = 0; k < rows.size(); ++k) {
             const int p = rows[k].pos;
@@ -1125,14 +1175,22 @@ void test_prompt(Gpu& G, const char* name, int seq, int p0, int np, int tile, in
             CK(cudaStreamSynchronize(G.s));
             const WinOut S = grab(G, l, 1);
             const int cg = (p + 1) / 4;
-            bool same = same_bits(&S.qn[0], &W.qn[k * 4096], 4096) && same_bits(&S.out[0], &W.out[k * 4096], 4096) &&
+            // A16: a selecting row's u is the A16 form's, not the single row's bits (dense rows still are)
+            const bool a16_row = g_a16 && g_kv8 && cg > qsa::kBudget;
+            if (a16_row) {
+                std::vector<double> sd(S.out.begin(), S.out.begin() + 4096);
+                a16_vs_exact.add(&W.out[k * 4096], sd.data(), 4096);
+                ++a16_rows;
+            }
+            bool same = same_bits(&S.qn[0], &W.qn[k * 4096], 4096) &&
+                        (a16_row || same_bits(&S.out[0], &W.out[k * 4096], 4096)) &&
                         same_bits(&S.rwin[0], &W.rwin[k * 128], 128);
             if (cg > qsa::kBudget)
                 same = same && same_bits(&S.iq[0], &W.iq[k * 512], 512) &&
                        std::memcmp(&S.sel[0], &W.sel[k * 512], 512 * 4) == 0;
             diff_rows += !same;
             if (cg > qsa::kBudget && rows_i[k] >= last_t0)
-                check_tile_row(&tile_scores[(size_t)(rows_i[k] - last_t0) * kLdScores], &S.scores[0], cg,
+                check_tile_row(&tile_scores[(size_t)(rows_i[k] - last_t0) * g_ld_scores], &S.scores[0], cg,
                                &W.sel[k * 512], tc);
             W.scores.insert(W.scores.end(), S.scores.begin(), S.scores.end());   // the chunk keeps only one tile
         }
@@ -1149,6 +1207,9 @@ void test_prompt(Gpu& G, const char* name, int seq, int p0, int np, int tile, in
         char nm2[128];
         std::snprintf(nm2, sizeof nm2, "%s (%zu of %d rows)", nm, rows.size(), np);
         print_stats(nm2, st);
+        if (a16_rows)
+            std::printf("A16 %-34s %ld selecting rows: u against the exact form's u %.2e (relative to the row's largest)\n",
+                        nm, a16_rows, a16_vs_exact.max_rel);
         check(diff_rows == 0 && diff_cells == 0 && tail_bad == 0 && tc.bad_bound == 0 && tc.bad_exact == 0,
               "%-34s chunk vs single rows: %ld of %zu rows, %ld cells/keys differ in any bit; TAIL %ld off; "
               "last tile: %ld rows, %.0f candidates, %.0f exact per row (%ld rows all), bounds %ld off, exact %ld off",
@@ -1157,7 +1218,19 @@ void test_prompt(Gpu& G, const char* name, int seq, int p0, int np, int tile, in
     }
 }
 
-// One prompt chunk of np rows ending at context ctx, all 10 layers in one graph: us per layer and rows per second.
+// pick's form for prompt() (qsa::set_pick_wave_min): NIBBLER_PICK_WAVE_MIN=<groups> (main), else the library's.
+int g_wave_min = qsa::kPickWaveMin;
+// bound's form (qsa::set_bound_form): NIBBLER_BOUND_FORM=<0|1|2> (main), else qsa::kBoundFormDefault.
+// NIBBLER_TPROMPT_AB=bound<A>: tprompt's two graphs differ in bound's form (A, then g_bound_form; "bound" alone: A = 0)
+// instead of pick's, both with pick's form g_wave_min.
+int g_bound_form = qsa::kBoundFormDefault;
+bool g_ab_bound = false;
+int g_ab_bound_a = 0;
+
+// One prompt chunk of np rows ending at context ctx, all 10 layers in one graph: us per layer and rows per second,
+// for pick's two forms (the pick of 2026-12-09 and today's, one graph each, launched A B B A in one process). Then
+// both forms' bounds and candidates (layer 9, every 32nd row of the last tile) and, layer by layer, their selections
+// and outputs for every row of the chunk: they must be the same bits.
 void time_prompt(Gpu& G, int ctx, int np, int tile) {
     g_pb.init();
     G.reset();
@@ -1168,30 +1241,54 @@ void time_prompt(Gpu& G, int ctx, int np, int tile) {
     CK(cudaGetLastError());
     std::vector<qsa::Layer> Ls;
     for (int l = 0; l < qsa::kLayers; ++l) Ls.push_back(g_pb.layer(G, l));
-    cudaGraph_t g;
-    cudaGraphExec_t ge;
-    CK(cudaStreamBeginCapture(G.s, cudaStreamCaptureModeThreadLocal));
-    for (const auto& L : Ls) CK(qsa::prompt(L, np, tile, G.s));
-    CK(cudaStreamEndCapture(G.s, &g));
-    CK(cudaGraphInstantiate(&ge, g, 0));
+    const int form[2] = {g_ab_bound ? g_wave_min : -1, g_wave_min};
+    const int bform[2] = {g_ab_bound ? g_ab_bound_a : g_bound_form, g_bound_form};
+    static char bname[2][16];
+    std::snprintf(bname[0], 16, "bound f%d", bform[0]);
+    std::snprintf(bname[1], 16, "bound f%d", bform[1]);
+    const char* fname[2] = {g_ab_bound ? bname[0] : "pick 12-09", g_ab_bound ? bname[1] : "pick now"};
+    cudaGraphExec_t ge[2];
+    for (int v = 0; v < 2; ++v) {
+        qsa::set_pick_wave_min(form[v]);
+        qsa::set_bound_form(bform[v]);
+        cudaGraph_t g;
+        CK(cudaStreamBeginCapture(G.s, cudaStreamCaptureModeThreadLocal));
+        for (const auto& L : Ls) CK(qsa::prompt(L, np, tile, G.s));
+        CK(cudaStreamEndCapture(G.s, &g));
+        CK(cudaGraphInstantiate(&ge[v], g, 0));
+        CK(cudaGraphDestroy(g));
+    }
+    qsa::set_pick_wave_min(g_wave_min);
+    qsa::set_bound_form(g_bound_form);
     cudaEvent_t a, b;
     CK(cudaEventCreate(&a));
     CK(cudaEventCreate(&b));
-    std::vector<float> ms;
-    for (int rep = 0; rep < 7; ++rep) {
+    auto once = [&](int v) {
         CK(cudaEventRecord(a, G.s));
-        CK(cudaGraphLaunch(ge, G.s));
+        CK(cudaGraphLaunch(ge[v], G.s));
         CK(cudaEventRecord(b, G.s));
         CK(cudaEventSynchronize(b));
         float t = 0;
         CK(cudaEventElapsedTime(&t, a, b));
-        if (rep >= 2) ms.push_back(t);
+        return t * 1000.0 / qsa::kLayers;
+    };
+    for (int v : {0, 1, 1, 0}) (void)once(v);
+    std::vector<double> us[2], ratio;
+    const int rounds = ctx > 131072 ? 3 : 6;
+    for (int round = 0; round < rounds; ++round) {   // A B B A
+        double x[2], y[2];
+        for (int v = 0; v < 2; ++v) x[v] = once(v);
+        for (int v = 1; v >= 0; --v) y[v] = once(v);
+        for (int v = 0; v < 2; ++v) us[v].push_back(x[v]), us[v].push_back(y[v]);
+        ratio.push_back((x[1] + y[1]) / (x[0] + y[0]));
     }
-    std::sort(ms.begin(), ms.end());
-    {   // the two passes' exact scores per row (layer 9, the last tile, every 32nd row)
+    for (auto& u : us) std::sort(u.begin(), u.end());
+    std::sort(ratio.begin(), ratio.end());
+    for (int v = 0; v < 2; ++v) {   // the scratch of the last tile is form v's after its run
+        (void)once(v);
         const auto lay = G.read_layer(qsa::kLayers - 1);
         const int t0 = (np - 1) / tile * tile;
-        const std::vector<float> sc = d2h_rows(g_pb.scores, 0, np - t0, kLdScores);
+        const std::vector<float> sc = d2h_rows(g_pb.scores, 0, np - t0, g_ld_scores);
         TileCheck tc;
         long groups = 0;
         for (int i = t0; i < np; i += 32) {
@@ -1201,21 +1298,20 @@ void time_prompt(Gpu& G, int ctx, int np, int tile) {
             const std::vector<int32_t> sel = d2h_rows(g_pb.sel, i, 1, qsa::kBudget);
             std::vector<float> ex(cg);
             for (int g = 0; g < cg; ++g) ex[g] = score_twin(iq.data(), G.kg(lay, 0, g));
-            check_tile_row(&sc[(size_t)(i - t0) * kLdScores], ex.data(), cg, sel.data(), tc);
+            check_tile_row(&sc[(size_t)(i - t0) * g_ld_scores], ex.data(), cg, sel.data(), tc);
             groups += cg;
         }
         if (tc.rows)
-            std::printf("CAND ctx %7d: %.0f candidates, %.0f scored exactly of %.0f groups per row (%ld of %ld rows "
-                        "all), bounds %ld off, exact %ld off\n", ctx, (double)tc.cand / tc.rows,
-                        (double)tc.exact / tc.rows, (double)groups / tc.rows, tc.all, tc.rows, tc.bad_bound,
-                        tc.bad_exact);
+            std::printf("CAND ctx %7d (%s): %.0f candidates, %.0f scored exactly of %.0f groups per row (%ld of %ld rows "
+                        "all), bounds %ld off, exact %ld off | S %.0f (max %ld, %ld rows over 8192), bins from c0's %.0f\n", ctx,
+                        fname[v], (double)tc.cand / tc.rows, (double)tc.exact / tc.rows, (double)groups / tc.rows,
+                        tc.all, tc.rows, tc.bad_bound, tc.bad_exact, tc.s_rows ? (double)tc.s_sum / tc.s_rows : 0.0,
+                        tc.s_max, tc.s_over, tc.s_rows ? (double)tc.s_bound_sum / tc.s_rows : 0.0);
         if (tc.bad_bound || tc.bad_exact) ++g_fail;
     }
     CK(cudaEventDestroy(a));
     CK(cudaEventDestroy(b));
-    CK(cudaGraphExecDestroy(ge));
-    CK(cudaGraphDestroy(g));
-    const double us = ms[ms.size() / 2] * 1000.0 / qsa::kLayers;
+    for (auto& x : ge) CK(cudaGraphExecDestroy(x));
     // How much 8 neighbouring selecting rows share (layer 9's selection): distinct groups of the 8 rows over 512, and
     // distinct groups per 16-group chunk (one 64-cell chunk of each row) over 16. 1 = all rows the same, 8 = disjoint.
     const std::vector<int32_t> sel = d2h_rows(g_pb.sel, 0, np, qsa::kBudget);
@@ -1233,11 +1329,102 @@ void time_prompt(Gpu& G, int ctx, int np, int tile) {
         }
         ++ng;
     }
-    std::printf("TIME prompt ctx %7d rows %4d tile %3d | %9.1f us per layer median (best %9.1f) | %7.2f us per row "
-                "per layer, %6.0f rows/s for 10 layers | 8-row union %.2f, per chunk %.2f\n",
-                ctx, np, tile, us, ms[0] * 1000.0 / qsa::kLayers, us / np, np / (us * qsa::kLayers) * 1e6,
-                ng ? u_all / ng : 0.0, ng ? u_chunk / ng : 0.0);
+    for (int v = 0; v < 2; ++v) {
+        const double med = us[v][us[v].size() / 2];
+        std::printf("TIME prompt ctx %7d rows %4d tile %3d %-10s | %9.1f us per layer median (best %9.1f) | %7.2f us per "
+                    "row per layer, %6.0f rows/s for 10 layers%s",
+                    ctx, np, tile, fname[v], med, us[v][0], med / np, np / (med * qsa::kLayers) * 1e6,
+                    v ? "" : "\n");
+    }
+    std::printf(" | now/12-09 per round: median %.3f, range %.3f .. %.3f | 8-row union %.2f, per chunk %.2f\n",
+                ratio[ratio.size() / 2], ratio.front(), ratio.back(), ng ? u_all / ng : 0.0, ng ? u_chunk / ng : 0.0);
+    // every row of the chunk, layer by layer: selection and u of the two forms bit for bit
+    long sel_rows = 0, out_rows = 0, rows_sel = 0;
+    for (int l = 0; l < qsa::kLayers; ++l) {
+        std::vector<int32_t> s2[2];
+        std::vector<float> o2[2];
+        for (int v = 0; v < 2; ++v) {
+            qsa::set_pick_wave_min(form[v]);
+            qsa::set_bound_form(bform[v]);
+            CK(qsa::prompt(Ls[l], np, tile, G.s));
+            CK(cudaStreamSynchronize(G.s));
+            s2[v] = d2h_rows(g_pb.sel, 0, np, qsa::kBudget);
+            o2[v] = d2h_rows(g_pb.out, 0, np, qsa::kOut);
+        }
+        for (int i = 0; i < np; ++i) {
+            if (((ctx - np + i + 1) >> 2) <= qsa::kBudget) continue;
+            ++rows_sel;
+            sel_rows += std::memcmp(&s2[0][(size_t)i * 512], &s2[1][(size_t)i * 512], 512 * 4) != 0;
+            out_rows += !same_bits(&o2[0][(size_t)i * qsa::kOut], &o2[1][(size_t)i * qsa::kOut], qsa::kOut);
+        }
+    }
+    qsa::set_pick_wave_min(g_wave_min);
+    qsa::set_bound_form(g_bound_form);
+    check(sel_rows == 0 && out_rows == 0,
+          "ctx %7d, %d rows, 10 layers: %s vs %s: %ld of %ld selecting rows' selections, %ld rows' u differ "
+          "in any bit", ctx, np, fname[1], fname[0], sel_rows, rows_sel, out_rows);
     std::fflush(stdout);
+}
+
+// The selecting rows' attention alone (qsa::prompt_sel, prompt()'s last launch) of one chunk of np rows ending at
+// ctx, 10 layers in one graph after one prompt() per layer: us per layer, exact form and A16 in turn (A B B A). Layer l reads its own pool block and the selection of layer 9
+// (sel and qn are shared scratch): the same access pattern as the engine's.
+void time_sel(Gpu& G, int ctx, int np, int tile) {
+    g_pb.init();
+    G.reset();
+    G.assign(0, ctx);
+    G.build_history(0, 100, 0, ctx - np);
+    G.upload_slots({{0, np, ctx - np, np, 0, {}}});
+    gen_kernel<<<np, 256, 0, G.s>>>(G.data_of(0).d_basis, Gpu::seed(100, 0), ctx - np, 0, kProj, g_pb.proj, kProj);
+    CK(cudaGetLastError());
+    for (int l = 0; l < qsa::kLayers; ++l) CK(qsa::prompt(g_pb.layer(G, l), np, tile, G.s));
+    CK(cudaStreamSynchronize(G.s));
+    cudaGraphExec_t ge[2];
+    for (int v = 0; v < 2; ++v) {
+        cudaGraph_t g;
+        CK(cudaStreamBeginCapture(G.s, cudaStreamCaptureModeThreadLocal));
+        for (int l = 0; l < qsa::kLayers; ++l) {
+            qsa::Layer L = g_pb.layer(G, l);
+            L.a16 = v == 1;
+            CK(qsa::prompt_sel(L, np, G.s));
+        }
+        CK(cudaStreamEndCapture(G.s, &g));
+        CK(cudaGraphInstantiate(&ge[v], g, 0));
+        CK(cudaGraphDestroy(g));
+    }
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
+    // one launch at a time in the order A B B A, 2 warm-ups each, then 12 rounds: drift and heat hit both alike
+    auto once = [&](int v) {
+        CK(cudaEventRecord(a, G.s));
+        CK(cudaGraphLaunch(ge[v], G.s));
+        CK(cudaEventRecord(b, G.s));
+        CK(cudaEventSynchronize(b));
+        float t = 0;
+        CK(cudaEventElapsedTime(&t, a, b));
+        return t * 1000.0 / qsa::kLayers;
+    };
+    for (int v : {0, 1, 0, 1}) (void)once(v);
+    std::vector<double> us[2], ratio[2];
+    for (int round = 0; round < 12; ++round) {   // A B B A
+        double x[2], y[2];
+        for (int v = 0; v < 2; ++v) x[v] = once(v);
+        for (int v = 1; v >= 0; --v) y[v] = once(v);
+        for (int v = 0; v < 2; ++v) us[v].push_back(x[v]), us[v].push_back(y[v]), ratio[v].push_back((x[v] + y[v]) / (x[0] + y[0]));
+    }
+    for (auto& u : us) std::sort(u.begin(), u.end());
+    for (auto& u : ratio) std::sort(u.begin(), u.end());
+    const char* nm[2] = {"exact", "A16"};
+    for (int v = 0; v < 2; ++v)
+        std::printf("TIME sel ctx %7d rows %4d (%s) %-5s | %9.1f us per layer median (best %9.1f) | /exact per round: "
+                    "median %.3f, range %.3f .. %.3f\n",
+                    ctx, np, g_kv8 ? "kv8" : "BF16", nm[v], us[v][us[v].size() / 2], us[v][0], ratio[v][ratio[v].size() / 2],
+                    ratio[v].front(), ratio[v].back());
+    std::fflush(stdout);
+    CK(cudaEventDestroy(a));
+    CK(cudaEventDestroy(b));
+    for (auto& x : ge) CK(cudaGraphExecDestroy(x));
 }
 
 // ---- timing ----------------------------------------------------------------------------------------------------
@@ -1267,7 +1454,7 @@ void time_case(Gpu& G, int ctx, int n) {
     for (int l = 0; l < qsa::kLayers; ++l) {
         G.gen_window(l, sl, seqs);   // the same projections buffer for all layers: the last layer's rows
         Ls.push_back(G.layer(l, qsa::kBudget));
-        Ls.back().rwin = G.rwin + (size_t)l * qsa::scratch_rwin(kRowsCap);
+        Ls.back().rwin = G.rwin + (size_t)l * qsa::scratch_rwin(g_rows_cap);
     }
     CK(cudaStreamSynchronize(G.s));
     for (auto& L : Ls) CK(qsa::forward(L, n, G.s));   // fills sel etc. so that kernel-only graphs read valid data
@@ -1343,6 +1530,262 @@ void time_case(Gpu& G, int ctx, int n) {
     std::fflush(stdout);
 }
 
+// ---- Key16: decode windows select from the f16 copy (tdecode) ---------------------------------------------------
+// f32 -> f16 bits, rounded to nearest even (overflow to inf), then f16 subnormals as +0: the kernels' f16x2_bits.
+uint32_t f16_host(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    x &= 0x7fffffffu;
+    uint32_t h;
+    if (x > 0x7f800000u) h = 0x7e00u;
+    else if (x >= 0x477ff000u) h = 0x7c00u;   // >= 65520: inf (and inf itself)
+    else if (x < 0x38800000u) h = (uint32_t)std::nearbyint(std::ldexp((double)std::fabs(f), 24));   // up to 0x400
+    else {
+        h = ((((x >> 23) - 127 + 15) << 10) | ((x & 0x7fffffu) >> 13));
+        const uint32_t rem = x & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
+    }
+    h |= sign;
+    return (h & 0x7c00u) ? h : 0u;
+}
+// A group key's copy (qsa.h Key16): 64 words in fragment order, and the real B1, B2 (double) its norms must bound.
+struct K16Twin {
+    uint32_t w[64];
+    double b1, b2;
+};
+K16Twin key16_twin(const float* k) {
+    K16Twin o{};
+    uint32_t h[128];
+    double a = 0, d = 0;
+    for (int i = 0; i < 128; ++i) {
+        h[i] = f16_host(k[i]);
+        const double dx = (double)k[i] - (double)half_f(h[i]);
+        a += (double)k[i] * k[i], d += dx * dx;
+    }
+    for (int t = 0; t < 4; ++t)
+        for (int kk = 0; kk < 8; ++kk)
+            for (int hf = 0; hf < 2; ++hf) {
+                const int d0 = 16 * kk + 2 * t + 8 * hf;
+                o.w[(t * 8 + kk) * 2 + hf] = h[d0] | (h[d0 + 1] << 16);
+            }
+    o.b1 = std::sqrt(a);
+    const double dn = std::sqrt(d);
+    o.b2 = dn + std::ldexp(1.0, -14) * (o.b1 + dn);
+    return o;
+}
+// The copy of group g (state 0, layer l) against the twin of its f32 key: words equal, norms >= the real values and
+// within 2^-20 of them (rounded-up sums of 128 squares). Returns the groups that differ.
+long check_copy(Gpu& G, int l, int state, int ng, std::vector<uint8_t>* planted_upload = nullptr) {
+    const auto lay = G.read_layer(l);
+    std::vector<uint8_t> blk(qsa::kK16Layer);
+    long bad = 0;
+    int cur_page = -1;
+    for (int g = 0; g < ng; ++g) {
+        const int page = G.h_pages[(size_t)state * g_pool_pages + 4 * g / qsa::kPageTokens];
+        if (page != cur_page) {
+            CK(cudaMemcpy(blk.data(), G.ikey16 + (size_t)page * qsa::kK16Page + (size_t)l * qsa::kK16Layer, blk.size(),
+                          cudaMemcpyDeviceToHost));
+            cur_page = page;
+        }
+        const K16Twin tw = key16_twin(G.kg(lay, state, g));
+        const uint8_t* e = blk.data() + (size_t)(g % 64) * 256;
+        float nb[2];
+        std::memcpy(nb, blk.data() + qsa::kK16Norms + (size_t)(g % 64) * 8, 8);
+        const bool fin = std::isfinite(tw.b1) && std::isfinite(tw.b2);
+        const bool ok = std::memcmp(e, tw.w, 256) == 0 &&
+                        (fin ? nb[0] >= tw.b1 && nb[1] >= tw.b2 && nb[0] <= tw.b1 * (1 + 0x1p-20) + 0x1p-90 &&
+                                   nb[1] <= tw.b2 * (1 + 0x1p-20) + 0x1p-90
+                             : !(nb[0] < INFINITY && nb[1] < INFINITY));
+        bad += !ok;
+    }
+    (void)planted_upload;
+    return bad;
+}
+// After plant_keys (f32 keys written from the host): their copies from the twin, norms rounded up from double.
+void plant_copies(Gpu& G, int l, int ng) {
+    const auto lay = G.read_layer(l);
+    for (int g = 1; g < ng; ++g) {
+        const K16Twin tw = key16_twin(G.kg(lay, 0, g));
+        const int page = G.h_pages[4 * g / qsa::kPageTokens];
+        uint8_t* blk = G.ikey16 + (size_t)page * qsa::kK16Page + (size_t)l * qsa::kK16Layer;
+        const float nb[2] = {std::nextafter(std::nextafter((float)tw.b1, INFINITY), INFINITY),
+                             std::nextafter(std::nextafter((float)tw.b2, INFINITY), INFINITY)};
+        CK(cudaMemcpy(blk + (size_t)(g % 64) * 256, tw.w, 256, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(blk + qsa::kK16Norms + (size_t)(g % 64) * 8, nb, 8, cudaMemcpyHostToDevice));
+    }
+}
+
+// One decode window at context ctx: slot 0 with n rows at ctx - n .. ctx - 1 (history before), optionally a leaf
+// entry beside row 1 (another token at ctx - n + 1) and planted keys (plant_keys' kinds). Layer by layer, the window
+// runs forward() with score + select (A) and with Key16's bound16 + pick (B) on the same inputs: the selections and
+// u of every row must be the same bits. B's bounds of every row of layer 9 (and of `brows` rows elsewhere) are checked
+// against the twin's exact scores (lb <= s <= U(lb), candidates, sure ones; check_tile_row). With timing: graphs of
+// 10 layers, A B B A, and each form's kernels (prefix graphs).
+void decode_case(Gpu& G, const char* name, int ctx, int n, bool leaf, int plant, bool timing) {
+    G.reset();
+    G.assign(0, ctx + 4);
+    G.build_history(0, 100, 0, ctx - n);
+    std::vector<qsa::Slot> sl{{0, n, ctx - n, n, 0, 0, 0, 0}};
+    std::vector<int> seqs{100};
+    if (leaf) {
+        sl.push_back({n, 1, ctx - n + 1, 0, 0, 1, 0, 0});   // anchor: 1 + the window row of position ctx - n (row 0)
+        seqs.push_back(777);
+    }
+    const int rows = n + (leaf ? 1 : 0);
+    if (plant)
+        for (int l = 0; l < qsa::kLayers; ++l) {
+            plant_keys(G, l, (ctx - n) / 4, plant);
+            plant_copies(G, l, (ctx - n) / 4);
+        }
+    G.upload_slots(sl);
+    std::vector<qsa::Layer> A, B;
+    for (int l = 0; l < qsa::kLayers; ++l) {
+        B.push_back(G.layer(l, qsa::kBudget));
+        A.push_back(B.back());
+        A.back().ikey16 = nullptr;
+    }
+    // exactness, layer by layer (each layer with its own projections)
+    long sel_bad = 0, out_bad = 0, nsel = 0;
+    TileCheck tc;
+    for (int l = 0; l < qsa::kLayers; ++l) {
+        G.gen_window(l, sl, seqs);
+        CK(qsa::forward(A[l], rows, G.s));
+        CK(cudaStreamSynchronize(G.s));
+        const auto sa = G.d2h(reinterpret_cast<const float*>(G.sel), (size_t)rows * qsa::kBudget);
+        const auto oa = G.d2h(G.out, (size_t)rows * qsa::kOut);
+        CK(qsa::forward(B[l], rows, G.s));
+        CK(cudaStreamSynchronize(G.s));
+        const auto sb = G.d2h(reinterpret_cast<const float*>(G.sel), (size_t)rows * qsa::kBudget);
+        const auto ob = G.d2h(G.out, (size_t)rows * qsa::kOut);
+        std::vector<int> pos(rows);
+        for (int i = 0; i < n; ++i) pos[i] = ctx - n + i;
+        if (leaf) pos[n] = ctx - n + 1;
+        for (int r = 0; r < rows; ++r) {
+            if (((pos[r] + 1) >> 2) <= qsa::kBudget) continue;
+            ++nsel;
+            sel_bad += !same_bits(&sa[(size_t)r * 512], &sb[(size_t)r * 512], 512);
+            out_bad += !same_bits(&oa[(size_t)r * qsa::kOut], &ob[(size_t)r * qsa::kOut], qsa::kOut);
+        }
+        if (l == qsa::kLayers - 1 || l == 0) {   // B's scratch rows: the bounds against the twin's exact scores
+            const auto lay = G.read_layer(l);
+            const auto sc = G.d2h(G.scores, (size_t)rows * g_ld_scores);
+            const auto iq = G.d2h(G.iq, (size_t)rows * 512);
+            std::vector<float> leafkey(128);
+            if (leaf)
+                CK(cudaMemcpy(leafkey.data(), G.leaf_kv + (size_t)l * qsa::kLeafKvBytes + qsa::kLeafKg + (size_t)n * 512, 512,
+                              cudaMemcpyDeviceToHost));
+            for (int r = 0; r < rows; ++r) {
+                const int cg = (pos[r] + 1) >> 2;
+                if (cg <= qsa::kBudget || (ctx > 300000 && r % 4 && r != rows - 1)) continue;   // deep: every 4th row
+                std::vector<float> ex(cg);
+                const bool lr = leaf && r == n, lg = lr && (pos[r] & 3) == 3;
+                for (int g = 0; g < cg; ++g)
+                    ex[g] = score_twin(&iq[(size_t)r * 512], lg && g == cg - 1 ? leafkey.data() : G.kg(lay, 0, g));
+                check_tile_row(&sc[(size_t)r * g_ld_scores], ex.data(), cg, reinterpret_cast<const int32_t*>(&sb[(size_t)r * 512]), tc);
+            }
+        }
+    }
+    const bool leaf_closes = leaf && ((ctx - n + 1) & 3) == 3;
+    std::printf("CAND decode ctx %7d rows %2d%s: %.0f candidates, %.0f scored exactly per row (%ld rows, %ld all), "
+                "bounds %ld off, exact %ld off\n", ctx, rows, leaf ? (leaf_closes ? " + leaf closing its group" : " + leaf") : "",
+                tc.rows ? (double)tc.cand / tc.rows : 0.0, tc.rows ? (double)tc.exact / tc.rows : 0.0, tc.rows, tc.all,
+                tc.bad_bound, tc.bad_exact);
+    check(sel_bad == 0 && out_bad == 0 && tc.bad_bound == 0 && tc.bad_exact == 0,
+          "%s: score + select vs Key16 (bound16 + pick), 10 layers: %ld of %ld selecting rows' selections, %ld rows' u "
+          "differ in any bit; bounds %ld off, exact %ld off",
+          name, sel_bad, nsel, out_bad, tc.bad_bound, tc.bad_exact);
+    // the copy mirrors the f32 keys: history (prep's KV-only form), window rows, and after a commit that keeps the
+    // leaf (take), the leaf's group
+    if (leaf && !plant) {
+        std::vector<qsa::Slot> kept(sl);
+        kept[0].keep = 2, kept[0].take = 1 + n;
+        G.upload_slots(kept);
+        qsa::Commit c = G.commit_args(G.slots, kMaxSlots, G.rwin, qsa::scratch_rwin(g_rows_cap));
+        c.leaf_kv = G.leaf_kv, c.leaf_layer_stride = qsa::kLeafKvBytes, c.pool = G.pool, c.pages = G.pages;
+        c.ld_pages = g_pool_pages, c.ikey16 = G.ikey16, c.ikey16_leaf = g_pool_pages;
+        CK(qsa::commit(c, G.s, false));
+        CK(cudaStreamSynchronize(G.s));
+    }
+    if (!plant) {
+        long bad = 0;
+        const int ng = (ctx - n + (leaf ? 2 : n)) / 4;
+        for (int l = 0; l < qsa::kLayers; l += (ctx > 300000 ? 9 : 1)) bad += check_copy(G, l, 0, ng);
+        check(bad == 0, "%s: Key16 copy of %d groups (state 0%s) equals the twin of the f32 keys: %ld differ", name, ng,
+              leaf ? ", after the commit that keeps the leaf" : "", bad);
+    }
+    if (!timing) return;
+    G.upload_slots(sl);
+    for (int l = 0; l < qsa::kLayers; ++l) G.gen_window(l, sl, seqs);   // the last layer's projections for every layer
+    CK(cudaStreamSynchronize(G.s));
+    auto graph = [&](const std::vector<qsa::Layer>& Ls, int upto) {   // the first `upto` of forward's 5 launches
+        cudaGraph_t g;
+        cudaGraphExec_t ge;
+        CK(cudaStreamBeginCapture(G.s, cudaStreamCaptureModeThreadLocal));
+        for (const auto& L : Ls) {
+            if (upto >= 5) CK(qsa::forward(L, rows, G.s));
+            else {
+                CK(qsa::prep(L, rows, G.s));
+                if (upto >= 2) CK(L.ikey16 ? qsa::bound16(L, rows, G.s) : qsa::score(L, rows, G.s));
+                if (upto >= 3) CK(L.ikey16 ? qsa::pick(L, rows, G.s) : qsa::select(L, rows, G.s));
+                if (upto >= 4) CK(qsa::attend(L, rows, G.s));
+            }
+        }
+        CK(cudaStreamEndCapture(G.s, &g));
+        CK(cudaGraphInstantiate(&ge, g, 0));
+        CK(cudaGraphDestroy(g));
+        return ge;
+    };
+    cudaEvent_t ea, eb;
+    CK(cudaEventCreate(&ea));
+    CK(cudaEventCreate(&eb));
+    auto once = [&](cudaGraphExec_t ge) {
+        CK(cudaEventRecord(ea, G.s));
+        CK(cudaGraphLaunch(ge, G.s));
+        CK(cudaEventRecord(eb, G.s));
+        CK(cudaEventSynchronize(eb));
+        float t = 0;
+        CK(cudaEventElapsedTime(&t, ea, eb));
+        return t * 1000.0 / qsa::kLayers;
+    };
+    cudaGraphExec_t full[2] = {graph(A, 5), graph(B, 5)};
+    for (int v : {0, 1, 1, 0}) (void)once(full[v]);
+    std::vector<double> us[2], ratio;
+    for (int round = 0; round < 8; ++round) {   // A B B A
+        double x[2], y[2];
+        for (int v = 0; v < 2; ++v) x[v] = once(full[v]);
+        for (int v = 1; v >= 0; --v) y[v] = once(full[v]);
+        for (int v = 0; v < 2; ++v) us[v].push_back(x[v]), us[v].push_back(y[v]);
+        ratio.push_back((x[1] + y[1]) / (x[0] + y[0]));
+    }
+    for (auto& u : us) std::sort(u.begin(), u.end());
+    std::sort(ratio.begin(), ratio.end());
+    // kernels: differences of prefix graphs (best of 9 launches each)
+    double k[2][5];
+    for (int v = 0; v < 2; ++v) {
+        double prev = 0;
+        for (int upto = 1; upto <= 5; ++upto) {
+            cudaGraphExec_t ge = upto == 5 ? full[v] : graph(v ? B : A, upto);
+            double best = 1e30;
+            for (int rep = 0; rep < 9; ++rep) best = std::min(best, once(ge));
+            if (upto < 5) CK(cudaGraphExecDestroy(ge));
+            k[v][upto - 1] = best - prev, prev = best;
+        }
+    }
+    const char* nm[2] = {"score+select", "key16"};
+    for (int v = 0; v < 2; ++v)
+        std::printf("TIME decode ctx %7d rows %2d (%s) %-12s | %8.1f us per layer median (best %8.1f) | prep %5.1f %s %7.1f "
+                    "%s %6.1f attend %6.1f merge %5.1f\n",
+                    ctx, rows, g_kv8 ? "kv8" : "BF16", nm[v], us[v][us[v].size() / 2], us[v][0], k[v][0],
+                    v ? "bound16" : "score", k[v][1], v ? "pick" : "select", k[v][2], k[v][3], k[v][4]);
+    std::printf("TIME decode ctx %7d rows %2d key16/old per round: median %.3f, range %.3f .. %.3f\n", ctx, rows,
+                ratio[ratio.size() / 2], ratio.front(), ratio.back());
+    std::fflush(stdout);
+    for (auto& x : full) CK(cudaGraphExecDestroy(x));
+    CK(cudaEventDestroy(ea));
+    CK(cudaEventDestroy(eb));
+}
+
 // ---- A B across builds: today's bits (dump / cmpdump) and the prep kernel's time (tprep) --------------------------
 // A variant changes the layer arguments and the slot table of a run before its launch (rows: the run's rows).
 using Tweak = void (*)(qsa::Layer& L, std::vector<qsa::Slot>& sl, int rows);
@@ -1387,8 +1830,8 @@ std::vector<Section> ab_run(Gpu& G, Tweak tw) {
             if (tw) tw(L, sl, 8);
             G.upload_slots(sl);
             G.gen_window(l, {{0, 8, 2052, 8, 0, {}}}, {50});
-            CK(qsa::forward(L, kRowsCap, G.s));
-            CK(qsa::commit(G.commit_args(G.slots, kMaxSlots, G.rwin, qsa::scratch_rwin(kRowsCap)), G.s));
+            CK(qsa::forward(L, g_rows_cap, G.s));
+            CK(qsa::commit(G.commit_args(G.slots, kMaxSlots, G.rwin, qsa::scratch_rwin(g_rows_cap)), G.s));
             CK(cudaStreamSynchronize(G.s));
             const WinOut W = grab(G, l, 8);
             const std::string nm = "window layer " + std::to_string(l);
@@ -1743,7 +2186,7 @@ void delta_case(Gpu& G) {
             }
             G.upload_slots(s2);
             G.gen_window(l, sl, seqs);
-            CK(qsa::forward(L, kRowsCap, G.s));
+            CK(qsa::forward(L, g_rows_cap, G.s));
             CK(cudaStreamSynchronize(G.s));
             W[v] = grab(G, l, nrows);
             lay[v] = G.read_layer(l);
@@ -1820,7 +2263,7 @@ void test_rope3(Gpu& G) {
 // prep alone, 10 layers in one graph (PDL), rows 1 or 8 (a window) or 4,096 (a prompt chunk, as prompt() launches it,
 // without the score histogram): us per layer, median and best of 41 launches.
 void time_prep(Gpu& G, int rows, Tweak tw, const char* name) {
-    const bool chunk = rows > kRowsCap;
+    const bool chunk = rows > 32;   // the window forms up to 32 rows (time_prep is never run with tdecode's 128)
     if (chunk) g_pb.init();
     G.reset();
     const int p0 = 10000;   // every row selects: the index queries are made too
@@ -1829,7 +2272,7 @@ void time_prep(Gpu& G, int rows, Tweak tw, const char* name) {
     std::vector<qsa::Layer> Ls;
     for (int l = 0; l < qsa::kLayers; ++l) {
         qsa::Layer L = chunk ? g_pb.layer(G, l) : G.layer(l, qsa::kBudget);
-        L.rwin = chunk ? g_pb.rwin + (size_t)l * qsa::scratch_rwin(kPromptCap) : G.rwin + (size_t)l * qsa::scratch_rwin(kRowsCap);
+        L.rwin = chunk ? g_pb.rwin + (size_t)l * qsa::scratch_rwin(kPromptCap) : G.rwin + (size_t)l * qsa::scratch_rwin(g_rows_cap);
         if (chunk) L.hist = nullptr;
         std::vector<qsa::Slot> s2 = sl;
         if (tw) tw(L, s2, rows);
@@ -1874,6 +2317,23 @@ void time_prep(Gpu& G, int rows, Tweak tw, const char* name) {
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "all";
     if (const char* e = std::getenv("NIBBLER_STAGE2")) g_kv8 = ("," + std::string(e) + ",").find(",kv8,") != std::string::npos;
+    if (const char* e = std::getenv("NIBBLER_PICK_WAVE_MIN")) g_wave_min = std::atoi(e);
+    qsa::set_pick_wave_min(g_wave_min);
+    if (const char* e = std::getenv("NIBBLER_BOUND_FORM")) g_bound_form = std::atoi(e);
+    if (const char* e = std::getenv("NIBBLER_TPROMPT_AB"); e && std::strncmp(e, "bound", 5) == 0)
+        g_ab_bound = true, g_ab_bound_a = std::atoi(e + 5);
+    qsa::set_bound_form(g_bound_form);
+    std::printf("bound: form %d", g_bound_form);
+    if (g_ab_bound) std::printf(" (tprompt: bound form %d vs %d)", g_ab_bound_a, g_bound_form);
+    std::printf("\n");
+    std::printf("pick: %s\n", g_wave_min < 0 ? "the form of 2026-12-09" : ("one-pass gather above " + std::to_string(g_wave_min) + " groups").c_str());
+    if ((mode == "tprompt" || mode == "time" || mode == "tdecode") && argc > 2) {   // deep contexts: pages for every
+        const int ctx = std::atoi(argv[2]);                                         // position, a score row per group
+        g_pool_pages = std::max(g_pool_pages, ctx / qsa::kPageTokens + 2);
+        g_ld_scores = std::max(g_ld_scores, (ctx / 4 + 3) & ~3);
+    }
+    g_key16 = mode == "tdecode";
+    if (g_key16) g_rows_cap = 128;
     std::printf("KV format: %s\n", g_kv8 ? "kv8 (int8 codes, 2^e per 64 values)" : "BF16");
     const auto fx = load_fixture(FP4_QSA_FIXTURE);
     LayerData L3, L23;
@@ -1914,8 +2374,31 @@ int main(int argc, char** argv) {
         test_prompt(G, "prompt 9001..10000, tile 128, adversarial keys", 37, 9001, 1000, 128, 0, 1);
         test_prompt(G, "prompt 30001..30500, tile 256, one key", 38, 30001, 500, 256, 0, 2);
         test_prompt(G, "prompt 9001..9200, tile 128, keys beyond f16", 39, 9001, 200, 128, 0, 3);
+        // past 8,192 groups, where pick's one-pass gather runs: keys near f16's top; its set S outgrows kWaveCap
+        // (one key: found by the pass; infinite f16 keys, W = +inf: by the histogram) and the older gather takes over
+        test_prompt(G, "prompt 40001..40200, tile 128, keys near f16's top", 41, 40001, 200, 128, 0, 3);
+        test_prompt(G, "prompt 40001..40300, tile 256, one key", 40, 40001, 300, 256, 0, 2);
+        test_prompt(G, "prompt 40001..40200, tile 128, infinite f16 keys", 42, 40001, 200, 128, 0, 4);
     }
-    if (mode == "tprompt" && argc > 2) {   // tprompt <ctx> [tile]: one chunk of 4,096 rows ending at ctx (up to 131,072)
+    if (mode == "prompt16") {   // the prompt cases with Layer::a16 (kv8 only: NIBBLER_STAGE2=kv8)
+        if (!g_kv8) check(false, "prompt16 needs kv8 pages (NIBBLER_STAGE2=kv8)");
+        g_a16 = true, g_u_bound = 0x1p-7;
+        test_prompt(G, "a16 prompt 0..299, tile 64", 31, 0, 300, 64);
+        test_prompt(G, "a16 prompt 2047..2058, tile 5", 33, 2047, 12, 5);
+        test_prompt(G, "a16 prompt 9001..10000, tile 128", 34, 9001, 1000, 128);
+        test_prompt(G, "a16 prompt 30001..34096, tile 256", 35, 30001, 4096, 256);
+        test_prompt(G, "a16 prompt 9001..10000, tile 128, adversarial", 37, 9001, 1000, 128, 0, 1);
+        test_prompt(G, "a16 prompt 30001..30500, tile 256, one key", 38, 30001, 500, 256, 0, 2);
+        test_prompt(G, "a16 prompt 9001..9200, tile 128, keys beyond f16", 39, 9001, 200, 128, 0, 3);
+        g_a16 = false, g_u_bound = 1e-4;
+    }
+    if (mode == "tsel") {   // tsel [ctx ...]: the selecting rows' attention alone, exact vs A16 (default 32768 131072)
+        std::vector<int> ctxs;
+        for (int i = 2; i < argc; ++i) ctxs.push_back(std::atoi(argv[i]));
+        if (ctxs.empty()) ctxs = {32768, 131072};
+        for (int ctx : ctxs) time_sel(G, ctx, std::min(ctx, 4096), 256);
+    }
+    if (mode == "tprompt" && argc > 2) {   // tprompt <ctx> [tile]: one chunk of 4,096 rows ending at ctx
         const int ctx = std::atoi(argv[2]);
         time_prompt(G, ctx, std::min(ctx, 4096), argc > 3 ? std::atoi(argv[3]) : 256);
     } else if (mode == "tprompt" || mode == "all") {
@@ -1924,9 +2407,40 @@ int main(int argc, char** argv) {
     }
     if (mode == "time" || mode == "all") {
         std::vector<int> ctxs{1, 100, 2048, 2051, 10000, 100000};
-        if (argc > 2) ctxs = {std::atoi(argv[2])};   // time <ctx>: one context only
+        std::vector<int> ns{1, 8};
+        if (argc > 2) ctxs = {std::atoi(argv[2])};   // time <ctx> [n ...]: one context only, window rows n (<= 32)
+        if (argc > 3) {
+            ns.clear();
+            for (int i = 3; i < argc; ++i) ns.push_back(std::min(g_rows_cap, std::atoi(argv[i])));
+        }
         for (int ctx : ctxs)
-            for (int n : {1, 8}) time_case(G, ctx, n);
+            for (int n : ns) time_case(G, ctx, n);
+    }
+    if (mode == "tdecode") {   // tdecode [ctx [n ...]]: Key16 against score + select (default: the exactness cases)
+        if (argc > 2) {
+            const int ctx = std::atoi(argv[2]);
+            std::vector<int> ns;
+            for (int i = 3; i < argc; ++i) ns.push_back(std::min(g_rows_cap - 1, std::atoi(argv[i])));
+            if (ns.empty()) ns = {1, 8, 16};
+            for (int n : ns) {
+                char nm[96];
+                std::snprintf(nm, sizeof nm, "decode ctx %d, %d rows", ctx, n);
+                decode_case(G, nm, ctx, n, false, 0, true);
+            }
+        } else {
+            decode_case(G, "decode ctx 2060, 8 rows + leaf (the border)", 2060, 8, true, 0, false);
+            decode_case(G, "decode ctx 10002, 8 rows + leaf closing its group", 10002, 8, true, 0, false);
+            decode_case(G, "decode ctx 40001, 1 row", 40001, 1, false, 0, false);
+            decode_case(G, "decode ctx 40033, 31 rows + leaf closing its group", 40033, 31, true, 0, false);
+            decode_case(G, "decode ctx 40001, 8 rows, adversarial keys", 40001, 8, false, 1, false);
+            decode_case(G, "decode ctx 40001, 8 rows, one key", 40001, 8, false, 2, false);
+            decode_case(G, "decode ctx 40001, 8 rows, keys beyond f16", 40001, 8, false, 3, false);
+            decode_case(G, "decode ctx 40001, 8 rows, infinite f16 keys", 40001, 8, false, 4, false);
+            decode_case(G, "decode ctx 131074, 16 rows + leaf closing its group", 131074, 16, true, 0, false);
+            // wide copy rounds (engine copy_wide: one slot, up to 128 rows, no leaves): bound16 in 3 and 4 passes
+            decode_case(G, "decode ctx 40072, 72 rows", 40072, 72, false, 0, false);
+            decode_case(G, "decode ctx 131072, 128 rows", 131072, 128, false, 0, false);
+        }
     }
     if (mode == "rope3" || mode == "all") test_rope3(G);
     if (mode == "dump" && argc > 2) ab_write(argv[2], ab_run(G, nullptr));

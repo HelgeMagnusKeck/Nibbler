@@ -32,7 +32,11 @@ inline std::string dev_path(const char* sub, const char* old) {
     if (s.back() != '/' && s.back() != '\\') s += '/';
     return s + sub;
 }
-inline std::string dev_model_dir() { return dev_path("qwen4-nvfp4", kDevModelDir); }
+// NIBBLER_MODEL_DIR: another checkpoint folder alone (e.g. NVIDIA's 4-shard copy), for A/B runs of tests and tools.
+inline std::string dev_model_dir() {
+    const char* dir = kDevFolders ? std::getenv("NIBBLER_MODEL_DIR") : nullptr;
+    return dir != nullptr && *dir != '\0' ? std::string(dir) : dev_path("qwen4-nvfp4", kDevModelDir);
+}
 inline std::string dev_drafter_dir() { return dev_path("dflash2", kDevDrafterDir); }
 inline std::string dev_w4_file() { return dev_path("w4/dense-nvfp4.safetensors", kDevW4File); }
 inline bool dev_from_env() { return dev_model_dir() != kDevModelDir; }

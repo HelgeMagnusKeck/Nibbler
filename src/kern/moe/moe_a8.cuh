@@ -31,6 +31,7 @@
 namespace a8 {
 
 constexpr int kH4 = 0, kE1 = 1, kE2 = 2;   // = MoeLayer::a8form
+constexpr int kK4 = 3;                      // MoeLayer::a4 (k4x2, prompt kernel only; below "k4x2")
 
 constexpr int kBN = 64, kNI = 8, kST = 4, kU = 2, kLA = kST - kU;
 constexpr int kABytes = 8 * 512, kBBytes = kBN * 64, kStage = kABytes + kBBytes;
@@ -239,6 +240,92 @@ __global__ void __launch_bounds__(256) xq_kernel(const uint16_t* xh, int ldx, in
     const uint4 q = *reinterpret_cast<const uint4*>(xh + r * ldx + 8 * (i & 255));
     const uint32_t w[4] = {q.x, q.y, q.z, q.w};
     quant_x8(w, r, static_cast<int>(i & 255), xq, xs);
+}
+
+// ---- k4x2 (MoeLayer::a4, prompt chunks only; README "k4x2") -------------------------------------------------------
+// Activations x (the f16 rows) and h (f16(silu(c g) (c u)), as A16 rounds it) as two NVFP4 terms. Per 16-value block
+// with largest magnitude m, unit s (the layer's input_scale) and r6 = RN(1 / (6 s)) (host): k = E4M3(m r6) (RN,
+// satfinite), q = k s, inv = RN(1 / q) (0 when q = 0), code = E2M1(v inv) (RN, ties to the even code, satfinite, sign
+// kept), and the residual RN(v - value(code) q) (one fma). Term 0 on v, term 1 the same on term 0's residual (same s).
+// Products: kind::mxf4nvf4 m16n8k64 (scale_vec::4X: an E4M3 scale per 16 values on both sides), the weights exactly as
+// stored (codes and E4M3 block scales of the checkpoint, K3 fragment order), per K step term 0's mma then term 1's
+// into one accumulator, steps ascending; the epilogue multiplies by weight_scale_2 s. Row form: moe.h moe_a4_row_bytes.
+constexpr int kA4X = moe_a4_row_bytes(kMoeHidden), kA4H = moe_a4_row_bytes(kMoeInner);   // 2,304 and 576 bytes
+
+// D += A B, A = 16 weight rows (codes, scales sa: lane 4g row g's 4 block bytes, lane 4g + 1 row g + 8's), B = 8 columns
+// (b0 values 8t.., b1 values 32 + 8t.. of the step; scales sb: lane 4g column g's 4 block bytes). K = 64.
+__device__ __forceinline__ void mma_fp4(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, uint32_t sa,
+                                        uint32_t sb) {
+    asm("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %11, {0, 0};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+}
+// Four f32 to E2M1 codes in nibbles 0..3 (a0, a1, b0, b1), RN, satfinite.
+__device__ __forceinline__ uint32_t e2m1x4(float a0, float a1, float b0, float b1) {
+    uint32_t d;
+    asm("{ .reg .b8 x, y; .reg .b16 h; cvt.rn.satfinite.e2m1x2.f32 x, %2, %1; cvt.rn.satfinite.e2m1x2.f32 y, %4, %3; "
+        "mov.b16 h, {x, y}; cvt.u32.u16 %0, h; }"
+        : "=r"(d)
+        : "f"(a0), "f"(a1), "f"(b0), "f"(b1));
+    return d;
+}
+// The block scale of largest magnitude m: its E4M3 byte, q = k s and inv = RN(1 / q).
+__device__ __forceinline__ uint32_t k4_scale(float m, float s, float r6, float& q, float& inv) {
+    const uint32_t kb = e4m3x2_from_f32(__fmul_rn(m, r6), 0.f) & 0xffu;
+    q = __fmul_rn(__half2float(__ushort_as_half(static_cast<uint16_t>(ptx::e4m3x2_to_f16x2(kb) & 0xffffu))), s);
+    inv = q > 0.f ? __frcp_rn(q) : 0.f;
+    return kb;
+}
+// v0, v1 -= the values of code byte c (low nibble v0) times q.
+__device__ __forceinline__ void k4_residual(uint32_t c, float q, float& v0, float& v1) {
+    const uint32_t d = ptx::e2m1x2_to_f16x2(c);
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&d));
+    v0 = __fmaf_rn(-f.x, q, v0);
+    v1 = __fmaf_rn(-f.y, q, v1);
+}
+
+// x -> k4x2 rows, one CTA per row: thread i = values 8 i .. 8 i + 7 (step i / 8; a 16-value block is lanes i, i ^ 1).
+__global__ void __launch_bounds__(256) xq4_kernel(const uint16_t* xh, int ldx, int ncap, const int* n_live, float s,
+                                                  float r6, uint8_t* xq) {
+    ptx::pdl_trigger();
+    ptx::pdl_wait();
+    const int n = n_live ? min(ncap, *n_live) : ncap, r = blockIdx.x;
+    if (r >= n) return;
+    const int i = threadIdx.x, st = i >> 3, j = i & 7, lane = i & 31;
+    const uint4 u = *reinterpret_cast<const uint4*>(xh + static_cast<size_t>(r) * ldx + 8 * i);
+    const uint32_t uw[4] = {u.x, u.y, u.z, u.w};
+    float v[8];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&uw[p]));
+        v[2 * p] = f.x, v[2 * p + 1] = f.y;
+    }
+    uint8_t* row = xq + static_cast<size_t>(r) * kA4X;
+    uint32_t kb[2];
+#pragma unroll
+    for (int term = 0; term < 2; ++term) {
+        float a = 0.f;
+#pragma unroll
+        for (int p = 0; p < 8; ++p) a = fmaxf(a, fabsf(v[p]));
+        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+        float q, inv;
+        kb[term] = k4_scale(a, s, r6, q, inv);
+        const uint32_t c = e2m1x4(__fmul_rn(v[0], inv), __fmul_rn(v[1], inv), __fmul_rn(v[2], inv), __fmul_rn(v[3], inv)) |
+                           e2m1x4(__fmul_rn(v[4], inv), __fmul_rn(v[5], inv), __fmul_rn(v[6], inv), __fmul_rn(v[7], inv)) << 16;
+        *reinterpret_cast<uint32_t*>(row + st * 64 + 16 * (j & 3) + 4 * (j >> 2) + 8 * term) = c;
+        if (term == 0)
+#pragma unroll
+            for (int p = 0; p < 4; ++p) k4_residual(c >> (8 * p), q, v[2 * p], v[2 * p + 1]);
+    }
+    const int base = lane & ~7;   // the step's 8 lanes; block b's scale is in lane base + 2 b
+    uint32_t w0 = 0, w1 = 0;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        w0 |= __shfl_sync(0xffffffffu, kb[0], base + 2 * b) << (8 * b);
+        w1 |= __shfl_sync(0xffffffffu, kb[1], base + 2 * b) << (8 * b);
+    }
+    if (j == 0) *reinterpret_cast<uint2*>(row + kMoeHidden + (st >> 2) * 32 + (st & 3) * 8) = make_uint2(w0, w1);
 }
 
 // ---- decode (moe(), 1..32 rows): routed gate+up and down on the jobs of the top-k kernel ------------------------

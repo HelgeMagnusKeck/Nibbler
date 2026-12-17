@@ -9,10 +9,10 @@
 <meta name="generator" content="nibbler-dashboard">
 <meta name="color-scheme" content="dark">
 <title>Nibbler</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2016%2016%22%3E%3Cdefs%3E%3Cmask%20id=%22m%22%3E%3Crect%20x=%220%22%20y=%220%22%20width=%2216%22%20height=%2216%22%20fill=%22black%22/%3E%3Cellipse%20cx=%228.04%22%20cy=%227.91%22%20rx=%226.58%22%20ry=%225.27%22%20fill=%22white%22/%3E%3Ccircle%20cx=%2212.92%22%20cy=%227.05%22%20r=%222.08%22%20fill=%22white%22/%3E%3Ccircle%20cx=%2212.01%22%20cy=%225.66%22%20r=%222.08%22%20fill=%22white%22/%3E%3Ccircle%20cx=%2210.28%22%20cy=%224.6%22%20r=%222.08%22%20fill=%22white%22/%3E%3Ccircle%20cx=%228.04%22%20cy=%224.21%22%20r=%222.08%22%20fill=%22white%22/%3E%3Ccircle%20cx=%225.8%22%20cy=%224.6%22%20r=%222.08%22%20fill=%22white%22/%3E%3Ccircle%20cx=%224.07%22%20cy=%225.66%22%20r=%222.08%22%20fill=%22white%22/%3E%3Ccircle%20cx=%223.16%22%20cy=%227.05%22%20r=%222.08%22%20fill=%22white%22/%3E%3Ccircle%20cx=%223.08%22%20cy=%228.49%22%20r=%222.08%22%20fill=%22white%22/%3E%3Ccircle%20cx=%223.82%22%20cy=%229.91%22%20r=%222.08%22%20fill=%22white%22/%3E%3Ccircle%20cx=%224.57%22%20cy=%2211.79%22%20r=%222.08%22%20fill=%22white%22/%3E%3Cpolygon%20points=%229.15,8.54%2026.97,-2.17%2026.97,19.25%22%20fill=%22black%22/%3E%3Cpath%20d=%22M9.29%207.77C7.35%208.19%205.55%207.77%204.57%205.97%22%20fill=%22none%22%20stroke=%22black%22%20stroke-width=%220.52%22%20stroke-linecap=%22round%22/%3E%3C/mask%3E%3C/defs%3E%3Crect%20width=%2216%22%20height=%2216%22%20rx=%223%22%20fill=%22%23111111%22/%3E%3Crect%20x=%220%22%20y=%220%22%20width=%2216%22%20height=%2216%22%20fill=%22%23ffffff%22%20mask=%22url%28%23m%29%22/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2016%2016%22%3E%3Crect%20width=%2216%22%20height=%2216%22%20rx=%223%22%20fill=%22%23111111%22/%3E%3Cg%20fill=%22%23ffffff%22%3E%3Crect%20x=%222%22%20y=%222%22%20width=%225%22%20height=%225%22%20rx=%221.2%22/%3E%3Crect%20x=%229%22%20y=%222%22%20width=%225%22%20height=%225%22%20rx=%221.2%22/%3E%3Crect%20x=%222%22%20y=%229%22%20width=%225%22%20height=%225%22%20rx=%221.2%22/%3E%3C/g%3E%3Crect%20x=%229.5%22%20y=%229.5%22%20width=%224%22%20height=%224%22%20rx=%220.8%22%20fill=%22none%22%20stroke=%22%23ffffff%22%20stroke-width=%221%22/%3E%3C/svg%3E">
 <style>
 :root {
-  /* Classic flat dark, as the README banner (docs/readme/banner.py) and the mark (docs/brand/mark.py): flat surfaces,
+  /* Classic flat dark, as the README scoreboard (docs/readme/stats.py): flat surfaces,
      no gradients, no shadows (a popover has a 1 px border instead). Text levels on --surface: 15.3, 6.4 and 5.1 to 1
      (4.7 on --surface-2). Three hues for the series (dataviz validate_palette.js, dark, surface #191919, all pairs:
      every check passes; colour-blind worst tool calls vs reading, so every colour use still carries its label).
@@ -53,9 +53,8 @@ button { font: inherit; color: inherit; }
 /* header */
 header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 24px; padding: 2px 0 12px; margin-bottom: 14px;
   border-bottom: 1px solid var(--border); }
-/* The title: the mark (docs/brand/mark.py --html, its three-groove size) and the name, both in the text colour. */
+/* The title: the name alone, as text in the text colour (no picture). */
 .brand { flex: none; display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 100%; color: var(--ink); }
-.brand .mark { display: block; flex: none; }
 .brand h1 { margin: 0; font: 600 21px/1 var(--sans); letter-spacing: 0.01em; }
 .side { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; margin-left: auto; min-width: 0; }
 .side .line { display: flex; align-items: center; gap: 12px; min-width: 0; max-width: 100%; }
@@ -253,7 +252,6 @@ dialog .err { color: var(--critical-text); font-size: 12.5px; min-height: 18px; 
 <div class="wrap" id="nibbler-dashboard">
   <header class="top">
     <div class="brand">
-      <svg viewBox="0 0 30 30" class="mark" width="30" height="30" aria-hidden="true"><defs><mask id="mark-m"><rect x="0" y="0" width="30" height="30" fill="black"/><ellipse cx="15.08" cy="14.83" rx="13.17" ry="10.53" fill="white"/><circle cx="24.84" cy="13.09" r="4.16" fill="white"/><circle cx="23.02" cy="10.31" r="4.16" fill="white"/><circle cx="19.55" cy="8.2" r="4.16" fill="white"/><circle cx="15.08" cy="7.41" r="4.16" fill="white"/><circle cx="10.61" cy="8.2" r="4.16" fill="white"/><circle cx="7.15" cy="10.31" r="4.16" fill="white"/><circle cx="5.32" cy="13.09" r="4.16" fill="white"/><circle cx="5.16" cy="15.98" r="4.16" fill="white"/><circle cx="6.64" cy="18.81" r="4.16" fill="white"/><circle cx="8.15" cy="22.59" r="4.16" fill="white"/><polygon points="17.3,16.07 52.94,-5.34 52.94,37.49" fill="black"/><path d="M17.58 14.55C13.69 15.38 10.09 14.55 8.15 10.95" fill="none" stroke="black" stroke-width="1.04" stroke-linecap="round"/><path d="M14.25 3.46C12.03 6.51 15.91 8.45 13.69 11.78" fill="none" stroke="black" stroke-width="1.04" stroke-linecap="round"/><path d="M20.07 20.37C17.3 21.48 14.8 19.82 12.86 20.23" fill="none" stroke="black" stroke-width="1.04" stroke-linecap="round"/></mask></defs><rect x="0" y="0" width="30" height="30" fill="currentColor" mask="url(#mark-m)"/></svg>
       <h1>Nibbler</h1>
     </div>
     <div class="side">

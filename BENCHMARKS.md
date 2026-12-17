@@ -1,0 +1,211 @@
+# Benchmarks
+
+The full numbers behind the [README's Speed section](README.md#speed), measured on one machine: the Surface Laptop
+Ultra with the NVIDIA RTX Spark N1X (128 GB, 64 GB of it given to the GPU), Windows 11 on Arm, with nothing else
+running. Every engine runs the same model, Qwen4-35B-A3B with its experts in NVIDIA's 4-bit NVFP4, and the same tests.
+All speeds are tokens per second.
+
+## The tests
+
+The Nibbler App's benchmark (its *Benchmark* page) sends real coding-agent requests:
+
+- **Writing:** new code, rewriting a whole file, an agent's edit (a few changes, then the whole file back), writing
+  tests for code it was given, and thinking before coding, each in C++, C# and JavaScript (15 tests);
+- **Prefill (reading the prompt):** a prompt of source code at every context length the app offers (97 % of 4K, 8K, 16K, 32K, 64K, 128K,
+  192K, 256K, 512K and 1M tokens), then a one-word answer;
+- **At once:** the C# new-code request sent 1, 2, 4 and 8 times at the same moment.
+
+Every request uses seed 42 with the prompt cache off, and every reading prompt starts with a fresh mark, so no engine
+answers from a cache. The speeds are each server's own timings where it reports them. "Average" is the mean of the 15
+writing tests' speeds; "peak" is the fastest test. How the numbers are judged (noise, A B B A runs):
+[How it is measured](README.md#how-it-is-measured).
+
+## Nibbler 0.4.2: writing code
+
+2026-12-17, server 0.4.2 (commit 37437a8), the user's run on the Nibbler App's Benchmark page.
+
+<p align="center">
+  <img src="docs/readme/benchmark-writing-2026-12-17.png" alt="The Nibbler App's benchmark, writing code: 411.4 tok/s average; the 15 tests from C++ new code (223.6 tok/s) to JS think, then code (181.8 tok/s)" width="100%">
+</p>
+
+```
+Nibbler 0.4.2, the 15 writing tests       (█ = 20 tok/s)
+  C++ new code          ███████████ 224
+  C# new code           █████████████ 257
+  JS new code           █████████████ 254
+  C++ rewrite file      ██████████████████████████████████████████████████████████████ 1,249
+  C# rewrite file       ████████████████████████████ 563
+  JS rewrite file       ██████████████████████████████ 603
+  C++ code edit         █████████████████████████████ 575
+  C# code edit          ███████████████████████████ 543
+  JS code edit          ████████████████████████████ 560
+  C++ write tests       ████████████ 235
+  C# write tests        ██████████████ 287
+  JS write tests        ██████████████ 289
+  C++ think, then code  █████████ 176
+  C# think, then code   █████████ 174
+  JS think, then code   █████████ 182
+```
+
+- **Mean of the 15 speeds: 411.4.** All 28,757 tokens over their 112.6 s of writing: 255. Peak: **1,249.1**, rewriting a whole C++ file.
+- **Settings:** 128K context, 4 slots, the 8-bit prompt path (chunks of 16,384 tokens) with the chunked GDN scan and
+  the two-term 4-bit experts (on by default since 0.4.2), wide copy rounds at 128 rows, the 16-bit index copy
+  (Key16). Rewrites and edits gain from wide copy rounds; the other tests never take a wide pass.
+- **Drafts taken:** 59-88 % on rewrites and edits, 61-81 % on new code and tests, 47-50 % on the think tests.
+
+## Nibbler 0.4.2: prefill
+
+Prefill is reading the prompt before the first token is written: an agent's whole conversation, a file, a long
+document. 2026-12-17, server 0.4.2 (commit 37437a8), the user's run on the Nibbler App's Benchmark page.
+
+<p align="center">
+  <img src="docs/readme/benchmark-prefill-2026-12-17.png" alt="The Nibbler App's benchmark, reading a long prompt: 7,048 tok/s average, 8,047 peak; from 7,688 tok/s at 4K to 5,093 tok/s at 1M tokens" width="100%">
+</p>
+
+- **Mean of the 10 reads: 7,048.** Fastest: **8,047** on the 16K prompt. A 1M-token prompt (982,090 tokens) is read
+  in 192.9 s, 5,093 tokens a second.
+- **Settings:** 1M context, 4 slots, the 8-bit conversation cache (kv8), the 8-bit prompt path for every prompt
+  (chunks of 16,384 tokens) with its options (16-bit streams, the chunked GDN scan, the two-term 4-bit experts, 16-bit
+  attention), wide copy rounds at 128, Key16, a snapshot every 8,192 tokens.
+
+## Nibbler 0.4.2: several requests at once
+
+The C# new-code request sent 1, 2, 4 and 8 times at the same moment, as an agent with helpers sends them. 2026-12-17,
+server 0.4.2, the user's run on the Nibbler App's Benchmark page, with the prefill run's settings and 8 slots (the
+server's default).
+
+<p align="center">
+  <img src="docs/readme/benchmark-atonce-8slots-2026-12-17.png" alt="The Nibbler App's benchmark, several requests at once with 8 slots: 1 at once 262 tok/s, 2 at once 419, 4 at once 466, 8 at once 572, all requests together" width="100%">
+</p>
+
+- **All requests together:** 262 with 1, 419 with 2, 466 with 4, 572 with 8 (peak 662). Each of 8 writes 75.6 tok/s.
+
+In the charts below, Nibbler's numbers are these three runs.
+
+## Against Basalt 0.8.0 and llama.cpp b13358
+
+2026-12-17. The app's tests sent by a script ([`tools/appbench.py`](tools/appbench.py): the same prompts, request body and figures as the app),
+one test after another, each engine alone on the GPU.
+
+- **Basalt 0.8.0:** its own pack of RadixArk's NVFP4 checkpoint with the DFlash 2 drafter, 1M context, 8 requests at
+  once, 8-bit conversation cache.
+- **llama.cpp b13358:** NVIDIA's NVFP4 checkpoint converted to GGUF (the experts in its NVFP4 type, the rest BF16),
+  the DFlash 2 drafter with 4 tokens, 256K context, its default 4 slots. With the drafter it does not start at 512K or
+  more in a 64 GB GPU share, so the 512K read ran without it; the 1M read ran out of GPU memory.
+
+### Writing
+
+```
+Writing, mean of the 15 tests             (█ = 10 tok/s)
+  llama.cpp  ██████ 64
+  Basalt     █████████████████████ 214
+  Nibbler    █████████████████████████████████████████ 411
+
+Write new code                            (█ = 10 tok/s, ▒ = spread over C++ / C# / JS)
+  llama.cpp  ██████ 57 / 58 / 58
+  Basalt     ███████████████▒▒ 149 / 151 / 166
+  Nibbler    ██████████████████████▒▒▒▒ 224 / 257 / 254
+
+Rewrite a whole file                      (█ = 20 tok/s, ▒ = spread over C++ / C# / JS)
+  llama.cpp  ████ 81 / 74 / 77
+  Basalt     ███████████████▒▒▒ 358 / 291 / 304
+  Nibbler    ████████████████████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 1,249 / 563 / 603
+
+Edit a file as an agent does              (█ = 10 tok/s, ▒ = spread over C++ / C# / JS)
+  llama.cpp  ████████ 81 / 78 / 77
+  Basalt     ████████████████████████████▒▒▒ 314 / 284 / 287
+  Nibbler    ██████████████████████████████████████████████████████▒▒▒▒ 575 / 543 / 560
+
+Write tests                               (█ = 10 tok/s, ▒ = spread over C++ / C# / JS)
+  llama.cpp  █████▒▒ 51 / 66 / 61
+  Basalt     ████████████████▒▒▒▒▒ 161 / 206 / 204
+  Nibbler    ███████████████████████▒▒▒▒▒▒ 235 / 287 / 289
+
+Think, then code                          (█ = 10 tok/s, ▒ = spread over C++ / C# / JS)
+  llama.cpp  █████ 51 / 50 / 46
+  Basalt     ██████████▒▒ 119 / 99 / 110
+  Nibbler    █████████████████▒ 176 / 174 / 182
+```
+
+All tokens over their writing time: Nibbler 255, Basalt 152, llama.cpp 57.
+
+### Prefill (reading the prompt)
+
+```
+Prefill: reading a prompt of source code  (█ = 200 tok/s)
+  4K
+    llama.cpp  ████████████ 2,444
+    Basalt     ██████████████████████████████████████ 7,571
+    Nibbler    ██████████████████████████████████████ 7,688
+  8K
+    llama.cpp  ████████████ 2,408
+    Basalt     ██████████████████████████████████████████ 8,348
+    Nibbler    ████████████████████████████████████████ 8,020
+  16K
+    llama.cpp  █████████████ 2,584
+    Basalt     █████████████████████████████████████ 7,426
+    Nibbler    ████████████████████████████████████████ 8,047
+  32K
+    llama.cpp  █████████████ 2,547
+    Basalt     ████████████████████████████████████ 7,198
+    Nibbler    ███████████████████████████████████████ 7,867
+  64K
+    llama.cpp  ████████████ 2,498
+    Basalt     ███████████████████████████████████████ 7,764
+    Nibbler    ███████████████████████████████████████ 7,783
+  128K
+    llama.cpp  ███████████ 2,279
+    Basalt     █████████████████████████████████████ 7,301
+    Nibbler    ████████████████████████████████████ 7,247
+  192K
+    llama.cpp  ███████████ 2,199
+    Basalt     ███████████████████████████████████ 6,988
+    Nibbler    █████████████████████████████████ 6,618
+  256K
+    llama.cpp  ██████████ 2,000
+    Basalt     █████████████████████████████████ 6,665
+    Nibbler    ███████████████████████████████ 6,242
+  512K
+    llama.cpp  ████████ 1,623 (no drafter)
+    Basalt     ███████████████████████████ 5,469
+    Nibbler    █████████████████████████████ 5,875
+  1M
+    llama.cpp  out of GPU memory
+    Basalt     ████████████████████ 4,051
+    Nibbler    █████████████████████████ 5,093
+```
+
+### Requests at once
+
+```
+The same request sent N times at once, all tokens together  (█ = 20 tok/s)
+  1 at once
+    llama.cpp  ██ 49                                ~56 tok/s each
+    Basalt     ████████ 155                         ~159 tok/s each
+    Nibbler    █████████████ 262                    ~264 tok/s each
+  2 at once
+    llama.cpp  ████ 89                              ~47 tok/s each
+    Basalt     █████████████ 257                    ~129 tok/s each
+    Nibbler    █████████████████████ 419            ~210 tok/s each
+  4 at once
+    llama.cpp  ███████ 138                          ~36 tok/s each
+    Basalt     ██████████████████ 370               ~93 tok/s each
+    Nibbler    ███████████████████████ 466          ~121 tok/s each
+  8 at once
+    llama.cpp  ███████ 134                          ~35 tok/s each (4 slots: the other 4 wait)
+    Basalt     ████████████████████████ 481         ~61 tok/s each (8 slots)
+    Nibbler    █████████████████████████████ 572    ~76 tok/s each (8 slots)
+```
+
+The number after each bar is all requests together; "each" is what one request writes on its own, the speed
+an agent's helper sees.
+
+## In short
+
+- **Writing:** Nibbler is faster than both in every test, 1.4 to 3.5 times as fast as Basalt and 3.4 to 15 times as
+  fast as llama.cpp.
+- **Prefill:** Nibbler and Basalt are close. Nibbler is faster at 4K, 16K to 64K and from 512K up (at 1M 5,093
+  against 4,051 tokens a second, a quarter faster); Basalt at 8K and 128K to 256K. Both read about three times as fast
+  as llama.cpp, which cannot hold a 1M-token prompt here.
+- **Requests at once:** Nibbler writes the most at every count, 572 tok/s with 8 against Basalt's 481 and llama.cpp's
+  134.

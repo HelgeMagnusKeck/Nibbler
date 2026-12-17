@@ -15,6 +15,10 @@ import time
 import urllib.request
 
 DEV_MODEL = r"<models>\RadixArk-Qwen4-35B-A3B-NVFP4"   # src/model/paths.h kDevModelDir
+# Where the tokenizer's two files are copied from: NIBBLER_MODELS's checkpoint since the old folder is gone (2026-12-11)
+TOKENIZER_SRC = (os.path.join(os.environ["NIBBLER_MODELS"], "qwen4-nvfp4") if os.environ.get("NIBBLER_MODELS")
+                 else DEV_MODEL)
+os.environ.pop("NIBBLER_MODELS", None)   # the servers started here must not find it: they test the plain layouts
 TOKENIZER_FILES = ("tiktoken.model", "tokenizer_config.json")
 
 failures = 0
@@ -93,7 +97,7 @@ def main():
         exe = os.path.join(bin_dir, "nibbler.exe")
         shutil.copyfile(sys.argv[1], exe)
         ckpt = os.path.join(models, "qwen4-nvfp4")
-        place(DEV_MODEL, ckpt)
+        place(TOKENIZER_SRC, ckpt)
         os.makedirs(os.path.join(models, "dflash2"))
         os.makedirs(os.path.join(models, "w4"))
         elsewhere = tempfile.gettempdir()   # the working folder must not matter
@@ -115,7 +119,7 @@ def main():
 
         # 2. --models wins over the folder next to the program
         other = os.path.join(root, "other models")
-        place(DEV_MODEL, os.path.join(other, "qwen4-nvfp4"))
+        place(TOKENIZER_SRC, os.path.join(other, "qwen4-nvfp4"))
         props, _, out, err = serve(exe, ["--models", other], elsewhere)
         want = os.path.join(other, "qwen4-nvfp4") + " (fake engine)"
         check(props is not None and props.get("model_path") == want, f"--models \"{other}\" is used", out + err)
@@ -129,7 +133,7 @@ def main():
                            ("--models", "--models"), ("installer", "the installer"),
                            ("models folder next to the program", "where it looked")):
             check(text in err, f"the message names {what}", err)
-        place(DEV_MODEL, ckpt)
+        place(TOKENIZER_SRC, ckpt)
 
         # 4. a missing folder
         os.rename(ckpt, ckpt + ".away")

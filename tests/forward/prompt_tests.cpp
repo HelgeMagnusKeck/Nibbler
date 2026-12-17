@@ -12,7 +12,8 @@
 //                    calls fit its graphs) with the windows, bit for bit; a read shorter than prompt_k8_min by default
 //                    (no form given) must be one of them.
 //   forward_tests prompt speed [n ...]   prompt tok/s of the chunk path at 2K, 4K, 8K and 11.7K tokens (raw/14), median of 3;
-//                    longer n repeat raw/14 (prompt + output) and size the context for them (32K, 128K reads).
+//                    longer n repeat raw/14 (prompt + output) and size the context for them (32K, 128K reads);
+//                    chunk=N: the largest prompt chunk (CoreOptions::prompt_chunk, e.g. 16384; default 8192).
 #include <windows.h>
 
 #include <algorithm>
@@ -137,8 +138,9 @@ bool check_chunked(engine::Core& core, Checks& ck, const std::vector<int32_t>& s
     return true;
 }
 
-std::unique_ptr<engine::Core> open_prompt_core(bool hooks, int max_context = 12288) {
+std::unique_ptr<engine::Core> open_prompt_core(bool hooks, int max_context = 12288, int chunk = 0) {
     engine::CoreOptions o;
+    if (chunk > 0) o.prompt_chunk = chunk;
     o.slots = 2;
     o.max_context = max_context;
     // 21,760 B per token; the speed test reads one slot at a time (reset before each read)
@@ -244,8 +246,10 @@ int run_prompt(std::vector<std::string> args) {
         // reads can be measured; the context is sized for the longest read.
         std::vector<int> ns;
         int reps = 3;   // reps=N: reads per length (median)
+        int chunk = 0;  // chunk=N: CoreOptions::prompt_chunk
         for (size_t i = 1; i < args.size(); ++i) {
             if (args[i].starts_with("reps=")) reps = std::max(1, std::atoi(args[i].c_str() + 5));
+            else if (args[i].starts_with("chunk=")) chunk = std::atoi(args[i].c_str() + 6);
             else ns.push_back(std::max(1, std::atoi(args[i].c_str())));
         }
         if (ns.empty()) ns = {64, 256, 1024, 2048, 4096, 8192, doc_n};
@@ -254,7 +258,7 @@ int run_prompt(std::vector<std::string> args) {
             const std::vector<int32_t> one(seq);
             while (static_cast<int>(seq.size()) < longest) seq.insert(seq.end(), one.begin(), one.end());
         }
-        auto core = open_prompt_core(false, std::max(12288, (longest + 255) / 256 * 256 + 256));
+        auto core = open_prompt_core(false, std::max(12288, (longest + 255) / 256 * 256 + 256), chunk);
         if (!core) return 1;
         std::string err;
         auto timed = [&](int n, int reps) -> double {
@@ -278,6 +282,6 @@ int run_prompt(std::vector<std::string> args) {
         std::printf("RESULT PASS\n");
         return 0;
     }
-    std::printf("usage: forward_tests prompt identity [short|long] | prompt speed [n ..] [reps=N]\n");
+    std::printf("usage: forward_tests prompt identity [short|long] | prompt speed [n ..] [reps=N] [chunk=N]\n");
     return 2;
 }

@@ -52,6 +52,9 @@ struct Gather {
 cudaError_t gather(const Gather& a, cudaStream_t stream, bool pdl = true);   // up to kMaxRows rows
 // Up to ncap rows (any ncap >= 1: windows and prompt chunks), one CTA per row.
 cudaError_t gather_rows(const Gather& a, int ncap, cudaStream_t stream, bool pdl = true);
+// The same rows and bits with a persistent grid of up to `ctas` CTAs (4 rows in flight per thread): for a graph
+// branch beside other kernels (the prompt chunk's layer 0), where one CTA per row would take their CTA slots.
+cudaError_t gather_grid(const Gather& a, int ncap, int ctas, cudaStream_t stream, bool pdl = true);
 
 struct Weights {             // BF16 bits as stored
     const uint16_t* norm_key;     // [8192], gain - 1
@@ -73,13 +76,27 @@ struct Mix {
     int32_t ring_rows;       // >= 9 + the largest window (spec 06 6): 25 for 16 rows, 41 for 32; a prompt chunk
                              // goes in sub-chunks of ring_rows - 9 rows
     void* work;              // workspace_bytes(), zeroed once (grid barrier)
+    // Optional prompt ring (README "Prompt ring", 2026-12-16), read only by mix_rows with ncap > kMaxWindow: N by
+    // position for the chunk's own rows, [pring_rows][8192] f32, so the chunk goes in sub-chunks of pring_rows - 9
+    // rows instead of ring_rows - 9; taps before the chunk come from the slot's ring, and one more kernel copies the
+    // chunk's last ring_rows positions into the slot's ring at the end (the slot's ring then holds what the sub-chunks
+    // through it would have left). Needs one sequence per call with consecutive positions (rows[j].pos = rows[0].pos +
+    // j) and pring_rows >= ring_rows. nullptr: the slot's ring, as before. Same bits either way.
+    float* pring = nullptr;
+    int32_t pring_rows = 0;
+    // prompt_r16 (2026-12-16, the engine's K8 prompt chunks; hc.h Read::R16): the streams as BF16 bits [rows][8192]
+    // (16-byte aligned) in place of R, which is then not touched. H = bf16(fma(w_in, bf16(y), R)) (y null: H = R),
+    // H' rounded once (RN) to BF16 when stored; the rest in f32 as without it. Changes the numbers (as hc's
+    // prompt_r16 does); nullptr: R in f32, the same kernel and bits as before.
+    uint16_t* R16 = nullptr;
 };
 size_t workspace_bytes();
 cudaError_t setup();         // once, before capture: checks that the 128 CTAs of a 32-row mix are resident together
 cudaError_t mix(const Mix& a, cudaStream_t stream, bool pdl = true);   // up to kMaxRows rows
 // Up to ncap rows. ncap <= kMaxWindow: one kernel of 4 ncap CTAs with a grid barrier. Larger ncap (prompt chunks):
 // two kernels per sub-chunk of ring_rows - 9 rows, no grid barrier; the rows of one slot must come in position order
-// (each sub-chunk reads taps written by the ones before it). Same bits per row either way.
+// (each sub-chunk reads taps written by the ones before it). With a prompt ring (Mix::pring): sub-chunks of
+// pring_rows - 9 rows and one copy kernel at the end. Same bits per row either way.
 cudaError_t mix_rows(const Mix& a, int ncap, cudaStream_t stream, bool pdl = true);
 
 }  // namespace fp4::ple

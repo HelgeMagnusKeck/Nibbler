@@ -22,7 +22,27 @@ inline constexpr const char* kRootModel = "qwen4-nvfp4";
 inline constexpr const char* kRootDrafter = "dflash2";
 inline constexpr const char* kRootW4Dir = "w4";
 inline constexpr const char* kW4Name = "dense-nvfp4.safetensors";
-inline constexpr int kShards = 11;   // model-00001-of-00011.safetensors .. model-00011-of-00011.safetensors
+// The checkpoint's shards are model-00001-of-NNNNN.safetensors .. model-NNNNN-of-NNNNN.safetensors: 11 in RadixArk's
+// copy, 4 in NVIDIA's (same tensors). NNNNN is read from the folder; kShards only names the files when none is there.
+inline constexpr int kShards = 11;
+
+// NNNNN of the first model-00001-of-NNNNN.safetensors in dir; kShards when there is none.
+inline int shard_count(const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::wstring n = it->path().filename().wstring();
+        constexpr std::wstring_view head = L"model-00001-of-", tail = L".safetensors";
+        if (n.size() != head.size() + 5 + tail.size() || !n.starts_with(head) || !n.ends_with(tail)) continue;
+        int k = 0;
+        for (wchar_t c : n.substr(head.size(), 5)) {
+            if (c < L'0' || c > L'9') { k = -1; break; }
+            k = k * 10 + (c - L'0');
+        }
+        if (k > 0) return k;
+    }
+    return kShards;
+}
 
 // What the command line gave (empty: not given).
 struct ModelFlags {
@@ -77,7 +97,7 @@ inline std::string describe_models(const ModelPaths& p) {
 }
 
 // The first file a start needs that is not there, as a message for the person starting the program ("" when all are
-// there): always the tokenizer's two files; with weights also config.json and the 11 shards, and with drafter the
+// there): always the tokenizer's two files; with weights also config.json and every shard, and with drafter the
 // drafter's two files. The dense_w4 side file is not checked: without it the engine runs, slower (core.cpp w4_open).
 inline std::string missing_model_file(const ModelPaths& p, bool weights, bool drafter) {
     namespace fs = std::filesystem;
@@ -102,16 +122,19 @@ inline std::string missing_model_file(const ModelPaths& p, bool weights, bool dr
              "<folder>, the folder that holds qwen4-nvfp4\\, dflash2\\ and w4\\.\n";
         return s;
     };
-    static constexpr const char* kMainHolds = "config.json, tiktoken.model, tokenizer_config.json and the 11 files "
-                                              "model-00001-of-00011.safetensors .. model-00011-of-00011.safetensors";
+    const int shards = shard_count(fs::path(p.model_dir).make_preferred());
+    const std::string main_holds = std::format("config.json, tiktoken.model, tokenizer_config.json and the {0} files "
+                                               "model-00001-of-{0:05}.safetensors .. model-{0:05}-of-{0:05}.safetensors",
+                                               shards);
+    const char* kMainHolds = main_holds.c_str();
     static constexpr const char* kDrafterHolds = "config.json and model.safetensors";
     for (const char* name : {"tiktoken.model", "tokenizer_config.json"})
         if (auto s = check(p.model_dir, name, "checkpoint", kMainHolds, p.model_flag, "--model-dir"); !s.empty()) return s;
     if (!weights) return {};
     if (auto s = check(p.model_dir, "config.json", "checkpoint", kMainHolds, p.model_flag, "--model-dir"); !s.empty())
         return s;
-    for (int k = 1; k <= kShards; ++k) {
-        const std::string name = std::format("model-{:05}-of-{:05}.safetensors", k, kShards);
+    for (int k = 1; k <= shards; ++k) {
+        const std::string name = std::format("model-{:05}-of-{:05}.safetensors", k, shards);
         if (auto s = check(p.model_dir, name, "checkpoint", kMainHolds, p.model_flag, "--model-dir"); !s.empty()) return s;
     }
     if (drafter)

@@ -44,8 +44,9 @@ void expect(bool ok, const char* fmt, ...) {
 // The BF16 rows of embed_tokens for `ids`, read straight from the checkpoint (its safetensors header gives the offset).
 bool embed_rows(const std::string& dir, std::span<const int32_t> ids, std::vector<uint16_t>* out, std::string* err) {
     const std::string name = "\"model.language_model.embed_tokens.weight\"";
-    for (int k = 1; k <= model::kShards; ++k) {
-        const std::string path = std::format("{}/model-{:05}-of-{:05}.safetensors", dir, k, model::kShards);
+    const int shards = model::shard_count(dir);
+    for (int k = 1; k <= shards; ++k) {
+        const std::string path = std::format("{}/model-{:05}-of-{:05}.safetensors", dir, k, shards);
         std::FILE* f = std::fopen(path.c_str(), "rb");
         if (!f) continue;
         uint64_t len = 0;

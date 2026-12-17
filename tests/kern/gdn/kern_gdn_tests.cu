@@ -2,7 +2,8 @@
 // real weights of layers 0 and 1), bit-identity of windows, commits and prompt chunks with single-row decoding (design
 // A2, A16), a CPU twin of the step (bit for bit), then us per layer and state GB/s for windows and us per token for
 // prompt chunks. Exit 0 only if every check passed.
-//   kern_gdn_tests [check] [speed] [prof N] [prompt C] [data dir]     (no section named: check + speed)
+//   kern_gdn_tests [check] [wy] [speed] [prof N] [prompt C] [data dir]     (no section named: check + wy + speed)
+//   wy: the chunked form chunk_wy against chunk() and FP64 (tolerances, printed errors), then its prompt timing.
 //   prompt C: only the prompt timing for chunks of C rows (prep + window and chunk), no checks: for Nsight Compute.
 //   prof N: one slot of N rows, prep + window + commit (or chunk with N < 0), twice, no checks: for Nsight Compute.
 // Fixture layout (little-endian): "GDNF", int32 version, layer, T; u16 conv[8192*4], A_log[32], dt_bias[32], norm[128];
@@ -603,6 +604,204 @@ bool check(const Fixture& fx, bool verbose) {
 }
 
 // ------------------------------------------------------------------------------------------------------------------
+// The chunked form (chunk_wy, src/kern/gdn README "Chunked form on tensor cores"). Not bit-identical, so checked within
+// tolerances: against the serial chunk() on the same inputs (the fixture's real rows in a shuffled order, the start
+// state = the FP64 reference state after T tokens: realistic magnitudes), at lengths that are and are not multiples of
+// the 16-row run, with a snapshot point inside a run, with the state operand as one f16 half and as hi + lo halves;
+// from S = 0 against the FP64 fixture itself; hist (a copy of m rows) exactly; the same launch twice gives the same
+// bits; two slots and an idle one in one launch with progress words.
+constexpr double kWyTolRms = 1e-2, kWyTolMax = 5e-2;   // relative to the reference's rms / largest value
+
+bool wy_ok(const Err& e) { return e.rel_rms() <= kWyTolRms && e.rel_max() <= kWyTolMax; }
+
+bool check_wy(const Fixture& fx) {
+    const long long fails0 = g_fails, checks0 = g_checks;
+    constexpr int kMaxC = 4096, kStates = 4;
+    const int T = fx.T;
+    cudaStream_t st;
+    CK(cudaStreamCreate(&st));
+    uint16_t* d_conv = dalloc<uint16_t>(fx.conv.size());
+    uint16_t* d_alog = dalloc<uint16_t>(kHeads);
+    uint16_t* d_dtb = dalloc<uint16_t>(kHeads);
+    uint16_t* d_norm = dalloc<uint16_t>(kDim);
+    up(d_conv, fx.conv);
+    up(d_alog, fx.a_log);
+    up(d_dtb, fx.dt_bias);
+    up(d_norm, fx.norm);
+    // inputs: row r = fixture row (37 r + 11) mod T (37 is prime to 96: every row, in another order each cycle)
+    std::vector<float> m((size_t)kMaxC * kQkv), z((size_t)kMaxC * kValue), ba((size_t)kMaxC * 64);
+    for (int r = 0; r < kMaxC; ++r) {
+        const int src = (37 * r + 11) % T;
+        std::memcpy(&m[(size_t)r * kQkv], &fx.m[(size_t)src * kQkv], kQkv * 4);
+        std::memcpy(&z[(size_t)r * kValue], &fx.z[(size_t)src * kValue], kValue * 4);
+        for (int h = 0; h < kHeads; ++h) {
+            ba[(size_t)r * 64 + h] = fx.b[(size_t)src * kHeads + h];
+            ba[(size_t)r * 64 + 32 + h] = fx.a[(size_t)src * kHeads + h];
+        }
+    }
+    float* d_m = dalloc<float>(m.size());
+    float* d_z = dalloc<float>(z.size());
+    float* d_ba = dalloc<float>(ba.size());
+    up(d_m, m);
+    up(d_z, z);
+    up(d_ba, ba);
+    float* d_states = dalloc<float>((size_t)kStates * kStateFloats);
+    float* d_snap = dalloc<float>(kStateFloats);
+    float *d_out[2], *d_od[2];
+    for (int i = 0; i < 2; ++i) d_out[i] = dalloc<float>((size_t)kMaxC * kValue), d_od[i] = dalloc<float>((size_t)kMaxC * kValue);
+    Slot* d_slots = dalloc<Slot>(3);
+    unsigned* d_done = dalloc<unsigned>(3 * kHeads);
+    std::vector<float> s0(kStateFloats);   // the FP64 reference state after T tokens, as f32
+    for (size_t i = 0; i < kStateS; ++i) s0[i] = (float)fx.S[i];
+    for (size_t i = 0; i < 3 * (size_t)kQkv; ++i) s0[kStateS + i] = (float)fx.hist[i];
+    auto set_state = [&](int i, const std::vector<float>& h) {
+        CK(cudaMemcpy(d_states + (size_t)i * kStateFloats, h.data(), kStateBytes, cudaMemcpyHostToDevice));
+    };
+    auto get_state = [&](int i) { return down(d_states + (size_t)i * kStateFloats, kStateFloats); };
+    // form: 0 chunk(), 1 chunk_wy one half, 2 chunk_wy hi + lo
+    auto run = [&](int form, const std::vector<Slot>& tab, int k, unsigned* done = nullptr) {
+        CK(cudaMemcpyAsync(d_slots, tab.data(), tab.size() * sizeof(Slot), cudaMemcpyHostToDevice, st));
+        Layer L{};
+        L.w = {d_conv, d_alog, d_dtb, d_norm};
+        L.m = d_m, L.ld_m = kQkv, L.z = d_z, L.ld_z = kValue;
+        L.b = d_ba, L.ld_b = 64, L.a = d_ba + 32, L.ld_a = 64;
+        L.state_base = d_states, L.state_stride = kStateFloats;
+        L.out = d_out[k], L.ld_out = kValue, L.o_debug = d_od[k];
+        L.slots = d_slots, L.max_slots = (int)tab.size();
+        L.snap = d_snap;
+        L.done = done;
+        CK(form == 0 ? chunk(L, st) : chunk_wy(L, st, true, form - 1));
+        CK(cudaStreamSynchronize(st));
+        CK(cudaGetLastError());
+    };
+    auto slot = [](int row0, int nrows, int state, int snap) {
+        Slot s{};
+        s.row0 = row0, s.nrows = nrows, s.state = state, s.flags = kInPlace, s.snap = snap;
+        return s;
+    };
+    auto errs = [](const float* got, const float* want, size_t n) {
+        Err e;
+        for (size_t i = 0; i < n; ++i) e.add(got[i], want[i]);
+        return e;
+    };
+    const size_t RV = kValue;
+    struct Case {
+        int C, snap;
+    };
+    const Case cases[] = {{16, 16}, {37, 21}, {300, 150}, {1000, 997}, {kMaxC, kMaxC - 3}};
+    double worst_r = 0, worst_o = 0, worst_s = 0;
+    for (const Case& c : cases) {
+        // the serial scan: the reference of this case
+        set_state(0, s0);
+        CK(cudaMemset(d_snap, 0, kStateBytes));
+        run(0, {slot(0, c.C, 0, c.snap)}, 0);
+        const std::vector<float> r_a = down(d_out[0], (size_t)c.C * RV), o_a = down(d_od[0], (size_t)c.C * RV);
+        const std::vector<float> s_a = get_state(0), n_a = down(d_snap, kStateFloats);
+        for (int form = 1; form <= 2; ++form) {
+            set_state(0, s0);
+            CK(cudaMemset(d_snap, 0, kStateBytes));
+            CK(cudaMemset(d_out[1], 0xff, (size_t)kMaxC * RV * 4));
+            run(form, {slot(0, c.C, 0, c.snap)}, 1);
+            const std::vector<float> r_b = down(d_out[1], (size_t)kMaxC * RV), o_b = down(d_od[1], (size_t)c.C * RV);
+            const std::vector<float> s_b = get_state(0), n_b = down(d_snap, kStateFloats);
+            const Err er = errs(r_b.data(), r_a.data(), (size_t)c.C * RV), eo = errs(o_b.data(), o_a.data(), (size_t)c.C * RV);
+            const Err es = errs(s_b.data(), s_a.data(), kStateS), en = errs(n_b.data(), n_a.data(), kStateS);
+            std::printf("  layer %d wy %s C=%4d snap %4d: r %.2e / %.2e, o %.2e / %.2e, S %.2e / %.2e, snapshot S "
+                        "%.2e / %.2e (max / rms, relative)\n",
+                        fx.layer, form == 2 ? "hi+lo" : "f16  ", c.C, c.snap, er.rel_max(), er.rel_rms(), eo.rel_max(),
+                        eo.rel_rms(), es.rel_max(), es.rel_rms(), en.rel_max(), en.rel_rms());
+            expect(wy_ok(er) && wy_ok(eo), "layer %d wy C=%d form %d: rows off (r %.2e / %.2e, o %.2e / %.2e)", fx.layer,
+                   c.C, form, er.rel_max(), er.rel_rms(), eo.rel_max(), eo.rel_rms());
+            expect(wy_ok(es) && wy_ok(en), "layer %d wy C=%d form %d: state off (S %.2e / %.2e, snap %.2e / %.2e)", fx.layer,
+                   c.C, form, es.rel_max(), es.rel_rms(), en.rel_max(), en.rel_rms());
+            expect(same_bits(s_b.data() + kStateS, s_a.data() + kStateS, 3 * (size_t)kQkv) &&
+                       same_bits(n_b.data() + kStateS, n_a.data() + kStateS, 3 * (size_t)kQkv),
+                   "layer %d wy C=%d form %d: hist differs", fx.layer, c.C, form);
+            bool clean = true;   // rows after the chunk not written
+            for (size_t i = (size_t)c.C * RV; i < r_b.size() && clean; ++i) clean = std::isnan(r_b[i]);
+            expect(clean, "layer %d wy C=%d: rows after the chunk written", fx.layer, c.C);
+            if (form == 1) {
+                worst_r = std::max(worst_r, er.rel_max());
+                worst_o = std::max(worst_o, eo.rel_max());
+                worst_s = std::max(worst_s, es.rel_max());
+            }
+        }
+    }
+    // the same launch twice: the same bits (deterministic: fixed fragment and summation orders)
+    {
+        set_state(0, s0);
+        run(1, {slot(0, 300, 0, 0)}, 0);
+        const std::vector<float> r1 = down(d_out[0], 300 * RV), s1 = get_state(0);
+        set_state(0, s0);
+        run(1, {slot(0, 300, 0, 0)}, 1);
+        expect(same_bits(down(d_out[1], 300 * RV).data(), r1.data(), 300 * RV) &&
+                   same_bits(get_state(0).data(), s1.data(), kStateFloats),
+               "layer %d wy: two equal launches differ", fx.layer);
+    }
+    // two slots (100 rows from state 1, 157 rows from state 3) and an idle one (state 2) in one launch, progress words
+    {
+        std::vector<float> s0b = s0;   // another start state for slot 3: the reference state scaled
+        for (size_t i = 0; i < kStateS; ++i) s0b[i] = 0.5f * s0[i];
+        const std::vector<Slot> tab = {slot(0, 100, 1, 0), slot(100, 0, 2, 0), slot(100, 157, 3, 0)};
+        std::vector<float> st_a[2], r_a;
+        for (int form = 0; form <= 1; ++form) {
+            set_state(1, s0), set_state(2, s0), set_state(3, s0b);
+            CK(cudaMemset(d_done, 0, 3 * kHeads * 4));
+            run(form, tab, form, d_done);
+            const std::vector<unsigned> dn = down(d_done, 3 * kHeads);
+            bool all = true;
+            for (unsigned w : dn) all = all && w == 0x40000000u;
+            expect(all, "layer %d wy slots: form %d progress words not all done", fx.layer, form);
+            expect(same_bits(get_state(2).data(), s0.data(), kStateFloats), "layer %d wy slots: form %d idle state written",
+                   fx.layer, form);
+            if (form == 0) {
+                st_a[0] = get_state(1), st_a[1] = get_state(3), r_a = down(d_out[0], 257 * RV);
+            } else {
+                const Err er = errs(down(d_out[1], 257 * RV).data(), r_a.data(), 257 * RV);
+                const Err e1 = errs(get_state(1).data(), st_a[0].data(), kStateS), e3 = errs(get_state(3).data(), st_a[1].data(), kStateS);
+                std::printf("  layer %d wy two slots + idle: r %.2e / %.2e, S %.2e / %.2e and %.2e / %.2e\n", fx.layer,
+                            er.rel_max(), er.rel_rms(), e1.rel_max(), e1.rel_rms(), e3.rel_max(), e3.rel_rms());
+                expect(wy_ok(er) && wy_ok(e1) && wy_ok(e3), "layer %d wy slots: rows or states off", fx.layer);
+            }
+        }
+    }
+    // from S = 0 over the fixture's T rows in order, against the FP64 reference (both forms printed)
+    {
+        up(d_m, fx.m);   // rows 0..T-1 in order (the shuffled rows are not needed after this)
+        up(d_z, fx.z);
+        for (int r = 0; r < T; ++r)
+            for (int h = 0; h < kHeads; ++h) {
+                ba[(size_t)r * 64 + h] = fx.b[(size_t)r * kHeads + h];
+                ba[(size_t)r * 64 + 32 + h] = fx.a[(size_t)r * kHeads + h];
+            }
+        up(d_ba, ba);
+        for (int form = 0; form <= 2; ++form) {
+            set_state(0, std::vector<float>(kStateFloats, 0.f));
+            run(form, {slot(0, T, 0, 0)}, 0);
+            const std::vector<float> r = down(d_out[0], (size_t)T * RV), o = down(d_od[0], (size_t)T * RV), s = get_state(0);
+            Err er, eo, es;
+            for (size_t i = 0; i < r.size(); ++i) er.add(r[i], fx.r[i]), eo.add(o[i], fx.o[i]);
+            for (size_t i = 0; i < kStateS; ++i) es.add(s[i], fx.S[i]);
+            std::printf("  layer %d %s from S = 0, %d rows, against FP64: r %.2e / %.2e, o %.2e / %.2e, S %.2e / %.2e\n",
+                        fx.layer, form == 0 ? "chunk (serial)  " : form == 1 ? "chunk_wy f16    " : "chunk_wy hi+lo  ",
+                        T, er.rel_max(), er.rel_rms(), eo.rel_max(), eo.rel_rms(), es.rel_max(), es.rel_rms());
+            expect(wy_ok(er) && wy_ok(eo) && wy_ok(es), "layer %d form %d against FP64: off", fx.layer, form);
+        }
+    }
+    std::printf("  layer %d wy, worst over the cases with one f16 half: r %.2e, o %.2e, S %.2e (max, relative; "
+                "tolerance %.0e max, %.0e rms)\n",
+                fx.layer, worst_r, worst_o, worst_s, kWyTolMax, kWyTolRms);
+    for (void* p : {(void*)d_conv, (void*)d_alog, (void*)d_dtb, (void*)d_norm, (void*)d_m, (void*)d_z, (void*)d_ba,
+                    (void*)d_states, (void*)d_snap, (void*)d_out[0], (void*)d_out[1],
+                    (void*)d_od[0], (void*)d_od[1], (void*)d_slots, (void*)d_done})
+        cudaFree(p);
+    CK(cudaStreamDestroy(st));
+    const long long nf = g_fails - fails0;
+    std::printf("wy layer %d: %lld checks, %lld failed\n", fx.layer, g_checks - checks0, nf);
+    return nf == 0;
+}
+
+// ------------------------------------------------------------------------------------------------------------------
 // Speed: 30 layers (layer-0 weights, real inputs), `slots` slots of N rows each, captured as graphs with PDL:
 // graph W = 30 x (prep, window), graph C = 30 x commit (keep = N). Best and median of 20 launches.
 __global__ void raw_read(const uint4* __restrict__ p, size_t n, unsigned* out) {
@@ -791,9 +990,10 @@ void speed(const Fixture& fx, int N, int slots, bool pdl_graph = true) {
 }
 
 // Prompt speed: one slot reads a chunk of C rows (the fixture's rows repeated), NL layers (layer-0 weights, own states)
-// in one graph with PDL: (a) prep + in-place window, the path before chunk(); (b) chunk(). Best of a few launches.
+// in one graph with PDL: (a) prep + in-place window, the path before chunk(); (b) chunk(); then the chunked form
+// chunk_wy (one f16 half, hi + lo). Best of a few launches.
 // Byte model per token and layer: m and z read, r written (64 KB); the state (4.4 MB per chunk) is not in it.
-void prompt_speed(const Fixture& fx, int C) {
+void prompt_speed(const Fixture& fx, int C, bool with_wy = true) {
     constexpr int NL = 4;
     cudaStream_t st;
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
@@ -849,14 +1049,17 @@ void prompt_speed(const Fixture& fx, int C) {
         L.max_slots = 1;
         return L;
     };
-    auto capture = [&](bool fused) {
+    // kind: 0 prep + window, 1 chunk, 2 chunk_wy, 3 chunk_wy hi + lo
+    auto capture = [&](int kind) {
         cudaGraph_t g;
         cudaGraphExec_t ge;
         CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
         for (int l = 0; l < NL; ++l) {
             const Layer L = layer(l);
-            if (fused) {
+            if (kind == 1) {
                 CK(chunk(L, st));
+            } else if (kind >= 2) {
+                CK(chunk_wy(L, st, true, kind == 3 ? 1 : 0));
             } else {
                 CK(prep(L, C, st));
                 CK(window(L, st));
@@ -867,10 +1070,17 @@ void prompt_speed(const Fixture& fx, int C) {
         CK(cudaGraphDestroy(g));
         return ge;
     };
-    cudaGraphExec_t ga = capture(false), gb = capture(true);
+    cudaGraphExec_t ga = capture(0), gb = capture(1);
     const int reps = C >= 1024 ? 5 : 10;
     const Timing ta = time_us([&] { CK(cudaGraphLaunch(ga, st)); }, st, reps);
     const Timing tb = time_us([&] { CK(cudaGraphLaunch(gb, st)); }, st, reps);
+    CK(cudaGetLastError());
+    double tk[4] = {};   // best us per token and layer of kinds 2..3
+    for (int kind = 2; kind <= (with_wy ? 3 : 1); ++kind) {
+        cudaGraphExec_t gk = capture(kind);
+        tk[kind] = time_us([&] { CK(cudaGraphLaunch(gk, st)); }, st, reps).best_us / NL / C;
+        CK(cudaGraphExecDestroy(gk));
+    }
     CK(cudaGetLastError());
     const double per_a = ta.best_us / NL / C, per_b = tb.best_us / NL / C;
     const double bytes = (double)(kQkv + kValue + kValue) * 4;
@@ -878,6 +1088,10 @@ void prompt_speed(const Fixture& fx, int C) {
                 "%5.2f us/token for 30 layers (%.0f tok/s GDN alone), %.0f GB/s of m, z, r | byte model %5.3f\n",
                 C, per_a, per_b, tb.median_us / NL / C, per_b * 30, 1e6 / (per_b * 30), bytes / (per_b * 1e3),
                 bytes / g_ceiling / 1e3);
+    if (with_wy)
+        std::printf("RESULT gdn prompt C=%4d us/token/layer | chunk %6.3f | chunk_wy %6.3f (%.2fx), hi+lo %6.3f (%.2fx) | "
+                    "chunk_wy %5.2f us/token for 30 layers\n",
+                    C, per_b, tk[2], per_b / tk[2], tk[3], per_b / tk[3], tk[2] * 30);
     std::fflush(stdout);
     CK(cudaGraphExecDestroy(ga));
     CK(cudaGraphExecDestroy(gb));
@@ -927,17 +1141,18 @@ void measure_ceiling() {
 }   // namespace
 
 int main(int argc, char** argv) {
-    bool do_check = false, do_speed = false;
+    bool do_check = false, do_speed = false, do_wy = false;
     int prof_rows = 0, prompt_rows = 0;
     std::string dir = std::string(FP4_REPO_DIR) + "/tests/kern/gdn/data";
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "check")) do_check = true;
         else if (!std::strcmp(argv[i], "speed")) do_speed = true;
+        else if (!std::strcmp(argv[i], "wy")) do_wy = true;
         else if (!std::strcmp(argv[i], "prof") && i + 1 < argc) prof_rows = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "prompt") && i + 1 < argc) prompt_rows = std::atoi(argv[++i]);
         else dir = argv[i];
     }
-    if (!do_check && !do_speed) do_check = do_speed = true;
+    if (!do_check && !do_speed && !do_wy) do_check = do_speed = do_wy = true;
     Fixture fx[2];
     for (int l = 0; l < 2; ++l) {
         const std::string p = dir + "/gdn_L" + std::to_string(l) + ".bin";
@@ -964,7 +1179,10 @@ int main(int argc, char** argv) {
     }
     // Correctness first, always: speed numbers of kernels that are not proven are not printed.
     bool ok = true;
-    for (int l = 0; l < 2; ++l) ok = check(fx[l], true) && ok;
+    if (do_check || do_speed)   // speed numbers only after the exactness checks
+        for (int l = 0; l < 2; ++l) ok = check(fx[l], true) && ok;
+    if (do_wy)
+        for (int l = 0; l < 2; ++l) ok = check_wy(fx[l]) && ok;
     if (!ok) {
         std::printf("FAILED: %lld of %lld checks\n", g_fails, g_checks);
         return 1;
@@ -973,7 +1191,10 @@ int main(int argc, char** argv) {
         measure_ceiling();
         for (int N : {1, 4, 8, 16, 32}) speed(fx[0], N, 1);
         for (int N : {1, 4}) speed(fx[0], N, 4);
-        for (int C : {64, 256, 1024, 4096}) prompt_speed(fx[0], C);
+        for (int C : {64, 256, 1024, 4096}) prompt_speed(fx[0], C, do_wy);   // chunk_wy only once checked
+    } else if (do_wy) {
+        measure_ceiling();
+        for (int C : {1024, 4096}) prompt_speed(fx[0], C);
     }
     std::printf("PASSED: %lld checks\n", g_checks);
     return 0;

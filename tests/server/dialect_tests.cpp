@@ -645,6 +645,84 @@ void test_tool_order(const text::Tokenizer& tok) {
     clock.report("remembered orders, apply-template and the chat route");
 }
 
+// cache_salt (2026-12-17): requests with different salts never share cached prompt cells, unsalted ones still do; the
+// field reaches the engine from every family; a salt that is not a string is a 400.
+void test_cache_salt(const text::Tokenizer& tok) {
+    SectionClock clock("cache salt");
+    FakeOptions fo;
+    fo.decode_tok_s = 100000;
+    fo.prompt_tok_s = 1e7;
+    Rig rig(tok, fo);
+    const std::string user = "tell me about salt fake:nocall fake:tokens=3";
+    struct Got {
+        int status = 0;
+        int64_t input = -1, cached = -1;
+        std::string salt;   // what the engine was handed
+    };
+    auto chat = [&](std::string_view extra) {
+        std::string x = R"("reasoning_effort": "off")";
+        if (!extra.empty()) x += ", " + std::string(extra);
+        const HttpResult r = rig.post("/v1/chat/completions", chat_body(user, x));
+        J b(r.body);
+        Got g{r.status, b["usage"]["prompt_tokens"].as_int64(), b["usage"]["prompt_tokens_details"]["cached_tokens"].as_int64(), {}};
+        const auto seen = rig.engine->seen();
+        if (!seen.empty()) g.salt = seen.back().cache_salt;
+        return g;
+    };
+    const Got a0 = chat({});
+    const Got a1 = chat({});
+    expect(a0.status == 200 && a1.status == 200 && a1.cached == a1.input - 1 && a1.salt.empty(),
+           "salt: unsalted repeat hits the cache (cached %lld of %lld)", static_cast<long long>(a1.cached),
+           static_cast<long long>(a1.input));
+    const Got s1 = chat(R"("cache_salt": "s1")");
+    expect(s1.status == 200 && s1.cached == 0 && s1.salt == "s1", "salt: salted request misses the unsalted cells (cached %lld, salt '%s')",
+           static_cast<long long>(s1.cached), s1.salt.c_str());
+    const Got s1b = chat(R"("cache_salt": "s1")");
+    expect(s1b.status == 200 && s1b.cached == s1b.input - 1, "salt: the same salt hits (cached %lld of %lld)",
+           static_cast<long long>(s1b.cached), static_cast<long long>(s1b.input));
+    const Got s2 = chat(R"("cache_salt": "s2")");
+    expect(s2.status == 200 && s2.cached == 0, "salt: another salt misses (cached %lld)", static_cast<long long>(s2.cached));
+    const Got a2 = chat(R"("cache_salt": "")");
+    expect(a2.status == 200 && a2.cached == a2.input - 1 && a2.salt.empty(),
+           "salt: an empty salt is no salt and still hits the unsalted cells (cached %lld)", static_cast<long long>(a2.cached));
+    const Got a3 = chat(R"("cache_salt": null)");
+    expect(a3.status == 200 && a3.cached == a3.input - 1, "salt: null is no salt (cached %lld)", static_cast<long long>(a3.cached));
+    // a random salt per request: every read cold (the benchmark's use)
+    for (int i = 0; i < 3; ++i) {
+        const Got g = chat("\"cache_salt\": \"cold-" + std::to_string(i) + "\"");
+        expect(g.status == 200 && g.cached == 0, "salt: cold read %d (cached %lld)", i, static_cast<long long>(g.cached));
+    }
+    // Anthropic and Responses carry it to the engine as well
+    const std::string mbody = "{\"max_tokens\": 16, \"thinking\": {\"type\": \"disabled\"}, \"cache_salt\": \"m1\", "
+                              "\"messages\": [{\"role\": \"user\", \"content\": " + q(user) + "}]}";
+    HttpResult r = rig.post("/v1/messages", mbody);
+    J b(r.body);
+    expect(r.status == 200 && b["usage"]["cache_read_input_tokens"].as_int64() == 0 && rig.engine->seen().back().cache_salt == "m1",
+           "salt: messages, first with salt m1 is cold (%d %s)", r.status, dump(b["usage"]).c_str());
+    r = rig.post("/v1/messages", mbody);
+    b.parse(r.body);
+    expect(r.status == 200 && b["usage"]["cache_read_input_tokens"].as_int64() > 0, "salt: messages, again with m1 hits (%s)",
+           dump(b["usage"]).c_str());
+    const std::string rbody = "{\"input\": " + q(user) + ", \"reasoning\": {\"effort\": \"none\"}, \"cache_salt\": \"r1\"}";
+    r = rig.post("/v1/responses", rbody);
+    b.parse(r.body);
+    expect(r.status == 200 && b["usage"]["input_tokens_details"]["cached_tokens"].as_int64() == 0 &&
+               rig.engine->seen().back().cache_salt == "r1",
+           "salt: responses, first with salt r1 is cold (%d %s)", r.status, dump(b["usage"]).c_str());
+    r = rig.post("/v1/responses", rbody);
+    b.parse(r.body);
+    expect(r.status == 200 && b["usage"]["input_tokens_details"]["cached_tokens"].as_int64() > 0,
+           "salt: responses, again with r1 hits (%s)", dump(b["usage"]).c_str());
+    r = rig.post("/v1/completions", R"({"prompt": "salted raw text", "max_tokens": 4, "cache_salt": "c1"})");
+    expect(r.status == 200 && rig.engine->seen().back().cache_salt == "c1", "salt: completions hands it over (%d)", r.status);
+    // only strings
+    r = rig.post("/v1/chat/completions", chat_body(user, R"("cache_salt": 5)"));
+    b.parse(r.body);
+    expect(r.status == 400 && b["error"]["message"].as_string().starts_with("cache_salt"), "salt: a number is refused (%d %s)", r.status,
+           r.body.c_str());
+    clock.report("chat, messages, responses, completions; same salt hits, other salts and unsalted never share");
+}
+
 // The ends of the thinking (S14 2.8), by the server's passes and by the engine's ThinkControl.
 void test_think(const text::Tokenizer& tok) {
     SectionClock clock("think");

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "src/server/engine_api.h"
@@ -77,6 +78,7 @@ public:
         size_t prompt_tokens = 0, image_pads = 0, video_pads = 0;
         std::vector<SeenSpan> media;
         long owners = 0;   // use_count of the first span's owner while the engine held it
+        std::string cache_salt;   // RequestSpec::cache_salt
     };
     std::vector<Seen> seen() const;
 

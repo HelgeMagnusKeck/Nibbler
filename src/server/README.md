@@ -92,6 +92,16 @@ Beyond the route table (S14 2.2, 2.8):
   monitor record's `timings` is updated with every batch while the request runs (the engine's figures at the end).
 - `response_format` / `text.format` JSON stays refused with 400: S14 marks it OPTIONAL (question 6) and Basalt needs a
   grammar engine for it.
+- **`cache_salt`** (2026-12-17, vLLM's name; servers from 2026-12-17): an optional string in a chat, completions,
+  Messages or Responses body. The conversation cache shares prompt cells only between requests with the same salt:
+  a request with a salt never resumes from an unsalted conversation or one with another salt, and an unsalted request
+  never resumes from a salted one. Absent, `null` or `""`: no salt, exactly as before (unsalted requests share with
+  each other). Not a string: 400. Uses: honest cold-read benchmarks (a fresh random salt per request reads the whole
+  prompt, whatever ran before; `usage.prompt_tokens_details.cached_tokens` is then 0) and keeping users apart (each
+  user's id as the salt). How: `RequestSpec::cache_salt` -> `BatchRequest::salt` -> `ConvCache::find` matches only
+  conversations opened with the same salt (the exact string is compared, no hash, so no collisions); a salted and an
+  unsalted read of the same prompt give the same tokens (`engine_salt_tests`). Every pass of a request (the thinking's
+  second pass) keeps the salt. Cost: one string compare per cached conversation per lookup.
 
 Refusals as Basalt: JSON errors with line/column, unknown model 404 `model_not_found`, prompt + max_tokens + 8 over
 the context 400 `context_length_exceeded` (the widened prompt, every image row counted), `logit_bias` and non-text
@@ -225,6 +235,44 @@ through tools\gpu.ps1 (`-Is`, because gpu.ps1 takes a bare `-I` for one of its o
 Without `--fake` it runs the real engine (refused in a build without src/engine). The tokenizer comes from the
 checkpoint folder.
 
+`--prompt-gdnc` (2026-12-16, default off): long prompts' chunks (the K8 chunks: reads of 4,096 tokens and more) run
+the GDN scan in chunked form on tensor cores
+(engine `prompt_gdnc`, src/engine README "GDN scan in chunked form"); `tools\start-nibbler.ps1 -PromptGdnc`, installed
+settings.json `"promptGdnc": true`. Without the flag `NIBBLER_PROMPT_GDNC=1` still turns it on.
+
+`--prompt-k8-min N` (2026-12-16, for tests): prompts (a request's uncached rest) of N tokens and more read on the
+8-bit path; shorter ones on the 4-bit path, the decode windows' bits (engine `prompt_k8_min`, src/engine README). The
+default stays 4,096 for now. On 2026-12-10 the drafter kept 4.5 % fewer tokens per round after 8-bit short reads. On
+2026-12-16 (readgap15, 16K chunks, R16, GDNC, kv8; the 15 writing tests twice each, A B B A) 0 read their ~1K-token
+prompts 13-21 % faster, kept 2-3 % fewer tokens per round and wrote as fast: +4.4 % on the average of the tests, -0.4 %
+over all tokens and time. 1K-3K reads alone ran 9-11 % faster. `--prompt-r16` and `--prompt-gdnc` act on the 8-bit
+reads, so they follow N. `tools\start-nibbler.ps1 -PromptK8Min 0`, installed settings.json `"promptK8Min": 0`; without
+the flag `NIBBLER_PROMPT_K8_MIN` still sets it.
+
+`--snap-stride N` (2026-12-17, default off; servers from 2026-12-17): long prompt reads also keep a snapshot every N
+tokens (rounded up to whole prompt chunks, at chunk ends the read cuts anyway: the same bits) and where a prompt
+leaves the longest prefix the cache has seen, so a NEW conversation about the same long document resumes near the
+document's end instead of reading it again (engine `BatchConfig::snap_stride`, src/engine README "Snapshots along
+long reads"). Measured on a 104K-token document: a new question 15.5 s -> 0.9 s, every further one 0.03 s; the
+continued conversation was already fast (49 ms) and stays so. Reads give the same tokens with the option on and
+off; a read resumed from one of these snapshots rounds like any cache hit (with the 8-bit prompt path a short rest is
+read on the 4-bit path; with `--prompt-gdnc` the fork cut changes the chunking), src/engine README. No extra GPU memory (snapshot entries come from the
+existing pool; a conversation keeps at most 4). `tools\start-nibbler.ps1 -SnapStride 8192`, installed settings.json
+`"snapStride": 8192`; without the flag `NIBBLER_SNAP_STRIDE` still sets it.
+
+`--host-cache-gib N` (2026-12-17, default 0 = off): the conversation cache's host tier (engine `host_cache_gib`,
+src/engine README "Host tier"): conversations the GPU pool evicts keep their KV pages and snapshots in N GiB of pinned
+Windows RAM (taken at start) and are copied back when a later request continues them, instead of the whole prompt
+being read again; the same tokens. `tools\start-nibbler.ps1 -HostCacheGib N`, installed settings.json
+`"hostCacheGib": N`; without the flag `NIBBLER_HOST_CACHE_GIB` still sets it.
+
+`--qsa-key16` (2026-12-17, default off): decode windows pick the attended groups of the 10 full-attention layers from
+an f16 copy of the QSA index keys, with exact rescoring of the uncertain ones: the same groups and tokens bit for bit,
+faster writing at long context (engine `qsa_key16`, src/engine README "Key16", src/kern/qsa README "Key16"):
+writing (decode) +4 % at 128K tokens, +16 % at 512K, +30 % at 1M (65 -> 85 tok/s), measured 2026-12-17 with DFlash drafts A B B A; short contexts about unchanged (the kernel costs ~2 us per layer more below 16K). The copy takes 660 B per token inside the KV pool (`--kv-gib`), so ~5 % fewer tokens fit in the
+same pool (kv8). `tools\start-nibbler.ps1 -QsaKey16`, installed settings.json `"qsaKey16": true`; without the flag
+`NIBBLER_QSA_KEY16=1` still turns it on.
+
 Vision: the tower and the embedding cache start before the engine (the GPU tower from the checkpoint's
 `model.visual.*` tensors; the fake tower with `--fake`); a tower that does not start stops nibbler with "the vision
 tower did not start: ... (start with --no-vision to serve text only)". `--no-vision` loads no tower and allocates
@@ -339,14 +387,20 @@ whose turn holds an unclosed `<tool_call>` (a forced opening) gets the rest of t
 `FakeOptions::think_control` (`--fake-think-control`) it honours `RequestSpec::think` as described above.
 `script(prompt, reply, info)` replays exact ids and logprobs (the golden tests). It checks `RequestSpec::media` by
 the rules above (an invalid spec is refused like a bad prompt), hashes every span's rows, keeps the owners until the
-request is done, and `seen()` gives the last 64 submissions (prompt length, pads, spans with keys and row hashes).
+request is done, and `seen()` gives the last 64 submissions (prompt length, pads, spans with keys and row hashes,
+`cache_salt`). Its prefix cache honours `cache_salt` as the real one does (only conversations with the same salt).
 
-## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard|vision|fetch|modelview]`, 12 s)
+## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard|vision|fetch|modelview|salt]`, 12 s)
 
 - modelview (`routes_view_tests.cpp`): `/api/routes` with the FakeEngine: the form (40 x 8 distinct ids < 256 per
   record), one request's records against its written text (the prompt's last token first, then every written token
   but the end token), seq continuity while polling during a 600-token request, since 0 (newest 64), the 512 cap, a
   since ahead of the log, a lapped ring (dropped, then on without a gap), bad since values (400), the key rule.
+- salt (`dialect_tests.cpp` `test_cache_salt`, 2026-12-17, 15 checks): `cache_salt` with the FakeEngine's prefix
+  cache: an unsalted repeat hits, a salted request misses the unsalted cells, the same salt hits, another salt misses,
+  `""` and `null` are no salt, three random salts all read cold; Messages and Responses carry the salt (cold, then a
+  hit), completions hands it to the engine; a number is refused (400). On the real engine: `engine_salt_tests`
+  (tests/engine) and `doc_cache_real.py` (below).
 
 - golden: the 27 captured Basalt requests (tests/golden/basalt/agent and chat) with Basalt's ids and logprobs as
   scripts: prompt ids, key order, content, reasoning, tool calls, finish, usage, cached tokens, logprobs, stream
@@ -416,6 +470,13 @@ request is done, and `seen()` gives the last 64 submissions (prompt length, pads
   required call after the model's own `</think>`, a loop of one token (`--thinking-loop 32`, if the model repeats);
   each must be one engine pass (counted from the `NIBBLER_TRACE` request lines). `think_real.py nibbler.exe measure
   on|off [N] [budget]`: the measurement below. The engine-level cases are `forward_tests think` (src/engine/README.md).
+- `doc_cache_real.py nibbler.exe [tokens=100000] [reply=4] [cold=N]` (2026-12-17; GPU, through tools\gpu.ps1 with
+  `-Is -TimeoutSec 300`, port 8097): "a new question about the same long document": request 1 = system + ~100K tokens
+  of the repo's sources + question A, request 2 a new conversation with question B, 2' request 1 continued with B,
+  3 a new conversation with question C, then request 2 read cold (cache_salt) and its reply compared; then cache_salt
+  on request 1 (salted repeat cold, same salt hits, another salt cold, same reply). Prints cached tokens, the
+  engine's prompt_ms and the client time per request (table in src/engine/README.md "Snapshots along long reads").
+  `cold=N`: only N cold reads (a fresh salt each), for A B B A runs of a read option.
 
 ## Known limits
 

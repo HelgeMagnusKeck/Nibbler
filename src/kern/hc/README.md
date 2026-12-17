@@ -367,3 +367,79 @@ prefetch).
   at about 31 TFLOPS in both (8 mma per warp between two CTA barriers; the BF16 form, which decodes nothing, is no
   faster), up's W_up decode happens once per kernel in registers. A faster chunk path needs a new down (more mma
   per barrier) for both formats, not a cheaper decode (done 2026-12-09: "New down" below).
+
+## Memory-access audit of the chunk path (2026-12-16, built in 09588c7; tested exact, no speed number of its own)
+
+Checked every global load and store of prep, down, lo and up for width, sector use and alignment (survey item 9,
+Basalt 0.8.0's P3 / P5 / P6 as the checklist). Found and changed:
+
+- up's epilogue (`up_kernel`): a warp holds 4 adjacent d of a row, so lanes g < 4 stored 16 of the 32 bytes of an f32
+  sector and the bf16 / f16 pairs 8 of 32: each mixed sector was asked for 2 (f32) or 4 (16-bit) times, about 1,500
+  L2 store requests per row and read instead of about 560. Now the lanes put their output words (the same f32 bits
+  and the same `pack_x` pairs) into the R' slots of their own 4 d in shared memory (no other warp reads those; no
+  extra shared memory), one `__syncthreads`, then thread (row, quad) = (tid / 11, tid % 11) stores 16 bytes f32 and
+  8 bytes each of bf16 and f16 (whole sectors except at the 44-d CTA edges). Needs `mixed` 16-byte and the 16-bit
+  rows 8-byte aligned (row stride 2,048: every engine and test buffer is). Covered by `kern_hc_tests` (chunk path
+  with and without f32 rows, 16-bit rows against the host's rounding) and `forward_tests prompt` identity. Revert:
+  restore the per-lane stores in the `(n, h)` loop.
+
+Checked, nothing to change: prep reads R and y as 32-byte loads already and stores xg as 16 bytes per lane
+(contiguous); the kEmbed R store (two 16-byte stores 16 bytes apart) runs in 1 of 80 reads. down's z partials are
+4-byte stores but 8 lanes cover a whole 32-byte sector per column; its cp.async rows are 16-byte, the B rows padded
+(144 B). lo is coalesced (2-byte lo stores fill 64 contiguous bytes per warp). up's staging loads are 16-byte
+cp.async, its epilogue reads of R' and the scales are free of bank conflicts (stride 180 words: rows 2 apart land
+8 banks apart).
+
+## BF16 streams in prompt chunks (prompt_r16, 2026-12-16, built in c0b03a0, engine option off by default; measured: reads +4.9-5.2 %)
+
+Item H1 of docs/research/basalt-0.8-hc-dense.md. `Read::R16` (read_chunk only; read() and read_window() ignore it):
+the streams are BF16 bits [rows][8192] instead of f32 in `R`, which is then not touched. The engine sets it only in
+its K8 prompt chunks with `CoreOptions::prompt_r16` (src/engine README "BF16 streams in K8 prompt chunks"). With
+`R16` null every kernel compiles and runs as before (template flag `R16 = false`): the same bits.
+
+- Arithmetic (a deliberate change; the PyTorch model keeps R in BF16): `fold16` = bf16(fma(w_in, bf16(y), R)) in
+  both prep (`source8<true>`) and up, so they agree on R' bit for bit; y stays f32 in memory and is rounded where
+  it is read (the bits a BF16 store would give). kEmbed stores the embedding values (exact in BF16). xg, the sums of
+  squares, inject and the mix use the rounded R'. Everything after (down, lo, the trees, the epilogue) is unchanged
+  f32 arithmetic.
+- prep: one 16-byte load per lane (8 values) instead of a 32-byte one; kEmbed stores 16 bytes per lane.
+- up: R' staged as BF16 in the f32 R' region (row stride 92 words instead of 180; 8-byte cp.async pieces, `.ca`,
+  evict-first), folded in place, stored as 8 bytes per 4 d (evict-first). The epilogue widens its two R' values; the
+  mixed words go through the warp's own 8-byte piece of each stream (f32 of d + 0, 1 in stream 0's, + 2, 3 in
+  stream 1's, bf16 pairs in stream 2's, f16 pairs in stream 3's) and leave as before (16 bytes f32 from two 8-byte
+  shared loads, 8 bytes bf16, 8 bytes f16).
+- down / up prefetch half the bytes of R per row (`prefetch_rows`).
+- Bytes per row and read (estimate): R 32 + 32 -> 16 + 16 KB of the ~80; y stays 8 (until its producers store
+  BF16). The sub-chunk stays at 256 rows (H3 below: 512 rows measured slower).
+- Engine check: the gate (`NIBBLER_SCORE_FORM=prompt`) passes against F, and the reads gain +4.9-5.2 % A B B A
+  (docs/research/basalt-0.8-plan.md "Step 2 results").
+- Tests (2026-12-16, `kern_hc_tests`, every case): 640 rows in one chunk (two sub-chunks and a partial one) equal the
+  same rows shuffled, 80 per call in 128-row chunks, bit for bit (R', mixed, bf16 / f16 rows, w); R' equals the
+  host's fold16 (fold, final), the embedding bits (embed) or the input (plain); the 16-bit rows are the RN rounding of
+  the f32 rows; embed and plain equal the f32 chunk path bit for bit (same stream values), fold and final differ from
+  it by the BF16 roundings of y and R' (mixed: RMS of the difference 4.5e-3 / 8.2e-3 of the row RMS with E4M3
+  weights, 8.6e-3 / 1.6e-2 with BF16; bound 5e-2). `dump` / `cmpdump` carry the R16 outputs too. `chunkspeed r16 [rows=N] [plain]`: the R16 read with the
+  engine's outputs (bf16 + f16 rows, no f32 rows).
+
+### H3: bigger sub-chunks and a simpler down for R16 (2026-12-16, measured, not kept)
+
+Item H3 of docs/research/basalt-0.8-hc-dense.md. Setup: `kern_hc_tests chunkspeed e4m3 r16 rows=8192` (8,192-row
+reads, the engine's 8K chunk; 4 reads per graph, best of 5), env knobs in a throw-away build, alternating runs.
+Today's R16 read: 3,316-3,407 us PDL (0.41 us per row). Per 256-row sub-chunk (nsys medians, plain graph): up 46.9,
+down 28.9, prep 23.1, lo 4.5 us (sum 103; the DRAM floor of R in and out, y and the 16-bit rows is ~41 us).
+
+- 512-row sub-chunks for R16 (same bits: `cmpdump` 0 of 163,904,000 bytes differ): 4,029-4,529 us. nsys per 512 rows:
+  prep 82 (2 x 23.1 = 46 at 256), up 105 (94), down 62 (58), lo 8.2 (9.0). The L2 does not hold it: xg 8 MB + z 6 MB
+  + the next sub-chunk's R and y (12 MB) + both weights (4.2 MB) against 24 MiB, so the prefetched rows are evicted and
+  prep reads from DRAM. Moving the prefetch (rows down / up of 512: 128/128 3,752, 0/256 3,634, 256/0 3,916, 64/64
+  3,845, 0/0 3,969, 0/512 3,826-3,840, 128/384 3,742) never reached the 256-row read.
+- Down without parity halves (CTA = 128 W_down rows x 64 rows x segment, 48 CTAs per 512 rows; z 6 partials instead
+  of 12, lo adds none), one chain per piece in K order (other bits): at 512 rows 3,510 us at best (prefetch 0/256;
+  per 512 rows down 41, lo 6.2, but prep 77); at 256 rows (24 CTAs) 3,709-3,911.
+- The same with the window kernel's exact tree in one CTA (both parity halves in turn, the even half stored and read
+  back by the same thread as the left operand of the last add: `cmpdump` 0 bytes differ): 4,075-4,712 us at 512 rows.
+- One chain per parity half at 256 rows (48 CTAs, today's grid and prefetch, no merges; other bits): 3,277-3,298 vs
+  3,327-3,348 us PDL, but nsys (plain) shows the kernels unchanged (down 28.5 vs 28.9 us): not worth a change of the
+  numbers.
+- The prefetch split at 256 R16 rows (rows down / up; tuned at 256 f32 rows to 128/128): 128/128 is still the best
+  (3,341-3,428 us); 192/64 3,460, 256/0 4,066, 64/192 4,108, 0/256 4,198, 128/64 4,459, 192/0 4,664.

@@ -71,9 +71,19 @@ size_t head2_scratch_bytes();
 // full_out: optional device int[ncap]: 1 if row j ran the full pass (asked for, or more than kHead2MaxCand
 // candidates), else 0. Kernels: 9 PDL launches (prep, pass 1 with the chunk maxima, tau, collect, rescore, rank, full
 // pass, 2 of head_select_rows); the full pass and its selection exit at once when no row needs them.
+// screened (approximate head only, m.approx > 0): out.logits already holds the screen's y of these rows, written by
+// head2_screen_rows; the screen product is skipped, every result has the same bits.
 cudaError_t head2(const Head2& m, XFmt xf, const void* h, int ldh, int ncap, const int* n_live, int k,
                   const int* k_row, const int* full_rows, const HeadOut& out, int* full_out, void* scratch, cudaStream_t stream,
-                  bool pdl = true);
+                  bool pdl = true, bool screened = false);
+
+// The approximate head's screen for any number of rows (wide copy rounds, src/engine README): y[j][v] for j < n (n as
+// in prod_rows), the bits head2's own screen product gives row j (f16 rows rounded as head2's prep does, then
+// prod_rows, which equals prod per row, A1). One read of the 286 MB screen for all rows, where head2 in 32-row slices
+// reads it once per slice; then head2(..., screened = true) per slice. f32 rows only; x16: scratch of ncap x 2048
+// uint16_t (16-byte aligned). Needs m.approx > 0.
+cudaError_t head2_screen_rows(const Head2& m, const float* h, int ldh, int ncap, const int* n_live, float* y, int ldy,
+                              uint16_t* x16, cudaStream_t stream, bool pdl = true);
 
 // Pass 1 only: scores[j][v] = a_v (stride lds >= kHeadVocab, % 4 == 0) for j < n. With head_select(..., k = 16, ...)
 // on these scores: the drafter's candidates from the high plane (top-k by a_v; approximate values).

@@ -217,3 +217,22 @@ serving set): `forward_tests window` (17,968 checks), `prompt identity short`, `
 identity`: all pass. Default stays off: the gate cannot bound a truncated distribution (above), and logprob requests
 would report log-probabilities over the C. Recommended C = 128 when switched on (64 had one top-20 miss in 11,654
 rows; 128 none, at the same speed: the rescore of 128 ids is ~0.5 MB).
+
+## One screen for many rows (`head2_screen_rows`, `head2(..., screened)`, 2026-12-17)
+
+What: the approximate head's screen product for any number of rows in one call, and a `screened` flag on `head2` that
+skips the slice's own screen product because `out.logits` already holds y. Why: `head2` takes at most 32 rows, so the
+engine's wide copy rounds (src/engine README "Wide copy rounds", up to 128 rows) ran it as four 32-row slices, and each
+slice read the 286 MB NVFP4 screen again. Now the engine calls `head2_screen_rows` once on all rows (f32 rows rounded
+to f16 by `prod_round_rows`, then `prod_rows`: tensor-core tiles above 32 rows) and each slice runs `head2` with
+`screened = true` (chunk maxima, tau, collect, rescore, rank, full pass as before).
+
+Bits: unchanged. prep's f16 rows are `cvt.rn` of the f32 values, the same rounding `prod_round_rows(WFmt::nvfp4)` does,
+and `prod_rows` gives every row the bits of `prod` for that row (src/kern/prod README, A1), so y is the same per row and
+everything after it is the old code. Checked end to end: `engine_wide_tests approx` (a core with the approximate head:
+wide rounds against rounds of at most 32 rows, greedy and sampled, tokens and slot state equal, 44 checks; also with
+64-row rounds, `w64 approx`).
+
+Speed (`engine_wide_tests profile approx`, serving stage set, head family alone, same session): 128 rows 5.79 ->
+3.10-3.26 ms, 64 rows 2.93 -> 2.48 ms; the whole 128-row round 64.3 -> 61.5-61.7 ms. Rows that ask for logprobs (full
+rows, `exact_full`) do not read y; the screen is computed for them anyway (one product for all rows).

@@ -6,6 +6,9 @@
 //
 //   draft_probe <golden case> [tokens] [out.txt]      e.g. draft_probe chat/03_code_python 96
 //   draft_probe <case>,<case>,... [tokens]           several cases with one model load, then the pooled numbers
+//   DRAFT_LATTICE=<prefix>: also writes per case <prefix><case, '/' -> '_'>.bin, the input of tools/treecut (the
+//   layer-5 tree-cut study): int32 count, then per reply position int32 token, int32 cand[7][16], f32 lattice[7][16][16]
+//   (the drafter's block for that token as anchor; Core::draft_lattice).
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -52,6 +55,19 @@ static int run_case(engine::Core* core, const std::string& name, int want, const
     std::vector<int32_t> reply;
     std::vector<std::array<int32_t, 7>> drafts;
     std::vector<std::array<float, 7>> qs;
+    FILE* lat = nullptr;
+    if (const char* pre = std::getenv("DRAFT_LATTICE")) {
+        std::string path = std::string(pre) + name;
+        for (char& ch : path) if (ch == '/') ch = '_';
+        path += ".bin";
+        lat = std::fopen(path.c_str(), "wb");
+        if (!lat) return std::printf("ERROR: cannot write %s\n", path.c_str()), 1;
+        const int32_t zero = 0;
+        std::fwrite(&zero, 4, 1, lat);
+    }
+    int32_t lc[7 * 16];
+    float lv[7 * 16 * 16];
+    int32_t lat_n = 0;
     for (int i = 0; i < want; ++i) {
         const int32_t row[1] = {anchor};
         engine::WindowIn wi{0, std::span<const int32_t>(row, 1)};
@@ -65,8 +81,20 @@ static int run_case(engine::Core* core, const std::string& name, int want, const
         for (int j = 0; j < 7; ++j) d[static_cast<size_t>(j)] = wo[0].draft[j], q[static_cast<size_t>(j)] = wo[0].draft_q[j];
         drafts.push_back(d);
         qs.push_back(q);
+        if (lat) {
+            if (!core->draft_lattice(0, lc, lv, &err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
+            std::fwrite(&t, 4, 1, lat);
+            std::fwrite(lc, 4, 7 * 16, lat);
+            std::fwrite(lv, 4, 7 * 16 * 16, lat);
+            ++lat_n;
+        }
         anchor = t;
         if (t == engine::kEndOfTurn || t == engine::kEndOfText) break;
+    }
+    if (lat) {
+        std::fseek(lat, 0, SEEK_SET);
+        std::fwrite(&lat_n, 4, 1, lat);
+        std::fclose(lat);
     }
     const int L = static_cast<int>(reply.size());
     int same = 0;
@@ -127,6 +155,7 @@ int main(int argc, char** argv) {
     const int want = argc > 2 ? std::atoi(argv[2]) : 96;
     engine::CoreOptions o;
     o.slots = 1, o.max_context = 4096, o.kv_gib = 0.5, o.verbose = false;
+    o.test_hooks = std::getenv("DRAFT_LATTICE") != nullptr;
     std::string err;
     engine::Core::pin_launch_thread();
     auto core = engine::Core::open(o, &err);

@@ -1248,13 +1248,16 @@ cudaError_t moe(const MoeLayer& L, const float* x, int ldx, float* out, int ldo,
     return cudaSuccess;
 }
 
+// x for the routed experts: the W4A8 rows (codes, then the scales of every row) or the k4x2 rows, whichever is larger.
+constexpr size_t kXqRow = std::max(a8::kXRow + a8::kXScale, a8::kA4X);
+
 size_t moe_prompt_scratch_bytes(int nmax, int yfmt) {
     const size_t R = static_cast<size_t>(nmax), P = R * kMoeTopK, Q = P / kExpBN + kMoeExperts;
     const size_t yb = yfmt == kMoeYf16 ? 2 : 4;
     return align256(R * kMoeHidden * 2) * 2 + align256(R * kMoeLogitsLd * 4) + align256(P * 4) * 2 +
            align256(kMoeExperts * 4) * 2 + align256(4) + align256(Q * sizeof(ExpertTile)) + align256(Q * 4) + align256(P * 4) +
            align256(P * kMoeInner * 2) + align256(P * kMoeHidden * yb) + align256(R * kMoeInner * 2) +
-           align256(R * (a8::kXRow + a8::kXScale));
+           align256(R * kXqRow);
 }
 
 MoePromptScratch moe_prompt_scratch(void* base, int nmax, int yfmt) {
@@ -1283,7 +1286,7 @@ MoePromptScratch moe_prompt_scratch(void* base, int nmax, int yfmt) {
     s.h = reinterpret_cast<uint16_t*>(take(P * kMoeInner * 2));
     s.y = reinterpret_cast<float*>(take(P * kMoeHidden * yb));
     s.hs = reinterpret_cast<uint16_t*>(take(R * kMoeInner * 2));
-    s.xq = take(R * (a8::kXRow + a8::kXScale));
+    s.xq = take(R * kXqRow);   // (the k4x2 rows of h fit in h: 576 of its 1,024 bytes per slot)
     s.w16 = nullptr;   // not part of the scratch: only the tests' reference path (moe.h)
     return s;
 }
@@ -1357,6 +1360,38 @@ cudaError_t routed_a8(const MoeLayer& L, const uint16_t* xh, int ld16, int ncap,
     // E2: y is not written by the gate+up kernel, its YF is a dummy.
     if ((e = by_shape(std::integral_constant<int, kMoeYf16>{}, std::integral_constant<int, a8::kE2>{})) != cudaSuccess) return e;
     return routed_a16(L, xh, ld16, s, st, pdl, a8::kBN / kExpBN);
+}
+
+// prompt_k4x2 (MoeLayer::a4): x (f16 rows) to k4x2 rows in s.xq, then the routed kernel of moe_a8_prompt.cuh in form
+// kK4 (4 warps x 32 rows, as moe_a8's served shape) on the plan of a8::kBN-column tiles; h as k4x2 rows in s.h.
+cudaError_t routed_a4(const MoeLayer& L, const uint16_t* xh, int ld16, int ncap, const int* n_live,
+                      const MoePromptScratch& s, cudaStream_t st, bool pdl) {
+    if (!(L.sx > 0.f) || !(L.sh > 0.f)) return cudaErrorInvalidValue;
+    const auto u8 = [](const void* p) { return static_cast<const uint8_t*>(p); };
+    const float r6x = 1.0f / (6.0f * L.sx), r6h = 1.0f / (6.0f * L.sh);   // RN f32 on the host (tests mirror it)
+    cudaError_t e = launch(a8::xq4_kernel, ncap, 256, 0, st, pdl, xh, ld16, ncap, n_live, L.sx, r6x, s.xq);
+    if (e != cudaSuccess) return e;
+    a8::Params p{};
+    p.qt = static_cast<const ExpertTile*>(s.qt), p.nq = s.nq, p.qdone = s.qdone;
+    p.gc = u8(L.gu_codes), p.gs = u8(L.gu_scales), p.g2 = L.gu_scale2;
+    p.dc = u8(L.dn_codes), p.ds = u8(L.dn_scales), p.d2 = L.dn_scale2;
+    p.xq = s.xq, p.spair = s.spair, p.hq = reinterpret_cast<uint8_t*>(s.h), p.y = s.y;
+    p.sx = L.sx, p.sh = L.sh, p.r6h = r6h;
+    auto go = [&](auto yf) {
+        auto* k = a8::expert_kernel<decltype(yf)::value, 4, 2, 2, a8::kK4>;
+        static int grid = 0;
+        if (grid == 0) {
+            cudaError_t r = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, a8::kSmem4);
+            int per = 0;
+            if (r == cudaSuccess) r = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, k, 128, a8::kSmem4);
+            if (r != cudaSuccess) return r;
+            if (per < 1) return cudaErrorInvalidConfiguration;
+            grid = kSMs * std::min(per, 2);
+        }
+        p.L = 3 * grid / 8 + 2;
+        return launch(k, grid, 128, a8::kSmem4, st, pdl, p);
+    };
+    return L.yfmt == kMoeYf16 ? go(std::integral_constant<int, kMoeYf16>{}) : go(std::integral_constant<int, kMoeYf32>{});
 }
 
 // dsplit > 0: down jobs only (moe_a8 E2), on a plan of dsplit x kExpBN-column tiles.
@@ -1438,7 +1473,7 @@ cudaError_t moe_prompt_impl(const MoeLayer& L, const float* x, int ldx, const ui
                     L.force, s.idx, s.w, s.cnt)) != cudaSuccess)
         return e;
     if ((e = launch(p_plan_kernel, 1, 256, 0, st, pdl, static_cast<const int*>(s.cnt), s.cursor, qt, s.nq, s.qdone,
-                    L.a8 ? a8::kBN : kExpBN, L.a8 && L.a8form == kMoeA8E2 ? a8_gate(s) : nullptr)) != cudaSuccess)
+                    L.a8 || L.a4 ? a8::kBN : kExpBN, L.a8 && !L.a4 && L.a8form == kMoeA8E2 ? a8_gate(s) : nullptr)) != cudaSuccess)
         return e;
     if ((e = launch(p_scatter_kernel, (P + 255) / 256, 256, 0, st, pdl, static_cast<const int*>(s.idx), ncap, n_live,
                     s.cursor, s.spair, s.cnt)) != cudaSuccess)
@@ -1467,7 +1502,9 @@ cudaError_t moe_prompt_impl(const MoeLayer& L, const float* x, int ldx, const ui
                : k8 && !k8x ? go(std::integral_constant<int, kInt8>{}) : go(std::integral_constant<int, kBF16>{});
         if (e != cudaSuccess) return e;
     }
-    if ((e = L.a8 ? routed_a8(L, xh, ld16, ncap, n_live, s, st, pdl) : routed_a16(L, xh, ld16, s, st, pdl)) != cudaSuccess)
+    if ((e = L.a4   ? routed_a4(L, xh, ld16, ncap, n_live, s, st, pdl)
+              : L.a8 ? routed_a8(L, xh, ld16, ncap, n_live, s, st, pdl)
+                     : routed_a16(L, xh, ld16, s, st, pdl)) != cudaSuccess)
         return e;
     if (a8) {
         if ((e = prod8a8_quantize(XFmt::x16, s.hs, kMoeInner, kMoeInner, s.a8h, kMoeInner, s.a8hs, ncap, n_live, st, pdl)) !=
@@ -1513,7 +1550,9 @@ cudaError_t moe_prompt_routed(const MoeLayer& L, int ncap, const MoePromptScratc
     const size_t Q = static_cast<size_t>(s.nmax) * kMoeTopK / kExpBN + kMoeExperts;
     cudaError_t e = cudaMemsetAsync(s.qdone, 0, Q * 4, st);
     if (e != cudaSuccess) return e;
-    return L.a8 ? routed_a8(L, s.xh, kMoeHidden, ncap, nullptr, s, st, true) : routed_a16(L, s.xh, kMoeHidden, s, st, true);
+    return L.a4   ? routed_a4(L, s.xh, kMoeHidden, ncap, nullptr, s, st, true)
+         : L.a8 ? routed_a8(L, s.xh, kMoeHidden, ncap, nullptr, s, st, true)
+                : routed_a16(L, s.xh, kMoeHidden, s, st, true);
 }
 
 void moe_interleave_gate_up(const uint8_t* gate, const uint8_t* up, size_t row_bytes, uint8_t* fused) {

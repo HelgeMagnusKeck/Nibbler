@@ -294,6 +294,47 @@ epilogue; down weights transcoded once at load to int8 with a power-of-two scale
 and E2. It fits the budget on the forced measure; a free-run check of the user's own budget needs more documents than
 G has (the free bound's noise is twice the budget).
 
+## D3 again (2026-12-16): MXFP8 dense prompt products, in the prompt form
+
+Question: may the K8 chunk products (item D3 of docs/research/basalt-0.8-hc-dense.md) run on block-scaled MXFP8 mma -
+E4M3 activations and E4M3 weights, each with a power-of-two scale per 32 values along K - instead of D2's int8? The
+2026-12-09 emulation above (activations only, decode form, against S) said no (KLD 7x D2's); this one measures the
+whole form in the K8 prompt form, against F, next to S, as docs/research/basalt-0.8-plan.md judges step-2 changes.
+
+Emulation (engine `NIBBLER_GATE_DFAKE`, score mode with `NIBBLER_SCORE_FORM=prompt` only; src/kern/prod mx8.h):
+`[mx8|i8g32|cp][w|bf]`. The first part rounds the input rows of the products into a scratch (mx8: E4M3 RN of v / p,
+p the smallest 2^e >= amax / 448 per 32 values, so nothing saturates; i8g32: D2's values; cp: a plain copy, a check),
+which then run on bf16 tensor cores. Without a second part every K8 chunk product does so on its K8 weights (GDN
+in/out_proj, q, k, o_proj: 87 matrices). `w`: the 57 matrices whose K8 copy exists only for prompt chunks (GDN
+in_proj, q, k, o_proj of seven layers; the ones D3 could replace in place) stay BF16 at load with their MXFP8 values
+(E4M3 per 32 along K, the same scale rule) and run on the BF16 tiles; `bf`: those stay BF16 unchanged. With `w` / `bf`
+only those 57 get the rounded rows; GDN out_proj (K8 in decode too, so not D3's) keeps its real D2 kernels.
+`lab/mx8 mx8_fakecheck` checks both product paths on emulated rows against the host (rel. rms <= 2.6e-7: PASS).
+
+Forced routing, cumulative bounds, against F (tests\gate\ref), serving stage set
+(`--stage gdn,hc,head,attn_q,attn_k,attn_o,shared,moe_y,dense_a8,moe_a8,dense_w4`), prompt_r16 / gdnc / kv8 off:
+
+| Candidate | KLD < 2048 (95 %) | p99 | top-1 decided | delta NLL (95 %) |
+| --- | --- | --- | --- | --- |
+| S, D2 kernels (= the plan's S row) | 0.0185 (0.0221) | 0.182 | 0.99721 | -0.0230 (-0.0191) |
+| i8g32: D2 values, emulation path, K8 weights (control) | 0.0170 (0.0201) | 0.175 | 0.99763 | -0.0250 (-0.0213) |
+| i8g32bf: D2 values on the BF16 weights | 0.0162 (0.0192) | 0.168 | 0.99768 | -0.0214 (-0.0174) |
+| w: MXFP8 weights, bf16 rows | 0.0200 (0.0237) | 0.184 | 0.99668 | -0.0262 (-0.0219) |
+| mx8: MXFP8 rows, K8 weights (all 87) | 0.0244 (0.0275) | **0.270** | 0.99573 | -0.0254 (-0.0208) |
+| **mx8w: D3 (MXFP8 rows and weights, 57)** | **0.0249 (0.0289)** | **0.254** | 0.99526 | -0.0262 (-0.0213) |
+
+Free routing (mx8w against S): output dNLL +0.0048 (95 % +0.0156) against -0.0064 (+0.0045); safe steps lost 0.40 %
+against 0.43 %; both pass their free bounds (the free output dNLL moves about +-0.01 between equivalent candidates).
+
+What it says: D3 fails. Its KLD bound is 31 % above S's (0.0289 against 0.0221) and its p99 KLD (0.254) breaks the
+cumulative bound of 0.2 that S keeps (0.182). Both halves cost: the E4M3 rows alone (mx8) +0.007 KLD over the
+control and p99 0.27, the E4M3 weights alone (w) +0.003 over S. The rows are the form's own: mxf8f6f4 takes no int8
+operand and no finer scale than 32 values, so no weight variant can bring it back. Not built further (no lab kernel,
+no option).
+- Fixed on the way: with `w` / `bf` the late dense_w4 pass ("more coverage") turned the BF16 o_proj into NVFP4 again
+  (it converts every attention matrix still BF16 without K8), so its product read rows in the wrong 16-bit format
+  (KLD 0.1-0.4); those matrices are now skipped there.
+
 ## Audit (2026-12-08)
 
 1. Score mode is sound. `gate_probe identity` (stage 1 and stage 2 gdn, attn, hc, head): every row of 5 documents

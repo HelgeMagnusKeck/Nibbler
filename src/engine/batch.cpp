@@ -18,6 +18,9 @@ double ms_since(Clock::time_point t) { return std::chrono::duration<double, std:
 
 constexpr int32_t kImStart = 248045;   // <|im_start|>
 constexpr int kMinDraftRows = 3;       // rows left for drafts below which a round runs no drafter block (batch-tp)
+// snap_stride: the fork point (4) is taken only this far past the restart point (a cut costs a ring commit and a
+// snapshot entry; a shorter rest is cheap to read again)
+constexpr int kForkMin = 1024;
 
 }  // namespace
 
@@ -65,8 +68,10 @@ struct Batch::Running {
     int conv = -2;                  // conversation in the cache (-2: none)
     int cached = 0;                 // prompt tokens taken from the cache
     std::vector<int> points;        // snapshot positions inside the read, ascending
+    int staged = -1;                // the point the running chunk read takes inside its chunks (-1: none), read_piece
     bool windows = false;           // the whole read goes through 32-row windows (else the chunk path), see start_read
     bool w4 = false;                // prompt_k8: the read is shorter than prompt_k8_min: NVFP4 chunks, see start_read
+    bool preparing = false;         // host tier: the cache's copies for this request are in flight (prepare_read)
     // images (docs/design/vision.md 2-4): the prompt with media keys in its image cells (what the cache matches; the
     // Core reads the pad ids), and req.media's spans and rows (the MediaPlan of every chunk of the read). Empty: text.
     std::vector<int32_t> match;
@@ -148,7 +153,6 @@ void Batch::admit() {
 bool Batch::start_read(int s, std::string* error) {
     Running& r = *slots_[static_cast<size_t>(s)];
     const std::span<const int32_t> ids = r.req.prompt;
-    const int P = static_cast<int>(ids.size());
     r.read_start = Clock::now();
     r.gen = std::make_unique<Generator>(core_, s);
     std::string err;
@@ -156,7 +160,6 @@ bool Batch::start_read(int s, std::string* error) {
         complete(s, kDoneError, err);
         return true;
     }
-    const int n_ctx = r.gen->config().n_ctx;
     // images: the cache matches their cells by content key and row (design 4), the chunks read their rows
     r.match.clear(), r.spans.clear(), r.rows.clear();
     if (!r.req.media.empty()) {
@@ -169,10 +172,64 @@ bool Batch::start_read(int s, std::string* error) {
                 r.match[static_cast<size_t>(m.span.cell + j)] = media_key(video, m.key, j);
         }
     }
+    if (cache_ && cache_->host_enabled()) {   // host tier: copies back or out first, beside the rounds (prepare_read)
+        r.preparing = true;
+        r.state = State::reading;
+        reading_ = s;
+        return prepare_read(s, false, error);
+    }
+    return open_read(s, error);
+}
+
+// Host tier (README "Host tier"): the cache's copies for this request, until it says ready; then the read opens.
+// wait: nothing else runs (no decoding slot), so the host waits for the copies instead of returning.
+bool Batch::prepare_read(int s, bool wait, std::string* error) {
+    Running& r = *slots_[static_cast<size_t>(s)];
+    const std::span<const int32_t> ids = r.req.prompt;
     const std::span<const int32_t> mids = r.match.empty() ? ids : std::span<const int32_t>(r.match);
+    const int P = static_cast<int>(ids.size());
+    const int read_pages = (std::min(P + kMaxWindow, r.gen->config().n_ctx) + 255) / 256;
+    std::string err;
+    for (;;) {
+        bool ready = false;
+        if (!cache_->prepare(mids, P - 1, read_pages, &ready, &err, r.req.salt)) {
+            *error = err;   // a failed copy: the GPU is in trouble
+            return false;
+        }
+        if (ready) break;
+        if (!wait) return true;
+        if (!cache_->wait_copies(&err)) {
+            *error = err;
+            return false;
+        }
+    }
+    r.preparing = false;
+    if (!open_read(s, error)) return false;
+    // everything came from the cache: the slot decodes from here (as in step()); open_read may have ended the request
+    if (reading_ == s && slots_[static_cast<size_t>(s)] && core_.position(s) >= P - 1) {
+        Running& q = *slots_[static_cast<size_t>(s)];
+        q.state = State::decoding;
+        q.prompt_ms = q.read_ms = ms_since(q.read_start);
+        q.decode_start = Clock::now();
+        if (q.req.prompt_read) q.req.prompt_read(s);
+        reading_ = -1;
+    }
+    return true;
+}
+
+// The cache match (or a fresh slot), the KV pages, the snapshot points and the form of the read.
+bool Batch::open_read(int s, std::string* error) {
+    Running& r = *slots_[static_cast<size_t>(s)];
+    const std::span<const int32_t> ids = r.req.prompt;
+    const int P = static_cast<int>(ids.size());
+    const int n_ctx = r.gen->config().n_ctx;
+    std::string err;
+    const std::span<const int32_t> mids = r.match.empty() ? ids : std::span<const int32_t>(r.match);
+    int common = 0;   // where the prompt leaves the longest prefix the cache has seen (snap_stride's fork point)
     if (cache_) {
-        const ConvCache::Match m = cache_->find(mids, P - 1);
-        r.conv = cache_->open(s, mids, m, &err);
+        const ConvCache::Match m = cache_->find(mids, P - 1, r.req.salt);
+        common = m.common;
+        r.conv = cache_->open(s, mids, m, &err, r.req.salt);
         if (r.conv == -1) {
             complete(s, kDoneError, "resuming the conversation failed: " + err);
             return true;
@@ -202,10 +259,27 @@ bool Batch::start_read(int s, std::string* error) {
                 pts.push_back(i);
                 break;
             }
+        // snap_stride (README "Snapshots along long reads"): (4) where the prompt leaves the longest prefix the cache
+        // has seen, when that lies well past the restart point: the next prompt that shares it (another question
+        // about the same document) resumes right there
+        const bool stride = cfg_.snap_stride > 0 && core_.prompt_chunk() > 0;
+        if (stride && common - r.cached >= kForkMin) pts.push_back(common);
         std::sort(pts.begin(), pts.end());
         int last = r.cached;
         for (int p : pts)
             if (p - last >= cfg_.snapshot_min_gap && p < P - 1) r.points.push_back(p), last = p;
+        // (5) every `step` tokens after each cut (the restart point and every point): the ends of whole chunks of a
+        // read that starts at that cut, so the chunks are the ones the read cuts anyway (the same rows, the same bits)
+        if (stride) {
+            const int c = core_.prompt_chunk();
+            const int step = (cfg_.snap_stride + c - 1) / c * c;
+            std::vector<int> cuts{r.cached};
+            cuts.insert(cuts.end(), r.points.begin(), r.points.end());
+            cuts.push_back(P - 1);
+            for (size_t k = 0; k + 1 < cuts.size(); ++k)
+                for (int q = cuts[k] + step; cuts[k + 1] - q >= cfg_.snapshot_min_gap; q += step) r.points.push_back(q);
+            std::sort(r.points.begin(), r.points.end());
+        }
     }
     // Chunk path or windows: one choice for the whole read, from the request alone (its prompt and cached prefix,
     // as Generator::start). With prompt_k8 the two forms give different bits (src/engine README "prompt_k8"), so the
@@ -237,6 +311,7 @@ bool Batch::start_read(int s, std::string* error) {
 // One piece of the reading slot's prompt: a window of up to 32 rows, or a whole chunk (alone) / one chunk part.
 bool Batch::read_piece(Running& r, bool alone, std::string* error) {
     const int s = reading_;
+    if (r.preparing) return prepare_read(s, alone, error);   // host tier copies first
     const std::span<const int32_t> ids = r.req.prompt;
     const int P = static_cast<int>(ids.size());
     const int body = P - 1;
@@ -250,16 +325,24 @@ bool Batch::read_piece(Running& r, bool alone, std::string* error) {
         }
     } else {
         const int pos = core_.position(s);
-        int seg = body;
-        for (int p : r.points)
-            if (p > pos) {
-                seg = p;
-                break;
-            }
-        if (!alone && cfg_.interleave_chunk > 0) seg = std::min(seg, pos + cfg_.interleave_chunk);
+        // windows or the chunk path for the piece [pos, b): only chunks read image rows (start_read)
+        const auto windows = [&](int b) {
+            return !media_touches(r.spans, pos, b) &&
+                   (r.windows || ((!core_.prompt_k8() || r.w4) && b - pos <= cfg_.window_prompt_max));
+        };
+        const int cap = !alone && cfg_.interleave_chunk > 0 ? pos + cfg_.interleave_chunk : body;
+        const auto next = std::upper_bound(r.points.begin(), r.points.end(), pos);
+        int seg = next != r.points.end() ? *next : body, snap = -1;
+        // The last point, when it lies near the end (the end of the user turn, ~3 tokens before it), is taken inside
+        // the chunk that reads it instead of ending a piece there (README "Snapshot inside the chunk"): the tail
+        // after it cost a whole 64-row chunk graph. Same rows, same arithmetic; only chunk-path pieces.
+        if (next != r.points.end() && next + 1 == r.points.end() && body - *next <= core_.snapshot_reach()) {
+            const int wide = std::min(body, cap);
+            if (wide > *next && !windows(wide)) snap = *next, seg = wide;
+        }
+        seg = std::min(seg, cap);
         const int len = seg - pos;
-        const bool media = media_touches(r.spans, pos, seg);   // only chunks read image rows (start_read)
-        if (len > 0 && !media && (r.windows || ((!core_.prompt_k8() || r.w4) && len <= cfg_.window_prompt_max))) {
+        if (len > 0 && windows(seg)) {
             const int n = std::min({len, kMaxWindow, r.req.cfg.prompt_window > 0 ? r.req.cfg.prompt_window : kMaxWindow});
             const WindowIn wi{s, ids.subspan(static_cast<size_t>(pos), static_cast<size_t>(n))};
             WindowOut wo[1];
@@ -270,10 +353,11 @@ bool Batch::read_piece(Running& r, bool alone, std::string* error) {
         } else if (len > 0) {
             const MediaPlan plan{r.spans, r.rows};
             if (!core_.prompt_start(s, ids.subspan(static_cast<size_t>(pos), static_cast<size_t>(len)), &err, r.w4 ? 1 : 0,
-                                    r.spans.empty() ? nullptr : &plan)) {
+                                    r.spans.empty() ? nullptr : &plan, snap)) {
                 complete(s, kDoneError, err);
                 return true;
             }
+            r.staged = snap;
             int read = 0;
             bool fin = false;
             if (!core_.prompt_run(alone || len <= cfg_.whole_prompt_max ? 0 : 1, &read, &fin, &err)) {
@@ -293,6 +377,14 @@ bool Batch::read_piece(Running& r, bool alone, std::string* error) {
     }
     const int pos = core_.position(s);
     r.read_ms = ms_since(r.read_start);
+    if (r.staged >= 0) {   // the point the read took inside its chunks (before any later snapshot: ascending)
+        const int p = r.staged;
+        r.staged = -1;
+        if (!cache_->snapshot_staged(r.conv, p, &err)) {
+            *error = err;
+            return false;
+        }
+    }
     if (std::find(r.points.begin(), r.points.end(), pos) != r.points.end())
         if (!cache_->snapshot(r.conv, &err)) {
             *error = err;
@@ -327,8 +419,11 @@ bool Batch::decode_round(std::string* error) {
     cost_.set_slots(cfg_.slot_costs ? n : 1);   // T(n, R) per slot count (M8), or the one-slot table + offset (M6)
     std::vector<Generator::Proposal> prop(static_cast<size_t>(n));
     std::vector<int> drafts(static_cast<size_t>(n), 0), leaves(static_cast<size_t>(n), 0);
+    // wide copy rounds (core.h kMaxWide): one decoding slot and no prompt being read (a read's chunk shares the wide
+    // window's scratch, and its slices alternate with these rounds)
+    const int max_rows = n == 1 && reading_ < 0 && core_.wide_rows() > 0 ? core_.wide_rows() : kMaxWindow;
     for (int i = 0; i < n; ++i) {
-        prop[static_cast<size_t>(i)] = slots_[static_cast<size_t>(ds[static_cast<size_t>(i)])]->gen->propose(kMaxWindow, n > 1 ? &cost_ : nullptr);
+        prop[static_cast<size_t>(i)] = slots_[static_cast<size_t>(ds[static_cast<size_t>(i)])]->gen->propose(max_rows, n > 1 ? &cost_ : nullptr);
         if (prop[static_cast<size_t>(i)].budget <= 0) {
             complete(ds[static_cast<size_t>(i)], kFinishLength, "");
             return true;
@@ -433,7 +528,8 @@ bool Batch::decode_round(std::string* error) {
     if (n > 1) cost_.observe(rows, any_drafter, ms);
     // the model view: the kept rows of every slot with the tokens they processed, taken before finish() (which
     // overwrites the leaves the spans point at); recorded after it, cut to the tokens it delivered
-    const uint8_t* route = routes_ && routes_->watched() ? core_.routes() : nullptr;
+    // (a wide round, more than 32 rows, records no routes: its MoE runs the prompt kernels)
+    const uint8_t* route = routes_ && routes_->watched() && rows <= kMaxWindow ? core_.routes() : nullptr;
     int route_row[kMaxWindow], route_n[kMaxWindowSlots]{}, route_off[kMaxWindowSlots]{};
     int32_t route_tok[kMaxWindow];
     if (route)
@@ -541,7 +637,7 @@ bool Batch::step(std::string* error) {
         }
         if (reading_ >= 0) {
             Running& r = *slots_[static_cast<size_t>(reading_)];
-            if (core_.position(reading_) >= static_cast<int>(r.req.prompt.size()) - 1) {   // all of it was cached
+            if (!r.preparing && core_.position(reading_) >= static_cast<int>(r.req.prompt.size()) - 1) {   // all cached
                 r.state = State::decoding;
                 r.prompt_ms = r.read_ms = ms_since(r.read_start);
                 r.decode_start = Clock::now();

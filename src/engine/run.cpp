@@ -81,8 +81,8 @@ int main(int argc, char** argv) {
     o.slots = 1;
     o.max_context = 32768;
     o.kv_gib = 1.0;
-    // stage-2 groups as the server runs them (engine.cpp: kStageServe) unless NIBBLER_STAGE2 / NIBBLER_STAGE choose
-    o.stage2 = (std::getenv("NIBBLER_STAGE2") || std::getenv("NIBBLER_STAGE")) ? -1 : static_cast<int>(engine::kStageServe);
+    // stage-2 groups as the server runs them (engine.cpp: serve_stage2) unless NIBBLER_STAGE2 / NIBBLER_STAGE choose
+    o.stage2 = (std::getenv("NIBBLER_STAGE2") || std::getenv("NIBBLER_STAGE")) ? -1 : static_cast<int>(engine::serve_stage2());
     std::vector<int32_t> ids;
     std::string text;
     bool chat = false, have_text = false, profile = false;

@@ -61,6 +61,7 @@ struct Params {
     std::vector<std::string> stops;
     int64_t budget = 0;            // the request's own thinking budget (> 0), 0 none
     bool budget_explicit = false;  // a budget field was sent (a value <= 0 opts out of the answer room)
+    std::string cache_salt;        // the conversation cache shares cells only between requests with the same salt
 };
 
 bool fail(Fail& f, std::string message, std::string param = {}) {
@@ -198,6 +199,12 @@ bool read_params(const json::Value& r, Params& p, Fail& f, Api api) {
                         "reasoning_budget_tokens");
         p.budget = x > 0 ? static_cast<int64_t>(x) : 0;
     }
+    // vLLM's cache_salt: requests with different salts never share cached prompt cells (cold reads for benchmarks,
+    // users kept apart). An empty string is no salt.
+    if (const json::Value* cs = r.find("cache_salt"); cs && !cs->is_null()) {
+        if (!cs->is_string()) return fail(f, "cache_salt: expected a string, not " + show(*cs), "cache_salt");
+        p.cache_salt = cs->as_string();
+    }
     return true;
 }
 
@@ -301,6 +308,7 @@ struct PassBase {
     std::vector<chat::Segment> segments;
     Sampling sampling;
     int32_t top_logprobs = -1;
+    std::string cache_salt;                    // Params::cache_salt, for every pass
     std::vector<MediaRows> media;              // the tower's rows of the images and video groups; their owners keep
                                                // the rows alive while the request runs (every pass reads them)
 };
@@ -344,6 +352,7 @@ public:
         spec.max_tokens = static_cast<int32_t>(cap_);
         spec.top_logprobs = base_.top_logprobs;
         spec.media = base_.media;
+        spec.cache_salt = base_.cache_salt;
         if (engine_ctl_ && think_.thinking) {
             spec.think.thinking = true;
             spec.think.budget = static_cast<int32_t>(think_.budget);
@@ -403,6 +412,7 @@ public:
             spec.max_tokens = static_cast<int32_t>(cap_ - generated_);
             spec.top_logprobs = base_.top_logprobs;
             spec.media = base_.media;   // the spans lie in the old prompt: their cells stay
+            spec.cache_salt = base_.cache_salt;
             if (think_live_ && !think_.after.empty()) spec.stop_ids = stop_think_;
             ++passes_;
             job = std::make_unique<Job>();
@@ -1373,6 +1383,7 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     base.sampling = p.sampling;
     base.top_logprobs = api == Api::chat && p.logprobs ? p.top_logprobs : -1;
     base.media = std::move(media_rows);
+    base.cache_salt = std::move(p.cache_salt);
     const int64_t prompt_n = static_cast<int64_t>(base.ids.size());
     std::unique_ptr<Writer> writer;
     if (api == Api::messages) writer = make_anthropic_writer(cfg.model_id, prompt_n);

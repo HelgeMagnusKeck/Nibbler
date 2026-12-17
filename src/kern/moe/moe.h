@@ -73,7 +73,18 @@ struct MoeLayer {
     // Tests only (kern_moe_tests storea8): with a8 = 2 and H4, time the prompt kernel as if the down (1) / gate+up (2)
     // / both (3) weights were stored pre-converted (moe_a8_prompt.cuh SIM; the outputs are garbage).
     int a8sim = 0;
+    // prompt_k4x2 (moe_prompt() only, README "k4x2"): the routed experts' activations x and h each as two NVFP4 terms
+    // (term 0 the W4A4 quantiser with unit sx (x) or sh (h), E4M3 scale per 16 values; term 1 the same on term 0's
+    // error), both products on kind::mxf4nvf4 with the weights as stored. Not the bits of moe() (the engine sets it
+    // only for its K8 prompt chunks, whose numerics differ from decode anyway); a8 is ignored when it is set.
+    // sx, sh: the layer's input_scale of gate/up and of down (one value for all 256 experts, S04 3.4).
+    int a4 = 0;
+    float sx = 0.f, sh = 0.f;
 };
+// Bytes of one activation row in the k4x2 form (MoeLayer::a4): K code bytes (per 64-value step 64 bytes, lane t's 16
+// at 16 t: term 0 values 8t..8t+7 and 32+8t..39+8t, then term 1 the same; nibble i = value 8t+i), then K / 8 bytes of
+// E4M3 block scales (per step 8 bytes: term 0's for values 0-15, 16-31, 32-47, 48-63, then term 1's).
+__host__ __device__ inline constexpr int moe_a4_row_bytes(int K) { return K + K / 8; }
 inline constexpr int kMoeA8H4 = 0, kMoeA8E1 = 1, kMoeA8E2 = 2;
 inline constexpr int kMoeYf32 = 0, kMoeYf16 = 1;
 
@@ -144,7 +155,8 @@ struct MoePromptScratch {
     float* y;         // [nmax * 8][2048] f32, by pair (64 KiB per row: the bulk of the scratch; f16 in the front
                       // half with MoeLayer::yfmt = kMoeYf16; only that half with a scratch sized for kMoeYf16)
     uint16_t* hs;     // [nmax][512] bf16 (f16 with sh_gu4)
-    uint8_t* xq;      // stage 2 moe_a8: [nmax][2048] x as E4M3 (lane order), then [nmax][64] UE8M0 scales
+    uint8_t* xq;      // stage 2 moe_a8: [nmax][2048] x as E4M3 (lane order), then [nmax][64] UE8M0 scales; with
+                      // MoeLayer::a4: [nmax][moe_a4_row_bytes(2048)] x in the k4x2 form (h's k4x2 rows: in h)
     // Tests only (nullptr from moe_prompt_scratch, not part of its bytes): set to the caller's own
     // [1024 * 2048 + 2048 * 512] bf16 buffer (6 MiB), a K8 shared expert runs the M9 reference path instead of the
     // int8 tiles: both matrices expanded to bf16 (prod8_expand) into it, then the BF16 tiles. Same bits.
@@ -174,8 +186,8 @@ cudaError_t moe_prompt(const MoeLayer& L, const float* x, int ldx, float* out, i
 cudaError_t moe_prompt(const MoeLayer& L, const uint16_t* xb, const uint16_t* xh, int ldx, float* out, int ldo, int ncap,
                        const int* n_live, const MoePromptScratch& s, cudaStream_t stream, bool pdl = true);
 
-// Tests only: the routed stage again (with L.a8 as in that call: the x quantisation and the W4A8 kernel, or the A16
-// kernel), on the plan, the f16 rows s.xh and the routing that the last f32-form moe_prompt call left in s, its
+// Tests only: the routed stage again (with L.a4 / L.a8 as in that call: the x quantisation and the k4x2 or W4A8
+// kernel, or the A16 kernel), on the plan, the f16 rows s.xh and the routing that the last f32-form moe_prompt call left in s, its
 // counters cleared first; for timing the stage alone. Writes h and y as that call did.
 cudaError_t moe_prompt_routed(const MoeLayer& L, int ncap, const MoePromptScratch& s, cudaStream_t stream);
 

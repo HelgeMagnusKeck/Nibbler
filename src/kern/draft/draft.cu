@@ -2029,7 +2029,7 @@ DraftDebug draft_debug(const void* scratch, int slots) {
     void* s = const_cast<void*>(scratch);
     return DraftDebug{at<float>(s, L.h),  at<int>(s, L.tid),  at<float>(s, L.tlogit), at<float>(s, L.g),
                       at<float>(s, L.path), at<float>(s, L.a1), at<float>(s, L.Q), at<float>(s, L.att),
-                      at<float>(s, L.cc)};
+                      at<float>(s, L.cc), at<float>(s, L.lattice)};
 }
 
 }  // namespace fp4::kern

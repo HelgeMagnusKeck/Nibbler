@@ -15,6 +15,17 @@
 //                       total tok/s over the wall time
 //   batch_probe rounds [reps] [slots=a,b,..]   median ms of a decode round with n slots of w rows each, without and
 //                       with the drafter block (one round keeps one row per slot, so no state needs restoring)
+//   batch_probe lattice <prefix> [task ..] [tokens=T]   the tree-cut study's input (tools/treecut): each task (default
+//                       0..15) alone, greedy one-row rounds with the drafter block in every round, T tokens (default
+//                       768); writes <prefix>task<NN>.bin: int32 count, then per reply position int32 token, int32
+//                       cand[7][16], f32 lattice[7][16][16] (the drafter's block for that token as anchor)
+//   batch_probe cutdata <prefix> [task ..] [tokens=T] [stride=S] [nodes=N]   the tree-cut predictor's training data
+//                       (tools/treecut/train.py; needs NIBBLER_CUT_TAP=<layer>): as lattice, and at every S-th position
+//                       (default 2) the best-first tree of N - 1 nodes (default 16) from the drafter's lattice, each
+//                       root-to-leaf path run as a window from saved state (then restored), the tapped layer's `mixed`
+//                       of every row kept. <prefix>cutNN.bin: int32 0x43555435, count; per sampled position: int32 i,
+//                       nodes, per node (depth, candidate, parent, token) int32 and p f32, then (1 + nodes) x 2048 bf16
+//                       rows (anchor first); at the end int32 n and the n reply tokens
 //   batch_probe long [N ..] [tokens=T] [rows=R] [fixed=a,b,..]   decode at long context: one request whose prompt
 //                       holds about N tokens (default 1024 8192 32768; 1K = 1024) of a real document (raw/14 of
 //                       tests/golden, prompt and output, repeated) and then the first coding task (thinking off,
@@ -29,8 +40,10 @@
 #include "src/model/devdirs.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -392,6 +405,200 @@ int run_rounds(const std::vector<std::string>& args) {
 
 // One request after a long prompt: how the decode round grows with the context (QSA reads the group keys of every
 // position and up to 2,051 cells per row and layer; GDN's state is constant).
+int run_lattice(const std::vector<std::string>& args) {
+    if (args.empty()) return std::printf("lattice needs a file prefix\n"), 2;
+    const std::string prefix = args[0];
+    int want = 768;
+    std::vector<int> tasks;
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i].starts_with("tokens=")) want = std::atoi(args[i].c_str() + 7);
+        else tasks.push_back(std::clamp(std::atoi(args[i].c_str()), 0, 15));
+    }
+    if (tasks.empty())
+        for (int t = 0; t < 16; ++t) tasks.push_back(t);
+    const auto ps = prompts();
+    if (ps.size() != 16) return 1;
+    engine::CoreOptions o;
+    o.slots = 1, o.max_context = g_ctx, o.kv_gib = g_kv, o.stage2 = g_stage2, o.verbose = false, o.test_hooks = true;
+    std::string err;
+    engine::Core::pin_launch_thread();
+    auto core = engine::Core::open(o, &err);
+    if (!core) return std::printf("ERROR: %s\n", err.c_str()), 1;
+    std::printf("precision: %s\n", engine::stage_name(core->stage2()).c_str());
+    std::vector<int32_t> cand(7 * 16);
+    std::vector<float> lat(7 * 16 * 16);
+    for (int t : tasks) {
+        const auto& p = ps[static_cast<size_t>(t)];
+        if (!core->reset(0, &err) || !core->prompt(0, std::span<const int32_t>(p.data(), p.size() - 1), nullptr, &err))
+            return std::printf("ERROR: %s\n", err.c_str()), 1;
+        char name[32];
+        std::snprintf(name, sizeof name, "task%02d.bin", t);
+        FILE* f = std::fopen((prefix + name).c_str(), "wb");
+        if (!f) return std::printf("ERROR: cannot write %s%s\n", prefix.c_str(), name), 1;
+        int32_t n = 0, anchor = p.back();
+        std::fwrite(&n, 4, 1, f);
+        engine::WindowOut wo[1];
+        const auto t0 = Clock::now();
+        for (int i = 0; i < want; ++i) {
+            engine::WindowIn wi{0, std::span<const int32_t>(&anchor, 1)};
+            wi.draft = true;
+            if (!core->window(std::span(&wi, 1), engine::Mode::decode, wo, &err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
+            const int32_t tok = wo[0].token[0];
+            if (!core->draft_lattice(0, cand.data(), lat.data(), &err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
+            std::fwrite(&tok, 4, 1, f);
+            std::fwrite(cand.data(), 4, cand.size(), f);
+            std::fwrite(lat.data(), 4, lat.size(), f);
+            ++n;
+            anchor = tok;
+            if (tok == engine::kEndOfTurn || tok == engine::kEndOfText) break;
+        }
+        std::fseek(f, 0, SEEK_SET);
+        std::fwrite(&n, 4, 1, f);
+        std::fclose(f);
+        std::printf("task %d: prompt %zu, %d tokens in %.0f ms\n", t, p.size(), n, ms_since(t0));
+    }
+    return 0;
+}
+
+uint16_t to_bf16(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, 4);
+    return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+int run_cutdata(const std::vector<std::string>& args) {
+    if (args.empty()) return std::printf("cutdata needs a file prefix\n"), 2;
+    const std::string prefix = args[0];
+    int want = 512, stride = 2, nodes = 16;
+    std::vector<int> tasks;
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i].starts_with("tokens=")) want = std::atoi(args[i].c_str() + 7);
+        else if (args[i].starts_with("stride=")) stride = std::max(1, std::atoi(args[i].c_str() + 7));
+        else if (args[i].starts_with("nodes=")) nodes = std::clamp(std::atoi(args[i].c_str() + 6), 2, 32);
+        else tasks.push_back(std::clamp(std::atoi(args[i].c_str()), 0, 15));
+    }
+    if (tasks.empty())
+        for (int t = 0; t < 16; ++t) tasks.push_back(t);
+    const auto ps = prompts();
+    if (ps.size() != 16) return 1;
+    engine::CoreOptions o;
+    o.slots = 1, o.max_context = g_ctx, o.kv_gib = g_kv, o.stage2 = g_stage2, o.verbose = false, o.test_hooks = true;
+    std::string err;
+    engine::Core::pin_launch_thread();
+    auto core = engine::Core::open(o, &err);
+    if (!core) return std::printf("ERROR: %s\n", err.c_str()), 1;
+    std::vector<int32_t> cand(7 * 16);
+    std::vector<float> lat(7 * 16 * 16), tap(static_cast<size_t>(engine::kMaxWindow) * 2048);
+    struct Node {
+        int depth, c, parent, token;
+        float p;
+    };
+    for (int t : tasks) {
+        const auto& p = ps[static_cast<size_t>(t)];
+        if (!core->reset(0, &err) || !core->prompt(0, std::span<const int32_t>(p.data(), p.size() - 1), nullptr, &err))
+            return std::printf("ERROR: %s\n", err.c_str()), 1;
+        char name[32];
+        std::snprintf(name, sizeof name, "cut%02d.bin", t);
+        FILE* f = std::fopen((prefix + name).c_str(), "wb");
+        if (!f) return std::printf("ERROR: cannot write %s%s\n", prefix.c_str(), name), 1;
+        int32_t head[2] = {0x43555435, 0};
+        std::fwrite(head, 4, 2, f);
+        std::vector<int32_t> reply;
+        int32_t anchor = p.back();
+        engine::WindowOut wo[1];
+        const auto t0 = Clock::now();
+        long windows = 0;
+        for (int i = 0; i < want; ++i) {
+            engine::WindowIn wi{0, std::span<const int32_t>(&anchor, 1)};
+            wi.draft = true;
+            if (!core->window(std::span(&wi, 1), engine::Mode::decode, wo, &err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
+            const int32_t tok = wo[0].token[0];
+            reply.push_back(tok);
+            anchor = tok;
+            if (tok == engine::kEndOfTurn || tok == engine::kEndOfText) break;
+            if (i % stride) continue;
+            if (!core->draft_lattice(0, cand.data(), lat.data(), &err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
+            // best-first tree by cumulative probability (softmax of the lattice row given the parent's candidate)
+            auto prob = [&](int e, int pp, int c) {
+                const float* v = &lat[(static_cast<size_t>(e) * 16 + pp) * 16];
+                const float mx = *std::max_element(v, v + 16);
+                double sum = 0;
+                for (int k = 0; k < 16; ++k) sum += std::exp(double(v[k]) - mx);
+                return std::exp(double(v[c]) - mx) / sum;
+            };
+            struct Cand {
+                double nl;
+                int e, c, parent;
+                float p;
+                bool operator<(const Cand& b) const { return nl > b.nl; }   // min-heap on -log P
+            };
+            std::vector<Cand> heap;
+            for (int c = 0; c < 16; ++c) {
+                const double q = prob(0, 0, c);
+                heap.push_back({-std::log(std::max(q, 1e-30)), 0, c, -1, static_cast<float>(q)});
+            }
+            std::make_heap(heap.begin(), heap.end());
+            std::vector<Node> tree;
+            std::vector<double> nlv;
+            while (!heap.empty() && static_cast<int>(tree.size()) < nodes - 1) {
+                std::pop_heap(heap.begin(), heap.end());
+                const Cand b = heap.back();
+                heap.pop_back();
+                const int id = static_cast<int>(tree.size());
+                tree.push_back({b.e, b.c, b.parent, cand[static_cast<size_t>(b.e * 16 + b.c)], b.p});
+                if (b.e + 1 < 7)
+                    for (int c = 0; c < 16; ++c) {
+                        const double q = prob(b.e + 1, b.c, c);
+                        heap.push_back({b.nl - std::log(std::max(q, 1e-30)), b.e + 1, c, id, static_cast<float>(q)});
+                        std::push_heap(heap.begin(), heap.end());
+                    }
+            }
+            const int nn = static_cast<int>(tree.size());
+            std::vector<char> has_child(static_cast<size_t>(nn), 0);
+            for (const Node& nd : tree)
+                if (nd.parent >= 0) has_child[static_cast<size_t>(nd.parent)] = 1;
+            std::vector<uint16_t> rows(static_cast<size_t>(1 + nn) * 2048, 0);
+            if (!core->save_state(0, &err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
+            for (int leaf = 0; leaf < nn; ++leaf) {
+                if (has_child[static_cast<size_t>(leaf)]) continue;
+                std::vector<int> path;
+                for (int v = leaf; v >= 0; v = tree[static_cast<size_t>(v)].parent) path.push_back(v);
+                std::reverse(path.begin(), path.end());
+                std::vector<int32_t> toks{anchor};
+                for (int v : path) toks.push_back(tree[static_cast<size_t>(v)].token);
+                engine::WindowIn w2{0, toks};
+                w2.force_keep = 0;
+                if (!core->window(std::span(&w2, 1), engine::Mode::decode, wo, &err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
+                ++windows;
+                if (!core->cut_taps(static_cast<int>(toks.size()), tap.data(), &err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
+                for (int k = 0; k < 2048; ++k) rows[static_cast<size_t>(k)] = to_bf16(tap[static_cast<size_t>(k)]);
+                for (size_t j = 0; j < path.size(); ++j)
+                    for (int k = 0; k < 2048; ++k)
+                        rows[static_cast<size_t>(1 + path[j]) * 2048 + k] = to_bf16(tap[(j + 1) * 2048 + k]);
+                if (!core->restore_state(0, &err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
+            }
+            const int32_t hdr[2] = {i, nn};
+            std::fwrite(hdr, 4, 2, f);
+            for (const Node& nd : tree) {
+                const int32_t v[4] = {nd.depth, nd.c, nd.parent, nd.token};
+                std::fwrite(v, 4, 4, f);
+                std::fwrite(&nd.p, 4, 1, f);
+            }
+            std::fwrite(rows.data(), 2, rows.size(), f);
+            ++head[1];
+        }
+        const int32_t n = static_cast<int32_t>(reply.size());
+        std::fwrite(&n, 4, 1, f);
+        std::fwrite(reply.data(), 4, reply.size(), f);
+        std::fseek(f, 0, SEEK_SET);
+        std::fwrite(head, 4, 2, f);
+        std::fclose(f);
+        std::printf("task %d: %d tokens, %d trees, %ld path windows, %.0f ms\n", t, n, head[1], windows, ms_since(t0));
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
 int run_long(const std::vector<std::string>& args) {
     std::vector<int> ns;
     int tokens = 512, max_rows = engine::kMaxWindow, fixed_reps = 30;
@@ -534,6 +741,8 @@ int main(int argc, char** argv) {
     if (!args.empty() && args[0] == "rounds") return run_rounds(std::vector<std::string>(args.begin() + 1, args.end()));
     if (!args.empty() && args[0] == "identity") return run_identity(std::vector<std::string>(args.begin() + 1, args.end()));
     if (!args.empty() && args[0] == "same") return run_same(std::vector<std::string>(args.begin() + 1, args.end()));
+    if (!args.empty() && args[0] == "cutdata") return run_cutdata(std::vector<std::string>(args.begin() + 1, args.end()));
+    if (!args.empty() && args[0] == "lattice") return run_lattice(std::vector<std::string>(args.begin() + 1, args.end()));
     if (!args.empty() && args[0] == "long") return run_long(std::vector<std::string>(args.begin() + 1, args.end()));
     std::printf("usage: batch_probe speed [N ..] [tokens=T] [cost=slots|rows] [rows=R] [whole=W] | rounds [reps] "
                 "[slots=a,b,..] | identity [N ..] [tokens=T] | same [N ..] [tokens=T] [slots=S] | long [N ..] [tokens=T] [rows=R] [fixed=a,b,..]; anywhere: kv=GiB "

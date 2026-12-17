@@ -4,6 +4,8 @@
 // row's bits never depend on the window or chunk it runs in (A2).
 #include "src/kern/gdn/gdn.h"
 
+#include <cstdlib>
+
 namespace fp4::gdn {
 namespace {
 
@@ -46,6 +48,44 @@ constexpr unsigned kRowsDone = 0x40000000u;   // = kern::kRowsDone (prod.h)
 constexpr int kPublishRows = 64;              // progress words move in steps of 64 rows (the gated tiles take 128)
 __device__ __forceinline__ void cluster_arrive() { asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory"); }
 __device__ __forceinline__ void cluster_wait() { asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory"); }
+
+// DSMEM and mbarriers for the shared q / k of the chunk scan (README "q / k once per key head").
+__device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
+__device__ __forceinline__ uint32_t cluster_rank() {
+    uint32_t r;
+    asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r));
+    return r;
+}
+// The shared::cluster address of the same variable in CTA `rank` of the cluster.
+__device__ __forceinline__ uint32_t mapa(uint32_t a, uint32_t rank) {
+    uint32_t r;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(rank));
+    return r;
+}
+__device__ __forceinline__ void st_cluster4(uint32_t a, float4 v) {
+    asm volatile("st.shared::cluster.v4.f32 [%0], {%1, %2, %3, %4};" ::"r"(a), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+                 : "memory");
+}
+__device__ __forceinline__ void mbar_init(unsigned long long* b, uint32_t count) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(count) : "memory");
+}
+// Arrival on a barrier of the other CTA; release: this thread's stores before it (the waiter acquires).
+__device__ __forceinline__ void mbar_arrive_rel_cl(uint32_t a) {
+    asm volatile("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];" ::"r"(a) : "memory");
+}
+// Wait for the phase of the given parity of a barrier in this CTA, acquire at cluster scope.
+__device__ __forceinline__ void mbar_wait_cl(unsigned long long* b, uint32_t parity) {
+    const uint32_t a = smem_u32(b);
+    uint32_t ok;
+    do {
+        asm volatile(
+            "{\n .reg .pred p;\n mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%1], %2;\n"
+            " selp.u32 %0, 1, 0, p;\n}"
+            : "=r"(ok)
+            : "r"(a), "r"(parity)
+            : "memory");
+    } while (!ok);
+}
 
 // 1 / (1 + e^-x) with the accurate expf (no fast math anywhere in this file).
 __device__ __forceinline__ float sigm(float x) { return __fdiv_rn(1.f, __fadd_rn(1.f, expf(-x))); }
@@ -344,6 +384,19 @@ __device__ __forceinline__ void hist_shift_lazy(float* hist, const float* pm, in
     }
 }
 
+// dst <- the last three of (hist, m_0 .. m_{k-1}), k >= 1, for the channels of [c0, c1) this thread owns; hist itself
+// is only read (a snapshot inside a chunk: the hist the chunk would leave had it ended after row k - 1).
+__device__ __forceinline__ void hist_snap(const float* hist, float* dst, const float* m, size_t ld, int row0, int k, int c0,
+                                          int c1, int tid, int nthreads) {
+    for (int c = c0 + tid; c < c1; c += nthreads) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const int x = k + i;   // index into (hist0, hist1, hist2, m_0, m_1, ...)
+            dst[(size_t)i * kQkv + c] = x < 3 ? hist[(size_t)x * kQkv + c] : m[(size_t)(row0 + x - 3) * ld + c];
+        }
+    }
+}
+
 // m_i (i-th kept row) is at m + (row0 + seq_row(i, nchain, 0, take)) * ld.
 __device__ __forceinline__ void hist_shift(float* hist, const float* m, size_t ld, int row0, int k, int c0, int c1,
                                            int tid, int nthreads, int nchain = 0, int take = 0) {
@@ -477,11 +530,30 @@ __device__ __forceinline__ void norm_rows(const float (&o)[kTile][kDim], const f
     }
 }
 
-template <int MODE>
+// SHARE (chunk mode only, README "q / k once per key head"): the two CTAs of a cluster (value heads 2 kh, 2 kh + 1)
+// need the same q and k of key head kh. Producer warp 0 of cluster rank 0 computes q, warp 1 of rank 1 computes k,
+// and each stores its rows into both CTAs' stage (DSMEM); the other CTA's warp of the same index (the receiver) waits
+// for them instead of computing. Per stage b two mbarriers in each CTA: in[b] (32 arrivals of the sibling's sender
+// lanes, release after their stores; the receiver acquires, then arrives on FULL[b]) and back[b] (1 arrival of the
+// sibling's receiver once its consumers freed stage b; the sender waits before it overwrites the sibling's stage b).
+// Same functions on the same values as both CTAs computing them: same bits.
+template <int MODE, bool SHARE = false>
 __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
     __shared__ __align__(16) Smem sm;
+    constexpr bool kShare = MODE == kChunkMode && SHARE;
+    __shared__ __align__(8) unsigned long long mb_in[2], mb_back[2];
     pdl_trigger();
     const int h = blockIdx.x, kh = h >> 1, tid = threadIdx.x;
+    uint32_t rank = 0;
+    if constexpr (kShare) {
+        rank = cluster_rank();
+        if (tid == 0) {
+            for (int b = 0; b < 2; ++b) mbar_init(&mb_in[b], 32), mbar_init(&mb_back[b], 1);
+            asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        }
+        cluster_arrive();   // both CTAs' barriers are initialised and visible before any remote arrival
+        cluster_wait();
+    }
     const Slot* sp = L.slots + blockIdx.y;
     const int nrows = sp->nrows, row0 = sp->row0;   // host-written: legal before the wait
     const int nleaf = MODE == kChunkMode ? 0 : sp->nleaf, nchain = nrows - nleaf;
@@ -489,10 +561,15 @@ __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
     const int pk = MODE == kWindowMode ? sp->pkeep : 0, buf = MODE == kChunkMode ? 0 : sp->buf;
     float* S = L.state_base + (size_t)sp->state * L.state_stride;
     float* Sh = S + (size_t)h * kDim * kDim;
+    // A snapshot inside the chunk (host-written): S after row snap - 1 and the hist at that row go to L.snap.
+    [[maybe_unused]] const int snap = MODE == kChunkMode && L.snap ? sp->snap : 0;
     const bool consumer = tid < kCons;
     const int warp = tid >> 5, lane = tid & 31;
     const int rg = lane >> 2, cq = lane & 3, Q = warp * 4 + cq;   // consumers
     const int pw = warp - kCons / 32;                        // producer warp 0..3
+    // SHARE: rank 0 sends q (warp 0) and receives k (warp 1), rank 1 the other way (consumers have pw < 0).
+    const uint32_t peer = rank ^ 1u;
+    const bool recv = kShare && pw == (int)peer, send = kShare && pw == (int)rank;
     float4 s[16];
     // A 1-row commit is normally committed in place by the window: do not read 64 KB for nothing.
     const bool early = kEarly && (nrows > 0 || pk > 0) && (MODE != kCommitMode || nrows > 1);
@@ -501,7 +578,7 @@ __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
     float cw[4][kTaps] = {};
     int c0 = 0;
     if constexpr (MODE == kChunkMode) {
-        if (!consumer && pw < 3) {
+        if (!consumer && pw < 3 && !recv) {
             c0 = (pw == 0 ? kh * kDim : pw == 1 ? 2048 + kh * kDim : 4096 + h * kDim) + lane * 4;
             load_conv(L.w.conv, c0, cw);
         }
@@ -572,6 +649,10 @@ __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
                         if (!(rg & 1)) sm.o[b][r][4 * Q + 2 * ((rg >> 2) & 1) + ((rg >> 1) & 1)] = o;
                     }
                 }
+                // chunk: the snapshot follows row snap - 1. Warp-uniform and taken at most once per chunk: the
+                // registers already hold S after this row
+                if constexpr (MODE == kChunkMode)
+                    if (tr + r + 1 == snap) store_s(s, L.snap + (size_t)h * kDim * kDim, Q, rg);
             }
             bar_arrive(kBarEmpty + b, kThreads);
         }
@@ -591,12 +672,16 @@ __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
         const float *psrc = nullptr, *pg0 = nullptr, *pg1 = nullptr;
         float* pdst = nullptr;
         const int palt = pk > 0 ? sp->palt : 1;
+        uint32_t rdst = 0;   // SHARE, sender: the sibling's copy of dst (shared::cluster address)
         if constexpr (MODE == kChunkMode) {
             if (pw < 3) {
-                src = L.m + (size_t)row0 * L.ld_m + c0 - lane * 4, ld = L.ld_m;
-                dst = pw == 0 ? &sm.qs[0][0][0] : pw == 1 ? &sm.kn[0][0][0] : &sm.v[0][0][0];
+                if (!recv) {   // a receiver's rows arrive from the sibling: nothing to load, no conv history
+                    src = L.m + (size_t)row0 * L.ld_m + c0 - lane * 4, ld = L.ld_m;
+                    dst = pw == 0 ? &sm.qs[0][0][0] : pw == 1 ? &sm.kn[0][0][0] : &sm.v[0][0][0];
+                    if (send) rdst = mapa(smem_u32(dst), peer);
 #pragma unroll
-                for (int i = 0; i < 3; ++i) hh[i] = *reinterpret_cast<const float4*>(hist + i * kQkv + c0);
+                    for (int i = 0; i < 3; ++i) hh[i] = *reinterpret_cast<const float4*>(hist + i * kQkv + c0);
+                }
             } else {
                 src = L.z + (size_t)row0 * L.ld_z + h * kDim, ld = L.ld_z, dst = &sm.z[0][0][0];
                 g0src = L.b + (size_t)row0 * L.ld_b + h, g1src = L.a + (size_t)row0 * L.ld_a + h;
@@ -657,6 +742,9 @@ __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
             }
             if (t >= 2) {
                 bar_sync(kBarEmpty + b, kThreads);
+                // SHARE: this CTA's consumers are done with stage b; the sibling's sender may refill it (only when it
+                // will, so that no arrival reaches a CTA that has already left)
+                if (recv && t < ntiles && lane == 0) mbar_arrive_rel_cl(mapa(smem_u32(&mb_back[b]), peer));
                 if constexpr (MODE != kCommitMode) {
                     if (t - 2 >= pt) {   // pending tiles have no output
                         const int pr = (t - 2 - pt) * kTile, pn = min(kTile, n - pr);
@@ -686,12 +774,16 @@ __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
                 continue;
             }
             float* d = dst ? dst + (size_t)b * kTile * kDim + lane * 4 : nullptr;
-            if (MODE == kChunkMode && pw < 3) {
+            if (MODE == kChunkMode && pw < 3 && recv) {
+                mbar_wait_cl(&mb_in[b], (uint32_t)(t >> 1) & 1u);   // the sibling's rows of tile t are in stage b
+            } else if (MODE == kChunkMode && pw < 3) {
                 // All rows of the tile at once (rows >= nt compute garbage that is never stored; only the last tile
                 // has them, and no history is needed after it).
                 float y[kTile][4], inv[kTile];
                 conv_silu_n(cw, hh, x, y);
                 if (pw < 2) l2_inv_n(y, inv);
+                // SHARE: the sibling has freed its stage b (tile t - 2 consumed) before this overwrites it
+                if (send && t >= 2) mbar_wait_cl(&mb_back[b], (uint32_t)((t >> 1) - 1) & 1u);
 #pragma unroll
                 for (int r = 0; r < kTile; ++r) {
                     if (r < nt) {
@@ -699,8 +791,10 @@ __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
                                           : pw == 1 ? k_normed(y[r], inv[r])
                                                     : make_float4(y[r][0], y[r][1], y[r][2], y[r][3]);
                         *reinterpret_cast<float4*>(d + r * kDim) = o4;
+                        if (send) st_cluster4(rdst + 4u * (uint32_t)((b * kTile + r) * kDim + lane * 4), o4);
                     }
                 }
+                if (send) mbar_arrive_rel_cl(mapa(smem_u32(&mb_in[b]), peer));   // every lane, after its own stores
                 hh[0] = x[kTile - 3], hh[1] = x[kTile - 2], hh[2] = x[kTile - 1];
             } else if (dst) {
 #pragma unroll
@@ -729,8 +823,13 @@ __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
         // Both CTAs of the cluster (the two value heads of key head kh) have read their hist: shift the channels only
         // this CTA owns, v of head h and q (h even) or k (h odd) of key head kh.
         cluster_wait();
-        hist_shift(hist, L.m, L.ld_m, row0, n, 4096 + h * kDim, 4096 + (h + 1) * kDim, tid, kThreads);
         const int cq = (h & 1) ? 2048 + kh * kDim : kh * kDim;
+        if (snap > 0 && snap <= n) {   // before the shift below: the same thread reads each channel's old hist first
+            float* sh = L.snap + kStateS;
+            hist_snap(hist, sh, L.m, L.ld_m, row0, snap, 4096 + h * kDim, 4096 + (h + 1) * kDim, tid, kThreads);
+            hist_snap(hist, sh, L.m, L.ld_m, row0, snap, cq, cq + kDim, tid, kThreads);
+        }
+        hist_shift(hist, L.m, L.ld_m, row0, n, 4096 + h * kDim, 4096 + (h + 1) * kDim, tid, kThreads);
         hist_shift(hist, L.m, L.ld_m, row0, n, cq, cq + kDim, tid, kThreads);
     } else {
         hist_shift(hist, stage_of(L, buf) + kRowM, kRowFloats, row0, n, h * (kQkv / kHeads), (h + 1) * (kQkv / kHeads),
@@ -738,11 +837,529 @@ __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
     }
 }
 
-cudaError_t launch(const void* f, dim3 grid, dim3 block, const Layer& L, cudaStream_t s, bool pdl, int cluster = 1) {
+// ---------------------------------------------------------------------------------------------------------------
+// chunk_wy: the prompt scan in chunked (WY) form on tensor cores (README "Chunked form on tensor cores", spec 02 4.4).
+// Runs of kRun rows; per run and value head, from the state S0 at the run's start (G_t = dec_0 .. dec_t, P[t][s] =
+// dec_{s+1} .. dec_t for s <= t, else 0; K, Q, V the run's kn, qs, v rows):
+//   X_Q = Q S0, X_K = K S0                     (S0 rounded to f16 as the operand; optionally hi + lo halves)
+//   R = V - diag(G) X_K                         (f32)
+//   D = T R,  T = (I + A)^-1 diag(beta),  A[t][s] = beta_t P[t][s] (k_t . k_s) for s < t   (solve in f32)
+//   O = diag(G) X_Q + M D,  M[t][s] = P[t][s] (q_t . k_s) for s <= t
+//   S = G_15 S0 + K^T diag(P[15][.]) D          (accumulated into the f32 state by the mma itself)
+// The state is held transposed, S^T[j][i] (j value, i key), as the f32 accumulators of m16n8 tiles: consumer warp w
+// owns j = 16 w .. 16 w + 15, 16 n-tiles of 8 i each (64 floats per thread, as the serial scan). An accumulator pair of
+// tiles is exactly the A fragment of an m16k16 product, so S^T [Q; K]^T needs no shuffles. Padded rows of the last run
+// get q = k = v = 0, beta = 0, dec = 1: they change nothing. Same Layer, Slot and launch contract as chunk().
+namespace wy {
+constexpr int kRun = 16;               // rows per run (the m16 / k16 of the products)
+constexpr int kNR = 3;                 // cp.async ring of m rows: stages of kTile rows (two in flight)
+constexpr int kLdH = kDim + 8;         // f16 row stride of q, k (272 B: 8 ldmatrix rows on distinct banks)
+constexpr int kLdV = kDim + 4;         // f32 row stride of v, o (the [t][j] accesses of a warp on distinct banks)
+constexpr int kLdS = kRun + 8;         // f16 row stride of the 16 x 16 matrices T, M (48 B)
+struct Smem {
+    float raw[kNR][3][kTile][kDim];    // producer warp p's m rows (q, k or v channels)
+    uint16_t qh[2][kRun][kLdH];        // run stage b: qs as f16
+    uint16_t kh[2][kRun][kLdH];        // kn as f16
+    float v[2][kRun][kLdV];            // v (f32)
+    float o[2][kRun][kLdV];            // the run's outputs o, for the norm
+    float p[2][kRun][kRun];            // P[t][s] (0 above the diagonal); row 15 = the state update's column scales
+    float g[2][kRun];                  // G_t
+    float beta[2][kRun];
+    uint16_t th[2][kRun][kLdS];        // T as f16
+    uint16_t mh[2][kRun][kLdS];        // M as f16
+    float am[kRun][kRun + 1];          // A (producer warp 1's scratch for the solve)
+    float nw[kDim];
+};
+static_assert(sizeof(Smem) <= 99 * 1024, "one CTA per SM, dynamic shared memory");
+}   // namespace wy
+
+__device__ __forceinline__ void cp_async16(uint32_t dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src) : "memory");
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
+// Two f32 to f16x2, RN, `lo` in the low half (the lower k index of a fragment pair)
+__device__ __forceinline__ uint32_t h2(float lo, float hi) {
+    uint32_t d;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(d) : "f"(hi), "f"(lo));
+    return d;
+}
+// f16 bits to f32 (exact)
+__device__ __forceinline__ float f16f(uint16_t h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((unsigned short)h));
+    return f;
+}
+__device__ __forceinline__ uint16_t h1(float x) {
+    unsigned short r;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(r) : "f"(x));
+    return r;
+}
+__device__ __forceinline__ void ldsm4(uint32_t (&r)[4], uint32_t a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+}
+__device__ __forceinline__ void ldsm4t(uint32_t (&r)[4], uint32_t a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+}
+__device__ __forceinline__ void mma16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// f32 minus the f16 value it was rounded to (the lo half of a split operand), for the low and high half of w
+__device__ __forceinline__ uint32_t h2_rest(float lo, float hi, uint32_t w) {
+    return h2(__fsub_rn(lo, f16f((uint16_t)(w & 0xFFFFu))), __fsub_rn(hi, f16f((uint16_t)(w >> 16))));
+}
+
+// The state in accumulator form (S^T tiles, see above) from / to S[h] in spec order [i][j]
+__device__ __forceinline__ void wy_load_s(float (&acc)[16][4], const float* Sh, int j0, int q) {
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        const int i0 = 8 * nt + 2 * q;
+        acc[nt][0] = Sh[(size_t)i0 * kDim + j0];
+        acc[nt][1] = Sh[(size_t)(i0 + 1) * kDim + j0];
+        acc[nt][2] = Sh[(size_t)i0 * kDim + j0 + 8];
+        acc[nt][3] = Sh[(size_t)(i0 + 1) * kDim + j0 + 8];
+    }
+}
+__device__ __forceinline__ void wy_store_tile(const float (&c)[4], float* Sh, int nt, int j0, int q) {
+    const int i0 = 8 * nt + 2 * q;
+    Sh[(size_t)i0 * kDim + j0] = c[0];
+    Sh[(size_t)(i0 + 1) * kDim + j0] = c[1];
+    Sh[(size_t)i0 * kDim + j0 + 8] = c[2];
+    Sh[(size_t)(i0 + 1) * kDim + j0 + 8] = c[3];
+}
+
+// c[u] = rows t of `a` times rows s = 8 u .. 8 u + 7 of `bm` over the 128 channels (both f16 [16][kLdH]); C layout:
+// c[u][0..3] = (t = g, s = 8u + 2q), (g, s + 1), (g + 8, s), (g + 8, s + 1) with g = lane / 4, q = lane % 4.
+__device__ __forceinline__ void wy_dots(const uint16_t (&a)[wy::kRun][wy::kLdH], const uint16_t (&bm)[wy::kRun][wy::kLdH],
+                                        int lane, float (&c)[2][4]) {
+    // ldmatrix matrix m = lane / 8: A rows 8 (m & 1) + lane % 8, channels + 8 (m >> 1); B rows 8 (m >> 1) + lane % 8,
+    // channels + 8 (m & 1)
+    const uint32_t aa = smem_u32(&a[(lane & 7) + ((lane >> 3) & 1) * 8][(lane >> 4) * 8]);
+    const uint32_t ba = smem_u32(&bm[(lane & 7) + ((lane >> 4) << 3)][((lane >> 3) & 1) * 8]);
+#pragma unroll
+    for (int u = 0; u < 2; ++u)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) c[u][e] = 0.f;
+#pragma unroll
+    for (int ks = 0; ks < kDim / 16; ++ks) {
+        uint32_t af[4], bf[4];
+        ldsm4(af, aa + 32u * ks);
+        ldsm4(bf, ba + 32u * ks);
+        mma16(c[0], af, bf[0], bf[1]);
+        mma16(c[1], af, bf[2], bf[3]);
+    }
+}
+
+// Producer warp 0: M[t][s] = P[t][s] (q_t . k_s) (P is 0 above the diagonal), as f16.
+__device__ __forceinline__ void wy_make_m(wy::Smem& sm, int b, int lane) {
+    float c[2][4];
+    wy_dots(sm.qh[b], sm.kh[b], lane, c);
+    const int g = lane >> 2, q = lane & 3;
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int s = 8 * u + 2 * q;
+        *reinterpret_cast<uint32_t*>(&sm.mh[b][g][s]) =
+            h2(__fmul_rn(sm.p[b][g][s], c[u][0]), __fmul_rn(sm.p[b][g][s + 1], c[u][1]));
+        *reinterpret_cast<uint32_t*>(&sm.mh[b][g + 8][s]) =
+            h2(__fmul_rn(sm.p[b][g + 8][s], c[u][2]), __fmul_rn(sm.p[b][g + 8][s + 1], c[u][3]));
+    }
+}
+
+// Producer warp 1: T = (I + A)^-1 diag(beta) by forward substitution in f32 (lane c < 16 holds column c of the
+// inverse, which is lower triangular with a unit diagonal), stored as f16.
+__device__ __forceinline__ void wy_make_t(wy::Smem& sm, int b, int lane) {
+    float c[2][4];
+    wy_dots(sm.kh[b], sm.kh[b], lane, c);
+    const int g = lane >> 2, q = lane & 3;
+#pragma unroll
+    for (int u = 0; u < 2; ++u)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int t = g + 8 * (e >> 1), s = 8 * u + 2 * q + (e & 1);
+            sm.am[t][s] = s < t ? __fmul_rn(__fmul_rn(sm.beta[b][t], sm.p[b][t][s]), c[u][e]) : 0.f;
+        }
+    __syncwarp();
+    if (lane < wy::kRun) {
+        float x[wy::kRun];
+#pragma unroll
+        for (int t = 0; t < wy::kRun; ++t) {
+            float a = t == lane ? 1.f : 0.f;
+#pragma unroll
+            for (int s = 0; s < t; ++s) a = __fmaf_rn(-sm.am[t][s], x[s], a);
+            x[t] = a;
+        }
+        const float bc = sm.beta[b][lane];
+#pragma unroll
+        for (int t = 0; t < wy::kRun; ++t) sm.th[b][t][lane] = h1(__fmul_rn(x[t], bc));
+    }
+}
+
+// One run of a consumer warp (see above). ks_snap >= 0: also store the state after the run's row ks_snap to snapS.
+template <bool SPLIT>
+__device__ __forceinline__ void wy_consume(float (&acc)[16][4], wy::Smem& sm, int b, int warp, int lane, int ks_snap,
+                                           float* snapS) {
+    const int g = lane >> 2, q = lane & 3, j0 = 16 * warp + g;
+    // B fragments from rows t of a [16][ld] f16 matrix (n = t, k = column): ldmatrix matrix m = lane / 8 -> rows
+    // 8 (m >> 1) + lane % 8, columns + 8 (m & 1); registers 0, 1 = n-tile 0 (k lo, hi), 2, 3 = n-tile 1
+    const int bt = (lane & 7) + ((lane >> 4) << 3), bc = ((lane >> 3) & 1) * 8;
+    // 1. X_Q^T, X_K^T = S0^T [Q; K]^T: m = j, n = t, k = i (8 steps of 16 keys)
+    float xq[2][4] = {}, xk[2][4] = {};
+    {
+        const uint32_t qa = smem_u32(&sm.qh[b][bt][bc]), ka = smem_u32(&sm.kh[b][bt][bc]);
+#pragma unroll
+        for (int ks = 0; ks < kDim / 16; ++ks) {
+            uint32_t a[4];
+            a[0] = h2(acc[2 * ks][0], acc[2 * ks][1]);
+            a[1] = h2(acc[2 * ks][2], acc[2 * ks][3]);
+            a[2] = h2(acc[2 * ks + 1][0], acc[2 * ks + 1][1]);
+            a[3] = h2(acc[2 * ks + 1][2], acc[2 * ks + 1][3]);
+            uint32_t bq[4], bk[4];
+            ldsm4(bq, qa + 32u * ks);
+            ldsm4(bk, ka + 32u * ks);
+            mma16(xq[0], a, bq[0], bq[1]);
+            mma16(xq[1], a, bq[2], bq[3]);
+            mma16(xk[0], a, bk[0], bk[1]);
+            mma16(xk[1], a, bk[2], bk[3]);
+            if constexpr (SPLIT) {   // the rounding rest of S0 as a second f16 operand
+                uint32_t r[4];
+                r[0] = h2_rest(acc[2 * ks][0], acc[2 * ks][1], a[0]);
+                r[1] = h2_rest(acc[2 * ks][2], acc[2 * ks][3], a[1]);
+                r[2] = h2_rest(acc[2 * ks + 1][0], acc[2 * ks + 1][1], a[2]);
+                r[3] = h2_rest(acc[2 * ks + 1][2], acc[2 * ks + 1][3], a[3]);
+                mma16(xq[0], r, bq[0], bq[1]);
+                mma16(xq[1], r, bq[2], bq[3]);
+                mma16(xk[0], r, bk[0], bk[1]);
+                mma16(xk[1], r, bk[2], bk[3]);
+            }
+        }
+    }
+    // 2. R^T = V^T - X_K^T diag(G), columns s = 8 u + 2 q (+1), rows j0, j0 + 8
+    uint32_t ar[4];
+    {
+        float rr[2][4];
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int s = 8 * u + 2 * q;
+            const float G0 = sm.g[b][s], G1 = sm.g[b][s + 1];
+            rr[u][0] = __fmaf_rn(-G0, xk[u][0], sm.v[b][s][j0]);
+            rr[u][1] = __fmaf_rn(-G1, xk[u][1], sm.v[b][s + 1][j0]);
+            rr[u][2] = __fmaf_rn(-G0, xk[u][2], sm.v[b][s][j0 + 8]);
+            rr[u][3] = __fmaf_rn(-G1, xk[u][3], sm.v[b][s + 1][j0 + 8]);
+        }
+        ar[0] = h2(rr[0][0], rr[0][1]);
+        ar[1] = h2(rr[0][2], rr[0][3]);
+        ar[2] = h2(rr[1][0], rr[1][1]);
+        ar[3] = h2(rr[1][2], rr[1][3]);
+    }
+    // 3. D^T = R^T T^T (k = s, n = t)
+    float dd[2][4] = {};
+    {
+        uint32_t bt4[4];
+        ldsm4(bt4, smem_u32(&sm.th[b][bt][bc]));
+        mma16(dd[0], ar, bt4[0], bt4[1]);
+        mma16(dd[1], ar, bt4[2], bt4[3]);
+    }
+    // 4. O^T = diag(G) X_Q^T + D^T M^T, into o[b][t][j] for the norm
+    {
+        float oo[2][4];
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int t = 8 * u + 2 * q;
+            const float G0 = sm.g[b][t], G1 = sm.g[b][t + 1];
+            oo[u][0] = __fmul_rn(G0, xq[u][0]);
+            oo[u][1] = __fmul_rn(G1, xq[u][1]);
+            oo[u][2] = __fmul_rn(G0, xq[u][2]);
+            oo[u][3] = __fmul_rn(G1, xq[u][3]);
+        }
+        const uint32_t ad[4] = {h2(dd[0][0], dd[0][1]), h2(dd[0][2], dd[0][3]), h2(dd[1][0], dd[1][1]),
+                                h2(dd[1][2], dd[1][3])};
+        uint32_t bm4[4];
+        ldsm4(bm4, smem_u32(&sm.mh[b][bt][bc]));
+        mma16(oo[0], ad, bm4[0], bm4[1]);
+        mma16(oo[1], ad, bm4[2], bm4[3]);
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int t = 8 * u + 2 * q;
+            sm.o[b][t][j0] = oo[u][0];
+            sm.o[b][t + 1][j0] = oo[u][1];
+            sm.o[b][t][j0 + 8] = oo[u][2];
+            sm.o[b][t + 1][j0 + 8] = oo[u][3];
+        }
+    }
+    // 5. S^T = G_e S0^T + (D^T diag(P[e][.])) K, e = 15 (the update) or ks_snap (the snapshot, into temporaries). K as
+    // B (k = s, n = i) transposed by ldmatrix: matrix m = lane / 8 -> rows s = 8 (m & 1) + lane % 8, keys + 8 (m >> 1)
+    const uint32_t kt = smem_u32(&sm.kh[b][(lane & 7) + ((lane >> 3) & 1) * 8][(lane >> 4) * 8]);
+    auto scaled = [&](const float* e, uint32_t (&a)[4]) {
+        const int s = 2 * q;
+        a[0] = h2(__fmul_rn(dd[0][0], e[s]), __fmul_rn(dd[0][1], e[s + 1]));
+        a[1] = h2(__fmul_rn(dd[0][2], e[s]), __fmul_rn(dd[0][3], e[s + 1]));
+        a[2] = h2(__fmul_rn(dd[1][0], e[s + 8]), __fmul_rn(dd[1][1], e[s + 9]));
+        a[3] = h2(__fmul_rn(dd[1][2], e[s + 8]), __fmul_rn(dd[1][3], e[s + 9]));
+    };
+    if (ks_snap >= 0) {   // once per chunk at most
+        uint32_t ae[4];
+        scaled(sm.p[b][ks_snap], ae);
+        const float Gk = sm.g[b][ks_snap];
+#pragma unroll
+        for (int np = 0; np < 8; ++np) {
+            uint32_t bk[4];
+            ldsm4t(bk, kt + 32u * np);
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int nt = 2 * np + e;
+                float c[4] = {__fmul_rn(acc[nt][0], Gk), __fmul_rn(acc[nt][1], Gk), __fmul_rn(acc[nt][2], Gk),
+                              __fmul_rn(acc[nt][3], Gk)};
+                mma16(c, ae, bk[2 * e], bk[2 * e + 1]);
+                wy_store_tile(c, snapS, nt, j0, q);
+            }
+        }
+    }
+    uint32_t ae[4];
+    scaled(sm.p[b][wy::kRun - 1], ae);
+    const float Gl = sm.g[b][wy::kRun - 1];
+#pragma unroll
+    for (int np = 0; np < 8; ++np) {
+        uint32_t bk[4];
+        ldsm4t(bk, kt + 32u * np);
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int nt = 2 * np + e;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) acc[nt][k] = __fmul_rn(acc[nt][k], Gl);
+            mma16(acc[nt], ae, bk[2 * e], bk[2 * e + 1]);
+        }
+    }
+}
+
+// Gated RMS norm of the rows pw + 4 k (k = 0..3, those < pn) of a run by producer warp pw: norm_rows' arithmetic, with
+// z from registers. Lane l owns j = 4l .. 4l + 3.
+__device__ __forceinline__ void wy_norm(const float (&o)[wy::kRun][wy::kLdV], const float4 (&z)[4], const float* nw,
+                                        int pw, int pn, size_t row_base, const Layer& L, int h, int lane) {
+    constexpr int N = 4;
+    const int jb = lane * 4;
+    float ov[N][4], zv[N * 4], sg[N * 4], ss[N];
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+        const float4 o4 = *reinterpret_cast<const float4*>(&o[pw + 4 * k][jb]);
+        ov[k][0] = o4.x, ov[k][1] = o4.y, ov[k][2] = o4.z, ov[k][3] = o4.w;
+        zv[4 * k] = z[k].x, zv[4 * k + 1] = z[k].y, zv[4 * k + 2] = z[k].z, zv[4 * k + 3] = z[k].w;
+        ss[k] = __fmul_rn(o4.x, o4.x);
+        ss[k] = __fmaf_rn(o4.y, o4.y, ss[k]);
+        ss[k] = __fmaf_rn(o4.z, o4.z, ss[k]);
+        ss[k] = __fmaf_rn(o4.w, o4.w, ss[k]);
+    }
+#pragma unroll
+    for (int m = 16; m >= 1; m >>= 1)
+#pragma unroll
+        for (int k = 0; k < N; ++k) ss[k] = __fadd_rn(ss[k], __shfl_xor_sync(0xffffffffu, ss[k], m));
+    sigm_n(zv, sg);
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+        if (pw + 4 * k >= pn) break;
+        const size_t rw = row_base + pw + 4 * k;
+        if (L.o_debug)
+            *reinterpret_cast<float4*>(L.o_debug + rw * kValue + h * kDim + jb) = make_float4(ov[k][0], ov[k][1], ov[k][2], ov[k][3]);
+        const float inv = rsqrtf(__fadd_rn(__fmul_rn(ss[k], 1.f / 128.f), 1e-6f));
+        float rv[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) rv[e] = __fmul_rn(__fmul_rn(__fmul_rn(ov[k][e], inv), nw[jb + e]), sg[4 * k + e]);
+        if (L.out16 && L.out16_h)
+            *reinterpret_cast<uint2*>(L.out16 + rw * L.ld_out16 + h * kDim + jb) = make_uint2(bh2(rv[0], rv[1]), bh2(rv[2], rv[3]));
+        else if (L.out16)
+            *reinterpret_cast<uint2*>(L.out16 + rw * L.ld_out16 + h * kDim + jb) = make_uint2(bf16x2(rv[0], rv[1]), bf16x2(rv[2], rv[3]));
+        else
+            *reinterpret_cast<float4*>(L.out + rw * L.ld_out + h * kDim + jb) = make_float4(rv[0], rv[1], rv[2], rv[3]);
+    }
+}
+
+// grid (32 heads, max_slots) in clusters of 2, kThreads, dynamic shared memory wy::Smem. Threads 0..255 consume (the
+// run's products, state in registers), 256..383 produce. Per run r (stage b = r & 1), as the serial scan's pipeline:
+//   producers: [r >= 2] sync EMPTY[b], norm of run r - 2 from o[b]; warps 0..2 conv + SiLU (+ L2) of q, k, v from the
+//              cp.async ring, warp 3 gates, P, G; sync PROD; warp 0 M, warp 1 T; arrive FULL[b]
+//   consumers: sync FULL[b]; the run; arrive EMPTY[b]
+template <bool SPLIT>
+__global__ void __launch_bounds__(kThreads, 1) wy_kernel(Layer L) {
+    extern __shared__ __align__(16) unsigned char wy_smem[];
+    wy::Smem& sm = *reinterpret_cast<wy::Smem*>(wy_smem);
+    using wy::kRun;
+    pdl_trigger();
+    const int h = blockIdx.x, kh = h >> 1, tid = threadIdx.x;
+    const Slot* sp = L.slots + blockIdx.y;
+    const int n = sp->nrows, row0 = sp->row0;   // host-written: legal before the wait
+    float* S = L.state_base + (size_t)sp->state * L.state_stride;
+    float* Sh = S + (size_t)h * kDim * kDim;
+    float* hist = S + kStateS;
+    const int snap = L.snap ? sp->snap : 0;
+    const bool consumer = tid < kCons;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int pw = warp - kCons / 32;   // producer warp 0..3
+    const int j0 = 16 * warp + (lane >> 2), q = lane & 3;   // consumers
+    float acc[16][4];
+    if (consumer && n > 0) wy_load_s(acc, Sh, j0, q);   // S before the wait (chunk() contract)
+    float cw[4][kTaps] = {};
+    int c0 = 0;
+    if (!consumer && pw < 3) {
+        c0 = (pw == 0 ? kh * kDim : pw == 1 ? 2048 + kh * kDim : 4096 + h * kDim) + lane * 4;
+        load_conv(L.w.conv, c0, cw);
+    }
+    if (!consumer)
+        for (int i = tid - kCons; i < kDim; i += kProd) sm.nw[i] = bf16f(L.w.norm[i]);
+    pdl_wait();
+    unsigned* done = L.done ? L.done + blockIdx.y * kHeads + h : nullptr;
+    if (n <= 0) {
+        if (done && tid == 0) st_release(done, kRowsDone);
+        return;
+    }
+    const int nruns = (n + kRun - 1) / kRun;
+
+    if (consumer) {
+        cluster_arrive();
+        float* snapS = L.snap ? L.snap + (size_t)h * kDim * kDim : nullptr;
+        const int rsnap = snap > 0 && snap <= n ? (snap - 1) / kRun : -1;
+        for (int r = 0; r < nruns; ++r) {
+            const int b = r & 1;
+            bar_sync(kBarFull + b, kThreads);
+            wy_consume<SPLIT>(acc, sm, b, warp, lane, r == rsnap ? (snap - 1) % kRun : -1, snapS);
+            bar_arrive(kBarEmpty + b, kThreads);
+        }
+#pragma unroll
+        for (int nt = 0; nt < 16; ++nt) wy_store_tile(acc[nt], Sh, nt, j0, q);
+    } else {
+        // conv history in registers (warps 0..2), read before the cluster arrive: the sibling CTA shifts hist only
+        // after both have read it
+        float4 hh[3] = {};
+        if (pw < 3) {
+#pragma unroll
+            for (int i = 0; i < 3; ++i) hh[i] = *reinterpret_cast<const float4*>(hist + i * kQkv + c0);
+        }
+        cluster_arrive();
+        const float dtb = bf16f(L.w.dt_bias[h]), alog = bf16f(L.w.a_log[h]);
+        const int ntiles = 2 * nruns;
+        // cp.async of tile u (rows 8u .. 8u + 7) of this lane's 4 channels into ring stage u % kNR; one group per tile,
+        // empty past the end, so wait_group counts tiles
+        auto issue = [&](int u) {
+            if (u < ntiles) {
+#pragma unroll
+                for (int r = 0; r < kTile; ++r) {
+                    const int row = kTile * u + r;
+                    if (row < n) {
+                        const uint32_t d = smem_u32(&sm.raw[u % wy::kNR][pw][r][0]);
+                        cp_async16(d + 16u * lane, L.m + (size_t)(row0 + row) * L.ld_m + c0);
+                    }
+                }
+            }
+            cp_commit();
+        };
+        if (pw < 3) {
+            issue(0);
+            issue(1);
+        }
+        float gb = 0.f, ga = 0.f;   // warp 3: b, a of row `lane` of the next run (loaded one run ahead)
+        if (pw == 3 && lane < kRun && lane < n)
+            gb = L.b[(size_t)(row0 + lane) * L.ld_b + h], ga = L.a[(size_t)(row0 + lane) * L.ld_a + h];
+        for (int r = 0; r < nruns + 2; ++r) {
+            const int b = r & 1;
+            if (r >= 2) {
+                const int rb = (r - 2) * kRun, pn = min(kRun, n - rb);
+                float4 zr[4];   // z of this warp's rows, loaded before the wait
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int t = pw + 4 * k;
+                    zr[k] = make_float4(0.f, 0.f, 0.f, 0.f);
+                    if (t < pn) zr[k] = *reinterpret_cast<const float4*>(L.z + (size_t)(row0 + rb + t) * L.ld_z + h * kDim + lane * 4);
+                }
+                bar_sync(kBarEmpty + b, kThreads);
+                wy_norm(sm.o[b], zr, sm.nw, pw, pn, (size_t)(row0 + rb), L, h, lane);
+                if (done) {   // every producer's r stores are before the barrier; published every kPublishRows rows
+                    bar_sync(kBarProd, kProd);
+                    if (tid == kCons + 96 && ((rb + pn) % kPublishRows == 0 || r - 1 == nruns))
+                        st_release(done, r - 1 == nruns ? kRowsDone : (unsigned)(row0 + rb + pn));
+                }
+            }
+            if (r >= nruns) continue;
+            const int rs = r * kRun;
+            if (pw < 3) {
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    const int u = 2 * r + half;
+                    issue(u + 2);
+                    cp_wait<2>();   // tile u has landed (this lane reads only what it copied itself)
+                    float4 x[kTile];
+#pragma unroll
+                    for (int k = 0; k < kTile; ++k) x[k] = *reinterpret_cast<const float4*>(&sm.raw[u % wy::kNR][pw][k][lane * 4]);
+                    // rows past the end compute garbage that is never stored (zeros are); only the last run has them
+                    float y[kTile][4], inv[kTile];
+                    conv_silu_n(cw, hh, x, y);
+                    if (pw < 2) l2_inv_n(y, inv);
+#pragma unroll
+                    for (int k = 0; k < kTile; ++k) {
+                        const int t = kTile * half + k;
+                        const bool ok = rs + t < n;
+                        float4 o4 = make_float4(0.f, 0.f, 0.f, 0.f);
+                        if (ok) o4 = pw == 0 ? q_scaled(y[k], inv[k]) : pw == 1 ? k_normed(y[k], inv[k]) : make_float4(y[k][0], y[k][1], y[k][2], y[k][3]);
+                        if (pw == 2) *reinterpret_cast<float4*>(&sm.v[b][t][lane * 4]) = o4;
+                        else *reinterpret_cast<uint2*>(pw == 0 ? &sm.qh[b][t][lane * 4] : &sm.kh[b][t][lane * 4]) =
+                                 make_uint2(h2(o4.x, o4.y), h2(o4.z, o4.w));
+                    }
+                    hh[0] = x[kTile - 3], hh[1] = x[kTile - 2], hh[2] = x[kTile - 1];
+                }
+            } else {
+                // gates of row `lane`; padded rows dec = 1, beta = 0
+                float dec = 1.f, beta = 0.f;
+                if (lane < kRun && rs + lane < n) gates(gb, ga, dtb, alog, dec, beta);
+                const int nx = rs + kRun + lane;
+                gb = ga = 0.f;
+                if (lane < kRun && nx < n) gb = L.b[(size_t)(row0 + nx) * L.ld_b + h], ga = L.a[(size_t)(row0 + nx) * L.ld_a + h];
+                // lane t: P[t][s] = dec_{s+1} .. dec_t, built from s = t down (products, never quotients: spec 02 4.4)
+                float pr[kRun];
+                pr[kRun - 1] = lane < kRun - 1 ? 0.f : 1.f;
+#pragma unroll
+                for (int s = kRun - 2; s >= 0; --s) {
+                    const float dn = __shfl_sync(0xffffffffu, dec, s + 1);
+                    pr[s] = s > lane ? 0.f : s == lane ? 1.f : __fmul_rn(pr[s + 1], dn);
+                }
+                const float G = __fmul_rn(pr[0], __shfl_sync(0xffffffffu, dec, 0));
+                if (lane < kRun) {
+#pragma unroll
+                    for (int s = 0; s < kRun; s += 4)
+                        *reinterpret_cast<float4*>(&sm.p[b][lane][s]) = make_float4(pr[s], pr[s + 1], pr[s + 2], pr[s + 3]);
+                    sm.g[b][lane] = G;
+                    sm.beta[b][lane] = beta;
+                }
+            }
+            bar_sync(kBarProd, kProd);   // q, k, P, beta of run r are in stage b
+            if (pw == 0) wy_make_m(sm, b, lane);
+            else if (pw == 1) wy_make_t(sm, b, lane);
+            bar_arrive(kBarFull + b, kThreads);
+        }
+    }
+    // hist as chunk(): both CTAs of the cluster have read theirs; shift the channels this CTA owns (v of head h, q or k
+    // of key head kh), the snapshot's hist first
+    cluster_wait();
+    const int cqk = (h & 1) ? 2048 + kh * kDim : kh * kDim;
+    if (snap > 0 && snap <= n) {
+        float* sh = L.snap + kStateS;
+        hist_snap(hist, sh, L.m, L.ld_m, row0, snap, 4096 + h * kDim, 4096 + (h + 1) * kDim, tid, kThreads);
+        hist_snap(hist, sh, L.m, L.ld_m, row0, snap, cqk, cqk + kDim, tid, kThreads);
+    }
+    hist_shift(hist, L.m, L.ld_m, row0, n, 4096 + h * kDim, 4096 + (h + 1) * kDim, tid, kThreads);
+    hist_shift(hist, L.m, L.ld_m, row0, n, cqk, cqk + kDim, tid, kThreads);
+}
+
+cudaError_t launch(const void* f, dim3 grid, dim3 block, const Layer& L, cudaStream_t s, bool pdl, int cluster = 1,
+                   size_t smem = 0) {
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;
     cfg.blockDim = block;
     cfg.stream = s;
+    cfg.dynamicSmemBytes = smem;
     cudaLaunchAttribute at[2];
     int na = 0;
     if (pdl) {
@@ -780,7 +1397,36 @@ cudaError_t commit(const Layer& L, cudaStream_t s, bool pdl) {
 }
 
 cudaError_t chunk(const Layer& L, cudaStream_t s, bool pdl) {
-    return launch((const void*)scan_kernel<kChunkMode>, dim3(kHeads, L.max_slots), dim3(kThreads), L, s, pdl, 2);
+    // NIBBLER_GDN_KSHARE=0: both CTAs of a key head compute q and k themselves (the form before 2026-12-16; same bits).
+    static const bool share = [] {
+        const char* e = std::getenv("NIBBLER_GDN_KSHARE");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    const void* f = share ? (const void*)scan_kernel<kChunkMode, true> : (const void*)scan_kernel<kChunkMode, false>;
+    return launch(f, dim3(kHeads, L.max_slots), dim3(kThreads), L, s, pdl, 2);
+}
+
+bool chunk_wy_split() {
+    static const bool split = [] {
+        const char* e = std::getenv("NIBBLER_GDNC_SPLIT");
+        return e && e[0] == '1' && e[1] == 0;
+    }();
+    return split;
+}
+
+cudaError_t chunk_wy(const Layer& L, cudaStream_t s, bool pdl, int split) {
+    const void* k[2] = {(const void*)wy_kernel<false>, (const void*)wy_kernel<true>};
+    static const cudaError_t set = [&k] {   // more than 48 KB of shared memory: once per kernel
+        for (const void* f : k) {
+            const cudaError_t e = cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(wy::Smem));
+            if (e != cudaSuccess) return e;
+        }
+        return cudaSuccess;
+    }();
+    if (set != cudaSuccess) return set;
+    const bool sp = split < 0 ? chunk_wy_split() : split > 0;
+    return launch(k[sp ? 1 : 0], dim3(kHeads, L.max_slots), dim3(kThreads), L, s, pdl, 2,
+                  sizeof(wy::Smem));
 }
 
 int threads_per_column() { return 8; }
