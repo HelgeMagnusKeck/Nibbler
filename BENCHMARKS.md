@@ -15,6 +15,10 @@ The Nibbler App's benchmark (its *Benchmark* page) sends real coding-agent reque
   192K, 256K, 512K and 1M tokens), then a one-word answer;
 - **At once:** the C# new-code request sent 1, 2, 4 and 8 times at the same moment.
 
+**Prose** (not code) is a second test by script, [`tools/prosebench.py`](tools/prosebench.py), with the app's request
+body and thinking off: a short story, an essay, an explanation for a 14-year-old and a letter (about 400-800 words
+each), a passage rewritten in the present tense and the same passage translated into German.
+
 Every request uses seed 42 with the prompt cache off, and every reading prompt starts with a fresh mark, so no engine
 answers from a cache. The speeds are each server's own timings where it reports them. "Average" is the mean of the 15
 writing tests' speeds; "peak" is the fastest test. How the numbers are judged (noise, A B B A runs):
@@ -90,7 +94,34 @@ Nibbler 0.4.2, the same request sent N times at once        (█ = 20 tok/s)
 
 - **All requests together:** 262 with 1, 419 with 2, 466 with 4, 572 with 8 (peak 662). Each of 8 writes 75.6 tok/s.
 
-In the charts below, Nibbler's numbers are these three runs.
+## Nibbler 0.4.2: prose
+
+Writing text that is not code, one request at a time, thinking off, with [`tools/prosebench.py`](tools/prosebench.py).
+2026-12-17, server 0.4.2 with the prefill run's settings and 8 slots, two runs.
+
+```
+Nibbler 0.4.2, the 6 prose tests, mean of 2 runs    (█ = 10 tok/s)
+                                                              run 1 / 2   tokens          drafts taken
+  Short story          ██████████████ 139                     140 / 137   1,189 / 1,175   47 / 37 %
+  Essay                ██████████████ 139                     135 / 143   1,041 / 928     43 / 43 %
+  Explain a fridge     ███████████████ 146                    147 / 145   738 / 741       38 / 40 %
+  Letter               ████████████████ 160                   150 / 169   507 / 474       41 / 44 %
+  Rewrite, present     █████████████████████████████████ 334  331 / 338   312 / 312       73 / 76 %
+  Translate to German  █████████████ 128                      129 / 126   387 / 392       34 / 35 %
+  Mean of the 6        █████████████████ 174                  172 / 176
+```
+
+- **Mean of the 6 speeds: 174.2.** All tokens over their writing time: 147.6 (146.2 and 149.1). Speeds from the
+  server's own timings. No answer reached its limit (800 tokens for the letter, 1,000 for the explanation, 1,200 for
+  the others); the longest, the story, took 8.6 s.
+- **Free prose runs at 128-160 tok/s,** slower than new code (224-264): the DFlash 2 drafter guesses fewer of the next
+  words in prose (34-47 % of its drafts taken). The rewrite copies most of the passage, so most drafts are taken
+  (73-76 %) and it runs at 334 tok/s.
+- **The answers differ from run to run** (sampled at temperature 1), so their lengths do too. Three earlier runs the
+  same day were within 6 % of these means on every test but one, where the rewrite ran on to its limit (1,200 tokens,
+  270 tok/s).
+
+In the charts below, Nibbler's numbers are these runs.
 
 ## Against Basalt 0.8.0 and llama.cpp b13358
 
@@ -138,6 +169,52 @@ Think, then code                          (█ = 10 tok/s, ▒ = spread over C++
 ```
 
 All tokens over their writing time: Nibbler 255, Basalt 152, llama.cpp 57.
+
+### Prose
+
+Writing text that is not code, with [`tools/prosebench.py`](tools/prosebench.py). 2026-12-17, the same session for
+all three engines and the settings above (Nibbler 0.4.2 with the prefill run's settings and 8 slots); each number is
+the mean of two runs.
+
+```
+Prose, mean of the 6 tests                (█ = 5 tok/s)
+  llama.cpp  ██████████ 48
+  Basalt     █████████████████████ 103
+  Nibbler    ███████████████████████████████████ 174
+
+Prose, each test                          (█ = 5 tok/s)
+  Short story, ~800 words
+    llama.cpp  ████████ 40
+    Basalt     █████████████████ 83
+    Nibbler    ████████████████████████████ 139
+  Essay, ~800 words
+    llama.cpp  █████████ 43
+    Basalt     █████████████████ 86
+    Nibbler    ████████████████████████████ 139
+  Explain a fridge to a 14-year-old
+    llama.cpp  ████████ 42
+    Basalt     ██████████████████ 91
+    Nibbler    █████████████████████████████ 146
+  Letter to a landlord
+    llama.cpp  ██████████ 48
+    Basalt     ██████████████████ 91
+    Nibbler    ████████████████████████████████ 160
+  Rewrite a passage in the present tense
+    llama.cpp  ███████████████ 76
+    Basalt     ██████████████████████████████████████ 189
+    Nibbler    ███████████████████████████████████████████████████████████████████ 334
+  Translate a passage into German
+    llama.cpp  ████████ 41
+    Basalt     ███████████████ 77
+    Nibbler    ██████████████████████████ 128
+```
+
+- **All tokens over their writing time:** Nibbler 148, Basalt 89, llama.cpp 44.
+- **Prose is slower than code for every engine:** the drafter guesses fewer of the next words. Nibbler's drafts were
+  taken 34-43 % of the time on free prose (74 % on the rewrite), Basalt's 40-54 % (73 %), llama.cpp's 16-24 % (54 %).
+  Nibbler is still 1.6 to 1.8 times as fast as Basalt in every test and 3.1 to 4.4 times as fast as llama.cpp.
+- **Run to run:** the two runs of a test differed by up to 13 % (Nibbler's letter, 150 and 169), except Basalt's
+  rewrite, 226 and 152. The answers differ from run to run (sampled at temperature 1), and so does their length.
 
 ### Prefill (reading the prompt)
 
@@ -214,6 +291,8 @@ an agent's helper sees.
 
 - **Writing:** Nibbler is faster than both in every test, 1.4 to 3.5 times as fast as Basalt and 3.4 to 15 times as
   fast as llama.cpp.
+- **Prose:** Nibbler 174 tok/s on average over the 6 tests, Basalt 103, llama.cpp 48: 1.6 to 1.8 times Basalt's speed
+  and 3.1 to 4.4 times llama.cpp's in every test.
 - **Prefill:** Nibbler and Basalt are close. Nibbler is faster at 4K, 16K to 64K and from 512K up (at 1M 5,093
   against 4,051 tokens a second, a quarter faster); Basalt at 8K and 128K to 256K. Both read about three times as fast
   as llama.cpp, which cannot hold a 1M-token prompt here.

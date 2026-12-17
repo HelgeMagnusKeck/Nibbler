@@ -67,7 +67,7 @@ A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbl
 **Speed and quality**
 
 - **Fast on a laptop:** 220-260 tok/s writing new code, 540-1,250 tok/s rewriting or editing a file with wide copy
-  rounds on (520-830 without), 7,200-8,000 tok/s prefill (reading the prompt) up to 128K tokens and 5,093 at 1M ([Speed](#speed)).
+  rounds on (520-830 without), 130-160 tok/s writing prose, 7,200-8,000 tok/s prefill (reading the prompt) up to 128K tokens and 5,093 at 1M ([Speed](#speed)).
 - **Speculative decoding, chosen every round:** the DFlash 2 drafter guesses 7 tokens, or prompt lookup up to 31 when
   the answer copies the prompt (up to 127 once a copy is confirmed, with wide copy rounds on). Sampled requests use
   speculative sampling.
@@ -123,6 +123,11 @@ Rewriting a whole file                    (█ = 20 tok/s, ▒ = spread over C++
   Basalt     FP4  ███████████████▒▒▒ 291-358
   Nibbler    FP4  ████████████████████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 563-1,249 (wide copy rounds on)
 
+Writing prose: story, essay, letter, translation  (█ = 5 tok/s, mean of 6 tests)
+  llama.cpp  FP4  ██████████ 48
+  Basalt     FP4  █████████████████████ 103
+  Nibbler    FP4  ███████████████████████████████████ 174
+
 8 requests at once, all together          (█ = 20 tok/s)
   llama.cpp  FP4  ███████ 134                          ~35 tok/s each (4 slots: the other 4 wait)
   Basalt     FP4  ████████████████████████ 481         ~61 tok/s each
@@ -155,6 +160,7 @@ The full run:
 | Think, then code | 176 / 174 / 182 | 185 / 184 / 191 | 119 / 99 / 110 | 51 / 50 / 46 |
 | **Writing, mean of the 15 tests' speeds** | **411** | 377 | 214 | 64 |
 | Writing, all tokens over their writing time | 255 | 272 | 152 | 57 |
+| Prose, mean of the 6 tests' speeds (story, essay, explanation, letter, rewrite, translation) | 174 | not measured | 103 | 48 |
 | Prefill, a 4K / 32K / 128K-token prompt | 7,688 / 7,867 / 7,247 | 6,070 / 6,232 / 5,826 | 7,571 / 7,198 / 7,301 | 2,444 / 2,547 / 2,279 |
 | Prefill, a 256K / 512K / 1M-token prompt | 6,242 / 5,875 / 5,093 | not measured | 6,665 / 5,469 / 4,051 | 2,000 / 1,623 / out of memory |
 | 1 / 2 / 4 / 8 requests at once, all together | 262 / 419 / 466 / 572 | 256 / 344 / 451 / 589 | 155 / 257 / 370 / 481 | 49 / 89 / 138 / 134 |
@@ -175,6 +181,9 @@ The full run:
   more in a 64 GiB GPU share; the 512K read ran without it, and the 1M read ran out of GPU memory.
 - **How the other two were measured:** the Nibbler App's benchmark sent by a script (the app's prompts and request
   body, each server's own timings), one test after another.
+- **Prose:** [`tools/prosebench.py`](tools/prosebench.py), the same request body, 2026-12-17, all three engines in one
+  session, the mean of two runs each; Nibbler 0.4.2 with 8 slots. Nibbler is 1.6 to 1.8 times as fast as Basalt in
+  each of the 6 tests ([Benchmarks](BENCHMARKS.md#prose) has every test).
 
 The rewrite and edit tests are fast because the answer mostly copies the prompt. For those, Nibbler drafts with
 prompt lookup, up to 31 tokens per round, instead of the 7 of the DFlash drafter; with wide copy rounds on, up to

@@ -100,6 +100,9 @@ Never create links or copies of the model files.
   7,301 / 4,051 (Nibbler ahead at most lengths, behind at 8K and 128K-256K), 1 / 4 / 8 at once 155 / 370 / 481. llama.cpp b13358 (NVIDIA NVFP4 as GGUF +
   DFlash 2, 256K): new code 57-58, rewriting 74-81, mean 64, reading about 2,000-2,600, 4 at once 138; no 512K or 1M
   with the drafter in a 64 GiB share. Neither runs except for such measurements.
+- **Prose** (`tools/prosebench.py`: story, essay, explanation, letter, rewrite, translation; 2026-12-17, one session,
+  mean of two runs): Nibbler 0.4.2 174 tok/s mean of the 6 (free prose 128-160, rewrite 334), Basalt 0.8.0 103,
+  llama.cpp b13358 48. Drafts taken on free prose: Nibbler 34-43 %, Basalt 40-54 %, llama.cpp 16-24 %.
 - The speed drifts about 10 % between GPU sessions: compare builds only in A B B A runs within one session.
 
 ## Layout
