@@ -1,0 +1,89 @@
+# Build check: compiles and links every component for Windows (MSVC Arm64 + CUDA, as build.cmd does) and for Linux
+# (GCC + CUDA in the linux/Dockerfile image, as linux/build.sh does). Compile and link only: GitHub's hosted runners
+# have no N1X or GB10, so no test program runs here; the tests run on the machine (AGENTS.md, linux/run-tests.sh).
+# The CUDA version is CUDA_VERSION below (Windows: NVIDIA's redistributable archives; Linux: linux/Dockerfile's base
+# image); docs/linux.md says how to move it.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CUDA_VERSION: 13.5.1
+  CUDA_REDIST: https://developer.download.nvidia.com/compute/cuda/redist
+
+jobs:
+  windows:
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Cache the CUDA archives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: C:\cuda-dl
+          key: cuda-redist-windows-arm64-${{ env.CUDA_VERSION }}-v1
+      - name: CUDA for Windows on Arm (redistributable archives, sha256 checked)
+        shell: pwsh
+        run: |
+          $j = Invoke-RestMethod "$env:CUDA_REDIST/redistrib_$env:CUDA_VERSION.json"
+          New-Item -ItemType Directory -Force C:\cuda, C:\cuda-dl | Out-Null
+          # what nvcc needs to compile and link the project: the compiler, its runtime and headers, NVVM, CCCL
+          foreach ($c in 'cuda_nvcc', 'cuda_cudart', 'cuda_crt', 'libnvvm', 'cccl', 'cuda_nvrtc') {
+            $a = $j.$c.'windows-arm64'
+            if (-not $a) { throw "no windows-arm64 archive for $c in CUDA $env:CUDA_VERSION" }
+            $zip = "C:\cuda-dl\$c-$($j.$c.version).zip"
+            if (-not (Test-Path $zip)) { Invoke-WebRequest "$env:CUDA_REDIST/$($a.relative_path)" -OutFile $zip }
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() -ne $a.sha256) { throw "sha256 mismatch: $zip" }
+            $dir = Join-Path $env:RUNNER_TEMP $c
+            Expand-Archive $zip -DestinationPath $dir -Force
+            $top = Get-ChildItem $dir -Directory | Select-Object -First 1
+            robocopy $top.FullName C:\cuda /E /NFL /NDL /NJH /NJS | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $c" }
+            Write-Host "$c $($j.$c.version)"
+          }
+          $global:LASTEXITCODE = 0
+          & C:\cuda\bin\nvcc.exe --version
+      - name: Ninja
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { python -m pip install --quiet ninja }
+          cmake --version
+          ninja --version
+      - name: Configure and build (MSVC Arm64, Release, all components)
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvarsarm64.bat" || exit /b 1
+          set "CUDA_PATH=C:\cuda"
+          set "CUDAToolkit_ROOT=C:\cuda"
+          set "CUDACXX=C:\cuda\bin\nvcc.exe"
+          set "PATH=C:\cuda\bin;%PATH%"
+          cmake -S . -B build\ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DFP4_COMPONENTS=all || exit /b 1
+          cmake --build build\ci
+
+  linux:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Check that linux/Dockerfile uses CUDA_VERSION
+        run: grep -q "nvidia/cuda:${CUDA_VERSION}-" linux/Dockerfile
+      - name: Build image (linux/Dockerfile)
+        run: docker build -t nibbler-build:cuda${CUDA_VERSION} -f linux/Dockerfile linux
+      - name: Build (GCC + CUDA, Release, all components)
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/work/src nibbler-build:cuda${CUDA_VERSION} \
+            /work/src/linux/build.sh ci all
+          ls build/ci/bin

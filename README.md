@@ -680,6 +680,8 @@ docker stop nibbler && docker rm nibbler
   Spark), so the automatic conversation cache gets its maximum, 16 GiB, and the server holds about 67 GiB in all with
   the defaults. `--kv-gib` larger than 16 works; 24 was tested.
 - **Placement check:** there is nothing to spill on unified memory, so the start log says `placement check n/a`.
+- **CI:** every push and pull request to `main` builds both Windows and Linux on GitHub's Arm runners (compile and
+  link only, `.github/workflows/build.yml`, [docs/linux.md](docs/linux.md#ci)).
 
 **Tests**, the same programs as on Windows, one after another (GPU programs one at a time):
 

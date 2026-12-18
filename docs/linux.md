@@ -91,6 +91,25 @@ for the load and memory figures, `errno` 98 / 13 where Windows reports 10048 / 1
 - Build both: `build.cmd main all` on Windows; `linux/build.sh main all` in the container on Linux (README). The tests
   are the same programs on both, run with `linux/run-tests.sh` on Linux.
 
+## CI
+
+`.github/workflows/build.yml` builds both platforms on every push and pull request to `main`, and on demand, on
+GitHub's hosted Arm runners (free for public repositories). Compile and link only: the runners have no N1X or GB10, so
+the tests still run on the machine.
+
+- **`windows`** (windows-11-arm): MSVC Arm64 from the runner's Visual Studio, `/W4 /WX` as in `CMakeLists.txt`.
+  - CUDA comes from NVIDIA's windows-arm64 redistributable archives (nvcc, cudart, crt, nvvm, cccl, nvrtc), checked
+    against the sha256 in NVIDIA's manifest and cached between runs.
+  - `cmake` + Ninja, Release, all components.
+- **`linux`** (ubuntu-24.04-arm): builds the `linux/Dockerfile` image, then `linux/build.sh ci all` in it.
+
+A run takes 7-15 minutes.
+
+**Moving to another CUDA version:** change `CUDA_VERSION` in the workflow, which also names the redistributable
+manifest `redistrib_<version>.json`. Change the base image tag in `linux/Dockerfile` (`nvidia/cuda:<version>-devel-…`)
+to the same version; the `linux` job checks that the two agree. On Windows, also install that toolkit for
+`build.cmd`.
+
 ## Test results on Linux
 
 Measured 2026-12-18 on one DGX Spark (DGX OS, driver 620.73.04, CUDA 13.5.1, GCC 15).
