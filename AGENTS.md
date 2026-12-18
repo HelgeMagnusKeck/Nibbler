@@ -135,6 +135,18 @@ tools/          Python and PowerShell helpers (converter, reference model, gpu.p
   `CMakeLists.txt` that only defines its targets (`add_library`, `add_executable`); the root sets every flag.
 - Binaries land in `build\<build name>\bin`. Headers are included from the root: `#include "src/text/tokenizer.h"`.
 
+**Linux (DGX Spark)**, in the `linux/Dockerfile` image (CUDA 13.5.1, GCC, FFmpeg 8.1; [docs/linux.md](docs/linux.md)):
+
+```
+docker run --rm --user $(id -u):$(id -g) -v <work>:/work nibbler-build:cuda13.5.1 /work/src/linux/build.sh <build name> [components] [targets]
+docker run --rm --gpus all --user $(id -u):$(id -g) -v <work>:/work nibbler-build:cuda13.5.1 /work/src/linux/run-tests.sh [filter]
+```
+
+- `<work>` holds the tree as `src/` and the model files as `models/` (and RadixArk's checkpoint as
+  `models-radixark/` for the kernel and forward fixtures). Binaries land in `src/build/<build name>/bin`.
+- Platform code is an `#ifdef _WIN32` / `#else` pair: the Windows side stays as it is, and a change to one side keeps
+  the other compiling. Win32 import libraries are linked under `if(WIN32)` only.
+
 ## Code
 
 - Host code is C++23 (`/std:c++latest` features MSVC has), CUDA code C++20. Warnings are errors (`/W4 /WX`).

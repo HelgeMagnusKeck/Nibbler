@@ -47,8 +47,8 @@ copied.
 
 A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbler eats them at memory speed.
 
-**Want to run it?** You need the laptop above ([Requirements](#requirements)). Then there are two ways
-([Install](#install)):
+**Want to run it?** You need the laptop above ([Requirements](#requirements)), or a DGX Spark with Linux
+([Linux (DGX Spark)](#linux-dgx-spark)). On the laptop there are two ways ([Install](#install)):
 
 - **The server on its own:** unpack the release zip and double-click its installer. It needs nothing else.
 - **With the [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App):** an optional Windows app that sets up
@@ -64,7 +64,7 @@ A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbl
 - **Run it:** [Requirements](#requirements) · [Install](#install) · [API compatibility](#api-compatibility) ·
   [Pictures and video](#pictures-and-video)
 - **Work on it:** [Running it from the repository](#running-it-from-the-repository) ·
-  [Repository map](#repository-map) · [License](#license)
+  [Linux (DGX Spark)](#linux-dgx-spark) · [Repository map](#repository-map) · [License](#license)
 
 ## Features
 
@@ -464,18 +464,19 @@ The bounds, what the shipped set measures against them and the ideas the gate tu
 
 ## Requirements
 
-Nibbler has been tested on exactly one machine: the **Surface Laptop Ultra with 128 GB**. Every number on this page
-comes from it. Other machines with the same chip may run it too, but none of them has been tried.
+Nibbler was built and measured on the **Surface Laptop Ultra with 128 GB**, and every number on this page comes from it.
+The Linux build has been tested on one **DGX Spark** ([Linux (DGX Spark)](#linux-dgx-spark)); its numbers are in
+[BENCHMARKS.md](BENCHMARKS.md#dgx-spark-gb10-linux).
 
 | Machine | 128 GB | 64 GB |
 | --- | --- | --- |
 | Surface Laptop Ultra (NVIDIA RTX Spark N1X) | **tested** | not tested, could work |
 | Other RTX Spark (N1X) laptops | not tested | not tested, could work |
-| NVIDIA DGX Spark (GB10) | not tested, needs Windows (see below) | - |
+| NVIDIA DGX Spark (GB10), Linux (DGX OS) | **tested**, the Linux build ([Linux (DGX Spark)](#linux-dgx-spark)) | - |
 
 **What every machine needs:**
-- **Windows 11 on Arm.** Nibbler is a Windows program (Win32 API, MSVC Arm64). The DGX Spark ships with Linux
-  (DGX OS), so it would need Windows 11 on Arm first.
+- **Windows 11 on Arm** on the laptops (Win32 API, MSVC Arm64). The DGX Spark runs the Linux build instead (GCC and
+  CUDA 13.5 in a container, the same kernels); the rest of this list is about the laptops.
 - **The N1X or GB10 chip:** the Blackwell GPU with compute capability 12.1 (sm_121a) and 48 SMs. The kernels are
   written for exactly this GPU, with no fallbacks for any other.
 - **At least 32 GB of GPU memory.** On these machines the GPU's memory is a share of the main memory, set in
@@ -648,6 +649,57 @@ file; an installation reads `w4File` from its settings.json, as the Nibbler app 
 
 **Making the release zip:** `tools\release\build-release.ps1`, then `tools\release\package.ps1`.
 
+## Linux (DGX Spark)
+
+The DGX Spark has the N1X's GPU (GB10: sm_121a, 48 SMs, 128 GB LPDDR5X shared with the CPU) and runs Linux (DGX OS).
+The Linux build compiles the same kernels, model code and server defaults with GCC and CUDA 13.5 for aarch64; only the
+calls into Win32 have Linux equivalents ([docs/linux.md](docs/linux.md)). It has been tested on one DGX Spark (DGX OS,
+driver 620.73.04), built and run in a Docker container. It writes code at 0.92-0.96 times the laptop's speed and reads
+long prompts faster (1.13 times at 1M tokens); the numbers are in [BENCHMARKS.md](BENCHMARKS.md#dgx-spark-gb10-linux).
+
+**What it needs:** Docker with the NVIDIA Container Toolkit, `python3` and `curl` on the host (for the model
+download), and about 110 GB of disk: the build image 14 GB, the model files 45 GB, and RadixArk's checkpoint, another
+44 GB, if you run the tests.
+
+```bash
+git clone https://github.com/HelgeMagnusKeck/Nibbler ~/nibbler/src && cd ~/nibbler/src
+docker build -t nibbler-build:cuda13.5.1 -f linux/Dockerfile linux   # CUDA 13.5.1, GCC, CMake, Ninja, libcurl, FFmpeg 8.1
+linux/fetch-models.sh ~/nibbler/models                                # NVIDIA's checkpoint, DFlash 2, dense_w4: 45 GB, sha256 checked
+docker run --rm --user $(id -u):$(id -g) -v ~/nibbler:/work nibbler-build:cuda13.5.1 \
+  /work/src/linux/build.sh main all                                   # binaries in ~/nibbler/src/build/main/bin
+docker run -d --name nibbler --gpus all --network host --ulimit memlock=-1 --shm-size 1g -v ~/nibbler:/work \
+  nibbler-build:cuda13.5.1 /work/src/build/main/bin/nibbler --models /work/models --port 8085 --ctx 196608 --slots 8
+curl -s localhost:8085/health                                         # ready about 15 s after the start
+docker stop nibbler && docker rm nibbler
+```
+
+- **Listening:** `127.0.0.1` as on Windows; add `--host 0.0.0.0` (and `--api-key`) for the network. The server takes the same options
+  as on Windows (`nibbler --help`), and the switches in
+  [Running it from the repository](#running-it-from-the-repository) work the same way.
+- **Memory:** the GPU and the CPU share one pool. The server counts all of it as its share (123.2 GiB on a 128 GB
+  Spark), so the automatic conversation cache gets its maximum, 16 GiB, and the server holds about 67 GiB in all with
+  the defaults. `--kv-gib` larger than 16 works; 24 was tested.
+- **Placement check:** there is nothing to spill on unified memory, so the start log says `placement check n/a`.
+
+**Tests**, the same programs as on Windows, one after another (GPU programs one at a time):
+
+```bash
+linux/fetch-models.sh ~/nibbler/models-radixark radixark             # the checkpoint the fixtures were made with, 44 GB
+docker run --rm --gpus all --user $(id -u):$(id -g) -v ~/nibbler:/work nibbler-build:cuda13.5.1 \
+  /work/src/linux/run-tests.sh                                        # summary in ~/nibbler/test-logs/summary.txt
+```
+
+The kernel and forward fixtures and the goldens were made with RadixArk's checkpoint; on NVIDIA's,
+`forward_tests golden` reaches 98.88 % of safe steps against its 99.5 % bound. `media_tests` needs FFmpeg 8.1 (in
+the image): its goldens are bit-exact, and FFmpeg 8.0.1 decodes the clip differently. Result on the tested Spark: all 44
+test programs pass, the HTTP tests (`net_tests`, `server_tests`) included.
+
+**Known limits:**
+- **The binary is larger:** `nibbler` is 56 MB stripped (28 MB gzipped), against the Windows release zip's 8.6 MB.
+  Not looked into yet.
+- **No installer and no app:** start and stop it with Docker as above. `-mcpu=native`: build on the machine that runs
+  it.
+
 ## Repository map
 
 ```
@@ -663,6 +715,7 @@ docs/research/  decode and kernel techniques from other engines and papers
 lab/            GPU micro-benchmarks: one question, one program, one number
 probe/          the hardware probe
 tools/          gpu.ps1 (one GPU program at a time), start/stop scripts, gate and calibration tools
+linux/          the Linux build: Dockerfile, build/test/benchmark scripts, the Win32 stand-in headers
 ```
 
 `AGENTS.md` holds the house rules:
