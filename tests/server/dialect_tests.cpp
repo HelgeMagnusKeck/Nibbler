@@ -845,7 +845,7 @@ void test_security(const text::Tokenizer& tok) {
         int status;
     };
     const Case cases[] = {
-        {"Host IP", "/v1/chat/completions", "Host: <lan-address>:8086\r\n", 200},
+        {"Host IP", "/v1/chat/completions", "Host: 203.0.113.5:8086\r\n", 200},
         {"Host IPv6", "/v1/chat/completions", "Host: [::1]:8086\r\n", 200},
         {"Host localhost", "/v1/chat/completions", "Host: localhost:8086\r\n", 200},
         {"Host *.localhost", "/v1/chat/completions", "Host: app.localhost\r\n", 200},
