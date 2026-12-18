@@ -1,6 +1,13 @@
 // safetensors.cpp - the tensor index from the safetensors headers: 8 bytes of header length, a JSON object of
 // name -> {dtype, shape, data_offsets}, then the data. Only the headers are read here.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
 
 #include <algorithm>
 #include <format>
@@ -12,6 +19,7 @@ namespace fp4::model {
 
 namespace {
 
+#ifdef _WIN32
 struct File {
     HANDLE h = INVALID_HANDLE_VALUE;
     ~File() {
@@ -29,6 +37,26 @@ Result<void> read_exact(HANDLE h, void* out, uint64_t offset, size_t bytes) {
     return {};
 }
 
+#else
+struct File {
+    int h = -1;
+    ~File() {
+        if (h >= 0) ::close(h);
+    }
+};
+
+Result<void> read_exact(int h, void* out, uint64_t offset, size_t bytes) {
+    size_t got = 0;
+    while (got < bytes) {
+        const ssize_t n = pread(h, static_cast<char*>(out) + got, bytes - got, static_cast<off_t>(offset + got));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return fail("read of {} bytes at {} failed (errno {})", bytes, offset, n < 0 ? errno : 0);
+        got += static_cast<size_t>(n);
+    }
+    return {};
+}
+
+#endif
 DType parse_dtype(std::string_view s) {
     if (s == "BF16") return DType::bf16;
     if (s == "F16") return DType::f16;
@@ -95,11 +123,19 @@ Result<TensorIndex> TensorIndex::open(const std::filesystem::path& dir) {
     for (uint32_t fi = 0; fi < index.files_.size(); ++fi) {
         const std::filesystem::path& path = index.files_[fi];
         File f;
+#ifdef _WIN32
         f.h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (f.h == INVALID_HANDLE_VALUE) return fail("cannot open {} ({})", path.string(), GetLastError());
         LARGE_INTEGER size{};
         GetFileSizeEx(f.h, &size);
         const uint64_t file_size = static_cast<uint64_t>(size.QuadPart);
+#else
+        f.h = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (f.h < 0) return fail("cannot open {} (errno {})", path.string(), errno);
+        struct stat st{};
+        fstat(f.h, &st);
+        const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+#endif
         index.file_sizes_.push_back(file_size);
         uint64_t n = 0;
         if (auto r = read_exact(f.h, &n, 0, 8); !r) return fail_with(path.string(), r.error());

@@ -143,6 +143,7 @@ Result<Placement> Arena::verify(uint64_t tolerance) const {
     const int64_t tol = static_cast<int64_t>(tolerance);
     const bool device_in_share = p.spilled_bytes <= tol && p.dedicated_growth <= static_cast<int64_t>(p.device_bytes) + tol;
     const bool shared_only_mapped = p.shared_growth <= static_cast<int64_t>(p.mapped_bytes) + tol;
+#ifdef _WIN32
     p.ok = device_in_share && shared_only_mapped;
     p.report = std::format(
         "  device block {:.3f} GiB: dedicated grew {:+.3f} GiB ({} -> {} B), not in dedicated {:+.3f} GiB (bound "
@@ -153,6 +154,17 @@ Result<Placement> Arena::verify(uint64_t tolerance) const {
         tolerance / kGiB, device_in_share ? "ok" : "SPILLED", p.mapped_bytes / kGiB, p.shared_growth / kGiB,
         before_.shared, now->shared, tolerance / kGiB, shared_only_mapped ? "ok" : "TOO MUCH SHARED",
         p.share_bytes / kGiB, p.adapter_dedicated / kGiB);
+#else
+    // Linux (GB10): one unified pool, so there is no share for a block to spill out of, and the counters
+    // (process_memory) only say how much of the pool all processes use. The check does not apply: say so.
+    (void)device_in_share, (void)shared_only_mapped;
+    p.ok = true;
+    p.report = std::format(
+        "  device block {:.3f} GiB, mapped {:.3f} GiB: placement check n/a (unified memory, nothing to spill)\n"
+        "  pool {:.2f} GiB, used by all processes now {:.2f} GiB (grew {:+.3f} GiB)\n",
+        p.device_bytes / kGiB, p.mapped_bytes / kGiB, p.share_bytes / kGiB, p.adapter_dedicated / kGiB,
+        p.dedicated_growth / kGiB);
+#endif
     return p;
 }
 

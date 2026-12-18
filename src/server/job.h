@@ -3,7 +3,11 @@
 // thread never waits for a client (S14 fact 7), and the connection thread turns tokens into events at its own pace.
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#endif
 
 #include <atomic>
 #include <cstdint>

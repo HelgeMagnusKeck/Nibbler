@@ -4,7 +4,11 @@
 // on the caller's thread, so the launch thread only copies ids.
 #include "src/server/fake_engine.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -170,7 +174,9 @@ struct FakeEngine::Impl {
                    "written as many tokens as it was asked for.\n",
                    cycle_ids);
         wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+#ifdef _WIN32
         timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#endif
         thread = std::thread([this] { run(); });
     }
 
@@ -179,7 +185,9 @@ struct FakeEngine::Impl {
         SetEvent(wake);
         if (thread.joinable()) thread.join();
         if (wake) CloseHandle(wake);
+#ifdef _WIN32
         if (timer) CloseHandle(timer);
+#endif
     }
 
     // The text of a call to the tool `want` (the first tool when empty) of the prompt's tool block, with its first
@@ -544,6 +552,7 @@ struct FakeEngine::Impl {
             SwitchToThread();
             return;
         }
+#ifdef _WIN32
         LARGE_INTEGER due;
         due.QuadPart = -static_cast<LONGLONG>(ms * 10000.0);   // 100 ns units, relative
         if (timer && SetWaitableTimerEx(timer, &due, 0, nullptr, nullptr, nullptr, 0)) {
@@ -552,6 +561,9 @@ struct FakeEngine::Impl {
         } else {
             Sleep(static_cast<DWORD>(ms));
         }
+#else
+        wait_event_us(wake, ms * 1000.0);   // the timer or a submit, whichever comes first
+#endif
     }
 
     void run() {

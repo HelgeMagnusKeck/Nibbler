@@ -5,9 +5,65 @@
 #include "src/net/http.h"
 #include "src/net/parse.h"
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#else
+// Linux port: non-blocking sockets, poll() with eventfds for the server's drain and kill signals, pthreads, and
+// reserved-then-committed body memory with mmap/mprotect. The HTTP logic is the same code as on Windows.
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <time.h>
+#include <unistd.h>
+#include <cerrno>
+using SOCKET = int;
+using DWORD = uint32_t;
+using ULONG = uint32_t;
+using BOOL = int;
+constexpr SOCKET INVALID_SOCKET = -1;
+constexpr int SD_SEND = SHUT_WR;
+struct WSABUF {   // the Winsock layout: length first
+    ULONG len;
+    char* buf;
+};
+inline int closesocket(SOCKET s) { return ::close(s); }
+inline uint64_t GetTickCount64() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000u + static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
+}
+// An event: an eventfd that stays readable once set (manual reset, as the Windows events here).
+inline int make_event() { return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); }
+inline void set_event(int fd) {
+    const uint64_t one = 1;
+    [[maybe_unused]] ssize_t r = ::write(fd, &one, sizeof one);
+}
+// Waits until `s` has `what` (POLLIN/POLLOUT) or `ev` is set, at most `ms` (-1: no limit). 1: s ready, 2: ev set,
+// 0: timeout, -1: error.
+inline int wait_ready(int s, short what, int ev, int ms) {
+    pollfd p[2] = {{s, what, 0}, {ev, POLLIN, 0}};
+    const uint64_t end = ms < 0 ? UINT64_MAX : GetTickCount64() + static_cast<uint64_t>(ms);
+    for (;;) {
+        const uint64_t now = GetTickCount64();
+        const int left = ms < 0 ? -1 : static_cast<int>(end > now ? end - now : 0);
+        const int r = poll(p, ev >= 0 ? 2 : 1, left);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) return -1;
+        if (r == 0) return 0;
+        if (ev >= 0 && (p[1].revents & POLLIN)) return 2;
+        return 1;
+    }
+}
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -150,11 +206,17 @@ struct ServerImpl {
     uint64_t body_keep = 0;     // of it, what stays committed between requests
 
     SOCKET listener[2] = {INVALID_SOCKET, INVALID_SOCKET};
-    HANDLE listen_ev[2] = {nullptr, nullptr};
     uint32_t listeners = 0;
+#ifdef _WIN32
+    HANDLE listen_ev[2] = {nullptr, nullptr};
     HANDLE drain_ev = nullptr;  // set by stop(): nothing new starts
     HANDLE kill_ev = nullptr;   // set when the grace period is over: sends of running handlers fail
     HANDLE accept_thread = nullptr;
+#else
+    int drain_ev = -1;          // eventfds, as above
+    int kill_ev = -1;
+    pthread_t* accept_thread = nullptr;
+#endif
     std::atomic<bool> draining{false};
     std::atomic<bool> stopped{false};
     uint16_t port = 0;
@@ -185,21 +247,30 @@ struct ServerImpl {
     void expire_parked(bool all) noexcept;
 };
 
+#ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4324)  // padded for alignment: intended
+#endif
 struct Conn {
     // Read by cancelled() from any thread. The kernel stores the outcome of the read that is in flight into
     // rd_ov; nothing else on this cache line changes while a handler runs.
+#ifdef _WIN32
     alignas(64) WSAOVERLAPPED rd_ov{};
+#else
+    alignas(64) int watch_fd = -1;   // the socket, for cancelled() on other threads
+    mutable std::atomic<int64_t> watch_polled{0};   // when cancelled() last asked the kernel (CLOCK_MONOTONIC ns)
+#endif
     mutable std::atomic<uint8_t> watch{kWatchOff};
     std::atomic<bool> kill{false};
 
     // From here on: the connection's thread only (the accepting thread while the slot is not running).
     alignas(64) ServerImpl* srv = nullptr;
     SOCKET s = INVALID_SOCKET;
+#ifdef _WIN32
     HANDLE rd_ev = nullptr;
     HANDLE wr_ev = nullptr;
     WSAOVERLAPPED wr_ov{};
+#endif
 
     char* in = nullptr;       // input window: the head being served, then unparsed bytes, then room to read ahead
     uint32_t in_pos = 0;      // first unparsed byte
@@ -223,7 +294,11 @@ struct Conn {
     bool aborted = false;
 
     Request req;
+#ifdef _WIN32
     HANDLE thread = nullptr;
+#else
+    pthread_t* thread = nullptr;
+#endif
     std::atomic<uint8_t> slot{kSlotFree};
     uint32_t remote_len = 0;
     char remote[72] = "";
@@ -263,7 +338,9 @@ struct Conn {
     void abort() noexcept;
     void answer(int status, uint8_t allowed, std::string_view detail = {}) noexcept;
 };
+#ifdef _MSC_VER
 #pragma warning(pop)
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------
 // Receiving
@@ -282,6 +359,7 @@ void Conn::make_room() noexcept {
     }
 }
 
+#ifdef _WIN32
 // Starts a receive into the free end of the window. kOk and kEof: it completed at once.
 Io Conn::issue_read() noexcept {
     make_room();
@@ -375,6 +453,88 @@ Io Conn::recv_into(char* to, uint32_t size, uint32_t& got, uint64_t deadline) no
     return Io::kOk;
 }
 
+#else
+// Starts a receive into the free end of the window. kOk and kEof: it completed at once. kPending: no bytes yet,
+// the socket is waited on in wait_read().
+Io Conn::issue_read() noexcept {
+    make_room();
+    const uint32_t space = srv->in_cap - in_end;
+    if (space == 0) return Io::kFull;
+    for (;;) {
+        const ssize_t n = ::recv(s, in + in_end, space, 0);
+        if (n > 0) {
+            in_end += static_cast<uint32_t>(n);
+            return Io::kOk;
+        }
+        if (n == 0) {
+            eof = true;
+            return Io::kEof;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            rd_pending = true;
+            return Io::kPending;
+        }
+        eof = true;
+        return Io::kError;
+    }
+}
+
+// Waits for the receive in flight. On kTimeout and kStop it stays in flight.
+Io Conn::wait_read(uint64_t deadline) noexcept {
+    for (;;) {
+        const int w = wait_ready(s, POLLIN, srv->drain_ev, static_cast<int>(ms_until(deadline)));
+        if (w == 0) return Io::kTimeout;
+        if (w == 2) return Io::kStop;
+        if (w < 0) {
+            rd_pending = false;
+            eof = true;
+            return Io::kError;
+        }
+        rd_pending = false;
+        const Io r = issue_read();
+        if (r != Io::kPending) return r;
+    }
+}
+
+// More bytes into the window: kOk when in_end has grown.
+Io Conn::fill(uint64_t deadline) noexcept {
+    if (!rd_pending) {
+        if (eof) return Io::kEof;
+        const Io r = issue_read();
+        if (r != Io::kPending) return r;
+    }
+    return wait_read(deadline);
+}
+
+// Receives straight into a body. Needs the window empty and no read in flight.
+Io Conn::recv_into(char* to, uint32_t size, uint32_t& got, uint64_t deadline) noexcept {
+    for (;;) {
+        const ssize_t n = ::recv(s, to, size, 0);
+        if (n > 0) {
+            got = static_cast<uint32_t>(n);
+            return Io::kOk;
+        }
+        if (n == 0) {
+            eof = true;
+            return Io::kEof;
+        }
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            eof = true;
+            return Io::kError;
+        }
+        const int w = wait_ready(s, POLLIN, srv->drain_ev, static_cast<int>(ms_until(deadline)));
+        if (w == 0) return Io::kTimeout;
+        if (w == 2) return Io::kStop;
+        if (w < 0) {
+            eof = true;
+            return Io::kError;
+        }
+    }
+}
+
+#endif
 // Reads until the window holds a complete head at in_pos. Returns 0, an HTTP status, or kSilent.
 int Conn::read_head(uint32_t& head_len) noexcept {
     const Config& cfg = srv->cfg;
@@ -418,6 +578,7 @@ int Conn::read_head(uint32_t& head_len) noexcept {
     }
 }
 
+#ifdef _WIN32
 // Commits the body buffer up to `bytes`.
 bool Conn::body_room(uint64_t bytes) noexcept {
     if (bytes <= body_committed) return true;
@@ -440,6 +601,29 @@ void Conn::trim_body() noexcept {
     body_committed = srv->body_keep;
 }
 
+#else
+// Commits the body buffer up to `bytes` (mprotect of the reserved range; pages are taken as they are touched).
+bool Conn::body_room(uint64_t bytes) noexcept {
+    if (bytes <= body_committed) return true;
+    if (bytes > srv->body_reserve) return false;
+    uint64_t target = std::max(round_up(bytes, kCommitStep), std::min(body_committed * 2, srv->body_reserve));
+    if (mprotect(body + body_committed, target - body_committed, PROT_READ | PROT_WRITE) != 0) {
+        target = round_up(bytes, kCommitStep);
+        if (mprotect(body + body_committed, target - body_committed, PROT_READ | PROT_WRITE) != 0) return false;
+    }
+    body_committed = target;
+    return true;
+}
+
+// Gives back what a large body needed beyond what a connection keeps.
+void Conn::trim_body() noexcept {
+    if (body_committed <= srv->body_keep) return;
+    madvise(body + srv->body_keep, body_committed - srv->body_keep, MADV_DONTNEED);
+    mprotect(body + srv->body_keep, body_committed - srv->body_keep, PROT_NONE);
+    body_committed = srv->body_keep;
+}
+
+#endif
 // A body of known length: what the window holds is copied (at most one window), the rest is received in place.
 // Memory is committed as the bytes arrive, not as they are announced: a Content-Length alone costs nothing.
 int Conn::read_fixed(uint64_t size) noexcept {
@@ -537,6 +721,7 @@ void Conn::arm_watch() noexcept {
     }
 }
 
+#ifdef _WIN32
 // The watching read has completed: with bytes of a next request (the client is still there, but nothing watches
 // any more) or with the end of the connection. Any thread may get here, several at once.
 bool Conn::resolve_watch() const noexcept {
@@ -557,9 +742,45 @@ bool Conn::cancelled() const noexcept {
     return resolve_watch();
 }
 
+#else
+// Linux: the watching read is the socket's readiness. Peer closed (also only its sending side), reset or error:
+// gone. Bytes of a next request: the client is still there, nothing watches any more. One poll(), no blocking.
+// poll() can say readable before it says POLLRDHUP while the kernel takes in the peer's FIN: a peek decides then
+// (0: the end, so gone; bytes: a next request; nothing yet: ask again later).
+bool Conn::resolve_watch() const noexcept {
+    pollfd p{watch_fd, static_cast<short>(POLLIN | POLLRDHUP), 0};
+    if (poll(&p, 1, 0) <= 0) return false;   // still pending
+    bool gone = (p.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)) != 0;
+    if (!gone) {
+        char c;
+        const ssize_t k = ::recv(watch_fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return false;
+        gone = k <= 0;
+    }
+    uint8_t expected = kWatchArmed;
+    watch.compare_exchange_strong(expected, gone ? kWatchGone : kWatchOff, std::memory_order_relaxed);
+    return watch.load(std::memory_order_relaxed) == kWatchGone;
+}
+
+// poll() is a system call (about a microsecond), where Windows reads a word the kernel wrote: a handler that asks in a
+// tight loop asks the kernel at most every 20 us, and is told "still there" in between (the clock is read in user space).
+bool Conn::cancelled() const noexcept {
+    if (kill.load(std::memory_order_relaxed)) return true;
+    const uint8_t w = watch.load(std::memory_order_relaxed);
+    if (w != kWatchArmed) return w == kWatchGone;
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const int64_t now = static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+    if (now - watch_polled.load(std::memory_order_relaxed) < 20000) return false;
+    watch_polled.store(now, std::memory_order_relaxed);
+    return resolve_watch();
+}
+
+#endif
 // ---------------------------------------------------------------------------------------------------------------
 // Sending
 
+#ifdef _WIN32
 // Sends all the buffers in one system call and without copying them (the array itself is used up). A full socket
 // buffer makes it wait, at most write_timeout_ms or until the server gives up on its handlers.
 bool Conn::send_bufs(WSABUF* bufs, DWORD count) noexcept {
@@ -596,6 +817,45 @@ bool Conn::send_bufs(WSABUF* bufs, DWORD count) noexcept {
     return true;
 }
 
+#else
+// Sends all the buffers in one system call and without copying them (the array itself is used up). A full socket
+// buffer makes it wait, at most write_timeout_ms or until the server gives up on its handlers.
+bool Conn::send_bufs(WSABUF* bufs, DWORD count) noexcept {
+    if (broken) return false;
+    while (count != 0) {
+        iovec iov[8];
+        const DWORD n_iov = count < 8 ? count : 8;
+        for (DWORD i = 0; i < n_iov; ++i) iov[i] = iovec{bufs[i].buf, bufs[i].len};
+        msghdr msg{};
+        msg.msg_iov = iov;
+        msg.msg_iovlen = n_iov;
+        ssize_t r = ::sendmsg(s, &msg, MSG_NOSIGNAL);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            const int w = wait_ready(s, POLLOUT, srv->kill_ev, static_cast<int>(srv->cfg.write_timeout_ms));
+            if (w == 1) continue;
+            r = -1;
+        }
+        size_t sent = r > 0 ? static_cast<size_t>(r) : 0;
+        if (r <= 0) {
+            broken = true;
+            watch.store(kWatchGone, std::memory_order_relaxed);  // whoever polls cancelled() learns it too
+            return false;
+        }
+        while (count != 0 && sent >= bufs->len) {
+            sent -= bufs->len;
+            ++bufs;
+            --count;
+        }
+        if (count != 0) {
+            bufs->buf += sent;
+            bufs->len -= static_cast<ULONG>(sent);
+        }
+    }
+    return true;
+}
+
+#endif
 uint32_t Conn::format_head(int status, std::string_view type, bool with_length, uint64_t length,
                            bool events) noexcept {
     if (status < 100 || status > 999) status = 500;
@@ -900,6 +1160,7 @@ void Conn::shut(bool graceful) noexcept {
             if (fill(deadline) != Io::kOk) break;
         }
     }
+#ifdef _WIN32
     if (rd_pending) {
         CancelIoEx(reinterpret_cast<HANDLE>(s), &rd_ov);
         DWORD n = 0;
@@ -907,6 +1168,9 @@ void Conn::shut(bool graceful) noexcept {
         WSAGetOverlappedResult(s, &rd_ov, &n, TRUE, &flags);
         rd_pending = false;
     }
+#else
+    rd_pending = false;   // nothing is in flight on Linux: the next recv() simply does not happen
+#endif
     if (aborted && !chunked) {
         const linger reset{1, 0};
         setsockopt(s, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&reset), sizeof reset);
@@ -924,6 +1188,7 @@ void Conn::run() noexcept {
     slot.store(kSlotDone, std::memory_order_release);
 }
 
+#ifdef _WIN32
 // The memory of a slot is set up when the slot is first used and kept for the connections that follow.
 bool Conn::prepare(ServerImpl& server) noexcept {
     if (in != nullptr) return true;
@@ -963,8 +1228,44 @@ void Conn::release() noexcept {
     wr_ev = nullptr;
 }
 
+#else
+// The memory of a slot is set up when the slot is first used and kept for the connections that follow.
+bool Conn::prepare(ServerImpl& server) noexcept {
+    if (in != nullptr) return true;
+    srv = &server;
+    headers = new (std::nothrow) Header[server.limits.max_headers];
+    void* b = mmap(nullptr, server.body_reserve, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    body = b == MAP_FAILED ? nullptr : static_cast<char*>(b);
+    const bool committed = body != nullptr && mprotect(body, server.body_keep, PROT_READ | PROT_WRITE) == 0;
+    void* k = mmap(nullptr, server.block_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char* const block = k == MAP_FAILED ? nullptr : static_cast<char*>(k);
+    if (headers == nullptr || !committed || block == nullptr) {
+        if (block != nullptr) munmap(block, server.block_bytes);
+        release();
+        return false;
+    }
+    in = block;
+    out = block + server.in_cap;
+    hdr = out + kFixedHead + kMaxContentType + server.cfg.extra_headers.size() + kHeaderRoom;
+    body_committed = server.body_keep;
+    return true;
+}
+
+void Conn::release() noexcept {
+    if (in != nullptr) munmap(in, srv->block_bytes);
+    if (body != nullptr) munmap(body, srv->body_reserve);
+    delete[] headers;
+    in = nullptr;
+    body = nullptr;
+    headers = nullptr;
+}
+
+#endif
 void Conn::open(SOCKET socket, const sockaddr_storage& peer) noexcept {
     s = socket;
+#ifndef _WIN32
+    watch_fd = socket;
+#endif
     in_pos = in_end = floor = 0;
     rd_pending = false;
     eof = false;
@@ -987,6 +1288,7 @@ void Conn::open(SOCKET socket, const sockaddr_storage& peer) noexcept {
 
 namespace {
 
+#ifdef _WIN32
 DWORD WINAPI conn_main(void* arg) noexcept {
     SetThreadDescription(GetCurrentThread(), L"fp4-net-connection");
     static_cast<Conn*>(arg)->run();
@@ -999,11 +1301,57 @@ DWORD WINAPI accept_main(void* arg) noexcept {
     return 0;
 }
 
+#else
+void* conn_main(void* arg) noexcept {
+    pthread_setname_np(pthread_self(), "fp4-net-conn");
+    static_cast<Conn*>(arg)->run();
+    return nullptr;
+}
+
+void* accept_main(void* arg) noexcept {
+    pthread_setname_np(pthread_self(), "fp4-net-accept");
+    static_cast<ServerImpl*>(arg)->accept_loop();
+    return nullptr;
+}
+
+pthread_t* start_thread(void* (*fn)(void*) noexcept, void* arg) noexcept {
+    auto* t = new (std::nothrow) pthread_t;
+    if (t == nullptr) return nullptr;
+    if (pthread_create(t, nullptr, reinterpret_cast<void* (*)(void*)>(fn), arg) != 0) {
+        delete t;
+        return nullptr;
+    }
+    return t;
+}
+
+void join_thread(pthread_t*& t) noexcept {
+    if (t == nullptr) return;
+    pthread_join(*t, nullptr);
+    delete t;
+    t = nullptr;
+}
+
+// Joins within `ms`; false (still running) on timeout.
+bool join_thread_for(pthread_t*& t, uint32_t ms) noexcept {
+    if (t == nullptr) return true;
+    timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += ms / 1000;
+    until.tv_nsec += static_cast<long>(ms % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) until.tv_sec += 1, until.tv_nsec -= 1000000000L;
+    if (pthread_timedjoin_np(*t, nullptr, &until) != 0) return false;
+    delete t;
+    t = nullptr;
+    return true;
+}
+
+#endif
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------------------
 // The server
 
+#ifdef _WIN32
 ServerImpl::~ServerImpl() {
     close_listeners();
     if (conns != nullptr) {
@@ -1078,6 +1426,74 @@ void ServerImpl::close_listeners() noexcept {
     listeners = 0;
 }
 
+#else
+ServerImpl::~ServerImpl() {
+    close_listeners();
+    if (conns != nullptr) {
+        for (uint32_t i = 0; i < cfg.max_connections; ++i) conns[i].release();
+        delete[] conns;
+    }
+    if (drain_ev >= 0) ::close(drain_ev);
+    if (kill_ev >= 0) ::close(kill_ev);
+}
+
+bool ServerImpl::fail(const char* what, int code) noexcept {
+    if (code != 0) std::snprintf(error, sizeof error, "%s (errno %d: %s)", what, code, std::strerror(code));
+    else std::snprintf(error, sizeof error, "%s", what);
+    return false;
+}
+
+bool ServerImpl::open_listener(int family, const char* address, uint16_t want, uint16_t& bound) noexcept {
+    sockaddr_storage where{};
+    socklen_t length = 0;
+    if (family == AF_INET) {
+        sockaddr_in& a = reinterpret_cast<sockaddr_in&>(where);
+        a.sin_family = AF_INET;
+        a.sin_port = htons(want);
+        if (inet_pton(AF_INET, address, &a.sin_addr) != 1) return false;
+        length = sizeof a;
+    } else {
+        sockaddr_in6& a = reinterpret_cast<sockaddr_in6&>(where);
+        a.sin6_family = AF_INET6;
+        a.sin6_port = htons(want);
+        if (inet_pton(AF_INET6, address, &a.sin6_addr) != 1) return false;
+        length = sizeof a;
+    }
+    // Not inherited by child processes (SOCK_CLOEXEC), non-blocking for the accepting loop.
+    const SOCKET l = ::socket(family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP);
+    if (l == INVALID_SOCKET) {
+        last_error = errno;
+        return false;
+    }
+    // Linux binds exclusively unless SO_REUSEPORT is set; SO_REUSEADDR only lets a restart bind past TIME_WAIT.
+    const int reuse = 1;
+    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
+    if (family == AF_INET6) {
+        const int v6_only = std::strcmp(address, "::") == 0 ? 0 : 1;  // "::" takes IPv4 clients too
+        setsockopt(l, IPPROTO_IPV6, IPV6_V6ONLY, &v6_only, sizeof v6_only);
+    }
+    if (bind(l, reinterpret_cast<const sockaddr*>(&where), length) != 0 || listen(l, SOMAXCONN) != 0 ||
+        getsockname(l, reinterpret_cast<sockaddr*>(&where), &length) != 0) {
+        last_error = errno;
+        closesocket(l);
+        return false;
+    }
+    bound = ntohs(family == AF_INET ? reinterpret_cast<const sockaddr_in&>(where).sin_port
+                                    : reinterpret_cast<const sockaddr_in6&>(where).sin6_port);
+    listener[listeners] = l;
+    ++listeners;
+    return true;
+}
+
+void ServerImpl::close_listeners() noexcept {
+    for (uint32_t i = 0; i < listeners; ++i) {
+        closesocket(listener[i]);
+        listener[i] = INVALID_SOCKET;
+    }
+    listeners = 0;
+}
+
+#endif
 bool ServerImpl::open_listeners() noexcept {
     const char* const address = cfg.address.c_str();
     if (cfg.address != "localhost") {
@@ -1094,9 +1510,15 @@ bool ServerImpl::open_listeners() noexcept {
         uint16_t port6 = 0;
         if (!open_listener(AF_INET, "127.0.0.1", cfg.port, port)) return fail("cannot listen on 127.0.0.1", last_error);
         if (open_listener(AF_INET6, "::1", port, port6)) return true;
+#ifdef _WIN32
         if (last_error == WSAEAFNOSUPPORT || last_error == WSAEADDRNOTAVAIL) return true;  // a machine without IPv6
         close_listeners();
         if (cfg.port != 0 || last_error != WSAEADDRINUSE) break;
+#else
+        if (last_error == EAFNOSUPPORT || last_error == EADDRNOTAVAIL) return true;  // a machine without IPv6
+        close_listeners();
+        if (cfg.port != 0 || last_error != EADDRINUSE) break;
+#endif
     }
     return fail("cannot listen on ::1", last_error);
 }
@@ -1152,7 +1574,11 @@ void ServerImpl::refuse_busy(SOCKET s) noexcept {
 #undef FP4_NET_BUSY_BODY
     rejected.fetch_add(1, std::memory_order_relaxed);
     errors.fetch_add(1, std::memory_order_relaxed);
+#ifdef _WIN32
     ::send(s, kBusy.data(), static_cast<int>(kBusy.size()), 0);
+#else
+    ::send(s, kBusy.data(), kBusy.size(), MSG_NOSIGNAL);
+#endif
     shutdown(s, SD_SEND);
     if (parked == kMaxParked) {
         closesocket(lot[0].s);
@@ -1162,6 +1588,7 @@ void ServerImpl::refuse_busy(SOCKET s) noexcept {
     lot[parked++] = Parked{s, now_ms() + kParkMs};
 }
 
+#ifdef _WIN32
 void ServerImpl::dispatch(SOCKET s, const sockaddr_storage& peer) noexcept {
     accepted.fetch_add(1, std::memory_order_relaxed);
     Conn* conn = nullptr;
@@ -1222,6 +1649,63 @@ void ServerImpl::accept_loop() noexcept {
     expire_parked(true);
 }
 
+#else
+void ServerImpl::dispatch(SOCKET s, const sockaddr_storage& peer) noexcept {
+    accepted.fetch_add(1, std::memory_order_relaxed);
+    Conn* conn = nullptr;
+    for (uint32_t i = 0; i < cfg.max_connections && conn == nullptr; ++i)
+        if (conns[i].slot.load(std::memory_order_acquire) != kSlotRunning) conn = &conns[i];
+    if (conn != nullptr && conn->thread != nullptr) join_thread(conn->thread);   // its last connection is over
+    if (conn == nullptr || !conn->prepare(*this)) {
+        refuse_busy(s);
+        return;
+    }
+    // accept4 gave a non-blocking, close-on-exec socket: all I/O here waits in poll() with a deadline
+    if (cfg.tcp_nodelay) {
+        const int on = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+    }
+    conn->open(s, peer);
+    conn->slot.store(kSlotRunning, std::memory_order_release);
+    active.fetch_add(1, std::memory_order_relaxed);
+    conn->thread = start_thread(conn_main, conn);
+    if (conn->thread == nullptr) {
+        conn->slot.store(kSlotFree, std::memory_order_release);
+        active.fetch_sub(1, std::memory_order_relaxed);
+        refuse_busy(s);
+    }
+}
+
+void ServerImpl::accept_loop() noexcept {
+    bool retry = false;
+    for (;;) {
+        pollfd p[3] = {{drain_ev, POLLIN, 0}, {listener[0], POLLIN, 0}, {listener[1], POLLIN, 0}};
+        const int r = poll(p, 1 + listeners, (parked != 0 || retry) ? 50 : -1);
+        if (r < 0 && errno != EINTR) break;
+        if (p[0].revents & POLLIN) break;
+        expire_parked(false);
+        retry = false;
+        for (uint32_t i = 0; i < listeners; ++i) {
+            for (;;) {
+                sockaddr_storage peer{};
+                socklen_t length = sizeof peer;
+                const SOCKET s = accept4(listener[i], reinterpret_cast<sockaddr*>(&peer), &length,
+                                         SOCK_NONBLOCK | SOCK_CLOEXEC);
+                if (s != INVALID_SOCKET) {
+                    dispatch(s, peer);
+                    continue;
+                }
+                const int e = errno;
+                if (e == ECONNABORTED || e == EINTR) continue;  // that client gave up while it waited
+                retry = e != EAGAIN && e != EWOULDBLOCK;       // out of something: try again shortly
+                break;
+            }
+        }
+    }
+    expire_parked(true);
+}
+
+#endif
 }  // namespace detail
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1293,6 +1777,7 @@ bool Server::start() noexcept {
     m.body_reserve = round_up(cfg.max_body_bytes + kBodyPadding, kCommitStep);
     m.body_keep = std::min(round_up(cfg.keep_body_bytes + kBodyPadding, kCommitStep), m.body_reserve);
 
+#ifdef _WIN32
     WSADATA data;
     const int wsa = WSAStartup(MAKEWORD(2, 2), &data);
     if (wsa != 0) return m.fail("WSAStartup failed", wsa);
@@ -1303,6 +1788,14 @@ bool Server::start() noexcept {
     if (m.drain_ev == nullptr || m.kill_ev == nullptr || m.conns == nullptr) return m.fail("out of memory or handles");
     if (!m.open_listeners()) return false;
     m.accept_thread = CreateThread(nullptr, 0, accept_main, &m, 0, nullptr);
+#else
+    m.drain_ev = make_event();
+    m.kill_ev = make_event();
+    m.conns = new (std::nothrow) Conn[cfg.max_connections];
+    if (m.drain_ev < 0 || m.kill_ev < 0 || m.conns == nullptr) return m.fail("out of memory or handles");
+    if (!m.open_listeners()) return false;
+    m.accept_thread = start_thread(accept_main, &m);
+#endif
     if (m.accept_thread == nullptr) {
         m.close_listeners();
         return m.fail("cannot start the accepting thread");
@@ -1318,6 +1811,7 @@ void Server::stop(uint32_t grace_ms) noexcept {
     using namespace detail;
     ServerImpl& m = *impl_;
     if (!m.started || m.stopped.exchange(true)) return;
+#ifdef _WIN32
     m.draining.store(true, std::memory_order_relaxed);
     SetEvent(m.drain_ev);
     WaitForSingleObject(m.accept_thread, INFINITE);
@@ -1340,6 +1834,26 @@ void Server::stop(uint32_t grace_ms) noexcept {
         CloseHandle(c.thread);
         c.thread = nullptr;
     }
+#else
+    m.draining.store(true, std::memory_order_relaxed);
+    set_event(m.drain_ev);
+    join_thread(m.accept_thread);
+    m.close_listeners();
+
+    // The accepting thread has ended, so the slots' threads are ours to join.
+    const uint64_t deadline = now_ms() + grace_ms;
+    bool killed = false;
+    for (uint32_t i = 0; i < m.cfg.max_connections; ++i) {
+        Conn& c = m.conns[i];
+        if (c.thread == nullptr) continue;
+        if (!killed && !join_thread_for(c.thread, ms_until(deadline))) {
+            for (uint32_t k = 0; k < m.cfg.max_connections; ++k) m.conns[k].kill.store(true, std::memory_order_relaxed);
+            set_event(m.kill_ev);
+            killed = true;
+        }
+        if (killed) join_thread(c.thread);
+    }
+#endif
 }
 
 Stats Server::stats() const noexcept {

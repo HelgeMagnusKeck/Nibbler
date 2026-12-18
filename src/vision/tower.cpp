@@ -3,7 +3,17 @@
 // enqueues the whole tower (docs/spec/18-vision-tower.md section 5 lists the steps).
 #include "src/vision/tower.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+// Linux: file descriptors in place of HANDLEs (the code below keeps the Windows names)
+using HANDLE = int;
+static constexpr int INVALID_HANDLE_VALUE = -1;
+static inline void CloseHandle(int fd) { ::close(fd); }
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -131,6 +141,7 @@ std::vector<Want> wanted() {
     return w;
 }
 
+#ifdef _WIN32
 Result<void> read_at(HANDLE h, uint64_t offset, void* dst, size_t n, const std::filesystem::path& file) {
     auto* p = static_cast<char*>(dst);
     while (n > 0) {
@@ -147,6 +158,20 @@ Result<void> read_at(HANDLE h, uint64_t offset, void* dst, size_t n, const std::
     }
     return {};
 }
+#else
+Result<void> read_at(HANDLE h, uint64_t offset, void* dst, size_t n, const std::filesystem::path& file) {
+    auto* p = static_cast<char*>(dst);
+    while (n > 0) {
+        const ssize_t got = pread(h, p, std::min<size_t>(n, size_t{1} << 30), static_cast<off_t>(offset));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return fail("reading {} at {}: errno {}", file.string(), offset, got < 0 ? errno : 0);
+        p += got;
+        offset += static_cast<uint64_t>(got);
+        n -= static_cast<size_t>(got);
+    }
+    return {};
+}
+#endif
 
 float bf16_to_float(uint16_t u) {
     const uint32_t w = static_cast<uint32_t>(u) << 16;
@@ -231,9 +256,14 @@ Result<std::unique_ptr<Tower>> Tower::load(const TowerOptions& options, cudaStre
             const auto& path = index->files()[w.info->file];
             HANDLE& h = files[w.info->file];
             if (h == INVALID_HANDLE_VALUE) {
+#ifdef _WIN32
                 h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                 FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
                 if (h == INVALID_HANDLE_VALUE) return fail("cannot open {}: Windows error {}", path.string(), GetLastError());
+#else
+                h = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+                if (h == INVALID_HANDLE_VALUE) return fail("cannot open {}: errno {}", path.string(), errno);
+#endif
             }
             for (size_t pos = 0; pos < w.info->bytes; pos += kStage) {
                 const size_t n = std::min<size_t>(kStage, w.info->bytes - pos);

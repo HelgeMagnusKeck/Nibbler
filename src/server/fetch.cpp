@@ -4,8 +4,12 @@
 // lookup and each insert, never around a download.
 #include "src/server/fetch.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <winhttp.h>
+#else
+#include <curl/curl.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -33,6 +37,7 @@ bool starts_with_ci(std::string_view s, std::string_view prefix) {
     return true;
 }
 
+#ifdef _WIN32
 std::wstring widen(std::string_view s) {
     if (s.empty()) return {};
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -41,8 +46,10 @@ std::wstring widen(std::string_view s) {
     return w;
 }
 
+#endif
 std::string mib(uint64_t bytes) { return std::to_string((bytes + (1u << 20) - 1) >> 20) + " MiB"; }
 
+#ifdef _WIN32
 // WinHTTP's errors in words a client can act on.
 std::string why(DWORD e, const FetchLimits& lim) {
     switch (e) {
@@ -168,13 +175,149 @@ Result<std::vector<uint8_t>> download(HINTERNET session, std::string_view url, c
     return body;
 }
 
+#else
+// Linux: libcurl in its easy (synchronous) mode on the request's own thread, with the same limits and messages.
+struct CurlBody {
+    std::vector<uint8_t> body;
+    uint64_t max_bytes = 0;
+    bool too_large = false;
+    Clock::time_point t0;
+    uint32_t total_ms = 0;
+    bool too_long = false;
+    long status = 0;         // of the response whose fields come in (a redirect's, then the final one's)
+    uint64_t declared = 0;   // a 2xx answer's Content-Length over max_bytes: refused before its body, as on Windows
+};
+
+size_t on_field(char* data, size_t, size_t n, void* user) {
+    auto* b = static_cast<CurlBody*>(user);
+    const std::string_view line(data, n);
+    if (line.size() > 9 && line.substr(0, 5) == "HTTP/") {
+        b->status = std::strtol(std::string(line.substr(line.find(' ') + 1, 3)).c_str(), nullptr, 10);
+    } else if (b->status >= 200 && b->status <= 299 && starts_with_ci(line, "content-length:")) {
+        const uint64_t v = std::strtoull(std::string(line.substr(15)).c_str(), nullptr, 10);
+        if (v > b->max_bytes) {
+            b->declared = v;
+            return 0;   // stops the transfer
+        }
+    }
+    return n;
+}
+
+size_t on_body(char* data, size_t, size_t n, void* user) {
+    auto* b = static_cast<CurlBody*>(user);
+    if (b->body.size() + n > b->max_bytes) {
+        b->too_large = true;
+        return 0;   // stops the transfer
+    }
+    b->body.insert(b->body.end(), reinterpret_cast<uint8_t*>(data), reinterpret_cast<uint8_t*>(data) + n);
+    return n;
+}
+
+// The total limit is checked between the reads, as on Windows: a server that sends a byte now and then cannot
+// stretch the download.
+int on_progress(void* user, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    auto* b = static_cast<CurlBody*>(user);
+    if (ms_since(b->t0) > b->total_ms) {
+        b->too_long = true;
+        return 1;
+    }
+    return 0;
+}
+
+std::string why(CURLcode e, const FetchLimits& lim) {
+    switch (e) {
+        case CURLE_OPERATION_TIMEDOUT:
+            return "the server did not answer in time (" + std::to_string((lim.phase_ms + 999) / 1000) + " s per wait)";
+        case CURLE_COULDNT_RESOLVE_HOST: return "the host name could not be resolved";
+        case CURLE_COULDNT_CONNECT: return "the connection could not be made";
+        case CURLE_RECV_ERROR:
+        case CURLE_SEND_ERROR: return "the connection was reset";
+        case CURLE_SSL_CONNECT_ERROR:
+        case CURLE_PEER_FAILED_VERIFICATION:
+        case CURLE_SSL_CERTPROBLEM:
+        case CURLE_SSL_CACERT_BADFILE: return "the TLS connection failed (certificate or protocol)";
+        case CURLE_TOO_MANY_REDIRECTS:
+            return "a redirect was refused (from https to http, or more than " + std::to_string(lim.max_redirects) + ")";
+        case CURLE_URL_MALFORMAT:
+        case CURLE_UNSUPPORTED_PROTOCOL: return "the URL is not valid";
+        case CURLE_WEIRD_SERVER_REPLY: return "the answer was not valid HTTP";
+        default: return std::string("libcurl error ") + std::to_string(static_cast<int>(e)) + ": " + curl_easy_strerror(e);
+    }
+}
+
+Result<std::vector<uint8_t>> download(CURL* curl, std::string_view url, const FetchLimits& lim) {
+    const auto t0 = Clock::now();
+    if (!starts_with_ci(url, "http://") && !starts_with_ci(url, "https://")) return fail("only http and https URLs are fetched");
+    if (url.size() > 8192) return fail("the URL is longer than 8,192 characters");
+    for (const char c : url)
+        if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F) return fail("the URL holds control characters");
+    std::string u(url);
+    if (const size_t hash = u.find('#'); hash != std::string::npos) u.resize(hash);   // a fragment is not sent
+    curl_easy_reset(curl);
+    CurlBody b;
+    b.max_bytes = lim.max_bytes, b.t0 = t0, b.total_ms = lim.total_ms;
+    curl_easy_setopt(curl, CURLOPT_URL, u.c_str());
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Nibbler");
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, static_cast<long>(lim.max_redirects));
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");   // as WinHTTP: no redirect to plain http...
+#endif
+    if (starts_with_ci(url, "http://")) {   // ...unless the request was http already
+#if LIBCURL_VERSION_NUM >= 0x075500
+        curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#endif
+    }
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(lim.phase_ms));
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(lim.total_ms));
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);   // no byte for a phase: the wait has timed out
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, static_cast<long>((lim.phase_ms + 999) / 1000));
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");   // every decompression libcurl has
+    curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(lim.max_bytes));
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, on_field);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &b);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, on_body);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &b);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, on_progress);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &b);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    const CURLcode rc = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    if (b.declared > lim.max_bytes)
+        return fail("the answer has {} bytes, more than the {} this server fetches", b.declared, mib(lim.max_bytes));
+    if (b.too_large || rc == CURLE_FILESIZE_EXCEEDED)
+        return fail("the answer is larger than the {} this server fetches", mib(lim.max_bytes));
+    if (b.too_long || (rc == CURLE_OPERATION_TIMEDOUT && ms_since(t0) > lim.total_ms))
+        return fail("the download took longer than {} s", (lim.total_ms + 999) / 1000);
+    if (rc != CURLE_OK) return fail("{}", why(rc, lim));
+    if (status < 200 || status > 299) return fail("the server answered HTTP {}", status);
+    return std::move(b.body);
+}
+
+#endif
 }  // namespace
 
 struct UrlFetcher::Impl {
     FetchLimits lim;
     std::once_flag opened;
+#ifdef _WIN32
     HINTERNET session = nullptr;
     DWORD open_error = 0;
+#else
+    // One easy handle per thread (connection threads fetch at the same time); libcurl's global set-up once.
+    static CURL* thread_handle() {
+        thread_local struct Easy {
+            CURL* h = curl_easy_init();
+            ~Easy() {
+                if (h) curl_easy_cleanup(h);
+            }
+        } easy;
+        return easy.h;
+    }
+#endif
 
     mutable std::mutex mu;
     std::list<std::pair<std::string, FetchedBytes>> lru;   // newest first
@@ -227,7 +370,9 @@ struct UrlFetcher::Impl {
 UrlFetcher::UrlFetcher(const FetchLimits& limits) : impl_(std::make_unique<Impl>()) { impl_->lim = limits; }
 
 UrlFetcher::~UrlFetcher() {
+#ifdef _WIN32
     if (impl_->session) WinHttpCloseHandle(impl_->session);
+#endif
 }
 
 Result<FetchedBytes> UrlFetcher::get(std::string_view url) {
@@ -247,6 +392,7 @@ Result<FetchedBytes> UrlFetcher::get(std::string_view url) {
             m.forget_failure(it->second);   // expired: try again
         }
     }
+#ifdef _WIN32
     std::call_once(m.opened, [&] {
         // A plain name and nothing about this machine; the system's proxy settings (and its automatic proxy
         // script) as every other program here uses them.
@@ -257,6 +403,13 @@ Result<FetchedBytes> UrlFetcher::get(std::string_view url) {
     if (!m.session) return fail("WinHTTP could not start (error {})", m.open_error);
     const auto t0 = Clock::now();
     Result<std::vector<uint8_t>> r = download(m.session, url, m.lim);
+#else
+    std::call_once(m.opened, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+    CURL* curl = Impl::thread_handle();
+    if (!curl) return fail("libcurl could not start");
+    const auto t0 = Clock::now();
+    Result<std::vector<uint8_t>> r = download(curl, url, m.lim);
+#endif
     {
         std::lock_guard lock(m.mu);
         ++m.st.downloads;

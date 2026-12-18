@@ -1,8 +1,10 @@
 // counters.cpp - Windows' GPU memory counters for this process and for the adapter. CUDA cannot say whether a
 // cudaMalloc block lies in the share or in borrowed Windows RAM; these counters can (lab/memory 1, S15 2.2).
+#ifdef _WIN32
 #include <windows.h>
 #include <pdh.h>
 #include <pdhmsg.h>
+#endif
 
 #include <cwchar>
 #include <format>
@@ -11,6 +13,7 @@
 #include "src/gpu/gpu.h"
 
 namespace fp4::gpu {
+#ifdef _WIN32
 
 namespace {
 
@@ -66,4 +69,21 @@ Result<uint64_t> adapter_dedicated_used() {
     return sum_counter(L"\\GPU Adapter Memory(*)\\Dedicated Usage", L"luid_");
 }
 
+#else
+
+// Linux (GB10): no per-process dedicated/shared counters and no carve-out. "Dedicated" is what CUDA reports in use
+// of the unified pool (all processes, device and pinned host memory alike); "shared" is not told apart (0).
+Result<MemoryCounters> process_memory() {
+    size_t free = 0, total = 0;
+    FP4_CUDA(cudaMemGetInfo(&free, &total));
+    return MemoryCounters{static_cast<uint64_t>(total - free), 0};
+}
+
+Result<uint64_t> adapter_dedicated_used() {
+    size_t free = 0, total = 0;
+    FP4_CUDA(cudaMemGetInfo(&free, &total));
+    return static_cast<uint64_t>(total - free);
+}
+
+#endif
 }  // namespace fp4::gpu

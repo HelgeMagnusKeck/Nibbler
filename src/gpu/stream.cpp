@@ -1,7 +1,11 @@
 // stream.cpp - stream, graph, done word, event timer, read probe.
 #include "src/gpu/stream.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#endif
 
 #include <algorithm>
 #include <chrono>

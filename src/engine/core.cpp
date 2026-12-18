@@ -5,9 +5,13 @@
 // per-family profile and the state fingerprints of the identity tests.
 #include "src/engine/core.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
+#else
+#include <openssl/evp.h>
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -1228,17 +1232,34 @@ Result<void> Core::Impl::check_ram(const load::LoadPlan& plan) {
     const double snaps = static_cast<double>(opt.snapshots) * static_cast<double>(snap_bytes) + host_gib * kGiB;
     const double other = static_cast<double>(plan.options.slots) * plan.options.block_bytes +
                          static_cast<double>(opt.slots) * opt.max_context * 4 + 64.0 * 1024 * 1024;
+#ifdef _WIN32
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
     if (!GlobalMemoryStatusEx(&ms)) return {};   // no answer: the allocations themselves decide
     const double need = tables + snaps + other, avail = static_cast<double>(ms.ullAvailPhys);
+    const double total = static_cast<double>(ms.ullTotalPhys);
+#else
+    // Linux: MemAvailable / MemTotal of /proc/meminfo (what can be handed over without swapping)
+    double avail = -1, total = 0;
+    if (std::FILE* mi = std::fopen("/proc/meminfo", "r")) {
+        char key[64];
+        unsigned long long kb = 0;
+        while (std::fscanf(mi, "%63s %llu kB", key, &kb) == 2) {
+            if (std::string_view(key) == "MemAvailable:") avail = static_cast<double>(kb) * 1024;
+            if (std::string_view(key) == "MemTotal:") total = static_cast<double>(kb) * 1024;
+        }
+        std::fclose(mi);
+    }
+    if (avail < 0) return {};   // no answer: the allocations themselves decide
+    const double need = tables + snaps + other;
+#endif
     if (need <= avail) return {};
     return fail("not enough free memory (RAM) for the model: it keeps {:.1f} GiB in Windows memory ({:.1f} GiB of "
                 "tables, {:.1f} GiB of conversation snapshots, {:.1f} GiB of buffers), but only {:.1f} GiB of the "
                 "{:.1f} GiB that Windows has are free. Close other programs and start again. If that is not enough, "
                 "give the GPU a smaller memory share so Windows keeps more of the RAM: NVIDIA app > System > Advanced "
                 "> GPU memory (at least 32 GB stays needed), then restart the computer",
-                need / kGiB, tables / kGiB, snaps / kGiB, other / kGiB, avail / kGiB, ms.ullTotalPhys / kGiB);
+                need / kGiB, tables / kGiB, snaps / kGiB, other / kGiB, avail / kGiB, total / kGiB);
 }
 
 namespace {
@@ -2007,6 +2028,7 @@ uint32_t e2m1_host(float x) {
     return (x < 0.f && m ? 8u : 0u) | m;
 }
 
+#ifdef _WIN32
 // SHA-256 of a file (Windows CNG), lower-case hex; empty on failure.
 std::string sha256_file(const std::filesystem::path& p) {
     std::FILE* f = _wfopen(p.c_str(), L"rb");
@@ -2030,6 +2052,29 @@ std::string sha256_file(const std::filesystem::path& p) {
     return hex;
 }
 
+#else
+// SHA-256 of a file (OpenSSL's EVP on Linux), lower-case hex; empty on failure.
+std::string sha256_file(const std::filesystem::path& p) {
+    std::FILE* f = std::fopen(p.c_str(), "rb");
+    if (!f) return {};
+    std::string hex;
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (ctx && EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1) {
+        std::vector<uint8_t> buf(16u << 20);
+        bool ok = true;
+        for (size_t n; ok && (n = std::fread(buf.data(), 1, buf.size(), f)) > 0;)
+            ok = EVP_DigestUpdate(ctx, buf.data(), n) == 1;
+        uint8_t d[32];
+        unsigned dn = 0;
+        if (ok && EVP_DigestFinal_ex(ctx, d, &dn) == 1 && dn == 32)
+            for (uint8_t b : d) hex += std::format("{:02x}", b);
+    }
+    if (ctx) EVP_MD_CTX_free(ctx);
+    std::fclose(f);
+    return hex;
+}
+
+#endif
 }  // namespace
 
 // dense_w4 side file (coordinator, 2026-12-09; defaults since branch pr-w4def): a safetensors file with calibrated

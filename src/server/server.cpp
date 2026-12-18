@@ -4,7 +4,11 @@
 // checks (S14 2.2); the dashboard page at / (dashboard.html, compiled in).
 #include "src/server/server.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <cctype>
 #include <cstdlib>
@@ -156,6 +160,7 @@ ApiServer::Impl::Impl(const ServerConfig& c, Engine& e, const text::Tokenizer& t
     // mDNS name); host.docker.internal when containers can reach it (bound beyond loopback).
     for (const char* n : {"localhost", "127.0.0.1", "::1"}) host_names.insert(n);
     host_names.insert(host_name(cfg.address));
+#ifdef _WIN32
     char pc[256];
     DWORD len = sizeof(pc);
     if (GetComputerNameExA(ComputerNameDnsHostname, pc, &len) && len > 0) {
@@ -164,6 +169,16 @@ ApiServer::Impl::Impl(const ServerConfig& c, Engine& e, const text::Tokenizer& t
     }
     len = sizeof(pc);
     if (GetComputerNameExA(ComputerNameDnsFullyQualified, pc, &len) && len > 0) host_names.insert(lower(std::string_view(pc, len)));
+#else
+    char pc[256] = "";
+    if (gethostname(pc, sizeof pc - 1) == 0 && pc[0] != '\0') {
+        const std::string name = lower(std::string_view(pc));
+        const size_t dot = name.find('.');
+        host_names.insert(name.substr(0, dot));            // the host name
+        host_names.insert(name.substr(0, dot) + ".local");  // its mDNS name
+        host_names.insert(name);                            // and the full name, if it has one
+    }
+#endif
     if (!loopback_name(host_name(cfg.address))) host_names.insert("host.docker.internal");
     routes();
 }

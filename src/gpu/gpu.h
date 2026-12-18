@@ -80,8 +80,10 @@ public:
 
 private:
     PowerGate() = default;
+#ifdef _WIN32
     static unsigned long __stdcall on_display(void* context, unsigned long type, void* setting);
     static unsigned long __stdcall on_suspend(void* context, unsigned long type, void* setting);
+#endif
     std::atomic<bool> display_on_{true};
     std::atomic<bool> suspended_{false};
     std::atomic<uint32_t> changes_{0};

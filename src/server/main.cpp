@@ -1,7 +1,13 @@
 // main.cpp - nibbler.exe, the server program: the real engine (src/engine, linked when that component is built), or with
 // --fake the FakeEngine, which serves every route with deterministic replies at a chosen speed. Images and video: the
 // GPU tower (src/vision, when built) before the engine, or the CPU fake tower with --fake; --no-vision leaves it out.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#include <csignal>
+#include <pthread.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -22,14 +28,17 @@
 
 namespace {
 
+#ifdef _WIN32
 HANDLE g_quit = nullptr;
 
 BOOL WINAPI on_ctrl(DWORD) {
     SetEvent(g_quit);
     return TRUE;
 }
+#endif
 
 // The folder of nibbler.exe: an installed server finds its models in <exe dir>\..\models.
+#ifdef _WIN32
 std::filesystem::path exe_dir() {
     std::wstring path(32768, L'\0');
     const DWORD n = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
@@ -37,6 +46,13 @@ std::filesystem::path exe_dir() {
     path.resize(n);
     return std::filesystem::path(path).parent_path();
 }
+#else
+std::filesystem::path exe_dir() {
+    std::error_code ec;
+    const std::filesystem::path p = std::filesystem::read_symlink("/proc/self/exe", ec);
+    return ec ? std::filesystem::path() : p.parent_path();
+}
+#endif
 
 void usage() {
     std::printf("nibbler %s - the Nibbler server\n", fp4::server::kVersion);
@@ -117,6 +133,15 @@ void usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifndef _WIN32
+    {   // blocked before any thread starts, so every thread inherits the mask and main's sigwait receives them
+        sigset_t quit;
+        sigemptyset(&quit);
+        sigaddset(&quit, SIGINT), sigaddset(&quit, SIGTERM), sigaddset(&quit, SIGHUP);
+        pthread_sigmask(SIG_BLOCK, &quit, nullptr);
+        std::signal(SIGPIPE, SIG_IGN);   // a client that hangs up must not end the server (Windows has no SIGPIPE)
+    }
+#endif
     fp4::server::ServerConfig cfg;
     fp4::server::FakeOptions fo;
     fp4::model::ModelFlags mf;
@@ -285,9 +310,19 @@ int main(int argc, char** argv) {
         std::printf("nibbler: engine, %s on http://%s:%u, context %d\n", cfg.model_id.c_str(), cfg.address.c_str(),
                     server.port(), engine->status().n_ctx);
     std::fflush(stdout);
+#ifdef _WIN32
     g_quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     SetConsoleCtrlHandler(on_ctrl, TRUE);
     WaitForSingleObject(g_quit, INFINITE);
+#else
+    {   // Linux: Ctrl+C, docker stop (SIGTERM) or SIGHUP end the server as the console's Ctrl+C does on Windows
+        sigset_t quit;
+        sigemptyset(&quit);
+        sigaddset(&quit, SIGINT), sigaddset(&quit, SIGTERM), sigaddset(&quit, SIGHUP);
+        int sig = 0;
+        sigwait(&quit, &sig);
+    }
+#endif
     std::printf("nibbler: stopping\n");
     server.stop(2000);
     return 0;

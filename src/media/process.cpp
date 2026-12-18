@@ -1,7 +1,21 @@
 // process.cpp - ffmpeg and ffprobe run as child processes (never linked): standard output read through a pipe while
 // the program runs, standard error kept for the error message, a time limit, and a job object so that a child never
 // outlives the server. Also the PATH lookup, temporary files and the reader of the PPM / PAM frames ffmpeg writes.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+extern char** environ;
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -13,6 +27,7 @@
 
 namespace fp4::media::detail {
 
+#ifdef _WIN32
 std::wstring widen(std::string_view s) {
     if (s.empty()) return {};
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
@@ -243,6 +258,192 @@ Result<void> TempFile::write(std::span<const uint8_t> bytes) {
     }
     return {};
 }
+
+#else
+// Linux: wchar_t is UTF-32; the interfaces keep the wide strings of the Windows code and narrow them to UTF-8 for
+// the system calls.
+std::wstring widen(std::string_view s) {
+    std::wstring w;
+    w.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        const int n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+        if (n == 0 || i + n > s.size()) {
+            w += L'�';
+            ++i;
+            continue;
+        }
+        char32_t v = n == 1 ? c : n == 2 ? (c & 0x1F) : n == 3 ? (c & 0x0F) : (c & 0x07);
+        for (int k = 1; k < n; ++k) v = (v << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3F);
+        w += static_cast<wchar_t>(v);
+        i += n;
+    }
+    return w;
+}
+
+std::string narrow(std::wstring_view w) {
+    std::string s;
+    s.reserve(w.size());
+    for (const wchar_t wc : w) {
+        const auto v = static_cast<char32_t>(wc);
+        if (v < 0x80) {
+            s += static_cast<char>(v);
+        } else if (v < 0x800) {
+            s += static_cast<char>(0xC0 | (v >> 6));
+            s += static_cast<char>(0x80 | (v & 0x3F));
+        } else if (v < 0x10000) {
+            s += static_cast<char>(0xE0 | (v >> 12));
+            s += static_cast<char>(0x80 | ((v >> 6) & 0x3F));
+            s += static_cast<char>(0x80 | (v & 0x3F));
+        } else {
+            s += static_cast<char>(0xF0 | (v >> 18));
+            s += static_cast<char>(0x80 | ((v >> 12) & 0x3F));
+            s += static_cast<char>(0x80 | ((v >> 6) & 0x3F));
+            s += static_cast<char>(0x80 | (v & 0x3F));
+        }
+    }
+    return s;
+}
+
+namespace {
+
+// The PATH directories only.
+std::wstring find_on_path(const char* name) {
+    const char* path = std::getenv("PATH");
+    if (path == nullptr) return {};
+    const std::string_view p(path);
+    size_t pos = 0;
+    while (pos <= p.size()) {
+        size_t end = p.find(':', pos);
+        if (end == std::string_view::npos) end = p.size();
+        std::string dir(p.substr(pos, end - pos));
+        if (!dir.empty()) {
+            if (dir.back() != '/') dir += '/';
+            const std::string full = dir + name;
+            struct stat st{};
+            if (stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(full.c_str(), X_OK) == 0)
+                return widen(full);
+        }
+        pos = end + 1;
+    }
+    return {};
+}
+
+}  // namespace
+
+const std::wstring& ffmpeg_exe() {
+    static const std::wstring path = find_on_path("ffmpeg");
+    return path;
+}
+
+const std::wstring& ffprobe_exe() {
+    static const std::wstring path = find_on_path("ffprobe");
+    return path;
+}
+
+// posix_spawn with stdin from /dev/null, stdout and stderr through pipes, a time limit, and the child killed when it
+// runs too long or when its output is no longer wanted. (Windows' job object also kills the child when the server
+// dies; on Linux the server's container ends with it.)
+Result<ProgramResult> run_program(const std::wstring& exe, const std::vector<std::wstring>& args,
+                                  const OutputSink& on_output, uint32_t timeout_ms) {
+    const std::string exe8 = narrow(exe);
+    std::vector<std::string> argv8;
+    argv8.push_back(exe8);
+    for (const auto& a : args) argv8.push_back(narrow(a));
+    std::vector<char*> argv;
+    for (auto& a : argv8) argv.push_back(a.data());
+    argv.push_back(nullptr);
+
+    int out[2], err[2];
+    if (pipe2(out, O_CLOEXEC) != 0) return fail("pipe: errno {}", errno);
+    if (pipe2(err, O_CLOEXEC) != 0) {
+        ::close(out[0]), ::close(out[1]);
+        return fail("pipe: errno {}", errno);
+    }
+    fcntl(out[0], F_SETPIPE_SZ, 1 << 20);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&fa, out[1], 1);
+    posix_spawn_file_actions_adddup2(&fa, err[1], 2);
+    pid_t pid = -1;
+    const int spawned = posix_spawn(&pid, exe8.c_str(), &fa, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    ::close(out[1]);   // the child holds its own copies; EOF comes when it exits
+    ::close(err[1]);
+    if (spawned != 0) {
+        ::close(out[0]), ::close(err[0]);
+        return fail("starting {}: errno {}", exe8, spawned);
+    }
+
+    ProgramResult result;
+    bool timed_out = false;
+    const auto start = std::chrono::steady_clock::now();
+    std::vector<uint8_t> buf(size_t(1) << 20);
+    bool out_open = true, err_open = true;
+    while (out_open || err_open) {
+        pollfd p[2] = {{out_open ? out[0] : -1, POLLIN, 0}, {err_open ? err[0] : -1, POLLIN, 0}};
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        const int left = ms >= timeout_ms ? 0 : static_cast<int>(timeout_ms - ms);
+        const int r = poll(p, 2, left);
+        if (r < 0 && errno == EINTR) continue;
+        if (r == 0 && !timed_out) {
+            timed_out = true;
+            kill(pid, SIGKILL);
+            continue;
+        }
+        if (r < 0) break;
+        if (p[0].revents) {
+            const ssize_t n = ::read(out[0], buf.data(), buf.size());
+            if (n <= 0) out_open = false;
+            else if (!result.stopped && !on_output(std::span<const uint8_t>(buf.data(), size_t(n)))) {
+                result.stopped = true;
+                kill(pid, SIGKILL);
+            }
+        }
+        if (p[1].revents) {
+            char e[4096];
+            const ssize_t n = ::read(err[0], e, sizeof e);
+            if (n <= 0) err_open = false;
+            else {
+                result.errors.append(e, size_t(n));
+                if (result.errors.size() > 16384) result.errors.erase(0, result.errors.size() - 8192);
+            }
+        }
+    }
+    ::close(out[0]), ::close(err[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    result.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    result.timed_out = timed_out;
+    return result;
+}
+
+TempFile::~TempFile() {
+    if (!path_.empty()) ::unlink(narrow(path_).c_str());
+}
+
+Result<void> TempFile::write(std::span<const uint8_t> bytes) {
+    const char* tmp = std::getenv("TMPDIR");
+    std::string name = std::string(tmp && *tmp ? tmp : "/tmp") + "/nbmXXXXXX";
+    const int fd = mkstemp(name.data());
+    if (fd < 0) return fail("no temporary file: errno {}", errno);
+    path_ = widen(name);   // created (empty) by mkstemp: delete it from now on
+    size_t done = 0;
+    while (done < bytes.size()) {
+        const ssize_t wrote = ::write(fd, bytes.data() + done, std::min<size_t>(bytes.size() - done, size_t(1) << 30));
+        if (wrote < 0 && errno == EINTR) continue;
+        if (wrote <= 0) {
+            ::close(fd);
+            return fail("writing {}: errno {}", name, errno);
+        }
+        done += size_t(wrote);
+    }
+    ::close(fd);
+    return {};
+}
+
+#endif
 
 // --- NetpbmReader: "P6\n<w> <h>\n255\n" + rgb24 (ffmpeg's ppm) or "P7\nWIDTH w\nHEIGHT h\nDEPTH 4\nMAXVAL 255\n
 // TUPLTYPE RGB_ALPHA\nENDHDR\n" + rgba (pam), one after the other.

@@ -5,7 +5,11 @@
 // (generate.h, A10/A14). Each request talks to its Sink. Cancel is honoured between rounds (A12). The thinking's ends
 // (ThinkControl: wrap-up at the budget, close at a loop or an end token, a forced call's opening after </think>) are
 // written by the Generator as forced rows of the next round (M8), in the same pass.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#endif
 
 #include <algorithm>
 #include <atomic>

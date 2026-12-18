@@ -4,7 +4,11 @@
 // the monitor's short form of a request with pictures.
 #include "src/server/vision.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#endif
 
 #include <algorithm>
 #include <bit>

@@ -2,7 +2,11 @@
 // The pre-split scanner is split.h, the merging bpe.cpp.
 #include "src/text/tokenizer.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <fstream>
+#endif
 #include <intrin.h>
 
 #include <algorithm>
@@ -21,6 +25,7 @@ namespace {
 constexpr TokenId kSpecialSlots = 276;
 constexpr TokenId kExpectedVocab = 248320;
 
+#ifdef _WIN32
 bool read_file(const std::string& path, std::vector<char>& out, std::string* error) {
     const int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), static_cast<int>(path.size()), nullptr, 0);
     std::wstring wpath(static_cast<std::size_t>(wn > 0 ? wn : 0), L'\0');
@@ -46,6 +51,25 @@ bool read_file(const std::string& path, std::vector<char>& out, std::string* err
     return ok;
 }
 
+#else
+bool read_file(const std::string& path, std::vector<char>& out, std::string* error) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        *error = "cannot open " + path;
+        return false;
+    }
+    const std::streamoff size = f.tellg();
+    bool ok = size >= 0 && size < (1ll << 30);
+    if (ok) {
+        out.resize(static_cast<std::size_t>(size));
+        f.seekg(0);
+        ok = static_cast<bool>(f.read(out.data(), static_cast<std::streamsize>(out.size())));
+    }
+    if (!ok) *error = "cannot read " + path;
+    return ok;
+}
+
+#endif
 struct Base64Table {
     std::int8_t v[256];
 };

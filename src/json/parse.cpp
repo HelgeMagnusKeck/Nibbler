@@ -9,6 +9,8 @@
 #include <array>
 #include <charconv>
 #include <cstdlib>
+#include <string>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -285,6 +287,14 @@ bool to_double(const uint8_t* first, const uint8_t* last, double& d) noexcept {
     d = std::numeric_limits<double>::quiet_NaN();
     const std::from_chars_result result =
         std::from_chars(reinterpret_cast<const char*>(first), reinterpret_cast<const char*>(last), d);
+#ifndef _MSC_VER
+    // libstdc++ leaves d alone when the result is out of range; MSVC's from_chars stores what the text rounds to
+    // (0 on underflow, infinity on overflow), which strtod gives too.
+    if (result.ec == std::errc::result_out_of_range) {
+        const std::string text(reinterpret_cast<const char*>(first), reinterpret_cast<const char*>(last));
+        d = std::strtod(text.c_str(), nullptr);
+    }
+#endif
     return result.ec == std::errc() || d == 0.0;
 }
 

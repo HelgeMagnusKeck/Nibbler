@@ -10,7 +10,11 @@
 //   weights in the server's precision set (kStageServe) unless NIBBLER_STAGE2 / NIBBLER_STAGE choose another
 //   options: --no-draft, --no-dflash, --no-lookup, --no-chunks, --max-window W, --ctx N, --kv-gib G, --quiet,
 //            --models D, --model-dir D, --drafter-dir D, --w4-file F (as nibbler.exe: src/model/paths.h)
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -35,6 +39,7 @@ namespace {
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 // The folder of nibbler-run.exe: an installed copy finds its models in <exe dir>\..\models.
+#ifdef _WIN32
 std::filesystem::path exe_dir() {
     std::wstring path(32768, L'\0');
     const DWORD n = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
@@ -42,6 +47,13 @@ std::filesystem::path exe_dir() {
     path.resize(n);
     return std::filesystem::path(path).parent_path();
 }
+#else
+std::filesystem::path exe_dir() {
+    std::error_code ec;
+    const std::filesystem::path p = std::filesystem::read_symlink("/proc/self/exe", ec);
+    return ec ? std::filesystem::path() : p.parent_path();
+}
+#endif
 
 std::string unescape(const std::string& s) {
     std::string o;

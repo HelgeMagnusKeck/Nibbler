@@ -1,8 +1,17 @@
 // device.cpp - start-up of the GPU and the process: CUDA flags and checks, keep-awake, QoS, CPU sets, the
 // display/suspend gate. Everything here runs once at start; nothing is on a hot path.
+#ifdef _WIN32
 #include <windows.h>
 #include <powrprof.h>
 #include <dxgi.h>
+#else
+#include <pthread.h>
+#include <sched.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <fstream>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -11,13 +20,22 @@
 
 #include "src/gpu/gpu.h"
 
+#ifdef _WIN32
+#define FP4_SHARE_SOURCE "DXGI dedicated"
+#else
+#define FP4_SHARE_SOURCE "Linux: the unified pool, cudaMemGetInfo total"
+#endif
+
 namespace fp4::gpu {
 
 namespace {
 
 DeviceInfo g_device;
+#ifdef _WIN32
 HANDLE g_power_request = nullptr;   // lives until the process ends
+#endif
 
+#ifdef _WIN32
 Result<uint64_t> share_size(uint32_t luid_low, int32_t luid_high) {
     IDXGIFactory1* factory = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
@@ -39,6 +57,16 @@ Result<uint64_t> share_size(uint32_t luid_low, int32_t luid_high) {
     return bytes;
 }
 
+#else
+// Linux (DGX Spark, GB10): there is no carve-out. The GPU allocates from the one pool of unified memory that
+// cudaMemGetInfo reports, so that pool is "the share".
+Result<uint64_t> share_size(uint32_t, int32_t) {
+    size_t free = 0, total = 0;
+    FP4_CUDA(cudaMemGetInfo(&free, &total));
+    return static_cast<uint64_t>(total);
+}
+
+#endif
 }  // namespace
 
 Result<void> check(cudaError_t status, std::string_view what) {
@@ -109,6 +137,7 @@ Result<DeviceInfo> start(const StartOptions& options) {
     d.share_used = *used;
     g_device = d;
 
+#ifdef _WIN32
     if (options.keep_awake && !g_power_request) {
         REASON_CONTEXT reason{};
         reason.Version = POWER_REQUEST_CONTEXT_VERSION;
@@ -131,6 +160,11 @@ Result<DeviceInfo> start(const StartOptions& options) {
         if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state))
             return fail("SetProcessInformation(ProcessPowerThrottling) failed ({})", GetLastError());
     }
+#else
+    // Linux: a DGX Spark is a server without display sleep or Windows' power throttling; keep_awake and high_qos
+    // have nothing to do.
+    (void)options;
+#endif
     return d;
 }
 
@@ -138,13 +172,14 @@ std::string describe(const DeviceInfo& d) {
     constexpr double gib = 1024.0 * 1024.0 * 1024.0;
     return std::format(
         "device: {}, cc {}.{}, {} SMs, L2 {} MiB, driver {}, runtime {}, stream priorities {}..{}\n"
-        "memory: share {:.2f} GiB (DXGI dedicated), {:.2f} GiB of it used by all processes at start; "
+        "memory: share {:.2f} GiB (" FP4_SHARE_SOURCE "), {:.2f} GiB of it used by all processes at start; "
         "cudaMemGetInfo {:.1f} GiB free of {:.1f} GiB (share + lent Windows RAM)\n",
         d.name, d.cc_major, d.cc_minor, d.sms, d.l2_bytes >> 20, d.driver_version, d.runtime_version,
         d.priority_least, d.priority_greatest, d.share_bytes / gib, d.share_used / gib, d.cuda_free / gib,
         d.cuda_total / gib);
 }
 
+#ifdef _WIN32
 Result<int> pin_launch_thread(int preferred_logical) {
     ULONG length = 0;
     GetSystemCpuSetInformation(nullptr, 0, &length, GetCurrentProcess(), 0);
@@ -225,5 +260,46 @@ PowerGate::~PowerGate() {
     if (suspend_handle_) PowerUnregisterSuspendResumeNotification(static_cast<HPOWERNOTIFY>(suspend_handle_));
     delete[] static_cast<DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS*>(params_);
 }
+
+#else
+// Linux: the fast cores are those with the highest cpu_capacity (GB10: 10 Cortex-X925, 10 Cortex-A725). Hard
+// affinity (sched_setaffinity) in place of Windows' CPU sets, and a raised priority (nice -5; THREAD_PRIORITY_HIGHEST
+// is two steps above normal) where the process may raise it.
+Result<int> pin_launch_thread(int preferred_logical) {
+    const int n = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    sched_getaffinity(0, sizeof allowed, &allowed);
+    std::vector<int> cap(static_cast<size_t>(std::max(n, 0)), -1);
+    int fastest = -1;
+    for (int c = 0; c < n; ++c) {
+        if (!CPU_ISSET(c, &allowed)) continue;
+        std::ifstream f(std::format("/sys/devices/system/cpu/cpu{}/cpu_capacity", c));
+        int v = 1024;
+        if (f) f >> v;
+        cap[static_cast<size_t>(c)] = v;
+        fastest = std::max(fastest, v);
+    }
+    int pick = -1;
+    for (int c = 0; c < n; ++c)
+        if (cap[static_cast<size_t>(c)] == fastest && (pick < 0 || c == preferred_logical)) pick = c;
+    if (pick < 0) return fail("no CPU found");
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(pick, &one);
+    if (const int e = pthread_setaffinity_np(pthread_self(), sizeof one, &one); e != 0)
+        return fail("pthread_setaffinity_np failed ({})", e);
+    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), -5);   // not allowed: stays at normal
+    return pick;
+}
+
+// ---------------------------------------------------------------------------------------------- PowerGate
+
+// Linux: no display-state or suspend notifications to follow on a server; the gate stays open.
+Result<std::unique_ptr<PowerGate>> PowerGate::open() { return std::unique_ptr<PowerGate>(new PowerGate()); }
+
+PowerGate::~PowerGate() = default;
+
+#endif
 
 }  // namespace fp4::gpu
