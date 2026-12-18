@@ -2,7 +2,14 @@
 // and read-only views of the checkpoint files (an independent way to the bytes: the file cache, not the loader).
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#endif
 
 #include <chrono>
 #include <cstdarg>
@@ -89,6 +96,7 @@ inline Result<Loaded> load_all(const load::LoadOptions& options) {
     return l;
 }
 
+#ifdef _WIN32
 // A whole file mapped read-only.
 class FileView {
 public:
@@ -117,5 +125,33 @@ private:
     const uint8_t* data_ = nullptr;
     uint64_t size_ = 0;
 };
+#else
+// A whole file mapped read-only (Linux: open + mmap).
+class FileView {
+public:
+    explicit FileView(const std::filesystem::path& path) {
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd_ < 0) return;
+        struct stat st{};
+        fstat(fd_, &st);
+        size_ = static_cast<uint64_t>(st.st_size);
+        void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
+        if (p != MAP_FAILED) data_ = static_cast<const uint8_t*>(p);
+    }
+    ~FileView() {
+        if (data_) munmap(const_cast<uint8_t*>(data_), size_);
+        if (fd_ >= 0) ::close(fd_);
+    }
+    FileView(const FileView&) = delete;
+    FileView& operator=(const FileView&) = delete;
+    const uint8_t* data() const { return data_; }
+    uint64_t size() const { return size_; }
+
+private:
+    int fd_ = -1;
+    const uint8_t* data_ = nullptr;
+    uint64_t size_ = 0;
+};
+#endif
 
 }  // namespace fp4::test

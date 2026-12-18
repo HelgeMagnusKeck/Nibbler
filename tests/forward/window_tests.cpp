@@ -13,7 +13,11 @@
 //                    chat/01 and copy/01); "on" = DFlash 2 and prompt-lookup drafts (A13 picks per round), or only
 //                    the one named; prints rounds, tokens per round, accepted drafts by source and tok/s of both
 //                    runs, and copy/01's 439-token greedy prefix.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#endif
 
 #include <algorithm>
 #include <chrono>

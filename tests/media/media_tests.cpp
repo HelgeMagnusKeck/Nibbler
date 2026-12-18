@@ -3,7 +3,14 @@
 // decoding, EXIF orientation, the size and sampling rules, resize and patch rows, a video through ffprobe and ffmpeg,
 // and the time per picture. Prints what it checked; exit 0 if everything passed.
 //   media_tests [base64] [decode] [rules] [patches] [video] [speed]      (no section named: all of them)
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#include <unistd.h>
+#include "src/media/internal.h"
+static inline int DeleteFileW(const wchar_t* p) { return ::unlink(fp4::media::detail::narrow(p).c_str()) == 0; }
+#endif
 
 #include <algorithm>
 #include <chrono>

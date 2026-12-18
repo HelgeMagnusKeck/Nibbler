@@ -11,6 +11,11 @@
 #include <memory>
 #include <stdexcept>
 #include <thread>
+#ifndef _WIN32
+#include <csetjmp>
+#include <filesystem>
+#include <sys/mman.h>
+#endif
 
 using namespace fp4::net;
 using t::Client;
@@ -436,6 +441,16 @@ struct Guarded {
     char* region = nullptr;
     size_t page = 4096;
     size_t room = 0;
+#ifndef _WIN32
+    explicit Guarded(size_t bytes) {   // Linux: mmap and mprotect
+        page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        room = (bytes + page - 1) / page * page;
+        region = static_cast<char*>(mmap(nullptr, room + 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        mprotect(region, page, PROT_NONE);
+        mprotect(region + page + room, page, PROT_NONE);
+    }
+    ~Guarded() { munmap(region, room + 2 * page); }
+#else
     explicit Guarded(size_t bytes) {
         SYSTEM_INFO info;
         GetSystemInfo(&info);
@@ -447,6 +462,7 @@ struct Guarded {
         VirtualProtect(region + page + room, page, PAGE_NOACCESS, &old);
     }
     ~Guarded() { VirtualFree(region, 0, MEM_RELEASE); }
+#endif
     Guarded(const Guarded&) = delete;
     Guarded& operator=(const Guarded&) = delete;
     char* at_end(size_t n) const { return region + page + room - n; }
@@ -595,6 +611,34 @@ void fuzz_round(void* context) {
 }
 
 // Runs a step and reports an access violation instead of dying of it.
+#ifndef _WIN32
+// Linux: a SIGSEGV / SIGBUS handler jumps back out of the step (the fuzz loop runs on one thread)
+thread_local sigjmp_buf* g_fault_jump = nullptr;
+void on_fault(int sig) {
+    if (g_fault_jump != nullptr) siglongjmp(*g_fault_jump, 1);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+bool survives(void (*step)(void*), void* context) {
+    struct sigaction sa {}, old_segv{}, old_bus{};
+    sa.sa_handler = on_fault;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_NODEFER;
+    sigaction(SIGSEGV, &sa, &old_segv);
+    sigaction(SIGBUS, &sa, &old_bus);
+    sigjmp_buf jump;
+    bool ok = false;
+    if (sigsetjmp(jump, 1) == 0) {
+        g_fault_jump = &jump;
+        step(context);
+        ok = true;
+    }
+    g_fault_jump = nullptr;
+    sigaction(SIGSEGV, &old_segv, nullptr);
+    sigaction(SIGBUS, &old_bus, nullptr);
+    return ok;
+}
+#else
 bool survives(void (*step)(void*), void* context) {
     __try {
         step(context);
@@ -603,6 +647,7 @@ bool survives(void (*step)(void*), void* context) {
         return false;
     }
 }
+#endif
 
 std::string encode_chunked(t::Rng& rng, std::string_view payload, bool extras) {
     std::string out;
@@ -2011,7 +2056,11 @@ void slow_begin() {
             FD_ZERO(&readable);
             FD_SET(c.s, &readable);
             timeval wait{0, 100000};
+#ifdef _WIN32
             if (select(0, &readable, nullptr, nullptr, &wait) == 1) break;  // the server has spoken
+#else
+            if (select(c.s + 1, &readable, nullptr, nullptr, &wait) == 1) break;  // the server has spoken
+#endif
         }
         s->cut_ms = ms_since(t0);
         Reply r;
@@ -2247,7 +2296,11 @@ void test_shutdown(Out& out) {
         {
             Server second(same);
             CHECK(!second.start());
+#ifdef _WIN32
             CHECK(std::strstr(second.error(), "10048") != nullptr || std::strstr(second.error(), "10013") != nullptr);
+#else
+            CHECK(std::strstr(second.error(), "errno 98") != nullptr || std::strstr(second.error(), "errno 13") != nullptr);
+#endif
         }
         Client c;
         Reply r;
@@ -2521,8 +2574,12 @@ void test_attack(Out& out) {
 // curl as the client
 
 std::string temp_file(const char* name, std::string_view content) {
+#ifdef _WIN32
     char dir[MAX_PATH];
     GetTempPathA(sizeof dir, dir);
+#else
+    const std::string dir = std::filesystem::temp_directory_path().string() + "/";
+#endif
     const std::string path = std::string(dir) + "fp4_net_tests_" + std::to_string(GetCurrentProcessId()) + "_" + name;
     FILE* f = std::fopen(path.c_str(), "wb");
     if (f != nullptr) {
@@ -2617,7 +2674,7 @@ void test_curl(Out& out) {
     CHECK(ends_with(text, "data: [DONE]\n\n"));
 
     // an error status, and a stream that the handler gives up: curl must notice
-    code = t::run(curl + " -sS -o NUL -w %{http_code} " + base + "/nope", pieces);
+    code = t::run(curl + " -sS -o " + t::kNul + " -w %{http_code} " + base + "/nope", pieces);
     CHECK_EQ(code, 0);
     CHECK_EQ(t::joined(pieces), "404");
     code = t::run(curl + " -sS " + base + "/abort", pieces);
@@ -2629,7 +2686,7 @@ void test_curl(Out& out) {
     cfg.api_key = "curl-key";
     const auto keyed = start(cfg);
     const std::string keyed_base = "http://127.0.0.1:" + std::to_string(keyed->port());
-    int key_code = t::run(curl + " -sS -o NUL -w %{http_code} " + keyed_base + "/hello", pieces);
+    int key_code = t::run(curl + " -sS -o " + t::kNul + " -w %{http_code} " + keyed_base + "/hello", pieces);
     CHECK_EQ(key_code, 0);
     CHECK_EQ(t::joined(pieces), "401");
     key_code = t::run(curl + " -sS -H \"Authorization: Bearer curl-key\" " + keyed_base + "/hello", pieces);
@@ -2677,12 +2734,21 @@ const Test kTests[] = {
     {"slow", "a client that sends one byte per 100 ms (ran beside the tests above)", test_slow, slow_begin},
 };
 
+#ifdef _WIN32
 DWORD WINAPI watchdog(void*) {
     Sleep(90000);
     std::printf("\nFAILED: the tests did not end within 90 s\n");
     std::fflush(stdout);
     ExitProcess(1);
 }
+#else
+void watchdog() {
+    Sleep(90000);
+    std::printf("\nFAILED: the tests did not end within 90 s\n");
+    std::fflush(stdout);
+    _exit(1);
+}
+#endif
 
 }  // namespace
 
@@ -2696,9 +2762,16 @@ int main(int argc, char** argv) {
     // Server and clients share this process, and the times measured here are meant to be theirs. When other
     // programs keep every core busy, each wake-up of a thread at normal priority waits for a scheduler quantum
     // (15 ms and more); at high priority the tests see the machine as if it were idle.
+#ifdef _WIN32
     if (high) SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     std::setvbuf(stdout, nullptr, _IOFBF, 1 << 16);
     CloseHandle(CreateThread(nullptr, 0, watchdog, nullptr, 0, nullptr));
+#else
+    // Linux: a higher priority needs CAP_SYS_NICE; without it the tests run at normal priority and say so
+    if (high && setpriority(PRIO_PROCESS, 0, -10) != 0) high = false;
+    std::setvbuf(stdout, nullptr, _IOFBF, 1 << 16);
+    std::thread(watchdog).detach();
+#endif
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
     const int64_t t0 = ticks();
@@ -2752,10 +2825,15 @@ int main(int argc, char** argv) {
 
     const int failed = t::g_failed.load();
     const t::Cores cores = t::cores_since(run_load);
+#ifdef _WIN32
     SYSTEM_INFO info;
     GetSystemInfo(&info);
     std::printf("machine: %lu cores; on average %.1f busy with these tests and %.1f with other programs\n",
                 info.dwNumberOfProcessors, cores.own, cores.others);
+#else
+    std::printf("machine: %ld cores; on average %.1f busy with these tests and %.1f with other programs\n",
+                sysconf(_SC_NPROCESSORS_ONLN), cores.own, cores.others);
+#endif
     std::printf("%s: %d tests, %d checks, %d failed, %.1f s\n", failed == 0 && ran > 0 ? "PASSED" : "FAILED", ran,
                 t::g_checks.load(), failed, ms_since(t0) / 1000);
     return failed == 0 && ran > 0 ? 0 : 1;

@@ -24,7 +24,11 @@
 //   forward_tests prompt small         prompt read time of 16..256 tokens: chunk path vs 32-row windows (the
 //                    chunk/window threshold of BatchConfig::window_prompt_max and the Generator).
 #include "src/model/devdirs.h"
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#endif
 
 #include <algorithm>
 #include <chrono>

@@ -2,7 +2,11 @@
 // OpenAI Responses requests (each must give the chat original's prompt ids, so the FakeEngine replays the same
 // scripted reply), count_tokens, Basalt's stable tool order, the ends of the thinking (S14 2.8) with and without the
 // engine's ThinkControl, the Host and Origin checks, per-token timings, and curl.exe on the two new routes.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -581,10 +585,14 @@ void test_dialect_details(const text::Tokenizer& tok) {
         rig.engine->set_speed(200, 1e7);
         s.open(rig.port, "POST", "/v1/messages", "{\"max_tokens\": 400, \"stream\": true, \"thinking\": {\"type\": \"disabled\"}, "
                                                  "\"messages\": [{\"role\": \"user\", \"content\": \"slow fake:tokens=300\"}]}");
-        s.pump(300);
-        J sl(rig.get("/slots").body);
+        // the request takes its slot a moment after its stream has begun (sooner on a fast loopback): look again, 1 s at most
+        J sl;
         bool found = false;
-        for (const json::Value& row : sl.root().items()) found = found || row["api"].as_string() == "anthropic";
+        for (int tries = 0; tries < 10 && !found; ++tries) {
+            s.pump(100);
+            sl.parse(rig.get("/slots").body);
+            for (const json::Value& row : sl.root().items()) found = found || row["api"].as_string() == "anthropic";
+        }
         expect(found, "slots api anthropic: %s", sl.text.substr(0, 300).c_str());
         s.reset();
         rig.engine->set_speed(50000, 6500);
@@ -923,12 +931,20 @@ void test_dialect_curl(const text::Tokenizer& tok) {
     FakeOptions fo;
     fo.decode_tok_s = 5000;
     Rig rig(tok, fo);
+#ifdef _WIN32
     char tmp[MAX_PATH];
     GetTempPathA(MAX_PATH, tmp);
     const std::string dir = std::string(tmp) + "fp4_server_tests_d" + std::to_string(GetCurrentProcessId());
+#else
+    const std::string dir = std::filesystem::temp_directory_path().string() + "/fp4_server_tests_d" + std::to_string(GetCurrentProcessId());
+#endif
     std::filesystem::create_directories(dir);
     auto write = [&](const std::string& name, const std::string& text) {
+#ifdef _WIN32
         const std::string p = dir + "\\" + name;
+#else
+        const std::string p = dir + "/" + name;
+#endif
         if (std::FILE* f = std::fopen(p.c_str(), "wb")) {
             std::fwrite(text.data(), 1, text.size(), f);
             std::fclose(f);
@@ -937,12 +953,20 @@ void test_dialect_curl(const text::Tokenizer& tok) {
     };
     auto run = [&](const std::string& args) {
         std::string out;
+#ifdef _WIN32
         std::FILE* p = _popen(("curl.exe -s -m 20 " + args + " 2>&1").c_str(), "rb");
+#else
+        std::FILE* p = popen(("curl -s -m 20 " + args + " 2>&1").c_str(), "r");
+#endif
         if (!p) return out;
         char buf[4096];
         size_t n;
         while ((n = std::fread(buf, 1, sizeof buf, p)) > 0) out.append(buf, n);
+#ifdef _WIN32
         _pclose(p);
+#else
+        pclose(p);
+#endif
         return out;
     };
     const std::string url = "http://127.0.0.1:" + std::to_string(rig.port);

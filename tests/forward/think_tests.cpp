@@ -14,7 +14,11 @@
 //   forward_tests think engine    through fp4::Engine (RealEngine): think_control() is on, forced ids carry TokenInfo
 //                    logprob 0 and no alternatives, predicted_n counts them, the end token is not delivered.
 #include "src/model/devdirs.h"
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#endif
 
 #include <algorithm>
 #include <atomic>

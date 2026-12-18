@@ -15,7 +15,11 @@
 //
 // Each mode loads the model once (~6 s). Run through tools\gpu.ps1. Exit 0 = pass.
 #include "src/model/devdirs.h"
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#endif
 
 #include <algorithm>
 #include <atomic>

@@ -14,7 +14,11 @@
 //   forward_tests prompt speed [n ...]   prompt tok/s of the chunk path at 2K, 4K, 8K and 11.7K tokens (raw/14), median of 3;
 //                    longer n repeat raw/14 (prompt + output) and size the context for them (32K, 128K reads);
 //                    chunk=N: the largest prompt chunk (CoreOptions::prompt_chunk, e.g. 16384; default 8192).
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#endif
 
 #include <algorithm>
 #include <chrono>

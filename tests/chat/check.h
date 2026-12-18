@@ -2,7 +2,12 @@
 // speed runs, and feed(), which runs a reply through the parser and joins its events.
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#include "linux/test_platform.h"
+#endif
 
 #include <chrono>
 #include <cstdarg>
@@ -67,6 +72,7 @@ inline double now_s() {
     using C = std::chrono::steady_clock;
     return std::chrono::duration<double>(C::now().time_since_epoch()).count();
 }
+#ifdef _WIN32
 
 // Pins the calling thread to one core of the fastest kind while it lives, so that speed runs compare.
 struct Pin {
@@ -95,6 +101,9 @@ struct Pin {
     Pin(const Pin&) = delete;
     Pin& operator=(const Pin&) = delete;
 };
+#else
+using fp4_linux_test::Pin;
+#endif
 
 // What a whole reply came to: the parser's events joined.
 struct Reply {

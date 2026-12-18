@@ -5,7 +5,11 @@
 // picture larger than --image-max-pixels is resized, not refused; the embedding cache hits on a resent picture,
 // evicts, and answers 503 while running requests hold all of it. Pictures and a clip from tests/media/data, and BMPs
 // made here.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#endif
 
 #include <algorithm>
 #include <atomic>

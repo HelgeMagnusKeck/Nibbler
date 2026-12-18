@@ -18,7 +18,11 @@
 //
 // Flags: --model-dir DIR, --drafter-dir DIR (default NIBBLER_MODELS\qwen4-nvfp4 and \dflash2, src/model/devdirs.h).
 // Each mode loads the model once. Run through tools\gpu.ps1. Exit 0 = pass.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#endif
 
 #include <cuda_runtime.h>
 

@@ -1,8 +1,13 @@
 // client.cpp - the test client of client.h.
 #include "tests/server/client.h"
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include "linux/test_net.h"   // POSIX sockets under the Winsock names
+#include "linux/win32_min.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -152,7 +157,11 @@ bool Stream::pump(uint32_t timeout_ms) {
     FD_ZERO(&set);
     FD_SET(s, &set);
     timeval tv{static_cast<long>(timeout_ms / 1000), static_cast<long>((timeout_ms % 1000) * 1000)};
+#ifdef _WIN32
     const int r = select(0, &set, nullptr, nullptr, &tv);
+#else
+    const int r = select(s + 1, &set, nullptr, nullptr, &tv);
+#endif
     if (r == 0) return true;   // nothing yet
     if (r < 0) return false;
     char buf[65536];

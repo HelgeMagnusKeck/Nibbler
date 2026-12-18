@@ -3,8 +3,13 @@
 // never answers: the tool-result rewrite on Cline's exact shapes (unit), the fetcher and its cache (downloads counted
 // on the picture server), the limits (size, 404, scheme, time), http image_url parts and tool results through the
 // server with the FakeEngine and the fake tower, and --no-image-fetch refusing as before. Nothing reaches the internet.
+#ifdef _WIN32
 #include <winsock2.h>
 #include <windows.h>
+#else
+#include "linux/test_net.h"   // POSIX sockets under the Winsock names
+#include "linux/win32_min.h"
+#endif
 
 #include <atomic>
 #include <map>
@@ -146,7 +151,11 @@ struct SilentPort {
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+#ifdef _WIN32
         int len = sizeof a;
+#else
+        socklen_t len = sizeof a;
+#endif
         if (bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0 && listen(s, 8) == 0 &&
             getsockname(s, reinterpret_cast<sockaddr*>(&a), &len) == 0)
             port = ntohs(a.sin_port);
@@ -161,6 +170,9 @@ struct SilentPort {
         });
     }
     ~SilentPort() {
+#ifndef _WIN32
+        shutdown(s, SHUT_RDWR);   // Linux: close() alone does not wake the accept() of the taker thread
+#endif
         closesocket(s);
         taker.join();
         for (SOCKET c : held) closesocket(c);

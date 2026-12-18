@@ -4,7 +4,16 @@
 // Prints what it checked and exits with 0 when everything holds, with 1 otherwise.
 #include "tests/json/check.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#include <sys/mman.h>
+#include <csignal>
+#include <cstdint>
+#include <algorithm>
+#include <vector>
+#endif
 
 #include <cstdlib>
 #include <cstring>
@@ -86,6 +95,7 @@ std::string random_text(Random& random, size_t length, bool valid_utf8) {
     return text;
 }
 
+#ifdef _WIN32
 Guarded::Guarded(size_t capacity) {
     SYSTEM_INFO info;
     GetSystemInfo(&info);
@@ -105,12 +115,31 @@ Guarded::Guarded(size_t capacity) {
 
 Guarded::~Guarded() { VirtualFree(base_, 0, MEM_RELEASE); }
 
+#else
+Guarded::Guarded(size_t capacity) {
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const size_t body = (capacity / page + 1) * page;
+    void* p = mmap(nullptr, body + 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    base_ = p == MAP_FAILED ? nullptr : static_cast<char*>(p);
+    if (base_ == nullptr || mprotect(base_, page, PROT_NONE) != 0 || mprotect(base_ + page + body, page, PROT_NONE) != 0) {
+        std::printf("cannot set up guarded memory\n");
+        std::exit(1);
+    }
+    begin_ = base_ + page;
+    end_ = begin_ + body;
+    capacity_ = body;
+}
+
+Guarded::~Guarded() { munmap(base_, capacity_ + 2 * static_cast<size_t>(sysconf(_SC_PAGESIZE))); }
+
+#endif
 std::string_view Guarded::place(std::string_view text) const {
     char* const at = tail(text.size());
     std::memcpy(at, text.data(), text.size());
     return {at, text.size()};
 }
 
+#ifdef _WIN32
 unsigned use_cores(bool fast) {
     ULONG length = 0;
     GetSystemCpuSetInformation(nullptr, 0, &length, GetCurrentProcess(), 0);
@@ -159,6 +188,58 @@ void install_crash_handler() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     SetUnhandledExceptionFilter(on_fault);
 }
+
+#else
+// Linux: the kinds of cores by cpu_capacity (GB10: Cortex-X925 and Cortex-A725), hard affinity.
+static cpu_set_t g_all_cores;
+static bool g_all_saved = false;
+unsigned use_cores(bool fast) {
+    const int n = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
+    if (!g_all_saved) pthread_getaffinity_np(pthread_self(), sizeof g_all_cores, &g_all_cores), g_all_saved = true;
+    std::vector<int> cap(static_cast<size_t>(n), -1);
+    int lowest = INT32_MAX, highest = -1;
+    for (int c = 0; c < n; ++c) {
+        if (!CPU_ISSET(c, &g_all_cores)) continue;
+        std::FILE* f = std::fopen(("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cpu_capacity").c_str(), "r");
+        int v = 1024;
+        if (f) {
+            if (std::fscanf(f, "%d", &v) != 1) v = 1024;
+            std::fclose(f);
+        }
+        cap[static_cast<size_t>(c)] = v;
+        lowest = std::min(lowest, v), highest = std::max(highest, v);
+    }
+    if (lowest >= highest) return 0;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    unsigned count = 0;
+    for (int c = 0; c < n; ++c)
+        if (cap[static_cast<size_t>(c)] == (fast ? highest : lowest)) CPU_SET(c, &set), ++count;
+    if (pthread_setaffinity_np(pthread_self(), sizeof set, &set) != 0) return 0;
+    sched_yield();
+    return count;
+}
+
+void use_all_cores() {
+    if (g_all_saved) pthread_setaffinity_np(pthread_self(), sizeof g_all_cores, &g_all_cores);
+}
+
+namespace {
+void on_fault(int sig) {
+    std::printf("\nFAULT signal %d\n   while: %s\n   input: %s\n", sig, context, printable(input, 400).c_str());
+    std::fflush(stdout);
+    _exit(1);
+}
+}  // namespace
+
+void install_crash_handler() {
+    std::signal(SIGSEGV, on_fault);
+    std::signal(SIGBUS, on_fault);
+    std::signal(SIGILL, on_fault);
+    std::signal(SIGFPE, on_fault);
+}
+
+#endif
 
 }  // namespace test
 

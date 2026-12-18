@@ -1,7 +1,12 @@
 // Shared helpers of the tokenizer tests: pass/fail counting, files, timing, the loaded tokenizer.
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#include "linux/test_platform.h"
+#endif
 
 #include <chrono>
 #include <cstdarg>
@@ -56,6 +61,7 @@ inline std::size_t first_difference(const std::vector<TokenId>& a, const std::ve
     while (i < a.size() && i < b.size() && a[i] == b[i]) ++i;
     return i;
 }
+#ifdef _WIN32
 
 // Pins the calling thread to one core of the fastest kind (the N1X has two kinds of cores) while it lives, so that
 // speed runs compare; `what` says which core.
@@ -112,6 +118,10 @@ struct MachineLoad {
         return t > 0 ? 1.0 - static_cast<double>(idle - idle0) / t : 0.0;
     }
 };
+#else
+using fp4_linux_test::Pin;
+using fp4_linux_test::MachineLoad;
+#endif
 
 // The test sections; each prints one or more summary lines.
 void test_basalt_goldens(const Tokenizer& tok, const std::string& repo);

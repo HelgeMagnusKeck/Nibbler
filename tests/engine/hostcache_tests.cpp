@@ -13,7 +13,11 @@
 //                    pool, from the host tier and read again; the writer's speed and longest gap meanwhile.
 // The model runs with the environment's settings (NIBBLER_STAGE2, NIBBLER_PROMPT_*): run through tools\gpu.ps1.
 #include <cuda_runtime.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/win32_min.h"
+#endif
 
 #include <algorithm>
 #include <chrono>

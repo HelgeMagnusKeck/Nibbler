@@ -1,6 +1,9 @@
 // The Basalt goldens (tests/golden/basalt): every captured chat request must encode to the prompt Basalt fed the
 // model, segment by segment and id by id, and every captured reply's token ids must parse to the reasoning, answer
 // and tool calls Basalt returned, also piece by piece as its event streams sent them.
+#ifndef _WIN32
+#include <glob.h>
+#endif
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -91,6 +94,7 @@ void test_goldens(const text::Tokenizer& tok, const std::string& repo) {
     std::vector<std::pair<std::string, std::vector<TokenId>>> outputs_of;
     for (const char* dir : kDirs) {
         for (int n = 1; n <= 14; ++n) {
+#ifdef _WIN32
             WIN32_FIND_DATAA fd;
             char pattern[512];
             std::snprintf(pattern, sizeof pattern, "%s%s/%02d_*.json", base.c_str(), dir, n);
@@ -98,6 +102,18 @@ void test_goldens(const text::Tokenizer& tok, const std::string& repo) {
             if (h == INVALID_HANDLE_VALUE) continue;
             FindClose(h);
             const std::string name = std::string(dir) + "/" + fd.cFileName;
+#else
+            char pattern[512];
+            std::snprintf(pattern, sizeof pattern, "%s%s/%02d_*.json", base.c_str(), dir, n);
+            glob_t g{};
+            if (glob(pattern, 0, nullptr, &g) != 0 || g.gl_pathc == 0) {
+                globfree(&g);
+                continue;
+            }
+            const std::string found = g.gl_pathv[0];
+            globfree(&g);
+            const std::string name = std::string(dir) + "/" + found.substr(found.find_last_of('/') + 1);
+#endif
             JsonFile f;
             if (!expect(f.load(base + name), "%s: cannot read", name.c_str())) continue;
             ++files;
