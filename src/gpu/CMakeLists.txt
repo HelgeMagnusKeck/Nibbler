@@ -14,4 +14,7 @@ add_library(fp4_gpu STATIC
     kernels.h
     kernels.cuh
 )
-target_link_libraries(fp4_gpu PUBLIC CUDA::cudart_static pdh dxgi powrprof advapi32)
+target_link_libraries(fp4_gpu PUBLIC CUDA::cudart_static)
+if(WIN32)
+    target_link_libraries(fp4_gpu PUBLIC pdh dxgi powrprof advapi32)
+endif()

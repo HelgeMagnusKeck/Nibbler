@@ -12,6 +12,10 @@ add_library(fp4_engine STATIC core.cpp kernels.cu score.cu sampler.cpp lookup.cp
             lookup.h policy.h generate.h)
 target_link_libraries(fp4_engine PUBLIC fp4_engine_mrope fp4_load fp4_kern_prod fp4_kern_hc fp4_kern_gdn fp4_kern_qsa fp4_kern_moe
                       fp4_kern_ple fp4_kern_head fp4_kern_draft fp4_chat)
+if(NOT WIN32)
+    find_package(OpenSSL REQUIRED)
+    target_link_libraries(fp4_engine PUBLIC OpenSSL::Crypto)
+endif()
 target_compile_options(fp4_engine PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
 
 add_executable(nibbler-run run.cpp)

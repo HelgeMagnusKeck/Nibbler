@@ -16,6 +16,7 @@ set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
+if(MSVC)
 # Host code: full optimisation, no RTTI, warnings are errors. /GL + /LTCG let the linker inline across files.
 add_compile_options(
     $<$<COMPILE_LANGUAGE:CXX>:/O2> $<$<COMPILE_LANGUAGE:CXX>:/Ob3> $<$<COMPILE_LANGUAGE:CXX>:/Oi>
@@ -24,6 +25,22 @@ add_compile_options(
     $<$<COMPILE_LANGUAGE:CXX>:/Zc:preprocessor> $<$<COMPILE_LANGUAGE:CXX>:/W4> $<$<COMPILE_LANGUAGE:CXX>:/WX>)
 add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 add_link_options(/LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO)
+else()
+# Linux port (DGX Spark, GB10, aarch64): GCC, the same intent as the MSVC flags (full optimisation, no RTTI, link-time
+# optimisation is left off: nvcc's device-link step does not take GCC's LTO objects). Warnings stay warnings: GCC
+# warns about other things than MSVC's /W4, and the port must not change code to please it.
+add_compile_options(
+    $<$<COMPILE_LANGUAGE:CXX>:-O2> $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti> $<$<COMPILE_LANGUAGE:CXX>:-mcpu=native>
+    # char is signed with MSVC (also on Arm64) and unsigned with GCC on aarch64: keep the sources' meaning
+    $<$<COMPILE_LANGUAGE:CXX>:-fsigned-char> $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fsigned-char>
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall> $<$<COMPILE_LANGUAGE:CXX>:-Wno-unknown-pragmas>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wno-unknown-pragmas>)
+# The Microsoft C runtime names and MSVC intrinsics the sources use (linux/crt_compat.h, linux/include/intrin.h).
+add_compile_options("SHELL:-include ${CMAKE_SOURCE_DIR}/linux/crt_compat.h")
+include_directories(${CMAKE_SOURCE_DIR}/linux/include)
+find_package(Threads REQUIRED)
+link_libraries(Threads::Threads)
+endif()
 # A release build for other laptops (tools/release/build-release.ps1): no development folders compiled in
 # (src/model/paths.h) and no -lineinfo, whose line tables carry the source files' full paths.
 option(NIBBLER_RELEASE "Build for other laptops: no development folders, no CUDA line info" OFF)

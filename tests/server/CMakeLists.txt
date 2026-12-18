@@ -16,5 +16,8 @@ add_executable(server_tests
     client.h
     check.h
 )
-target_link_libraries(server_tests PRIVATE fp4_server ws2_32)
+target_link_libraries(server_tests PRIVATE fp4_server)
+if(WIN32)
+    target_link_libraries(server_tests PRIVATE ws2_32)
+endif()
 target_compile_definitions(server_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")

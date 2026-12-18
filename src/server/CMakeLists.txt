@@ -43,7 +43,14 @@ add_library(fp4_server STATIC
     "${FP4_DASHBOARD_H}"
 )
 target_include_directories(fp4_server PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_link_libraries(fp4_server PUBLIC fp4_net fp4_chat fp4_json fp4_text fp4_media bcrypt synchronization winhttp)
+target_link_libraries(fp4_server PUBLIC fp4_net fp4_chat fp4_json fp4_text fp4_media)
+if(WIN32)
+    target_link_libraries(fp4_server PUBLIC bcrypt synchronization winhttp)
+else()
+    # Linux: URL fetch through libcurl (fetch.cpp)
+    find_package(CURL REQUIRED)
+    target_link_libraries(fp4_server PUBLIC CURL::libcurl)
+endif()
 
 # The real engine and the GPU tower when src/engine and src/vision are part of the build (generator expressions:
 # they are added after this folder).
