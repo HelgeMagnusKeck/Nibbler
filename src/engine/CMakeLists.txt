@@ -6,11 +6,14 @@
 find_package(CUDAToolkit REQUIRED)
 # fp4_engine_mrope: the three-axis positions of images and video and their cache keys (mrope.h), pure host code
 add_library(fp4_engine_mrope STATIC mrope.cpp mrope.h)
+# fp4_engine_memplan: the start's memory plan (memplan.h): pool sizes, the pinned-RAM test, the GPU share advice; pure
+# host code, so its tests run without CUDA
+add_library(fp4_engine_memplan STATIC memplan.cpp memplan.h ../gpu/system_memory.h)
 
 add_library(fp4_engine STATIC core.cpp kernels.cu score.cu sampler.cpp lookup.cpp policy.cpp generate.cpp cache.cpp batch.cpp engine.cpp
             core.h kernels.h sampler.h cache.h batch.h
             lookup.h policy.h generate.h)
-target_link_libraries(fp4_engine PUBLIC fp4_engine_mrope fp4_load fp4_kern_prod fp4_kern_hc fp4_kern_gdn fp4_kern_qsa fp4_kern_moe
+target_link_libraries(fp4_engine PUBLIC fp4_engine_mrope fp4_engine_memplan fp4_load fp4_kern_prod fp4_kern_hc fp4_kern_gdn fp4_kern_qsa fp4_kern_moe
                       fp4_kern_ple fp4_kern_head fp4_kern_draft fp4_chat)
 target_compile_options(fp4_engine PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
 

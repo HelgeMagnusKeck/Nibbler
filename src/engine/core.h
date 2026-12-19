@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "src/engine/memplan.h"
 #include "src/engine/mrope.h"
 #include "src/model/paths.h"
 
@@ -163,7 +164,10 @@ struct CoreOptions {
     int max_context = 131072;       // per slot, multiple of 256
     double kv_gib = 4.0;            // KV page pool shared by the slots (21,760 B per token, kv8 11,680; >= 0.45 GiB);
                                     // 0: auto, 4 GiB plus the free share above the block and a reserve, at most 16
-                                    // (kKvAuto* in core.cpp; the server's default)
+                                    // (kKvAuto* in memplan.h; the server's default)
+    double kv_auto_max = 0;         // with kv_gib 0: the most the auto pool takes; 0: kKvAutoMaxGiB. The server's
+                                    // retry after an out-of-memory start lowers it (src/engine/engine.cpp)
+    int snapshots_auto_max = 0;     // with snapshots -1: the most the auto snapshot pool takes; 0: kSnapAutoLarge
     bool debug = false;             // also build the debug graph (per-layer taps, forced routing) for ref_match
     bool test_hooks = false;        // save/restore of one slot's state and fingerprints (window identity tests)
     bool head_exact = false;        // stage-2 head: every row runs the full two-plane pass, so whole logits rows are
@@ -173,7 +177,8 @@ struct CoreOptions {
     bool verbose = true;            // start-up lines on stdout
     // M6 (design A17, A18, D8):
     int snapshots = 0;              // entries of the snapshot pool in pinned mapped host memory (~77 MB each);
-                                    // -1: auto, 32, or 64 when an auto KV pool grew and the free RAM has room
+                                    // -1: auto, 32, or 64 when an auto KV pool grew and the pinned room has space,
+                                    // fewer (down to 8) when it is short (memplan.h)
     bool chunk_parts = false;       // also build the chunk-part graphs (prompt reads interleaved with decode rounds)
     int part_layers = -1;           // with chunk_parts: layers per part of a chunk read in parts (see kPartRowLayers);
                                     // 0: 4-layer parts of 4,096-row chunks (before 2026-12-16); -1: NIBBLER_PART_LAYERS,
@@ -199,6 +204,11 @@ struct CoreOptions {
                                     // hc read, slightly other numbers in long prompt reads; windows, the NVFP4 chunks
                                     // and score mode's decode form unchanged. 1 on, 0 off, -1: on only with
                                     // NIBBLER_PROMPT_R16=1 (default off)
+    int prompt_hc2 = -1;            // with prompt_r16: the K8 prompt chunks' hyper-connection reads run the faster
+                                    // chunk kernels (hc.h Read::hc2 = kHc2Level; src/kern/hc README "hc2",
+                                    // 2026-12-18): the fold once, cheaper gates, a row-wise prep. The streams keep
+                                    // prompt_r16's bits; block inputs differ in the last bits. 1 on, 0 off, -1: on
+                                    // only with NIBBLER_PROMPT_HC2=1 (default off; =<n> above 1: that level)
     int prompt_a16 = -1;            // with prompt_k8 and kv8: the K8 prompt chunks' selecting rows attend with q and P
                                     // rounded once to bf16 (one mma per k-step) and ex2.approx (qsa::Layer::a16;
                                     // docs/research/basalt-0.8-attention.md R2). 1 on, 0 off, -1: on with
@@ -362,11 +372,40 @@ struct Profile {
     double read_gbps = 0;                         // best plain read of 1 GiB in the device block: the measured rate
 };
 
+// What Core::open chose for the two pools, also when it failed after the memory plan (planned): the server retries an
+// out-of-memory start with smaller auto pools from these.
+struct OpenInfo {
+    bool planned = false;
+    double kv_gib = 0;
+    bool kv_auto = false;
+    int snapshots = 0;
+    bool snapshots_auto = false;
+};
+
+// What a start with these options would take, from Core::plan (no CUDA context, no weights read).
+struct MemoryReport {
+    SystemMemory system;
+    PoolPlan pool;                  // pool.ok false: pool.error says why the start would fail and what to do;
+                                    // pool.advice: the GPU share range that fits
+    double device_weights = 0;      // the weights' part of the device block
+    double device_engine = 0;       // the engine's buffers with the KV pool (the rest of the block)
+    double device_before = 0;       // as given: what the server takes before the engine (the vision tower)
+    double pinned_tables = 0, pinned_snapshots = 0, pinned_buffers = 0, pinned_host = 0;
+    int kv_tokens = 0;              // the KV pool's tokens (all slots together)
+    int max_context = 0, slots = 0;
+};
+
 class Core {
 public:
     // Loads the checkpoint (no drafter), verifies placement, re-lays out the experts, builds the graphs. On failure
-    // returns nullptr and sets *error. Call on the thread that will launch (the launch thread).
-    static std::unique_ptr<Core> open(const CoreOptions& options, std::string* error);
+    // returns nullptr and sets *error. Call on the thread that will launch (the launch thread). `info`, if given,
+    // says what the memory plan chose.
+    static std::unique_ptr<Core> open(const CoreOptions& options, std::string* error, OpenInfo* info = nullptr);
+    // The memory plan of a start with `options` on this machine as it is now, without starting: the options, the load
+    // plan (file headers), the block's sizes and memplan.h, no CUDA context (it can run beside a GPU program).
+    // `device_before`: the device bytes the caller takes before Core::open (the server's vision tower). False and
+    // *error when it cannot be made (no NVIDIA adapter, model files unreadable, an option out of range).
+    static bool plan(const CoreOptions& options, double device_before, MemoryReport* out, std::string* error);
     ~Core();
     Core(const Core&) = delete;
     Core& operator=(const Core&) = delete;
@@ -398,6 +437,7 @@ public:
     bool prompt_k8() const;     // CoreOptions::prompt_k8 in effect: prompt chunks run K8 where windows run NVFP4
     int prompt_k8_min() const;  // with prompt_k8: reads shorter than this run NVFP4 chunks (0: none)
     bool prompt_r16() const;    // CoreOptions::prompt_r16 in effect: the K8 prompt chunks keep the streams in BF16
+    int prompt_hc2() const;     // CoreOptions::prompt_hc2 in effect: the hc::Read::hc2 level of the K8 chunks (0: off)
     // dense_w4 calibration (debug; only with NIBBLER_W4_HESS=<dir> at open, else false): writes the input Hessians
     // the prompt chunks accumulated, <dir>/L<ll>_<what>.f32 ([K][K] f32, the 128 x 128 tiles on and above the
     // diagonal; the lower ones 0) and <dir>/hess.json (layer, what, K, rows per matrix).

@@ -14,6 +14,9 @@
 //   forward_tests prompt speed [n ...]   prompt tok/s of the chunk path at 2K, 4K, 8K and 11.7K tokens (raw/14), median of 3;
 //                    longer n repeat raw/14 (prompt + output) and size the context for them (32K, 128K reads);
 //                    chunk=N: the largest prompt chunk (CoreOptions::prompt_chunk, e.g. 16384; default 8192).
+//                    ab=hc2: the engine is opened four times in this one process, prompt_hc2 off, on, on, off, and
+//                    each length is read reps times per opening (default 2): the A B B A of one GPU session that
+//                    separate runs cannot give while other jobs heat the GPU between them.
 #include <windows.h>
 
 #include <algorithm>
@@ -138,9 +141,10 @@ bool check_chunked(engine::Core& core, Checks& ck, const std::vector<int32_t>& s
     return true;
 }
 
-std::unique_ptr<engine::Core> open_prompt_core(bool hooks, int max_context = 12288, int chunk = 0) {
+std::unique_ptr<engine::Core> open_prompt_core(bool hooks, int max_context = 12288, int chunk = 0, int hc2 = -1) {
     engine::CoreOptions o;
     if (chunk > 0) o.prompt_chunk = chunk;
+    o.prompt_hc2 = hc2;   // -1: NIBBLER_PROMPT_HC2 decides
     o.slots = 2;
     o.max_context = max_context;
     // 21,760 B per token; the speed test reads one slot at a time (reset before each read)
@@ -247,8 +251,10 @@ int run_prompt(std::vector<std::string> args) {
         std::vector<int> ns;
         int reps = 3;   // reps=N: reads per length (median)
         int chunk = 0;  // chunk=N: CoreOptions::prompt_chunk
+        bool ab_hc2 = false, reps_given = false;   // ab=hc2: prompt_hc2 off, on, on, off in one process
         for (size_t i = 1; i < args.size(); ++i) {
-            if (args[i].starts_with("reps=")) reps = std::max(1, std::atoi(args[i].c_str() + 5));
+            if (args[i] == "ab=hc2") ab_hc2 = true;
+            else if (args[i].starts_with("reps=")) reps = std::max(1, std::atoi(args[i].c_str() + 5)), reps_given = true;
             else if (args[i].starts_with("chunk=")) chunk = std::atoi(args[i].c_str() + 6);
             else ns.push_back(std::max(1, std::atoi(args[i].c_str())));
         }
@@ -258,7 +264,40 @@ int run_prompt(std::vector<std::string> args) {
             const std::vector<int32_t> one(seq);
             while (static_cast<int>(seq.size()) < longest) seq.insert(seq.end(), one.begin(), one.end());
         }
-        auto core = open_prompt_core(false, std::max(12288, (longest + 255) / 256 * 256 + 256), chunk);
+        const int ctx = std::max(12288, (longest + 255) / 256 * 256 + 256);
+        if (ab_hc2) {
+            if (!reps_given) reps = 2;
+            std::vector<std::vector<double>> best(2, std::vector<double>(ns.size(), 1e30)), sum(2, std::vector<double>(ns.size(), 0.0));
+            std::string err;
+            for (const int on : {0, 1, 1, 0}) {
+                auto core = open_prompt_core(false, ctx, chunk, on);
+                if (!core) return 1;
+                if ((core->prompt_hc2() != 0) != (on != 0))
+                    return std::printf("ERROR: prompt_hc2 %d is not in effect (it needs prompt_r16 and the K8 prompt chunks)\n", on), 1;
+                for (size_t k = 0; k < ns.size(); ++k) {
+                    double t_best = 1e30;
+                    for (int r = 0; r < reps + 1; ++r) {   // the first read of an opening is not counted (graphs, pages)
+                        if (!core->reset(0, &err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
+                        const auto t0 = Clock::now();
+                        if (!core->prompt(0, std::span<const int32_t>(seq.data(), static_cast<size_t>(ns[k])), nullptr, &err))
+                            return std::printf("ERROR: %s\n", err.c_str()), 1;
+                        if (r) t_best = std::min(t_best, secs(t0));
+                    }
+                    std::printf("  prompt_hc2 %s  %6d tokens: %8.1f ms  %7.0f tok/s (best of %d)\n", on ? "on " : "off", ns[k], t_best * 1000,
+                                ns[k] / t_best, reps);
+                    best[on][k] = std::min(best[on][k], t_best), sum[on][k] += t_best;
+                }
+            }
+            for (size_t k = 0; k < ns.size(); ++k)
+                std::printf("RESULT prompt_hc2 on / off  %6d tokens: mean of the two openings %.0f / %.0f tok/s (%+.1f %%), %.1f -> %.1f us "
+                            "per token; best %.0f / %.0f tok/s (%+.1f %%)\n",
+                            ns[k], 2 * ns[k] / sum[1][k], 2 * ns[k] / sum[0][k], (sum[0][k] / sum[1][k] - 1) * 100,
+                            sum[0][k] / 2 / ns[k] * 1e6, sum[1][k] / 2 / ns[k] * 1e6, ns[k] / best[1][k], ns[k] / best[0][k],
+                            (best[0][k] / best[1][k] - 1) * 100);
+            std::printf("RESULT PASS\n");
+            return 0;
+        }
+        auto core = open_prompt_core(false, ctx, chunk);
         if (!core) return 1;
         std::string err;
         auto timed = [&](int n, int reps) -> double {
@@ -282,6 +321,6 @@ int run_prompt(std::vector<std::string> args) {
         std::printf("RESULT PASS\n");
         return 0;
     }
-    std::printf("usage: forward_tests prompt identity [short|long] | prompt speed [n ..] [reps=N] [chunk=N]\n");
+    std::printf("usage: forward_tests prompt identity [short|long] | prompt speed [n ..] [reps=N] [chunk=N] [ab=hc2]\n");
     return 2;
 }

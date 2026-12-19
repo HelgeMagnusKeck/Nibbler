@@ -304,6 +304,7 @@ int compare_sections(const std::vector<Section>& got, const std::vector<Section>
 // ---- prompt_r16 (hc.h Read::R16): read_chunk with BF16 streams. Logical row r takes input row r % kInRows of a case,
 // its streams rounded to BF16 (rows from kInRows on: R and y scaled by 0.75, so they differ from the first copy).
 constexpr int kR16Rows = 640;   // more than one sub-chunk of 256 and of 512 rows
+constexpr int kHc2Levels = 2;  // Read::hc2 levels checked (hc.h)
 uint16_t host_bf16(float v) {
     const __nv_bfloat16 h = __float2bfloat16_rn(v);
     return *reinterpret_cast<const uint16_t*>(&h);
@@ -349,7 +350,7 @@ In16 make_in16(const Inputs& in, int in_rows) {
 // Logical rows `rows` (buffer row j = rows[j]) in calls of `per_call` rows, each call read_chunk(ncap) on its own
 // slice of the buffers. w_in aliases w_out (as in the engine); y and mixed are apart (the engine's cY and cX).
 Out16 run16(const R16Bufs& b, const hc::Module& m, hc::Source src, const uint16_t* emb, const In16& h,
-            const std::vector<int>& rows, int per_call, int ncap) {
+            const std::vector<int>& rows, int per_call, int ncap, int hc2 = 0) {
     const int n = (int)rows.size();
     std::vector<uint16_t> hR((size_t)n * hc::kWidth);
     std::vector<float> hy((size_t)n * hc::kHidden), hw(n * 4);
@@ -377,7 +378,7 @@ Out16 run16(const R16Bufs& b, const hc::Module& m, hc::Source src, const uint16_
         rd.m = m, rd.src = src, rd.R = nullptr, rd.R16 = b.R + j0 * hc::kWidth, rd.y = b.y + j0 * hc::kHidden;
         rd.w_in = b.w + j0 * 4, rd.w_out = b.w + j0 * 4, rd.emb = emb, rd.ids = b.ids + j0, rd.ids_stride = 1;
         rd.mixed = b.mixed + j0 * hc::kHidden, rd.mixed_bf16 = b.xb + j0 * hc::kHidden, rd.mixed_f16 = b.xh + j0 * hc::kHidden;
-        rd.nrows = b.nrows + k, rd.work = b.cwork;
+        rd.nrows = b.nrows + k, rd.work = b.cwork, rd.hc2 = hc2;
         CK(hc::read_chunk(rd, ncap, nullptr, true));
     }
     CK(cudaDeviceSynchronize());
@@ -408,6 +409,7 @@ int main(int argc, char** argv) {
     const bool prof = argc > 2 && std::strcmp(argv[1], "prof") == 0;
     bool quick = false, chunks = true, cspeed = false, e4 = false, nocheck = false, embspeed = false, r16 = false, plain = false;
     int cs_rows = 4096;                // chunkspeed rows=N
+    int hc2_a = 0, hc2_b = -1;         // chunkspeed r16 hc2=N (the read with Read::hc2 = N), ab=N (both, in turn)
     const char* dump_path = nullptr;   // dump <file> / cmpdump <file>
     bool cmpdump = false;
     for (int i = 1; i < argc; ++i) {
@@ -416,6 +418,8 @@ int main(int argc, char** argv) {
             nocheck |= std::strcmp(argv[i], "nocheck") == 0, embspeed |= std::strcmp(argv[i], "embspeed") == 0,
             r16 |= std::strcmp(argv[i], "r16") == 0, plain |= std::strcmp(argv[i], "plain") == 0;
         if (std::strncmp(argv[i], "rows=", 5) == 0) cs_rows = std::max(1, std::atoi(argv[i] + 5));
+        if (std::strncmp(argv[i], "hc2=", 4) == 0) hc2_a = std::atoi(argv[i] + 4);
+        if (std::strncmp(argv[i], "ab=", 3) == 0) hc2_b = std::atoi(argv[i] + 3);
         if (i + 1 < argc && (std::strcmp(argv[i], "dump") == 0 || std::strcmp(argv[i], "cmpdump") == 0))
             dump_path = argv[i + 1], cmpdump = argv[i][0] == 'c';
     }
@@ -902,6 +906,34 @@ int main(int argc, char** argv) {
                  "differ); 16-bit rows vs RN of f32 (%zu differ); vs the f32 chunk path on %d rows: %d rows differ, mixed RMS "
                  "of the difference at most %.2e of the row RMS, w at most %.2e apart (%s)", c.name, kR16Rows, bad, rbad,
                  xbad, kChunkRows, fdiff, worst, wworst, exact ? "must be equal" : "bound 5e-2");
+        // hc2 (hc.h Read::hc2, levels 1..kHc2Levels): the faster kernels of the R16 read. Same checks of a row's
+        // independence (one chunk vs shuffled 128-row chunks: every bit) and of the 16-bit rows; R' must equal the R16
+        // read's bit for bit (the same fold16), mixed and w are compared with it (other summation orders, approximate
+        // exp2 and reciprocal in the gates: bounds 1e-3 of the row RMS and 1e-5;
+        // a scale one ulp apart moves a few lo values across an f16 rounding step).
+        for (int lv = 1; lv <= kHc2Levels; ++lv) {
+            const Out16 a2 = run16(b16, *c.m, c.src, emb_d, h, iota(kR16Rows), kR16Rows, kR16Rows, lv);
+            const int bad2 = differ16(run16(b16, *c.m, c.src, emb_d, h, sh, 80, 128, lv), kR16Rows, a2, sh, inj);
+            size_t rbad2 = 0, xbad2 = 0;
+            double worst2 = 0, wworst2 = 0;
+            for (size_t k = 0; k < a2.R.size(); ++k) rbad2 += a2.R[k] != all.R[k];
+            for (int r = 0; r < kR16Rows; ++r) {
+                for (int d = 0; d < hc::kHidden; ++d) {
+                    const size_t k = (size_t)r * hc::kHidden + d;
+                    const __half hh = __float2half_rn(a2.mixed[k]);
+                    xbad2 += a2.xb[k] != host_bf16(a2.mixed[k]) || a2.xh[k] != *reinterpret_cast<const uint16_t*>(&hh);
+                }
+                std::vector<double> ref(all.mixed.begin() + (size_t)r * hc::kHidden, all.mixed.begin() + (size_t)(r + 1) * hc::kHidden);
+                worst2 = std::max(worst2, rms_rel(&a2.mixed[(size_t)r * hc::kHidden], ref.data(), hc::kHidden));
+                if (inj)
+                    for (int i = 0; i < 4; ++i) wworst2 = std::max(wworst2, (double)std::fabs(a2.w[r * 4 + i] - all.w[r * 4 + i]));
+            }
+            ck.check(bad2 == 0 && rbad2 == 0 && xbad2 == 0 && worst2 < 1e-3 && wworst2 < 1e-5,
+                     "%-5s hc2=%d: %d rows in one chunk vs shuffled in 128-row chunks (%d rows differ); R' vs the R16 read (%zu "
+                     "differ); 16-bit rows vs RN of f32 (%zu differ); mixed vs the R16 read: RMS of the difference at most %.2e "
+                     "of the row RMS (bound 1e-3), w at most %.2e apart (bound 1e-5)", c.name, lv, kR16Rows, bad2, rbad2, xbad2,
+                     worst2, wworst2);
+        }
     }
     // Virtual ids (hc.h, design vision 2.2): a read whose rows carry ids kVocab + k (k: a staged row of Read::emb_x,
     // device memory, in a shuffled order) must equal bit for bit the same read with those rows' content placed at
@@ -1152,26 +1184,74 @@ int main(int argc, char** argv) {
         }
         CK(cudaMemcpy(nr, &kRows, 4, cudaMemcpyHostToDevice));
         const int kReads = 4;
+        // ab=N (with r16): the hc2 = N read too (Read::hc2), timed in turn with the R16 read (A B B A, several rounds: the
+        // GPU's clock moves with heat and with the other jobs of the day)
+        std::vector<int> variants{r16 ? hc2_a : 0};
+        if (r16 && hc2_b >= 0) variants.push_back(hc2_b);
         for (const bool pdl : {true, false}) {
             if (pdl && plain) continue;   // plain: only the graph without PDL (per-kernel times in Nsight Systems)
-            cudaGraph_t gr;
-            cudaGraphExec_t ge;
-            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-            for (int i = 0; i < kReads; ++i) {
-                hc::Read rd{};
-                rd.m = mods[i % kCopies], rd.src = hc::Source::kFold, rd.R = R, rd.y = yx, rd.w_in = w;
-                rd.mixed = yx, rd.w_out = w, rd.nrows = nr, rd.work = cw;
-                if (r16) rd.R = nullptr, rd.R16 = R16, rd.mixed = nullptr, rd.mixed_bf16 = xb, rd.mixed_f16 = xh;
-                CK(hc::read_chunk(rd, kRows, st, pdl));
+            std::vector<cudaGraph_t> gr(variants.size());
+            std::vector<cudaGraphExec_t> ge(variants.size());
+            for (size_t v = 0; v < variants.size(); ++v) {
+                CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                for (int i = 0; i < kReads; ++i) {
+                    hc::Read rd{};
+                    rd.m = mods[i % kCopies], rd.src = hc::Source::kFold, rd.R = R, rd.y = yx, rd.w_in = w;
+                    rd.mixed = yx, rd.w_out = w, rd.nrows = nr, rd.work = cw;
+                    if (r16) rd.R = nullptr, rd.R16 = R16, rd.mixed = nullptr, rd.mixed_bf16 = xb, rd.mixed_f16 = xh;
+                    rd.hc2 = variants[v];
+                    CK(hc::read_chunk(rd, kRows, st, pdl));
+                }
+                CK(cudaStreamEndCapture(st, &gr[v]));
+                CK(cudaGraphInstantiate(&ge[v], gr[v], 0));
             }
-            CK(cudaStreamEndCapture(st, &gr));
-            CK(cudaGraphInstantiate(&ge, gr, 0));
-            auto t = fix::time_ms([&] { CK(cudaGraphLaunch(ge, st)); }, 5, st);
-            const double us = t.first * 1e3 / kReads;
-            std::printf("RESULT hc chunk%s rows %d  %-5s  best %8.1f us per read (%.3f us per row)  median %8.1f us\n",
-                        r16 ? " r16" : "", kRows, pdl ? "PDL" : "graph", us, us / kRows, t.second * 1e3 / kReads);
-            CK(cudaGraphExecDestroy(ge));
-            CK(cudaGraphDestroy(gr));
+            std::vector<std::vector<double>> best(variants.size()), med(variants.size());
+            const int rounds = variants.size() > 1 ? 4 : 1;
+            for (int rnd = 0; rnd < rounds; ++rnd)
+                for (int k = 0; k < (variants.size() > 1 ? 4 : 1); ++k) {
+                    const size_t v = variants.size() > 1 ? (size_t)((k == 1 || k == 2) ? 1 : 0) : 0;
+                    auto t = fix::time_ms([&] { CK(cudaGraphLaunch(ge[v], st)); }, variants.size() > 1 ? 3 : 5, st);
+                    best[v].push_back(t.first * 1e3 / kReads), med[v].push_back(t.second * 1e3 / kReads);
+                }
+            std::vector<double> m(variants.size());
+            for (size_t v = 0; v < variants.size(); ++v) {
+                std::sort(best[v].begin(), best[v].end());
+                std::sort(med[v].begin(), med[v].end());
+                const double us = best[v].front();
+                m[v] = med[v][med[v].size() / 2];
+                std::printf("RESULT hc chunk%s%s rows %d  %-5s  best %8.1f us per read (%.3f us per row)  median %8.1f us\n",
+                            r16 ? " r16" : "", variants[v] ? (" hc2=" + std::to_string(variants[v])).c_str() : "", kRows,
+                            pdl ? "PDL" : "graph", us, us / kRows, m[v]);
+            }
+            if (variants.size() > 1)
+                std::printf("RESULT hc chunk hc2=%d / hc2=%d  %-5s  median %.3f  best %.3f\n", variants[1], variants[0],
+                            pdl ? "PDL" : "graph", m[1] / m[0], best[1].front() / best[0].front());
+            // HC_CTIME=1 with a build that defines HC_CHUNK_TIMER (chunk.cu): where thread 0 of the CTAs spends its time
+            if (std::getenv("HC_CTIME") && hc::detail::chunk_timer_offset())
+                for (size_t v = 0; v < variants.size(); ++v) {
+                    uint8_t* tp = static_cast<uint8_t*>(cw) + hc::detail::chunk_timer_offset();
+                    CK(cudaMemset(tp, 0, 4 * 16 * 8));
+                    CK(cudaGraphLaunch(ge[v], st));
+                    CK(cudaStreamSynchronize(st));
+                    std::vector<uint64_t> ts(4 * 16);
+                    CK(cudaMemcpy(ts.data(), tp, ts.size() * 8, cudaMemcpyDeviceToHost));
+                    static const char* kn[4] = {"prep", "down", "lo", "up"};
+                    const double subs = (double)kReads * ((kRows + 255) / 256);
+                    for (int k = 0; k < 4; ++k) {
+                        const double n = (double)ts[k * 16 + 15];
+                        double sum = 0;
+                        std::printf("  CTIME hc2=%d %-4s %5.1f CTAs per sub-chunk, us per CTA by phase:", variants[v], kn[k], n / subs);
+                        for (int i = 0; i < 12; ++i) {
+                            if (ts[k * 16 + i]) std::printf(" %d:%.2f", i, ts[k * 16 + i] * 1e-3 / n);
+                            sum += ts[k * 16 + i] * 1e-3 / n;
+                        }
+                        std::printf("  sum %.2f\n", sum);
+                    }
+                }
+            for (size_t v = 0; v < variants.size(); ++v) {
+                CK(cudaGraphExecDestroy(ge[v]));
+                CK(cudaGraphDestroy(gr[v]));
+            }
         }
         if (r16) {
             CK(cudaFree(R16));

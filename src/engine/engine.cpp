@@ -26,6 +26,8 @@
 #include "src/engine/cache.h"
 #include "src/engine/core.h"
 #include "src/engine/generate.h"
+#include "src/gpu/gpu.h"
+#include "src/json/writer.h"
 #include "src/server/engine_api.h"
 #include "src/server/routes.h"
 
@@ -35,8 +37,45 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 // Snapshot pool entries (design A17; ~77 MB of pinned host memory each): -1 lets the core choose (32, or 64 with an auto
-// KV pool that grew and RAM to spare; core.cpp kSnapAuto*). NIBBLER_SNAPSHOTS overrides it.
+// KV pool that grew and pinned room to spare, fewer when it is short; memplan.h kSnapAuto*). NIBBLER_SNAPSHOTS
+// overrides it.
 constexpr int kDefaultSnapshots = -1;
+
+// A start that runs out of memory with auto pools tries again with smaller ones, at most this many times: the memory
+// plan works from what Windows says, and a machine can still have less than it says (2026-12-18: a 128 GB machine
+// with an 80 GiB share failed at the first kernel after the pinned allocations with 64 snapshots and ran with 32).
+constexpr int kMemoryRetries = 2;
+
+// The core's options for the server's settings (Engine::open and Engine::plan).
+engine::CoreOptions core_options(const Settings& s) {
+    engine::CoreOptions o;
+    if (!s.model_dir.empty()) o.model_dir = s.model_dir;
+    if (!s.drafter_dir.empty()) o.drafter_dir = s.drafter_dir;
+    if (!s.w4_file.empty()) o.w4_file = s.w4_file;
+    o.slots = std::clamp(s.slots, 1, engine::kMaxWindowSlots);
+    o.max_context = std::max(256, s.max_context / 256 * 256);
+    o.kv_gib = s.kv_gib > 0 ? s.kv_gib : 0.0;   // 0: auto (memplan.h kKvAuto*)
+    if (s.prompt_chunk > 0) o.prompt_chunk = s.prompt_chunk;   // Core::open refuses a non-bucket
+    if (s.prompt_r16) o.prompt_r16 = 1;   // else -1: NIBBLER_PROMPT_R16 decides (default off)
+    if (s.prompt_hc2) o.prompt_hc2 = 1;   // else -1: NIBBLER_PROMPT_HC2 decides (default off)
+    if (s.prompt_gdnc) o.prompt_gdnc = 1;   // else -1: NIBBLER_PROMPT_GDNC decides (off by default)
+    if (s.prompt_k4x2 >= 0) o.prompt_k4x2 = s.prompt_k4x2;   // else NIBBLER_PROMPT_K4X2 (on by default)
+    if (s.prompt_a16) o.prompt_a16 = 1;     // else -1: NIBBLER_PROMPT_A16 decides (off by default)
+    if (s.copy_wide >= 0) o.wide = s.copy_wide;   // else -1: NIBBLER_COPY_WIDE decides (off by default)
+    if (s.host_cache_gib >= 0) o.host_cache_gib = s.host_cache_gib;   // else NIBBLER_HOST_CACHE_GIB (off)
+    if (s.qsa_key16) o.qsa_key16 = 1;     // else -1: NIBBLER_QSA_KEY16 decides (off by default)
+    if (s.prompt_k8_min >= 0) o.prompt_k8_min = s.prompt_k8_min;   // else NIBBLER_PROMPT_K8_MIN / 4,096
+    // stage-2 groups: the gated set (core.h kStageServe; NIBBLER_KV8 adds or drops kv8) unless NIBBLER_STAGE2 /
+    // NIBBLER_STAGE choose
+    o.stage2 = (std::getenv("NIBBLER_STAGE2") || std::getenv("NIBBLER_STAGE"))
+                   ? -1
+                   : static_cast<int>(engine::serve_stage2() | (s.kv8 ? engine::kStageKv8 : 0u));
+    o.snapshots = kDefaultSnapshots;
+    if (const char* e = std::getenv("NIBBLER_SNAPSHOTS")) o.snapshots = std::clamp(std::atoi(e), 0, 4096);
+    o.chunk_parts = o.slots > 1;
+    o.multi_draft = o.slots > 1;
+    return o;
+}
 
 // NIBBLER_TRACE=<file> (measurement only, off by default): one line per launch-thread iteration, appended to the
 // file whenever the batch falls idle, so no round waits for the file. It shows the host time of a round besides
@@ -229,34 +268,28 @@ public:
 private:
     void run(std::promise<std::string>& ready) {
         engine::Core::pin_launch_thread();
-        engine::CoreOptions o;
-        if (!settings_.model_dir.empty()) o.model_dir = settings_.model_dir;
-        if (!settings_.drafter_dir.empty()) o.drafter_dir = settings_.drafter_dir;
-        if (!settings_.w4_file.empty()) o.w4_file = settings_.w4_file;
-        o.slots = std::clamp(settings_.slots, 1, engine::kMaxWindowSlots);
-        o.max_context = std::max(256, settings_.max_context / 256 * 256);
-        o.kv_gib = settings_.kv_gib > 0 ? settings_.kv_gib : 0.0;   // 0: auto (core.cpp kKvAuto*)
-        if (settings_.prompt_chunk > 0) o.prompt_chunk = settings_.prompt_chunk;   // Core::open refuses a non-bucket
-        if (settings_.prompt_r16) o.prompt_r16 = 1;   // else -1: NIBBLER_PROMPT_R16 decides (default off)
-        if (settings_.prompt_gdnc) o.prompt_gdnc = 1;   // else -1: NIBBLER_PROMPT_GDNC decides (off by default)
-        if (settings_.prompt_k4x2 >= 0) o.prompt_k4x2 = settings_.prompt_k4x2;   // else NIBBLER_PROMPT_K4X2 (on by default)
-        if (settings_.prompt_a16) o.prompt_a16 = 1;     // else -1: NIBBLER_PROMPT_A16 decides (off by default)
-        if (settings_.copy_wide >= 0) o.wide = settings_.copy_wide;   // else -1: NIBBLER_COPY_WIDE decides (off by default)
-        if (settings_.host_cache_gib >= 0) o.host_cache_gib = settings_.host_cache_gib;   // else NIBBLER_HOST_CACHE_GIB (off)
-        if (settings_.qsa_key16) o.qsa_key16 = 1;     // else -1: NIBBLER_QSA_KEY16 decides (off by default)
-        if (settings_.prompt_k8_min >= 0) o.prompt_k8_min = settings_.prompt_k8_min;   // else NIBBLER_PROMPT_K8_MIN / 4,096
-        // stage-2 groups: the gated set (core.h kStageServe; NIBBLER_KV8 adds or drops kv8) unless NIBBLER_STAGE2 /
-        // NIBBLER_STAGE choose
-        o.stage2 = (std::getenv("NIBBLER_STAGE2") || std::getenv("NIBBLER_STAGE")) ? -1 : static_cast<int>(engine::serve_stage2() | (settings_.kv8 ? engine::kStageKv8 : 0u));
-        o.snapshots = kDefaultSnapshots;
-        if (const char* e = std::getenv("NIBBLER_SNAPSHOTS")) o.snapshots = std::clamp(std::atoi(e), 0, 4096);
-        o.chunk_parts = o.slots > 1;
-        o.multi_draft = o.slots > 1;
+        engine::CoreOptions o = core_options(settings_);
         std::string err;
-        core_ = engine::Core::open(o, &err);
-        if (!core_) {
-            ready.set_value(err.empty() ? std::string("the engine did not start") : err);
-            return;
+        for (int attempt = 0;; ++attempt) {
+            engine::OpenInfo info;
+            core_ = engine::Core::open(o, &err, &info);
+            if (core_) break;
+            // Out of memory with an auto pool: the same start with smaller auto pools (half the KV pool, half the
+            // snapshots, never below memplan's floor and minimum); anything else, or nothing left to shrink, fails.
+            const double kv_next = std::max(engine::kKvAutoFloorGiB, std::floor(info.kv_gib / 2));
+            const int snap_next = std::max(engine::kSnapAutoMin, info.snapshots / 2);
+            const bool shrinks = (info.kv_auto && kv_next < info.kv_gib) || (info.snapshots_auto && snap_next < info.snapshots);
+            if (attempt >= kMemoryRetries || !info.planned || !engine::memory_failure(err) || !shrinks) {
+                ready.set_value(err.empty() ? std::string("the engine did not start") : err);
+                return;
+            }
+            if (info.kv_auto) o.kv_auto_max = kv_next;
+            if (info.snapshots_auto) o.snapshots_auto_max = snap_next;
+            std::fprintf(stderr, "engine: the start ran out of memory (%s); starting again with a smaller conversation "
+                                 "cache: at most %.0f GiB of KV pool (was %.2f) and %d snapshots (was %d)\n",
+                         err.c_str(), info.kv_auto ? kv_next : info.kv_gib, info.kv_gib,
+                         info.snapshots_auto ? snap_next : info.snapshots, info.snapshots);
+            std::fflush(stderr);
         }
         n_ctx_ = std::min(core_->max_context(), core_->kv_tokens());
         cache_ = std::make_unique<engine::ConvCache>(*core_);
@@ -449,6 +482,53 @@ private:
 };
 
 }  // namespace
+
+std::string Engine::plan(const Settings& s, double device_before) {
+    engine::MemoryReport r;
+    std::string err;
+    const bool made = engine::Core::plan(core_options(s), device_before, &r, &err);
+    std::string out(16384, '\0');
+    json::Writer w(out.data(), out.size());
+    auto sys = [&](const SystemMemory& m) {
+        w.key("system").begin_object();
+        w.key("gpuShare").unsigned_integer(m.share).key("gpuShareUsed").unsigned_integer(m.share_used);
+        w.key("sharedGpuMemory").unsigned_integer(m.shared_segment).key("sharedGpuMemoryUsed").unsigned_integer(m.shared_used);
+        w.key("ramTotal").unsigned_integer(m.ram_total).key("ramFree").unsigned_integer(m.ram_free);
+        w.key("ramInstalled").unsigned_integer(m.ram_installed);
+        w.end_object();
+    };
+    w.begin_object().key("format").integer(1);
+    if (!made) {
+        w.key("ok").boolean(false).key("error").string(err);
+        if (auto m = gpu::system_memory()) sys(*m);
+    } else {
+        const engine::PoolPlan& p = r.pool;
+        w.key("ok").boolean(p.ok).key("error").string(p.error);
+        sys(r.system);
+        w.key("need").begin_object();
+        w.key("device").number(p.device_bytes + r.device_before).key("deviceWeights").number(r.device_weights);
+        w.key("deviceEngine").number(r.device_engine).key("deviceVision").number(r.device_before);
+        w.key("pinned").number(p.pinned_bytes).key("pinnedTables").number(r.pinned_tables);
+        w.key("pinnedSnapshots").number(r.pinned_snapshots).key("pinnedHostTier").number(r.pinned_host);
+        w.key("pinnedBuffers").number(r.pinned_buffers);
+        w.key("freeShare").number(p.free_share).key("pinnedRoom").number(std::isfinite(p.pinned_room) ? p.pinned_room : -1.0);
+        w.end_object();
+        w.key("plan").begin_object();
+        w.key("kvGib").number(p.kv_gib).key("kvAuto").boolean(p.kv_auto).key("kvTokens").integer(r.kv_tokens);
+        w.key("snapshots").integer(p.snapshots).key("snapshotsAuto").boolean(p.snapshots_auto);
+        w.key("context").integer(r.max_context).key("slots").integer(r.slots);
+        w.key("why").string(p.why);
+        w.end_object();
+        w.key("advice").begin_object();
+        w.key("minShareGb").integer(p.advice.min_gb).key("maxShareGb").integer(p.advice.max_gb);
+        w.key("installedGib").number(p.advice.installed_gib).key("text").string(p.advice_text);
+        w.end_object();
+    }
+    w.end_object();
+    if (!w.ok()) return "{\"format\":1,\"ok\":false,\"error\":\"the plan did not fit its buffer\"}";
+    out.resize(w.size());
+    return out;
+}
 
 Result<std::unique_ptr<Engine>> Engine::open(const Settings& s) {
     auto e = std::make_unique<RealEngine>(s);

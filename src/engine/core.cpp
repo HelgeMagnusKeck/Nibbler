@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "src/engine/kernels.h"
+#include "src/engine/memplan.h"
 #include "src/gpu/arena.h"
 #include "src/gpu/gpu.h"
 #include "src/gpu/kernels.h"
@@ -244,24 +245,7 @@ constexpr W4Known kW4Known[] = {
 };
 constexpr const char* kW4DefaultSkip = "gdn_out,shared,attn_o@11,attn_o@15,attn_o@19";
 
-// Auto KV pool (CoreOptions::kv_gib 0, the server's default; 2026-12-10, branch pr-kvauto): the conversation cache keeps
-// idle conversations in the pool until it is full, so its size decides how many long conversations resume in ~60 ms
-// instead of a cold read (4 GiB = 197,376 tokens for all of them; five conversations of 47K tokens pushed the first
-// out). The pool starts at the minimum and takes the free share above the block and the reserve (the display's
-// surfaces and the driver's reserve, ~2.3 GiB of a 32 GiB share, plus room for other programs), up to the maximum:
-// a 32 GiB share keeps 4 GiB, a 64 GiB share gets 16 (789,504 tokens). With a larger pool more conversations stay,
-// so the auto snapshot count doubles when the free RAM has room for it.
-// When even the minimum does not fit, the pool gives way down to the floor: the vision tower and its picture cache
-// (1.7 GiB, loaded before the engine) leave a 32 GiB share too little for a 4 GiB pool. The headroom is what the
-// driver keeps beyond what the adapter counter shows: 2026-12-11, 32 GiB share with images, a 28.69 GiB block with
-// 0.43 GiB of the free share left over spilled 0.33 GiB, so ~0.76 GiB; 1 GiB keeps a margin.
-constexpr double kKvAutoMinGiB = 4.0;
-constexpr double kKvAutoMaxGiB = 16.0;
-constexpr double kKvAutoReserveGiB = 6.0;
-constexpr double kKvAutoFloorGiB = 1.0;
-constexpr double kKvAutoHeadroomGiB = 1.0;
-constexpr int kSnapAuto = 32;
-constexpr int kSnapAutoLarge = 64;
+// The auto KV pool and the auto snapshot pool: memplan.h (kKvAuto*, kSnapAuto*), sized in configure().
 
 kern::ProdMatrix bf16_matrix(const void* w, int M, int K) {
     return kern::ProdMatrix{kern::WFmt::bf16, M, K, kern::prod_chains(kern::WFmt::bf16, M, K), w, nullptr, 1.f};
@@ -347,6 +331,9 @@ struct Core::Impl {
     // every other chunk graph keeps f32. cr16_only: no graph uses f32 streams (no NVFP4 chunks, score mode on K8), so
     // the streams buffer has BF16 size; else it has f32 size and the K8 chunks use its first half.
     bool prompt_r16 = false, cr16_only = false, r16_asked = false;
+    // prompt_hc2 (CoreOptions::prompt_hc2, NIBBLER_PROMPT_HC2; 2026-12-18): the hc reads of the prompt_r16 chunks at
+    // hc::Read::hc2 = this level (0: off; src/kern/hc README "hc2")
+    int hc2 = 0, hc2_asked = 0;
     // prompt_k8_min (2026-12-10, branch pr-k8min): reads shorter than this run NVFP4 chunks (g_chunk4 / g_part4, the
     // windows' bits). K8 saves ~5 % of the read, a few ms below 4K tokens, while a short prompt read on K8 changes
     // the text the model writes and measured 4 % fewer drafter tokens per round on new code (9 texts, A B B A).
@@ -454,6 +441,16 @@ struct Core::Impl {
     bool key16 = false;
     uint8_t* ikey16 = nullptr;
     bool kv_auto = false;                     // CoreOptions::kv_gib 0: the pool sized from the free share (kKvAuto*)
+    // The memory plan (memplan.h, configure()): the machine's numbers it was made from, its choice, and the block's
+    // bytes besides the weights (with the pool). plan_only: Core::plan, no CUDA; device_before: the bytes the server
+    // takes before the engine that the counters do not show yet (Core::plan: the vision tower).
+    SystemMemory sys;
+    PoolPlan pool;
+    size_t block_mine = 0;
+    bool planned = false;
+    bool plan_only = false;
+    double device_before = 0;
+    double pinned_tables = 0, pinned_buffers = 0, weights_device = 0, engine_device = 0;
     bool kv8 = false;                         // stage-2 group kv8: int8 KV pages (qsa.h), fixed at start
     int kvq = 0;                              // gate emulation of kv8 in BF16 pages (NIBBLER_KV8_EMU=<group>), 0 = off
     // gate emulation of D3 (NIBBLER_GATE_DFAKE, score mode in the prompt form; tests/gate README "D3 again"): dfa the
@@ -677,7 +674,7 @@ struct Core::Impl {
     int fam_kernels[kFamilies]{};
 
     Result<void> init();
-    Result<void> check_ram(const load::LoadPlan& plan);
+    Result<load::LoadPlan> configure();
     void snap_layout();
     Result<void> layout(bool dry, size_t* total);
     Result<void> relayout();
@@ -740,11 +737,10 @@ struct Core::Impl {
 
 // ------------------------------------------------------------------------------------------------ start-up
 
-Result<void> Core::Impl::init() {
-    const auto t0 = Clock::now();
-    auto d = gpu::start();
-    if (!d) return std::unexpected(d.error());
-    dev = *d;
+// Everything decided before a byte is allocated: the options, the load plan (file headers only), the block's buffers
+// (a dry layout) and the memory plan (memplan.h) from `sys`. No CUDA call, so Core::plan runs it without a context.
+// pool.ok false: the plan's error says why the machine has no room (the caller decides what to do with it).
+Result<load::LoadPlan> Core::Impl::configure() {
     if (opt.slots < 1 || opt.slots > 64) return fail("slots must be 1..64, not {}", opt.slots);
     if (opt.max_context < 256 || opt.max_context % 256) return fail("max_context must be a multiple of 256");
     load::LoadOptions lo;
@@ -817,7 +813,8 @@ Result<void> Core::Impl::init() {
         if (head_approx < 0 || head_approx > kern::kHead2ApproxMax)
             return fail("NIBBLER_HEAD_APPROX: {} (0..{})", e, kern::kHead2ApproxMax);
     }
-    FP4_TRY(w4_open());   // may switch dense_w4 off (no valid side file): before anything is sized for it
+    FP4_TRY(w4_open());   // may switch dense_w4 off (no valid side file): before anything is sized for it (plan_only:
+                          // the file's presence, no hash)
     if (opt.prompt_k8 >= 0) prompt_k8 = w4 && opt.prompt_k8 > 0;
     else {
         const char* e = std::getenv("NIBBLER_PROMPT_K8");
@@ -860,6 +857,13 @@ Result<void> Core::Impl::init() {
         r16_asked = e && std::string_view(e) == "1";
     }
     prompt_r16 = prompt_k8 && r16_asked;
+    if (opt.prompt_hc2 >= 0) hc2_asked = opt.prompt_hc2 > 0 ? hc::kHc2Level : 0;
+    else if (const char* e = std::getenv("NIBBLER_PROMPT_HC2"); e && *e) {
+        const int lvl = std::atoi(e);
+        if (lvl < 0 || lvl > hc::kHc2Level) return fail("NIBBLER_PROMPT_HC2: {} (0, 1, or a level up to {})", e, hc::kHc2Level);
+        hc2_asked = lvl == 1 ? hc::kHc2Level : lvl;
+    }
+    hc2 = prompt_r16 ? hc2_asked : 0;
     // the NVFP4 chunks (k8_min > 0) and score mode's decode form read f32 streams
     cr16_only = prompt_r16 && k8_min == 0 && (!opt.score || score_k8);
     if (const char* e = std::getenv("NIBBLER_A8_OUT"); e && std::string_view(e) == "0") a8_out = false;
@@ -914,7 +918,6 @@ Result<void> Core::Impl::init() {
     if (opt.snapshots == 0) host_gib = 0;   // the host tier keeps conversations of the cache, which needs snapshots
     auto plan = load::make_plan(lo);
     if (!plan) return fail_with("plan", plan.error());
-    FP4_TRY(check_ram(*plan));
     ld_pages = opt.max_context / 256;
     ld_scores = (opt.max_context / 4 + 3) & ~3;
     if (const char* fq = std::getenv("NIBBLER_GATE_FAKEQ"); std::getenv("NIBBLER_GATE_NULL") || (fq && *fq))
@@ -944,38 +947,64 @@ Result<void> Core::Impl::init() {
     }
     // bytes of the pool per page: the KV page, and with Key16 its copy's block (kept inside kv_gib)
     const double kv_page_cost = static_cast<double>(page_b) + (key16 ? static_cast<double>(qsa::kK16Page) : 0.0);
-    kv_auto = opt.kv_gib <= 0;
-    if (kv_auto) opt.kv_gib = kKvAutoMinGiB;   // grown below, once the block's other buffers are known
-    kv_pages = static_cast<int>(opt.kv_gib * kGiB / kv_page_cost);
+    // The block without the pool (a dry layout with no pages: the pool is pages x kv_page_cost on top), the pinned
+    // RAM besides the snapshot pool (the plan's mapped regions: n-gram table and embedding, ~20.3 GiB; the loader's
+    // read ring, the token history and the small regions), then the plan.
+    kv_pages = 0;
+    size_t mine0 = 0;
+    FP4_TRY(layout(true, &mine0));
+    snap_layout();
+    weights_device = static_cast<double>(plan->device_bytes());
+    pinned_tables = static_cast<double>(plan->mapped_bytes());
+    pinned_buffers = static_cast<double>(plan->options.slots) * plan->options.block_bytes +
+                     static_cast<double>(opt.slots) * opt.max_context * 4 + 64.0 * 1024 * 1024;
+    PoolAsk ask;
+    ask.device_fixed = weights_device + static_cast<double>(mine0) + static_cast<double>(16ull << 20);
+    ask.device_before = device_before;
+    ask.page_cost = kv_page_cost;
+    ask.pinned_tables = pinned_tables;
+    ask.pinned_buffers = pinned_buffers;
+    ask.pinned_host = host_gib * kGiB;
+    ask.snapshot_bytes = static_cast<double>(snap_bytes);
+    ask.kv_gib = opt.kv_gib > 0 ? opt.kv_gib : 0.0;
+    ask.snapshots = snap_auto ? -1 : opt.snapshots;
+    if (opt.kv_auto_max > 0) ask.kv_auto_max = opt.kv_auto_max;
+    if (opt.snapshots_auto_max > 0) ask.snapshots_auto_max = opt.snapshots_auto_max;
+    pool = plan_pool(sys, ask);
+    kv_auto = pool.kv_auto;
+    opt.kv_gib = pool.kv_gib;
+    opt.snapshots = pool.snapshots;   // at least kSnapAutoMin when auto: the dry layout's snapshot staging stays right
+    kv_pages = pool.kv_pages;
+    planned = true;
+    if (!pool.ok) return plan;
     if (static_cast<double>(kv_pages) * page_b < 433.0 * 1024 * 1024)
         return fail("kv_gib {} is too small (the expert re-layout borrows 433 MiB of the pool)", opt.kv_gib);
+    FP4_TRY(layout(true, &block_mine));   // the block with the pool
+    engine_device = static_cast<double>(block_mine) + static_cast<double>(16ull << 20);
+    return plan;
+}
+
+Result<void> Core::Impl::init() {
+    const auto t0 = Clock::now();
+    auto d = gpu::start();
+    if (!d) return std::unexpected(d.error());
+    dev = *d;
+    // An open that failed before in this thread (the server's retry after an out-of-memory) may have left its error in
+    // the last-error slot, where a later cudaGetLastError() would find it.
+    (void)cudaGetLastError();
     // The kernels' own start-up first: whatever device memory it takes (hc::setup: ~38 MB, measured 2026-12-08)
-    // then counts before the arena, whose placement check expects the dedicated counter to grow by the arena alone.
+    // then counts before the plan and the arena, whose placement check expects the dedicated counter to grow by the
+    // arena alone.
     FP4_CUDA(hc::setup());
     FP4_CUDA(ple::setup());
-    size_t mine = 0;
-    FP4_TRY(layout(true, &mine));
+    auto sm = gpu::system_memory();
+    if (!sm) return std::unexpected(sm.error());
+    sys = *sm;
+    auto plan = configure();
+    if (!plan) return std::unexpected(plan.error());
+    if (!pool.ok) return std::unexpected(Error{pool.error});   // a sentence for people: no prefix
     const size_t weights = plan->device_bytes();
-    if (kv_auto) {   // kKvAuto*: the free share above the block (with the minimum pool) and the reserve
-        auto used = gpu::adapter_dedicated_used();
-        if (!used) return std::unexpected(used.error());
-        const double free_share = dev.share_bytes > *used ? static_cast<double>(dev.share_bytes - *used) : 0.0;
-        const double spare = free_share - static_cast<double>(weights + mine + (16ull << 20)) - kKvAutoReserveGiB * kGiB;
-        const double short_by = static_cast<double>(weights + mine + (16ull << 20)) + kKvAutoHeadroomGiB * kGiB - free_share;
-        if (spare > 0) {
-            opt.kv_gib = std::min(kKvAutoMaxGiB, kKvAutoMinGiB + spare / kGiB);
-            kv_pages = static_cast<int>(opt.kv_gib * kGiB / kv_page_cost);
-            FP4_TRY(layout(true, &mine));   // the block again, with the larger pool
-        } else if (short_by > 0) {   // the minimum pool does not fit: it gives way down to the floor
-            opt.kv_gib = std::max(kKvAutoFloorGiB, kKvAutoMinGiB - short_by / kGiB);
-            kv_pages = static_cast<int>(opt.kv_gib * kGiB / kv_page_cost);
-            FP4_TRY(layout(true, &mine));   // the block again, with the smaller pool
-        }
-        if (snap_auto && opt.kv_gib > kKvAutoMinGiB) {   // the larger snapshot pool only if the RAM has room for it
-            opt.snapshots = kSnapAutoLarge;
-            if (!check_ram(*plan)) opt.snapshots = kSnapAuto;
-        }
-    }
+    const size_t mine = block_mine;
     auto a = gpu::Arena::create(weights + mine + (16ull << 20));
     if (!a) return std::unexpected(a.error());   // its messages are for people (the share too small): no prefix
     arena = std::move(*a);
@@ -1145,6 +1174,10 @@ Result<void> Core::Impl::init() {
         report += std::format("prompt_r16: the K8 prompt chunks keep the streams in BF16 ({}; y rounded to BF16 where "
                               "read), the NVFP4 chunks and windows f32\n",
                               cr16_only ? "streams buffer at BF16 size" : "in the f32 streams buffer");
+    if (hc2)
+        report += std::format("prompt_hc2: the hc reads of those chunks run the faster kernels (level {})\n", hc2);
+    else if (hc2_asked)
+        report += "prompt_hc2: off (it needs prompt_r16)\n";
     if (chunk_cap && a16_asked && (!prompt_k8 || !kv8))
         report += std::format("prompt_a16: off, it runs in the K8 prompt chunks on kv8 pages only ({} is off)\n",
                               !kv8 ? "kv8" : "prompt_k8");
@@ -1187,6 +1220,10 @@ Result<void> Core::Impl::init() {
                                   : std::string(),
                           opt.snapshots, snap_bytes / 1048576.0, opt.snapshots * double(snap_bytes) / kGiB,
                           parts_note, have_multi ? ", multi-slot drafter" : "");
+    report += std::format("memory plan: {}; the machine: share {:.2f} GiB ({:.2f} used), shared GPU memory {:.2f} GiB "
+                          "({:.2f} used), Windows RAM {:.2f} GiB ({:.2f} free)\n",
+                          pool.why, sys.share / kGiB, sys.share_used / kGiB, sys.shared_segment / kGiB,
+                          sys.shared_used / kGiB, sys.ram_total / kGiB, sys.ram_free / kGiB);
     if (host_n)
         report += std::format("host tier: {} blocks = {} tokens ({:.2f} GiB pinned Windows RAM), a snapshot takes {} blocks\n",
                               host_n, static_cast<int64_t>(host_n) * 256, host_n * double(page_b) / kGiB,
@@ -1215,30 +1252,6 @@ void Core::Impl::snap_layout() {
     snap_off_dtag = o;
     if (drafter) o += al(kern::kDraftRingTagBytes);
     snap_bytes = o;
-}
-
-// The pinned Windows RAM the start takes (the plan's mapped regions: n-gram table and embedding, ~20.3 GiB; the
-// snapshot pool, ~2.4 GiB; the loader's read ring and the token history), checked against the free RAM before the
-// first allocation, so a machine without the room gets a plain message instead of a CUDA error halfway through the
-// load. Pinned pages cannot be paged out, so only what Windows can hand over at once counts (ullAvailPhys).
-Result<void> Core::Impl::check_ram(const load::LoadPlan& plan) {
-    snap_layout();
-    const double tables = static_cast<double>(plan.mapped_bytes());
-    // the host tier's blocks count with the snapshots: both hold conversations of the cache
-    const double snaps = static_cast<double>(opt.snapshots) * static_cast<double>(snap_bytes) + host_gib * kGiB;
-    const double other = static_cast<double>(plan.options.slots) * plan.options.block_bytes +
-                         static_cast<double>(opt.slots) * opt.max_context * 4 + 64.0 * 1024 * 1024;
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof ms;
-    if (!GlobalMemoryStatusEx(&ms)) return {};   // no answer: the allocations themselves decide
-    const double need = tables + snaps + other, avail = static_cast<double>(ms.ullAvailPhys);
-    if (need <= avail) return {};
-    return fail("not enough free memory (RAM) for the model: it keeps {:.1f} GiB in Windows memory ({:.1f} GiB of "
-                "tables, {:.1f} GiB of conversation snapshots, {:.1f} GiB of buffers), but only {:.1f} GiB of the "
-                "{:.1f} GiB that Windows has are free. Close other programs and start again. If that is not enough, "
-                "give the GPU a smaller memory share so Windows keeps more of the RAM: NVIDIA app > System > Advanced "
-                "> GPU memory (at least 32 GB stays needed), then restart the computer",
-                need / kGiB, tables / kGiB, snaps / kGiB, other / kGiB, avail / kGiB, ms.ullTotalPhys / kGiB);
 }
 
 namespace {
@@ -2110,6 +2123,7 @@ Result<void> Core::Impl::w4_open() {
     };
     std::error_code ec;
     if (!std::filesystem::is_regular_file(p, ec)) return off(std::format("side file {} not found", p.string()));
+    if (plan_only) return {};   // Core::plan: the sizes do not depend on the hash, and hashing takes seconds
     const auto t = Clock::now();
     const std::string got = sha256_file(p);
     std::string what, want;
@@ -2655,6 +2669,9 @@ Result<void> Core::Impl::convert_stage2() {
         std::fprintf(stderr, "prompt_r16: K8 prompt chunks keep the streams in BF16 (y rounded to BF16 where read)\n");
     else if (r16_asked)
         std::fprintf(stderr, "prompt_r16: off (it needs prompt_k8, which is off)\n");
+    hc2 = prompt_r16 ? hc2 : 0;
+    if (hc2) std::fprintf(stderr, "prompt_hc2: the K8 prompt chunks' hc reads run the faster kernels (level %d)\n", hc2);
+    else if (hc2_asked) std::fprintf(stderr, "prompt_hc2: off (it needs prompt_r16 and prompt_k8)\n");
     if (k4x2)
         std::fprintf(stderr, "prompt_k4x2: %s\n", prompt_k8 ? "K8 prompt chunks run the routed experts as k4x2 (two NVFP4 terms)"
                                                           : "off (it needs prompt_k8, which is off)");
@@ -3006,6 +3023,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         hc::Read rd{};
         rd.m = m, rd.src = src, rd.R = r16 ? nullptr : cR, rd.y = cY, rd.w_in = cWv, rd.emb = embed;
         rd.R16 = r16 ? cR16 : nullptr;
+        rd.hc2 = r16 ? hc2 : 0;   // prompt_hc2: the faster chunk kernels (hc.h Read::hc2)
         rd.emb_x = emb_x;   // image rows: ids >= kVocab (job_fill_chunk)
         rd.ids = cctl_gpu->ids, rd.ids_stride = 1;
         rd.mixed = f32 ? cX : nullptr, rd.w_out = cWv, rd.nrows = nlive, rd.work = hc_cwork;
@@ -4211,15 +4229,53 @@ Core::~Core() {
     }
 }
 
-std::unique_ptr<Core> Core::open(const CoreOptions& options, std::string* error) {
+std::unique_ptr<Core> Core::open(const CoreOptions& options, std::string* error, OpenInfo* info) {
     auto impl = std::make_unique<Impl>();
     impl->opt = options;
-    if (auto r = impl->init(); !r) {
+    auto r = impl->init();
+    if (info) {
+        info->planned = impl->planned;
+        info->kv_gib = impl->pool.kv_gib, info->kv_auto = impl->pool.kv_auto;
+        info->snapshots = impl->pool.snapshots, info->snapshots_auto = impl->pool.snapshots_auto;
+    }
+    if (!r) {
         if (error) *error = r.error().message;
         return nullptr;
     }
     if (options.verbose) std::printf("%s", impl->report.c_str());
     return std::unique_ptr<Core>(new Core(std::move(impl)));
+}
+
+bool Core::plan(const CoreOptions& options, double device_before, MemoryReport* out, std::string* error) {
+    auto impl = std::make_unique<Impl>();
+    impl->opt = options;
+    impl->plan_only = true;
+    impl->device_before = device_before;
+    auto sm = gpu::system_memory();
+    if (!sm) {
+        if (error) *error = sm.error().message;
+        return false;
+    }
+    impl->sys = *sm;
+    auto lp = impl->configure();
+    if (!lp) {
+        if (error) *error = lp.error().message;
+        return false;
+    }
+    const Impl& m = *impl;
+    MemoryReport r;
+    r.system = m.sys;
+    r.pool = m.pool;
+    r.device_weights = m.weights_device;
+    // without the pool's final layout (a plan that failed): the block less the weights
+    r.device_engine = m.pool.ok ? m.engine_device : m.pool.device_bytes - m.weights_device;
+    r.device_before = device_before;
+    r.pinned_tables = m.pinned_tables, r.pinned_buffers = m.pinned_buffers, r.pinned_host = m.host_gib * kGiB;
+    r.pinned_snapshots = static_cast<double>(m.pool.snapshots) * static_cast<double>(m.snap_bytes);
+    r.kv_tokens = m.pool.kv_pages * 256;
+    r.max_context = m.opt.max_context, r.slots = m.opt.slots;
+    *out = std::move(r);
+    return true;
 }
 
 int Core::pin_launch_thread() {
@@ -4342,6 +4398,7 @@ static bool fail_out(const Error& e, std::string* error) {
 unsigned Core::stage2() const { return impl_->stage2g; }
 bool Core::prompt_k8() const { return impl_->prompt_k8; }
 bool Core::prompt_r16() const { return impl_->prompt_r16; }
+int Core::prompt_hc2() const { return impl_->hc2; }
 int Core::prompt_k8_min() const { return impl_->prompt_k8 ? impl_->k8_min : 0; }
 
 bool Core::score(int slot, std::span<const int32_t> tokens, std::span<const int32_t> gather, ScoreRows* out,

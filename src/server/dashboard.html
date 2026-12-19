@@ -53,9 +53,11 @@ button { font: inherit; color: inherit; }
 /* header */
 header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 24px; padding: 2px 0 12px; margin-bottom: 14px;
   border-bottom: 1px solid var(--border); }
-/* The title: the name alone, as text in the text colour (no picture). */
+/* The title: the mark, the nibble grid, left of the name, both in the text colour. The mark's geometry is the app's
+   icon (Nibbler-App tools/make-icons.py, docs/readme/mark.py), cropped to the glyph and as tall as the name's capitals. */
 .brand { flex: none; display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 100%; color: var(--ink); }
-.brand h1 { margin: 0; font: 600 21px/1 var(--sans); letter-spacing: 0.01em; }
+.brand h1 { display: flex; align-items: center; gap: 9px; margin: 0; font: 600 21px/1 var(--sans); letter-spacing: 0.01em; }
+.brand .mark { width: 15px; height: 15px; flex: none; fill: currentColor; }
 .side { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; margin-left: auto; min-width: 0; }
 .side .line { display: flex; align-items: center; gap: 12px; min-width: 0; max-width: 100%; }
 .model { color: var(--ink-2); font: 13px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -252,7 +254,7 @@ dialog .err { color: var(--critical-text); font-size: 12.5px; min-height: 18px; 
 <div class="wrap" id="nibbler-dashboard">
   <header class="top">
     <div class="brand">
-      <h1>Nibbler</h1>
+      <h1><svg class="mark" viewBox="120 120 784 784" aria-hidden="true"><rect x="120" y="120" width="332" height="332" rx="90"/><rect x="572" y="120" width="332" height="332" rx="90"/><rect x="120" y="572" width="332" height="332" rx="90"/><rect x="602" y="602" width="272" height="272" rx="60" fill="none" stroke="currentColor" stroke-width="60"/></svg>Nibbler</h1>
     </div>
     <div class="side">
       <div class="line">

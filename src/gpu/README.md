@@ -20,6 +20,7 @@ Build: `build.cmd <name> src/gpu` (with `src/json+src/model+src/load+tests/load`
 | `check(cudaError_t, what)`, `FP4_CUDA(expr)` | A CUDA status as a `Result`. |
 | `process_memory()` | This process's `\GPU Process Memory(pid_N_luid_..)\Dedicated Usage` (in the share) and `Shared Usage` (Windows RAM, includes all pinned/mapped memory), filtered to CUDA's adapter. |
 | `adapter_dedicated_used()` | All processes' dedicated usage of the adapter. |
+| `system_memory()` | The machine's memory for the start's plan (src/engine memplan.h), without a CUDA context: DXGI's dedicated video memory (the share) and shared system memory (the GPU's shared segment, a fixed fraction of Windows' RAM that mapped memory has to fit) of the NVIDIA adapter (CUDA's after `start()`, else the one with the largest share), the adapter's Dedicated and Shared Usage, Windows' RAM and its free part (`GlobalMemoryStatusEx`), the modules (`GetPhysicallyInstalledSystemMemory`). |
 | `pin_launch_thread(preferred = 19)` | Calling thread onto one X925 core by CPU set (`SetThreadSelectedCpuSets`, highest `EfficiencyClass`), `THREAD_PRIORITY_HIGHEST` (base 10). Returns the logical processor. |
 | `PowerGate::open()` | Display-state and suspend/resume callbacks (`PowerSettingRegisterNotification(GUID_CONSOLE_DISPLAY_STATE)`, `PowerRegisterSuspendResumeNotification`). `gpu_allowed()` is false from display-off or suspend until display-on or resume: start no new GPU work then (S15 checklist 2; the 0x19C crashes). |
 

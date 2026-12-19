@@ -4,6 +4,12 @@ add_executable(engine_mrope_tests mrope_tests.cpp)
 target_link_libraries(engine_mrope_tests PRIVATE fp4_engine_mrope)
 target_compile_definitions(engine_mrope_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
 
+# engine_memplan_tests: the start's memory plan (src/engine/memplan.h) on made-up machines: the auto KV and snapshot
+# pools, the pinned-RAM test against the free RAM and the GPU's shared segment, the GPU share advice, the retry rule.
+# CPU only, no model.
+add_executable(engine_memplan_tests memplan_tests.cpp)
+target_link_libraries(engine_memplan_tests PRIVATE fp4_engine_memplan)
+
 # engine_routes_tests: the model view's host parts (src/engine/route_rows.h, src/server/routes.h): which window row's
 # experts belong to which token, and the route log's since rules, ring and seqlocks. CPU only, no model.
 add_executable(engine_routes_tests routes_tests.cpp)

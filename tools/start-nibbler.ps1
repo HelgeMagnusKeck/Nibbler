@@ -10,7 +10,10 @@
 #   start-nibbler.ps1 -KvGib 4         memory for the conversation cache in GiB; 0 (default): auto, 4 GiB plus the free
 #                                      GPU share above the model and a reserve, at most 16 (64 GB share: 16); less than
 #                                      4 when even that does not fit (a 32 GB share with the image support: 3.7)
-#   start-nibbler.ps1 -ModelDir <dir>  another checkpoint folder (e.g. NVIDIA's 4 shards); drafter and W4 from the root
+#   start-nibbler.ps1 -ModelDir <dir>  another checkpoint folder (e.g. NVIDIA's 4 shards); drafter and W4 from the root;
+#                                      installed: settings.json "modelDir", the model folder the installer's -ModelDir
+#                                      or the Nibbler app's setup chose
+#   start-nibbler.ps1 -PrintOnly       prints nibbler.exe's arguments and starts nothing (for tests)
 #   start-nibbler.ps1 -W4File <path>   another dense W4 side file (dense-nvfp4.safetensors), e.g. this machine's own
 #   start-nibbler.ps1 -PromptChunk 16384  long prompts in 16K chunks (maybe 1-2 % faster reading, ~1.2 GB more GPU memory)
 #   start-nibbler.ps1 -Kv8             the conversation cache as 8-bit codes (long prompts read faster, writing about the same)
@@ -41,10 +44,12 @@
 # Installed by installer\install.ps1 (bin\nibbler.exe next to this script): that nibbler.exe, the model files in
 # models\, the defaults from settings.json (the options above still win), the log in logs\nibbler-<port>.log.
 # settings.json keys, as the Nibbler app's settings page writes them: port, ctx, slots, listen, apiKey, kvGib, w4File,
+# modelDir (the folder that holds the checkpoint's files when they are not in models\qwen4-nvfp4: --model-dir),
 # promptK8 ("on"/"off"), alias, images (false: --no-vision), imageMaxPixels, imageCacheMib, imageFetch (false:
 # --no-image-fetch), thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists), buildInfo,
 # promptChunk (16384: long prompts in 16K chunks, ~1.2 GB more GPU memory; absent or 0: the server's 8,192), kv8 (true:
 # the conversation cache as 8-bit codes), promptR16 (true: long prompts' inner streams in 16-bit, --prompt-r16),
+# promptHc2 (true: with promptR16 the faster hyper-connection kernels, --prompt-hc2),
 # promptGdnc (true: prompts read with the GDN scan in chunked form, --prompt-gdnc), promptK4x2 (false: --no-prompt-k4x2; on by default),
 # promptA16 (true: --prompt-a16), promptK8Min (tokens, --prompt-k8-min;
 # absent: the server's 4,096), copyWide (rows, --copy-wide; absent or 0: off), snapStride (tokens, --snap-stride;
@@ -71,6 +76,8 @@ param(
                                 # the same; installed: settings.json "kv8": true
     [switch]$PromptR16,         # long prompts keep the hyper-connection streams in 16-bit (--prompt-r16): faster reading,
                                 # slightly other numbers; installed: settings.json "promptR16": true
+    [switch]$PromptHc2,         # with -PromptR16: those prompts' hyper-connection reads run the faster kernels
+                                # (--prompt-hc2); installed: settings.json "promptHc2": true
     [switch]$PromptGdnc,        # prompts read with the GDN scan in chunked form on tensor cores (--prompt-gdnc, under
                                 # test); installed: settings.json "promptGdnc": true
     [switch]$NoPromptK4x2,      # prompts' routed experts with 8-bit inputs, not two 4-bit terms (--no-prompt-k4x2;
@@ -88,7 +95,8 @@ param(
     [switch]$QsaKey16,          # decode selects from a 16-bit copy of the attention index keys (--qsa-key16): faster
                                 # writing at long context, same tokens; installed: settings.json "qsaKey16": true
     [switch]$Fake,              # tests only: the fake engine (no GPU, no weights; it still reads the tokenizer)
-    [switch]$Minimized          # the server window starts minimized
+    [switch]$Minimized,         # the server window starts minimized
+    [switch]$PrintOnly          # tests only: print nibbler.exe's arguments, start nothing
 )
 
 $Repo = Split-Path -Parent $PSScriptRoot
@@ -111,6 +119,7 @@ if ($Installed) {
         if (-not $PSBoundParameters.ContainsKey('Listen') -and $s.listen) { $Listen = [string]$s.listen }
         if (-not $PSBoundParameters.ContainsKey('ApiKey') -and $s.apiKey) { $ApiKey = [string]$s.apiKey }
         if (-not $PSBoundParameters.ContainsKey('W4File') -and $s.w4File) { $W4File = [string]$s.w4File }
+        if (-not $PSBoundParameters.ContainsKey('ModelDir') -and $s.modelDir) { $ModelDir = [string]$s.modelDir }
         if (-not $PSBoundParameters.ContainsKey('PromptK8') -and $s.promptK8 -in 'on', 'off') { $PromptK8 = [string]$s.promptK8 }
         # The rest of nibbler.exe's options, under the names the Nibbler app's settings page writes; a key that is
         # absent leaves the server's default (0 is a value: thinkingLoop 0 and answerRoom 0 turn those off)
@@ -128,6 +137,7 @@ if ($Installed) {
         if (-not $PSBoundParameters.ContainsKey('PromptChunk') -and $null -ne $s.promptChunk) { $PromptChunk = [int]$s.promptChunk }
         if (-not $PSBoundParameters.ContainsKey('Kv8') -and $s.kv8 -eq $true) { $Kv8 = $true }
         if (-not $PSBoundParameters.ContainsKey('PromptR16') -and $s.promptR16 -eq $true) { $PromptR16 = $true }
+        if (-not $PSBoundParameters.ContainsKey('PromptHc2') -and $s.promptHc2 -eq $true) { $PromptHc2 = $true }
         if (-not $PSBoundParameters.ContainsKey('PromptGdnc') -and $s.promptGdnc -eq $true) { $PromptGdnc = $true }
         if (-not $PSBoundParameters.ContainsKey('NoPromptK4x2') -and $s.promptK4x2 -eq $false) { $NoPromptK4x2 = $true }
         if (-not $PSBoundParameters.ContainsKey('PromptA16') -and $s.promptA16 -eq $true) { $PromptA16 = $true }
@@ -162,8 +172,19 @@ if (-not $Installed) {
     $buildName = 'build ' + (Split-Path -Leaf $buildDir)
 }
 
+# The model folder (settings.json "modelDir" or -ModelDir) holds the checkpoint; without it there is nothing to load,
+# and the copy in models\ was removed when the folder was chosen: say so instead of starting a server that fails
+if ($ModelDir -and -not (Test-Path -LiteralPath $ModelDir -PathType Container)) {
+    Write-Host "The model folder $ModelDir was not found." -ForegroundColor Red
+    if ($Installed) {
+        Write-Host "Connect its drive, or choose the model's folder again: the Nibbler app's setup, or the installer with" -ForegroundColor Yellow
+        Write-Host "-ModelDir <folder> (-NoModelDir puts the model back into $(Join-Path $PSScriptRoot 'models'))." -ForegroundColor Yellow
+    }
+    exit 1
+}
+
 # ---- Already running? -------------------------------------------------------
-$owner = Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue | Select-Object -First 1
+$owner = if ($PrintOnly) { $null } else { Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue | Select-Object -First 1 }
 if ($owner) {
     $p = Get-Process -Id $owner.OwningProcess -ErrorAction SilentlyContinue
     if ($p -and $p.ProcessName -eq 'nibbler') {
@@ -174,7 +195,7 @@ if ($owner) {
     exit 1
 }
 # Other LLM servers hold GPU memory that Nibbler needs: say so, the log shows if it failed.
-$others = @(Get-Process llama-server, basalt, nibbler -ErrorAction SilentlyContinue)
+$others = if ($PrintOnly) { @() } else { @(Get-Process llama-server, basalt, nibbler -ErrorAction SilentlyContinue) }
 foreach ($o in $others) { Write-Host "Note: $($o.ProcessName) (PID $($o.Id)) is running and uses GPU memory." -ForegroundColor Yellow }
 
 # ---- Start it in its own window -----------------------------------------------
@@ -185,6 +206,7 @@ if ($KvGib -gt 0) { $serverArgs += ' --kv-gib ' + $KvGib.ToString([Globalization
 if ($PromptChunk -gt 0) { $serverArgs += ' --prompt-chunk ' + $PromptChunk }
 if ($Kv8) { $serverArgs += ' --kv8' }
 if ($PromptR16) { $serverArgs += ' --prompt-r16' }
+if ($PromptHc2) { $serverArgs += ' --prompt-hc2' }
 if ($PromptGdnc) { $serverArgs += ' --prompt-gdnc' }
 if ($NoPromptK4x2) { $serverArgs += ' --no-prompt-k4x2' }
 if ($PromptA16) { $serverArgs += ' --prompt-a16' }
@@ -193,13 +215,18 @@ if ($SnapStride -gt 0) { $serverArgs += ' --snap-stride ' + $SnapStride }
 if ($QsaKey16) { $serverArgs += ' --qsa-key16' }
 if ($PromptK8Min -ge 0) { $serverArgs += ' --prompt-k8-min ' + $PromptK8Min }
 if ($HostCacheGib -gt 0) { $serverArgs += ' --host-cache-gib ' + $HostCacheGib.ToString([Globalization.CultureInfo]::InvariantCulture) }
-# the fake engine takes only the tokenizer's folder; the real one the models root (qwen4-nvfp4, dflash2, w4)
-if ($Fake) { $serverArgs = '--fake ' + $serverArgs; if ($Installed) { $serverArgs += ' --model-dir ' + (Q (Join-Path $models 'qwen4-nvfp4')) } }
-elseif ($Installed) { $serverArgs += ' --models ' + (Q $models) }
-if (-not $Installed -and $Models) {
-    if ($Fake) { $serverArgs += ' --model-dir ' + (Q (Join-Path $Models 'qwen4-nvfp4')) } else { $serverArgs += ' --models ' + (Q $Models) }
+# the fake engine takes only the tokenizer's folder (the checkpoint's: the model folder when there is one); the real
+# one the models root (qwen4-nvfp4, dflash2, w4)
+if ($Fake) {
+    $serverArgs = '--fake ' + $serverArgs
+    if ($ModelDir) { $serverArgs += ' --model-dir ' + (Q $ModelDir) }
+    elseif ($Installed) { $serverArgs += ' --model-dir ' + (Q (Join-Path $models 'qwen4-nvfp4')) }
+    elseif ($Models) { $serverArgs += ' --model-dir ' + (Q (Join-Path $Models 'qwen4-nvfp4')) }
 }
-# Another checkpoint folder (e.g. NVIDIA's 4-shard copy) with the models root's drafter and side file, for A/B runs
+elseif ($Installed) { $serverArgs += ' --models ' + (Q $models) }
+elseif ($Models) { $serverArgs += ' --models ' + (Q $Models) }
+# Another checkpoint folder with the models root's drafter and side file: the installation's model folder
+# (settings.json "modelDir"), or NVIDIA's 4-shard copy for A/B runs
 if ($ModelDir -and -not $Fake) { $serverArgs += ' --model-dir ' + (Q $ModelDir) }
 # A missing side file is not fatal, as in the Nibbler app: the server then reads the models root's own W4 file
 if ($W4File -and -not $Fake) {
@@ -207,6 +234,7 @@ if ($W4File -and -not $Fake) {
     else { Write-Host "Note: the W4 file $W4File does not exist; the server uses the one in its models folder." -ForegroundColor Yellow }
 }
 $serverArgs += $more
+if ($PrintOnly) { Write-Output "nibbler.exe $serverArgs"; exit 0 }
 $title = "Nibbler server :$Port"
 # The window's command: its title, the server with its output also in the log
 # -PromptK8 sets NIBBLER_PROMPT_K8 in the server's window only; empty leaves whatever this shell has

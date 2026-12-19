@@ -1,6 +1,7 @@
 # uninstall.ps1 - removes Nibbler: stops its server, removes the shortcuts and the program files, and the model
 # files too if asked (they are kept by default, so a new install needs no download). It removes only what the
-# installer put there. "Uninstall Nibbler.cmd" runs a copy of it from %TEMP%, so it can remove its own folder.
+# installer put there, and only in the install folder: a model folder outside it (settings.json "modelDir") is never
+# touched. "Uninstall Nibbler.cmd" runs a copy of it from %TEMP%, so it can remove its own folder.
 # Plain ASCII source; runs in Windows PowerShell 5.1 and pwsh 7.
 #   uninstall.ps1                        the installation this script is in, else %LOCALAPPDATA%\Nibbler; asks
 #   uninstall.ps1 -Target D:\Nibbler     another installation
@@ -75,8 +76,20 @@ if (@(Get-Process nibbler -ErrorAction SilentlyContinue | Where-Object { $_.Path
 }
 
 # ---- Keep the models? --------------------------------------------------------------------------------------------
+# Every file models.json names: "files", and each checkpoint it offers (whichever one is installed)
 $Files = @()
-try { $Files = @((Get-Content -Raw -LiteralPath (Join-Path $TargetFull 'models.json') | ConvertFrom-Json).files) } catch { }
+try {
+    $manifest = Get-Content -Raw -LiteralPath (Join-Path $TargetFull 'models.json') | ConvertFrom-Json
+    $seen = @{}
+    foreach ($f in @($manifest.files) + @($manifest.checkpoints.choices | ForEach-Object { $_.files })) {
+        if (-not $f) { continue }
+        $k = ('{0}\{1}' -f $f.dir, $f.name).ToLowerInvariant()
+        if (-not $seen.ContainsKey($k)) { $seen[$k] = $true; $Files += $f }
+    }
+} catch { }
+# The model folder, read before settings.json goes: it is outside the installation and stays
+$modelFolder = ''
+try { $modelFolder = [string](Get-Content -Raw -LiteralPath (Join-Path $TargetFull 'settings.json') -ErrorAction Stop | ConvertFrom-Json).modelDir } catch { }
 $modelsDir = Join-Path $TargetFull 'models'
 $modelBytes = [double]0
 foreach ($f in $Files) {
@@ -150,6 +163,9 @@ if ($remove) {
     Say ('  removed  the model files ({0:N1} GB)' -f ($modelBytes / 1GB))
 } elseif ($modelBytes -gt 0) {
     Say ('  kept     the model files in {0} ({1:N1} GB)' -f $modelsDir, ($modelBytes / 1GB))
+}
+if ($modelFolder -and (Test-Path -LiteralPath $modelFolder -PathType Container)) {
+    Say "  kept     the model folder ${modelFolder}: it is outside the installation; delete it yourself if you no longer need it"
 }
 
 if ((Test-Path -LiteralPath $TargetFull) -and -not @(Get-ChildItem -LiteralPath $TargetFull -Force).Count) {

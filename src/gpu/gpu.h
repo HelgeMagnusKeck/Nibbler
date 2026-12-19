@@ -12,6 +12,7 @@
 #include <string_view>
 
 #include "src/gpu/result.h"
+#include "src/gpu/system_memory.h"
 
 namespace fp4::gpu {
 
@@ -59,6 +60,11 @@ Result<MemoryCounters> process_memory();
 
 // All processes' dedicated usage of the CUDA adapter (\GPU Adapter Memory(luid_*)\Dedicated Usage).
 Result<uint64_t> adapter_dedicated_used();
+
+// The machine's memory for the start's plan (src/engine/memplan.h): the share and the shared segment (DXGI), what
+// all processes use of each (the adapter counters), the RAM Windows has and has free, the modules. Opens no CUDA
+// context: after start() it reads CUDA's adapter, before it (Core::plan) the NVIDIA adapter with the largest share.
+Result<SystemMemory> system_memory();
 
 // Puts the calling thread on one fast core (Cortex-X925; by CPU set, the soft form of affinity) and raises it to
 // THREAD_PRIORITY_HIGHEST (base priority 10, below the 11 that hurts the system; S15 2.10, checklist 5-6).

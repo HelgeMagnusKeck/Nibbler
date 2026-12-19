@@ -19,7 +19,51 @@ constexpr size_t kCwLo = kCwXg + (size_t)kSub * kWidth * 2;       // [kSub][256]
 constexpr size_t kCwScale = kCwLo + (size_t)kSub * kRank * 2;     // [kSub][4] f32 rsqrt(ms + eps)
 constexpr size_t kCwW = kCwScale + (size_t)kSub * 16;             // [kSub][4] f32 w_in (fold: up folds R)
 constexpr size_t kCwZ = kCwW + (size_t)kSub * 16;                 // [12 (segment, piece, parity)][kSub][256] f32 z partials
-constexpr size_t kCwBytes = kCwZ + (size_t)12 * kSub * kRank * 4;
+constexpr size_t kCwTimer = kCwZ + (size_t)12 * kSub * kRank * 4;   // HC_CHUNK_TIMER: [4 kernels][16] u64 phase sums
+#ifdef HC_CHUNK_TIMER
+constexpr size_t kCwBytes = kCwTimer + 4 * 16 * 8;
+#else
+constexpr size_t kCwBytes = kCwTimer;
+#endif
+
+// Phase timer (build with -DHC_CHUNK_TIMER, or define it above this line; README "Where the R16 chunk path's time
+// goes"): thread 0 of every CTA adds the %globaltimer time since its last stamp to phase i; at the end of the CTA the
+// sums go to the workspace ([kernel][16] u64: ns per phase, [15] = CTAs counted). The caller zeroes the area
+// (chunk_timer_offset) and reads it (`HC_CTIME=1 kern_hc_tests chunkspeed ...`). Without the macro nothing is compiled.
+#ifdef HC_CHUNK_TIMER
+__device__ __forceinline__ uint64_t ct_now() {
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)::"memory");
+    return t;
+}
+#define CT_DECL uint64_t ct_last = threadIdx.x == 0 ? ct_now() : 0, ct_acc[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+#define CT(i)                                 \
+    do {                                      \
+        if (threadIdx.x == 0) {               \
+            const uint64_t t_ = ct_now();     \
+            ct_acc[i] += t_ - ct_last;        \
+            ct_last = t_;                     \
+        }                                     \
+    } while (0)
+#define CT_END(kern, work)                                                                                        \
+    do {                                                                                                          \
+        if (threadIdx.x == 0) {                                                                                   \
+            unsigned long long* tp_ = reinterpret_cast<unsigned long long*>(static_cast<uint8_t*>(work) + kCwTimer) + 16 * (kern); \
+            for (int i_ = 0; i_ < 12; ++i_) atomicAdd(tp_ + i_, (unsigned long long)ct_acc[i_]);                  \
+            atomicAdd(tp_ + 15, 1ull);                                                                            \
+        }                                                                                                         \
+    } while (0)
+#else
+#define CT_DECL \
+    do {        \
+    } while (0)
+#define CT(i) \
+    do {      \
+    } while (0)
+#define CT_END(kern, work) \
+    do {                   \
+    } while (0)
+#endif
 
 __device__ __forceinline__ int live_rows(const Read& a, int ncap) {
     return min(max(*reinterpret_cast<const volatile int32_t*>(a.nrows), 0), ncap);
@@ -99,8 +143,10 @@ __global__ void __launch_bounds__(kPrepThreads) prep_kernel(const Read a, const 
     const int j = base + blockIdx.x, jl = blockIdx.x;
     uint8_t* ws = static_cast<uint8_t*>(a.work);
     pdl_trigger();
+    CT_DECL;
     pdl_wait();   // every CTA, also those without a row: the next kernel's wait must cover the kernels before this
     if (j >= live_rows(a, ncap)) return;
+    CT(0);
     const bool inj = a.m.inject != nullptr;
     uint16_t* xg = reinterpret_cast<uint16_t*>(ws + kCwXg) + (size_t)jl * kWidth;
     for (int b = warp; b < kCtas; b += kPrepThreads / 32) {
@@ -109,8 +155,10 @@ __global__ void __launch_bounds__(kPrepThreads) prep_kernel(const Read a, const 
         if (lane < o1 - o0) {
             float x[8];
             source8<R16>(a, j, fi, x);
-            if (a.src == Source::kEmbed) {   // each value is read and written by this lane only (fold: up stores R')
-                if constexpr (R16) {   // embedding values are BF16: exact
+            CT(1);
+            // each value is read and written by this lane only (fold: up stores R'; hc2: here, up reads it back)
+            if (a.src == Source::kEmbed || (R16 && a.hc2 && a.src == Source::kFold)) {
+                if constexpr (R16) {   // embedding values are BF16: exact; hc2: the bits of fold16
                     *reinterpret_cast<uint4*>(a.R16 + (size_t)j * kWidth + fi) =
                         make_uint4(pack_bf16(x[0], x[1]), pack_bf16(x[2], x[3]), pack_bf16(x[4], x[5]), pack_bf16(x[6], x[7]));
                 } else {
@@ -124,6 +172,7 @@ __global__ void __launch_bounds__(kPrepThreads) prep_kernel(const Read a, const 
 #pragma unroll
             for (int c = 0; c < 4; ++c) u[c] = o.u[c];
         }
+        CT(2);
         ss = warp_sum(ss);
         if (lane == 0) psq[b] = ss;
         if (inj)
@@ -132,6 +181,7 @@ __global__ void __launch_bounds__(kPrepThreads) prep_kernel(const Read a, const 
                 const float v = warp_sum(u[c]);
                 if (lane == 0) upart[b][c] = v;
             }
+        CT(3);
     }
     __syncthreads();   // also: every lane has read w_in before w_out (which may alias it) is written below
     if (tid < 4) {
@@ -151,6 +201,167 @@ __global__ void __launch_bounds__(kPrepThreads) prep_kernel(const Read a, const 
             for (int i = 0; i < kStreamCtas; ++i) part[c][i] = upart[kStreamCtas * c + i][tid];
         a.w_out[j * 4 + tid] = inject_weight(part, scale);
     }
+    CT(4);
+    CT_END(0, a.work);
+}
+
+// ---- prep2 (Read::hc2 >= 2, BF16 streams): one thread per 8 d of all four streams (y is read once, not once per
+// stream), CTA b takes rows b, b + G, ..: its threads keep the gains and the injection weights of their d in registers
+// and load the next row while they compute this one. It folds, stores R' (up only reads it), xg and the scales, and
+// gives the injection weights: prep's values in other summation orders (per thread 8 d, the warp's xor tree, the 8
+// warps in order).
+constexpr int kP2Threads = 256, kP2Ctas = 48;
+
+template <bool E4>
+__global__ void __launch_bounds__(kP2Threads, 1) prep2_kernel(const Read a, const int base, const int ncap) {
+    __shared__ float psq[kP2Threads / 32][4], pu[kP2Threads / 32][4], sc[4];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, d0 = 8 * tid;
+    uint8_t* ws = static_cast<uint8_t*>(a.work);
+    pdl_trigger();
+    CT_DECL;
+    const bool inj = a.m.inject != nullptr;
+    // The thread's constants: the gains of its 8 d in the four streams, and (as 16-bit pairs in the product's format)
+    // the injection weights [inject row][stream][pair].
+    float gn[4][8];
+    uint32_t iw[4][4][4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const uint4 gv = __ldg(reinterpret_cast<const uint4*>(a.m.norm + c * kHidden + d0));
+        const uint32_t gw[4] = {gv.x, gv.y, gv.z, gv.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) gn[c][2 * k] = gain(gw[k] & 0xFFFFu), gn[c][2 * k + 1] = gain(gw[k] >> 16);
+    }
+    if (inj) {
+#pragma unroll
+        for (int ci = 0; ci < 4; ++ci)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const size_t e = (size_t)ci * kWidth + c * kHidden + d0;
+                if constexpr (E4) {
+                    const uint8_t* p = reinterpret_cast<const uint8_t*>(a.m.inject);
+                    const uint2 cv = __ldg(reinterpret_cast<const uint2*>(p + e));
+                    const uint32_t sx = e4_scale2(__ldg(p + kE4Inj + e / 32));
+                    iw[ci][c][0] = e4_pair(cv.x, sx), iw[ci][c][1] = e4_pair(cv.x >> 16, sx);
+                    iw[ci][c][2] = e4_pair(cv.y, sx), iw[ci][c][3] = e4_pair(cv.y >> 16, sx);
+                } else {
+                    const uint4 iv = __ldg(reinterpret_cast<const uint4*>(a.m.inject + e));
+                    iw[ci][c][0] = iv.x, iw[ci][c][1] = iv.y, iw[ci][c][2] = iv.z, iw[ci][c][3] = iv.w;
+                }
+            }
+    }
+    pdl_wait();   // every CTA, also those without a row: the next kernel's wait must cover the kernels before this
+    CT(0);
+    const int live = min(live_rows(a, ncap), base + kSub);   // this sub-chunk's rows: [base, live)
+    const int step = gridDim.x;
+    int j = base + blockIdx.x;
+    if (j >= live) return;
+    // One row's inputs: y (8 f32), the four streams' 8 values (BF16 words; embed: the embedding row's), w_in.
+    struct In {
+        float y[8];
+        uint4 r[4];
+        float w[4];
+    };
+    auto load = [&](int jr, In& in) {
+        if (a.src == Source::kEmbed) {
+            const uint4 e = *reinterpret_cast<const uint4*>(embed_row(a, a.ids[(size_t)jr * a.ids_stride]) + d0);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) in.r[c] = e;
+            return;
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) in.r[c] = ldcg16(a.R16 + (size_t)jr * kWidth + c * kHidden + d0);
+        if (a.src == Source::kFold) {
+            ldcg8(a.y + (size_t)jr * kHidden + d0, in.y);
+            float4 w4 = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (lane == 0) w4 = ldcg4(a.w_in + jr * 4);   // one load per warp, handed to its lanes
+            in.w[0] = __shfl_sync(0xffffffffu, w4.x, 0), in.w[1] = __shfl_sync(0xffffffffu, w4.y, 0);
+            in.w[2] = __shfl_sync(0xffffffffu, w4.z, 0), in.w[3] = __shfl_sync(0xffffffffu, w4.w, 0);
+        }
+    };
+    In cur{}, nxt{};
+    load(j, cur);
+    CT(1);
+    for (; j < live; j += step) {
+        const int jl = j - base;
+        if (j + step < live) load(j + step, nxt);   // in flight while this row computes
+        CT(2);
+        float yb[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        if (a.src == Source::kFold)
+#pragma unroll
+            for (int k = 0; k < 8; ++k) yb[k] = round_bf16(cur.y[k]);
+        float ss[4], up4[4][4];   // up4[inject row][stream]
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            uint32_t rw[4] = {cur.r[c].x, cur.r[c].y, cur.r[c].z, cur.r[c].w};
+            if (a.src == Source::kFold) {   // the bits of fold16: the pack rounds
+#pragma unroll
+                for (int k = 0; k < 4; ++k)
+                    rw[k] = pack_bf16(__fmaf_rn(cur.w[c], yb[2 * k], bf_lo(rw[k])), __fmaf_rn(cur.w[c], yb[2 * k + 1], bf_hi(rw[k])));
+            }
+            if (a.src != Source::kStreams)
+                *reinterpret_cast<uint4*>(a.R16 + (size_t)j * kWidth + c * kHidden + d0) = make_uint4(rw[0], rw[1], rw[2], rw[3]);
+            float x[8];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) x[2 * k] = bf_lo(rw[k]), x[2 * k + 1] = bf_hi(rw[k]);
+            float q = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) q = __fmaf_rn(x[k], x[k], q);
+            ss[c] = q;
+            uint32_t xw[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) xw[k] = pack_x<E4>(__fmul_rn(x[2 * k], gn[c][2 * k]), __fmul_rn(x[2 * k + 1], gn[c][2 * k + 1]));
+            *reinterpret_cast<uint4*>(reinterpret_cast<uint16_t*>(ws + kCwXg) + (size_t)jl * kWidth + c * kHidden + d0) =
+                make_uint4(xw[0], xw[1], xw[2], xw[3]);
+            if (inj) {
+#pragma unroll
+                for (int ci = 0; ci < 4; ++ci) {
+                    float u = 0.f;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        u = __fmaf_rn(x_lo<E4>(iw[ci][c][k]), x_lo<E4>(xw[k]), u);
+                        u = __fmaf_rn(x_hi<E4>(iw[ci][c][k]), x_hi<E4>(xw[k]), u);
+                    }
+                    up4[ci][c] = u;
+                }
+            }
+        }
+        CT(3);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float v = warp_sum(ss[c]);
+            if (lane == 0) psq[warp][c] = v;
+        }
+        __syncthreads();
+        if (tid < 4) {
+            float sum = psq[0][tid];
+#pragma unroll
+            for (int i = 1; i < kP2Threads / 32; ++i) sum = __fadd_rn(sum, psq[i][tid]);
+            const float v = __frsqrt_rn(__fadd_rn(__fmul_rn(sum, 1.0f / kHidden), 1e-6f));
+            sc[tid] = v;
+            reinterpret_cast<float*>(ws + kCwScale)[jl * 4 + tid] = v;
+        }
+        __syncthreads();
+        if (inj) {
+#pragma unroll
+            for (int ci = 0; ci < 4; ++ci) {
+                float u = 0.f;
+#pragma unroll
+                for (int c = 0; c < 4; ++c) u = __fmaf_rn(sc[c], up4[ci][c], u);
+                u = warp_sum(u);
+                if (lane == 0) pu[warp][ci] = u;
+            }
+            __syncthreads();
+            if (tid < 4) {
+                float u = pu[0][tid];
+#pragma unroll
+                for (int i = 1; i < kP2Threads / 32; ++i) u = __fadd_rn(u, pu[i][tid]);
+                a.w_out[j * 4 + tid] = __fmul_rn(2.0f, sigmoid(__fmul_rn(u, 0.25f)));
+            }
+        }
+        cur = nxt;
+        CT(4);
+    }
+    CT_END(0, a.work);
 }
 
 // ---- down: CTA = 128 W_down rows x 64 sub-chunk rows x one K segment s x one chain parity h, 8 warps, warp tile
@@ -197,6 +408,7 @@ __global__ void __launch_bounds__(kDnThreads, 1) down_kernel(const Read a, const
     uint8_t* ws = static_cast<uint8_t*>(a.work);
     const uint8_t* down8 = reinterpret_cast<const uint8_t*>(a.m.down);
     pdl_trigger();
+    CT_DECL;
     const int x0 = (2 * c0) & ~7;   // E4: dexp[row][x] = exponent byte x0 + x of the row (8-byte pieces from x0)
     if constexpr (E4) {   // static weights: before the wait (the first group of cp.async; the main loop waits for it)
         const int np = (2 * c1 - x0 + 7) / 8;   // 11 or 12
@@ -207,6 +419,7 @@ __global__ void __launch_bounds__(kDnThreads, 1) down_kernel(const Read a, const
         cp_async_commit();
     }
     pdl_wait();
+    CT(0);
     const int all = live_rows(a, ncap), live = min(all - base, kSub);
     if (warp == 0) {
         const int cta = (blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
@@ -255,6 +468,7 @@ __global__ void __launch_bounds__(kDnThreads, 1) down_kernel(const Read a, const
 #pragma unroll
 #pragma unroll
     for (int k = 0; k < (S == 4 ? 2 : S - 1); ++k) load(k), cp_async_commit();
+    CT(1);
 
     const int wm = warp & 3, wn = warp >> 2;   // warp tile: W_down rows 32 wm .., columns 32 wn ..
     float* zp = reinterpret_cast<float*>(ws + kCwZ);
@@ -277,14 +491,20 @@ __global__ void __launch_bounds__(kDnThreads, 1) down_kernel(const Read a, const
                     if constexpr (S == 4) {   // E4: pairs of chunks per barrier
                         if ((k & 1) == 0) {
                             cp_async_wait_group<0>();
+                            CT(2);
                             __syncthreads();   // stages k, k + 1 are in for every thread; k - 2, k - 1 are free
+                            CT(3);
                             load(k + 2), cp_async_commit();
                             load(k + 3), cp_async_commit();
+                            CT(4);
                         }
                     } else {   // BF16 (3 stages): one chunk per barrier
                         cp_async_wait_group<S - 2>();
+                        CT(2);
                         __syncthreads();   // stage k is in for every thread; stage k - 1 is free for the next load
+                        CT(3);
                         load(k + S - 1), cp_async_commit();
+                        CT(4);
                     }
                     const uint8_t* sa = st + (k % D::kStages) * D::kStage;
                     uint4 a0[2], a1[2], b0[2], b1[2];
@@ -326,6 +546,7 @@ __global__ void __launch_bounds__(kDnThreads, 1) down_kernel(const Read a, const
                                 mma_x<E4>(leaf[mt][n], A, B);
                             }
                         }
+                    CT(5);
                     ++k;
                 }
             }
@@ -356,6 +577,7 @@ __global__ void __launch_bounds__(kDnThreads, 1) down_kernel(const Read a, const
                     break;
                 }
             }
+            CT(6);
         }
         // node: the half (parity h) of the z partial of (s, p). Lane value v: W_down row g (v = 0, 1) or g + 8
         // (v = 2, 3) of its m16 tile, column 2 t + (v & 1) of its n8 tile.
@@ -369,8 +591,10 @@ __global__ void __launch_bounds__(kDnThreads, 1) down_kernel(const Read a, const
                     const int jl = jl0 + 32 * wn + 8 * n + 2 * t + (v & 1), r = r0 + 32 * wm + 16 * mt + g + 8 * (v >> 1);
                     if (jl < live) zq[(size_t)jl * kRank + r] = node[mt][n][v];
                 }
+        CT(7);
     }
     cp_async_wait_all();
+    CT_END(1, a.work);
 }
 
 // ---- lo: one thread per (row, k): z from the six partials in order (each the sum of its even and odd half, the last
@@ -380,7 +604,9 @@ __global__ void __launch_bounds__(256) lo_kernel(const Read a, const int base, c
     const int e = blockIdx.x * 256 + threadIdx.x, jl = e / kRank;
     uint8_t* ws = static_cast<uint8_t*>(a.work);
     pdl_trigger();
+    CT_DECL;
     pdl_wait();
+    CT(0);
     const int live = min(live_rows(a, ncap) - base, kSub);
     // xg of this sub-chunk is consumed (down is done): drop it from L2 instead of writing it back.
     for (int l = e; l < live * (kWidth * 2 / 128); l += gridDim.x * 256) discard_l2(ws + kCwXg + (size_t)l * 128);
@@ -394,6 +620,8 @@ __global__ void __launch_bounds__(256) lo_kernel(const Read a, const int base, c
     __syncthreads();
     if (threadIdx.x < 96)
         discard_l2(ws + kCwZ + ((size_t)(threadIdx.x >> 3) * kSub * kRank + (size_t)jl * kRank) * 4 + 128 * (threadIdx.x & 7));
+    CT(1);
+    CT_END(2, a.work);
 }
 
 // ---- up with W_up in registers: warp w of CTA b holds the A fragments of quad q = b kUpWarps + w (its 16 tile rows,
@@ -437,7 +665,7 @@ __device__ __forceinline__ void cp_async8_hint(void* smem, const void* gmem, uin
                  : "memory");
 }
 
-template <bool E4, bool R16>
+template <bool E4, bool R16, int F = 0>
 __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const int base, const int ncap) {
     extern __shared__ __align__(16) uint8_t su[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
@@ -446,6 +674,7 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
     const int d0 = blockIdx.x * kUpD, dn = min(kUpD, kHidden - d0);   // the CTA's d values
     const uint8_t* ws = static_cast<const uint8_t*>(a.work);
     pdl_trigger();
+    CT_DECL;
     // A fragments of the quad (static weights: before the wait). Step s, k16 i: {row g, row g + 8} x {K 16 t + 4 i
     // .. + 1, + 2 .. + 3} of chunk s, as mma_chunk builds them.
     uint32_t af[4][4][4];
@@ -483,7 +712,9 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
     }
     const float glo = act ? gain(__ldg(a.m.norm + mc * kHidden + md)) : 0.f;
     const float ghi = act ? gain(__ldg(a.m.norm + (mc + 2) * kHidden + md)) : 0.f;
+    CT(0);
     pdl_wait();
+    CT(1);
     const int all = live_rows(a, ncap), live = min(all - base, kSub);
     if (live <= 0) return;
     // The rest of the next sub-chunk's rows into L2 (down took the first kPfDown), a share per tile: the L2 holds
@@ -499,7 +730,7 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
     const int rch = dn / 4;   // 16-byte chunks of R' per (row, stream)
     // Fold: prep left R as it was; this CTA folds its d range (R' = fma(w_in, y, R), the bits of source4) in shared
     // memory and stores R'. y may alias mixed: a tile's y is staged before any of its mixed values are written.
-    const bool fold = a.src == Source::kFold;
+    const bool fold = !F && a.src == Source::kFold;   // hc2 (F): prep stored R'
     auto load = [&](int tile) {
         if (tile < ntile) {
             uint8_t* sb = su + (tile & 1) * kUpStage;
@@ -535,9 +766,12 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
     const int dl = 4 * warp + (g & 3);   // d inside the CTA's range
     for (int tile = 0; tile < ntile; ++tile) {
         cp_async_wait_group<0>();
+        CT(2);
         __syncthreads();   // tile's stage is in for every thread; the other stage (tile - 1) is free
+        CT(3);
         load(tile + 1);
         prefetch_next(tile);
+        CT(4);
         const uint8_t* sb = su + (tile & 1) * kUpStage;
         const float* ss = reinterpret_cast<const float*>(sb + kUpS);
         if (fold) {
@@ -562,6 +796,7 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
                 }
             }
         }
+        CT(5);
         float d4[4][4];
 #pragma unroll
         for (int n = 0; n < 4; ++n)
@@ -584,7 +819,9 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
                     mma_x<E4>(d4[n], af[s][i], B);
                 }
         }
+        CT(6);
         if (fold) __syncthreads();   // every R' value of the tile is folded
+        CT(7);
         uint32_t ev[4][2];   // the lane's output word of row 8 n + 2 t + h: f32 bits (g < 4) or a 16-bit pair (g >= 4)
 #pragma unroll
         for (int n = 0; n < 4; ++n)
@@ -599,7 +836,8 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
                     const float* rr = reinterpret_cast<const float*>(sb + kUpLo) + r * kUpRStride + dl;
                     rlo = rr[mc * kUpD], rhi = rr[(mc + 2) * kUpD];
                 }
-                const float part = mixed_half(d4[n][h], d4[n][2 + h], rlo, rhi, ss[4 * r + mc], ss[4 * r + mc + 2], glo, ghi);
+                const float part = F ? mixed_half_fast(d4[n][h], d4[n][2 + h], rlo, rhi, ss[4 * r + mc], ss[4 * r + mc + 2], glo, ghi)
+                                     : mixed_half(d4[n][h], d4[n][2 + h], rlo, rhi, ss[4 * r + mc], ss[4 * r + mc + 2], glo, ghi);
                 const float other = __shfl_xor_sync(0xffffffffu, part, 16);
                 // Lanes g and g + 4 both hold the value of d = md (fadd is commutative): g < 4 give it as f32, g >= 4
                 // round it and give the 16-bit forms as pairs (d, d + 1) with the neighbour lane g ^ 1.
@@ -618,6 +856,7 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
         // values and words as before, only other stores.
         // R16: the warp's own 8-byte piece of each stream (kUpR16Stride): f32 of d 4 warp + 0, 1 in stream 0's piece,
         // + 2, 3 in stream 1's, the bf16 pairs in stream 2's, the f16 pairs in stream 3's.
+        CT(8);
         __syncwarp();
         uint32_t* sw = reinterpret_cast<uint32_t*>(su + (tile & 1) * kUpStage + kUpLo);
         constexpr int kSw = R16 ? kUpR16Stride : kUpRStride;
@@ -631,6 +870,7 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
 #pragma unroll
             for (int h = 0; h < 2; ++h) sw[(8 * n + 2 * t + h) * kSw + ew] = ev[n][h];
         __syncthreads();   // every warp's words are in; the stage is refilled only after the next tile's barrier
+        CT(9);
         static_assert(kUpThreads == kUpCols * kUpWarps, "one (row, quad) per thread");
         {
             const int row = tid / kUpWarps, qd = tid - row * kUpWarps, jl = kUpCols * tile + row;
@@ -654,7 +894,9 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
                 }
             }
         }
+        CT(10);
     }
+    CT_END(3, a.work);
 }
 
 }  // namespace
@@ -662,7 +904,8 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
 cudaError_t setup_chunk() {
     cudaError_t e;
     using UpK = void (*)(Read, int, int);
-    const UpK ups[] = {up_kernel<false, false>, up_kernel<true, false>, up_kernel<false, true>, up_kernel<true, true>};
+    const UpK ups[] = {up_kernel<false, false>, up_kernel<true, false>,   up_kernel<false, true>,
+                       up_kernel<true, true>,   up_kernel<false, true, 1>, up_kernel<true, true, 1>};
     for (UpK k : ups)
         if ((e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, kUpSmem)) != cudaSuccess) return e;
     if ((e = cudaFuncSetAttribute(down_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, Dn<false>::kSmem)) != cudaSuccess)
@@ -675,6 +918,9 @@ cudaError_t setup_chunk() {
 namespace fp4::hc {
 
 size_t chunk_workspace_bytes(int) { return detail::kCwBytes; }
+namespace detail {
+size_t chunk_timer_offset() { return kCwBytes > kCwTimer ? kCwTimer : 0; }
+}  // namespace detail
 
 cudaError_t read_chunk(const Read& r, int ncap, cudaStream_t stream, bool pdl) {
     using namespace detail;
@@ -684,10 +930,17 @@ cudaError_t read_chunk(const Read& r, int ncap, cudaStream_t stream, bool pdl) {
     auto prep = r.R16 ? (e4 ? prep_kernel<true, true> : prep_kernel<false, true>)
                       : (e4 ? prep_kernel<true, false> : prep_kernel<false, false>);
     auto up = r.R16 ? (e4 ? up_kernel<true, true> : up_kernel<false, true>) : (e4 ? up_kernel<true, false> : up_kernel<false, false>);
+    const int lv = r.R16 ? r.hc2 : 0;   // Read::hc2: 1 the fold in prep and the fast gates, 2 also prep2
+    if (lv >= 1) up = e4 ? up_kernel<true, true, 1> : up_kernel<false, true, 1>;
     cudaError_t e;
     for (int base = 0; base < ncap; base += kSub) {
         const int n = ncap - base < kSub ? ncap - base : kSub;
-        if ((e = launch(prep, dim3(n), kPrepThreads, 0, stream, pdl, r, base, ncap)) != cudaSuccess) return e;
+        if (lv >= 2) {   // hc2: rows b, b + G, .. per CTA
+            if ((e = launch(e4 ? prep2_kernel<true> : prep2_kernel<false>, dim3(n < kP2Ctas ? n : kP2Ctas), kP2Threads, 0, stream, pdl, r,
+                            base, ncap)) != cudaSuccess)
+                return e;
+        } else if ((e = launch(prep, dim3(n), kPrepThreads, 0, stream, pdl, r, base, ncap)) != cudaSuccess)
+            return e;
         const int dsmem = r.m.fmt == WFmt::kE4m3 ? Dn<true>::kSmem : Dn<false>::kSmem;
         if ((e = launch(HC_FMT(r, down_kernel), dim3(kRank / kDnRows, 2 * kSegs, (n + kDnCols - 1) / kDnCols), kDnThreads, dsmem,
                         stream, pdl, r, base, ncap)) != cudaSuccess)

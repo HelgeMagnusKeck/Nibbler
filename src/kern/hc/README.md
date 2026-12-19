@@ -443,3 +443,77 @@ down 28.9, prep 23.1, lo 4.5 us (sum 103; the DRAM floor of R in and out, y and 
   numbers.
 - The prefetch split at 256 R16 rows (rows down / up; tuned at 256 f32 rows to 128/128): 128/128 is still the best
   (3,341-3,428 us); 192/64 3,460, 256/0 4,066, 64/192 4,108, 0/256 4,198, 128/64 4,459, 192/0 4,664.
+
+## Where the R16 chunk path's time goes, and hc2 (2026-12-18, `Read::hc2`, engine option `prompt_hc2`, off by default; measured: hc -18 %, reads +4-5 %)
+
+Research notes with every number: `fp4-ref\research\2026-12-18-hyper-connections\prompt-kernels\notes.md`.
+
+Tools (kept):
+
+- A phase timer in chunk.cu, compiled out unless the build defines `HC_CHUNK_TIMER` (configure a build folder with
+  the environment variable `CUDAFLAGS=-DHC_CHUNK_TIMER`): thread 0 of every CTA adds its `%globaltimer` time per
+  phase to a table in the chunk workspace; `HC_CTIME=1 kern_hc_tests chunkspeed e4m3 r16 rows=8192 plain` prints it
+  (`CTIME` lines).
+- `kern_hc_tests chunkspeed e4m3 r16 rows=N [plain] hc2=A ab=B`: the reads with `Read::hc2 = A` and `= B` timed in
+  turn in one process (A B B A, four rounds, median and best ratio). The GPU's clock moves by 30 % with heat while
+  other jobs run, so separate runs do not compare.
+- `lab/l2req`: what a request for L2-resident data costs one SM (README there).
+
+The budget of the R16 path (E4M3 weights, per 256-row sub-chunk, us of thread 0 per CTA, cool GPU, plain graph;
+the read costs 112 us per sub-chunk in all, 0.41-0.44 us per row with and without DRAM traffic: 256 rows that stay
+in L2 cost the same per row as 8,192, so the path is not bound by DRAM any more):
+
+| kernel | phases | sum |
+|---|---|---|
+| prep | loads of R, y, w_in 9.9; arithmetic + xg store 4.4; warp sums 2.1; tail 1.7; wait 0.6 | 18.6 |
+| down | operands + decode + mma 11.2; load issue 5.1; first loads 2.7; stage waits 2.0; z stores 1.2; merges 1.0 | 23.8 |
+| lo | | 3.2 |
+| up | epilogue 19.2; mma 9.3; load issue 7.1; fold + R' stores 6.0; stage waits 1.9; W_up into registers 1.7; output stores 0.9 | 46.7 |
+
+- Tensor cores: both mma phases run at the instruction's rate (one m16n8k16 per 4 clocks per SM). 20.5 us of the
+  sum are tensor time: the products are not what is slow, and 8-bit or FP4 products cannot help (H2 had measured
+  that already).
+- Memory traffic of the SMs is bound by bytes, not by requests: 39 GB/s of loads per SM (1.85 TB/s for all), stores
+  half of that (lab/l2req). A cp.async or a store holds its warp for the transfer, so the traffic is serial to the
+  tensor work.
+- The largest phase of the read was element-wise: up's epilogue, 16 exact sigmoids per thread and tile (expf with
+  range reduction and an IEEE division with a slow-path branch each).
+
+`Read::hc2` (read_chunk with R16 only; 0: the R16 path, the same bits as before):
+
+- Level 1: prep folds and stores R' (the bits of fold16, as before); up (`up_kernel<E4, true, 1>`) stages R', does
+  not fold and stores no streams, and its gates are `sigmoid_fast` (common.cuh: the hardware's `ex2.approx` and
+  `rcp.approx`, two instructions instead of about 22 and a branch). up: 46 -> 25.5 us per CTA (epilogue 18.9 -> 4.5,
+  fold 5.9 -> 0.1, load issue 7.0 -> 5.3, output stores 0.9 -> 2.4). The read: x 0.81-0.85 (PDL 0.84, plain 0.81).
+- Level 2 (`kHc2Level`, what the engine's option runs): also `prep2_kernel`, 48 CTAs of 256 threads, one thread per
+  8 d of all four streams. A thread keeps its gains and injection weights in registers (220 registers, loaded before
+  the PDL wait), y is read once per row and not once per stream, CTA b takes rows b, b + 48, .. and loads the next
+  row while it computes this one. Sum of squares and injection: per thread, the warp's tree, the 8 warps in order
+  (other orders than prep's slices). The read against level 1: PDL x 0.86, plain x 0.90-0.95; against the R16 path:
+  3,600 -> 2,929 us per 8,192 rows plain (x 0.814), PDL 2,741 us (0.335 us per row).
+- Bits: R' is unchanged (bit-identical to the R16 path, so the streams and everything the PLE mix reads stay). mixed
+  differs by the gates' last bits (level 1: RMS of the difference at most 2.5e-7 of the row RMS) and at level 2 also
+  by the scale's last bit, which moves a few lo values across an f16 rounding step (at most 1.7e-4 of the row RMS;
+  the injection weights at most 2.4e-7 apart). Rows still do not depend on the chunk they are read in.
+- Tests (`kern_hc_tests quick`, both weight formats: 41 / 45 checks, 0 failed): per case and level, 640 rows in one
+  chunk equal the same rows shuffled in 128-row chunks bit for bit; R' equals the R16 read's; the 16-bit rows are the
+  RN rounding of the f32 rows; mixed within 1e-3 of the row RMS and w within 1e-5 of the R16 read.
+- Engine (`CoreOptions::prompt_hc2`, src/engine README): hc 36.9 -> 30.3 us per token (exclusive kernel time under
+  nsys, both forms in one process), reads +3.9-4.6 % A B B A; the gate in the prompt form passes.
+
+Measured and not kept:
+
+- One reciprocal for the four gated terms of a value (common denominator): x 1.006-1.008 against level 2. With the
+  hardware reciprocal the division is no longer what the epilogue costs.
+- prep2 without the injection sums: x 0.98-0.99 (they cost 1-2 % of the read). Injection as four more rows of the
+  down product would save no more than that.
+- prep2 without the xg stores (as a ceiling for "the stream stored once as the down operand, no xg buffer"): prep2
+  19.7 -> 15.5 us per CTA without xg stores and injection; the whole-read number of that experiment is void (lo
+  discards the xg lines, down then reads them from DRAM). Not built: it needs the gains in W_down (new weight
+  bits) or in down's operand decode, and changes down, the PLE mix and the engine's buffers; down would read as
+  many bytes as today (R' instead of xg), so the ceiling is the 4 us of prep.
+
+What is left (per sub-chunk at level 2: prep2 19.8, down 26.3, lo 3.0, up 25.5 us per CTA, plus 4-11 us per kernel
+of launch and tail under nsys): prep2's row loads (48 KB per row in 1.6 us, 30 GB/s per SM) run at the rate lab/l2req
+measured for loads next to stores; a bulk copy (TMA, pieces of 4 KB) would not move the bytes faster but would let
+the warps compute meanwhile. down's load issue and waits (about 9-12 us) are the same case. Neither was built.

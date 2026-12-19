@@ -1,4 +1,4 @@
-# Nibbler
+<h1><img src="docs/readme/mark.svg" height="26" alt=""> Nibbler</h1>
 
 **Streams 4-bit weights at memory speed.**
 
@@ -7,7 +7,7 @@ NVFP4 format. It is written from scratch in C++ and CUDA for the **NVIDIA RTX Sp
 thing: run this one model on this one chip as fast as the memory can deliver its weights.
 
 <p align="center">
-  <img src="docs/readme/stats.svg" alt="1,249 tok/s rewriting a C++ file, 575 tok/s editing a file, 264 tok/s writing new code, 572 tok/s with 8 requests at once, 8,047 tok/s prefill at its fastest, 411 tok/s mean speed of 15 writing tests" width="100%">
+  <img src="docs/readme/stats.svg" alt="1,249 tok/s rewriting a C++ file, 575 tok/s editing a file, 264 tok/s writing new code, 572 tok/s with 8 requests at once, 8,382 tok/s prefill at its fastest, 411 tok/s mean speed of 15 writing tests" width="100%">
 </p>
 
 - **Fast.** 220-260 tokens a second on new code and up to 1,250 rewriting a file. It writes code faster than every
@@ -71,7 +71,7 @@ A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbl
 **Speed and quality**
 
 - **Fast on a laptop:** 220-260 tok/s writing new code, 540-1,250 tok/s rewriting or editing a file with wide copy
-  rounds on (520-830 without), 130-160 tok/s writing prose, 7,200-8,000 tok/s prefill (reading the prompt) up to 128K tokens and 5,093 at 1M ([Speed](#speed)).
+  rounds on (520-830 without), 130-160 tok/s writing prose, 7,600-8,400 tok/s prefill (reading the prompt) up to 128K tokens and 5,582 at 1M ([Speed](#speed)).
 - **Speculative decoding, chosen every round:** the DFlash 2 drafter guesses 7 tokens, or prompt lookup up to 31 when
   the answer copies the prompt (up to 127 once a copy is confirmed, with wide copy rounds on). Sampled requests use
   speculative sampling.
@@ -115,8 +115,9 @@ A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbl
 All numbers are tokens per second, as each server's own timings report them, on this machine with nothing else
 running, all three with the same coding speed test ([How it is measured](#how-it-is-measured)) and the same 4-bit
 model. Nibbler was measured on 2026-12-10 with the server defaults and on 2026-12-17 as server 0.4.2 with its speed
-options; Basalt 0.8.0 and llama.cpp b13358 on 2026-12-17. Every number, with charts for every test:
-**[Benchmarks](BENCHMARKS.md)**.
+options (its prefill on 2026-12-19 as 0.4.3, with one more of them, `--prompt-hc2`); Basalt 0.8.0 and llama.cpp
+b13358 on
+2026-12-17. Every number, with charts for every test: **[Benchmarks](BENCHMARKS.md)**.
 
 ```
 Writing new code, one request             (█ = 10 tok/s, ▒ = spread over C++ / C# / JS)
@@ -142,22 +143,22 @@ Writing prose: story, essay, letter, translation  (█ = 5 tok/s, mean of 6 test
 Prefill: reading a 32K-token prompt       (█ = 200 tok/s)
   llama.cpp  FP4  █████████████ 2,547
   Basalt     FP4  ████████████████████████████████████ 7,198
-  Nibbler    FP4  ███████████████████████████████████████ 7,867
+  Nibbler    FP4  █████████████████████████████████████████ 8,298
 
 Prefill: reading a 256K-token prompt      (█ = 200 tok/s)
   llama.cpp  FP4  ██████████ 2,000
   Basalt     FP4  █████████████████████████████████ 6,665
-  Nibbler    FP4  ███████████████████████████████ 6,242
+  Nibbler    FP4  ██████████████████████████████████ 6,852
 
 Prefill: reading a 1M-token prompt        (█ = 200 tok/s)
   llama.cpp  FP4  out of GPU memory
   Basalt     FP4  ████████████████████ 4,051
-  Nibbler    FP4  █████████████████████████ 5,093
+  Nibbler    FP4  ████████████████████████████ 5,582
 ```
 
 The full run:
 
-| Test (C++ / C# / JS) | Nibbler 0.4.2, speed options | Nibbler, defaults | Basalt 0.8.0 | llama.cpp b13358 |
+| Test (C++ / C# / JS) | Nibbler, speed options | Nibbler, defaults | Basalt 0.8.0 | llama.cpp b13358 |
 | --- | ---: | ---: | ---: | ---: |
 | Write new code | 224 / 257 / 254 | 232 / 257 / 254 | 149 / 151 / 166 | 57 / 58 / 58 |
 | Rewrite a whole file | **1,249** / 563 / 603 | 832 / 520 / 559 | 358 / 291 / 304 | 81 / 74 / 77 |
@@ -167,21 +168,24 @@ The full run:
 | **Writing, mean of the 15 tests' speeds** | **411** | 377 | 214 | 64 |
 | Writing, all tokens over their writing time | 255 | 272 | 152 | 57 |
 | Prose, mean of the 6 tests' speeds (story, essay, explanation, letter, rewrite, translation) | 174 | not measured | 103 | 48 |
-| Prefill, a 4K / 32K / 128K-token prompt | 7,688 / 7,867 / 7,247 | 6,070 / 6,232 / 5,826 | 7,571 / 7,198 / 7,301 | 2,444 / 2,547 / 2,279 |
-| Prefill, a 256K / 512K / 1M-token prompt | 6,242 / 5,875 / 5,093 | not measured | 6,665 / 5,469 / 4,051 | 2,000 / 1,623 / out of memory |
+| Prefill, a 4K / 32K / 128K-token prompt | 7,889 / 8,298 / 7,614 | 6,070 / 6,232 / 5,826 | 7,571 / 7,198 / 7,301 | 2,444 / 2,547 / 2,279 |
+| Prefill, a 256K / 512K / 1M-token prompt | 6,852 / 6,359 / 5,582 | not measured | 6,665 / 5,469 / 4,051 | 2,000 / 1,623 / out of memory |
 | 1 / 2 / 4 / 8 requests at once, all together | 262 / 419 / 466 / 572 | 256 / 344 / 451 / 589 | 155 / 257 / 370 / 481 | 49 / 89 / 138 / 134 |
 
-- **Nibbler 0.4.2, speed options:** 2026-12-17, server 0.4.2 (commit 37437a8), the app's benchmark with 128K
+- **Nibbler, speed options:** 2026-12-17, server 0.4.2 (commit 37437a8), the app's benchmark with 128K
   context, 4 slots, wide copy rounds at 128, the 16-bit index copy (Key16) and the 8-bit prompt path with the chunked
-  GDN scan and the two-term 4-bit experts. Prefill in a second run the same day with 1M context, the 8-bit
-  conversation cache and every prompt on the 8-bit path with all its options ([Benchmarks](BENCHMARKS.md) has the
-  reads at every length). Requests at once in a third run with 8 slots. Rewrites and edits gain from wide copy rounds; new code, tests and
+  GDN scan and the two-term 4-bit experts. Requests at once in a second run the same day with 8 slots. Prefill on
+  2026-12-19 with what became server 0.4.3 (commit aad6926: 0.4.2 plus `--prompt-hc2`, the faster hyper-connection
+  kernels for prompt chunks, an option new in 0.4.3), 1M context, 8 slots, the 8-bit conversation cache and every prompt on
+  the 8-bit path with all its options ([Benchmarks](BENCHMARKS.md) has the reads at every length, and the run of
+  2026-12-17 without the new kernels: 7,048 in the mean against 7,454 now). Rewrites and edits gain from wide copy rounds; new code, tests and
   thinking never take a wide pass, and their differences from the defaults run are within the run-to-run noise below.
 - **Nibbler, defaults:** 2026-12-10, master 114d7d9, server defaults, 192K context, 8 slots.
 - **Basalt 0.8.0:** the fastest engine for this model on this machine before Nibbler. Its own pack of RadixArk's
   NVFP4 checkpoint with the DFlash 2 drafter, 1M context, 8 requests at once, 8-bit conversation cache. Its prefill is
-  close to Nibbler's: Nibbler is faster at 4K, 16K to 64K and from 512K up (at 1M 5,093 against 4,051 tok/s), Basalt
-  at 8K and 128K to 256K. Nibbler writes faster in every test, 1.4 to 3.5 times as fast.
+  close to Nibbler's up to 256K: Nibbler is faster at every length but 8K, by 3 to 5 % at 4K and from 64K to 256K and
+  by 13 to 16 % at 16K, 32K and 512K; at 1M it reads 5,582 against 4,051 tok/s. Basalt is 1 % faster at 8K (8,348
+  against 8,246). Nibbler writes faster in every test, 1.4 to 3.5 times as fast.
 - **llama.cpp b13358:** NVIDIA's NVFP4 checkpoint converted to GGUF (the experts in its NVFP4 type, the rest BF16), the
   DFlash 2 drafter with 4 tokens, 256K context, its default 4 slots. With the drafter it does not start at 512K or
   more in a 64 GiB GPU share; the 512K read ran without it, and the 1M read ran out of GPU memory.
@@ -278,7 +282,8 @@ the most likely next token is the BF16 model's; Δp is the change in the probabi
 - **The same tokens for every engine.** llama.cpp ran the same command on its NVFP4 GGUF file (on the GPU,
   `-ngl 99`). Nibbler read exactly the token ids llama.cpp scored, taken from the reference file, through the quality
   gate's scoring program (`tests/gate/gate_run`: one slot, no drafter, every position's distribution).
-- **Nibbler's forms.** The engine of release 0.4.2 (no engine change since), NVIDIA's checkpoint
+- **Nibbler's forms.** The engine of release 0.4.2 (0.4.3 computes the same unless `--prompt-hc2` is asked for),
+  NVIDIA's checkpoint
   [nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) (4 files, 43.7 GB) and the public
   dense side file, as the installer sets them up.
   - *Writing (as served):* exactly the precision groups the server uses by default (gdn, attn_q, attn_k, attn_o,
@@ -414,8 +419,8 @@ model and every decision with its measurement.
   - 8-bit activations;
   - hyper-connections in E4M3;
   - an output head that screens all 248K tokens in NVFP4 and computes the top 128 exactly.
-- **Prompt reading** (prefill) in chunks of up to 8,192 rows on 8-bit weights, at about 7,200-8,000 tok/s up to
-  128K tokens and 5,100 at 1M. Reads shorter
+- **Prompt reading** (prefill) in chunks of up to 8,192 rows on 8-bit weights, at about 7,600-8,400 tok/s up to
+  128K tokens and 5,600 at 1M. Reads shorter
   than 4,096 tokens use the 4-bit path, so the drafter sees the same states as in decoding.
 - **Several requests at once:**
   - up to 32 slots in one round (the server's default is 8);
@@ -485,6 +490,13 @@ comes from it. Other machines with the same chip may run it too, but none of the
   a 32 GB share the conversation cache makes room for them: it shrinks to 3.7 GB.
 - **128 GB of memory** in all, the GPU's share included. Besides its GPU memory the server holds about 23 GB of
   pinned Windows memory for parts of the model and its caches.
+- **Not too large a share either.** That pinned memory has to fit what Windows keeps, and the part of it the GPU can
+  map ("shared GPU memory" in Task Manager, a fixed fraction of Windows' memory, half on some machines). On a 128 GB
+  machine with a 96 GB share Windows has about 30 GB, and the model does not load; up to about 80 GB works there.
+  The server says so at start, with the largest share for the machine; `nibbler.exe --plan` prints what a start
+  would take without starting, and the installer and the Nibbler app's setup check it. The NVIDIA app's slider and
+  the share Windows applies can differ: Task Manager → Performance → GPU shows the dedicated GPU memory Windows
+  applied.
 - **64 GB may be enough** (not tested): a 32 GB GPU share and the 23 GB of pinned memory leave about 9 GB for Windows
   and everything else. Nibbler checks the free memory at start and says so when it does not fit. The installer checks
   for 128 GB; `Install Nibbler.cmd -MinRamGB 60` lets a 64 GB machine through.
@@ -506,7 +518,9 @@ update or repair what the other installed.
 The server runs without the app. Download `Nibbler-<version>-win-arm64.zip` from the
 [releases](https://github.com/HelgeMagnusKeck/Nibbler/releases), unpack it and double-click
 **`Install Nibbler.cmd`**.
-- It checks the laptop first and says how to fix anything that is missing.
+- It checks the laptop first and says how to fix anything that is missing. A GPU share too large for the memory it
+  leaves Windows is a warning with the largest share that fits (the server's own rule), not a stop; once the model is
+  in place, the installed `nibbler.exe --plan` checks again with the settings.
 - It copies Nibbler to `%LOCALAPPDATA%\Nibbler` (no admin rights needed).
 - It downloads the model files from Hugging Face, at the exact versions Nibbler was tested with, and checks every
   file by its SHA-256. The checkpoint and the drafter come from their original repositories, Nibbler's 4-bit dense
@@ -528,7 +542,16 @@ you stop it. Run the installer again to change the answer.
 **Offline:** `Install Nibbler.cmd -Source E:\models -Link` takes the model files from a folder or drive instead of
 downloading them (`-Link` makes hard links on the same drive).
 
-**Uninstall:** Start Menu → Nibbler → Uninstall Nibbler. It asks whether to keep the model files.
+**The model in a folder of your own:** `Install Nibbler.cmd -ModelDir D:\Models\Qwen4` keeps the checkpoint (43.7 GB
+of the 45) in the folder you name instead of the install folder. Files the folder already holds, a Hugging Face
+download of the checkpoint for example, are checked and used where they are: nothing is copied. Missing ones are
+downloaded into it, and a copy in the install folder is removed. Nothing else in your folder is deleted, and a folder
+that holds other `*.safetensors` files is refused, because the server would load them too. The folder is kept in
+`settings.json` (`"modelDir"`); the app's setup offers the same choice, and `-NoModelDir` goes back to the install
+folder. The drafter and Nibbler's dense layers (1.5 GB) always stay in the install folder.
+
+**Uninstall:** Start Menu → Nibbler → Uninstall Nibbler. It asks whether to keep the model files. A model folder of
+your own is never touched.
 
 ### The model files
 
@@ -631,8 +654,9 @@ pwsh -File tools\stop-nibbler.ps1
 `start-nibbler.ps1` takes these options: `-Build <name>`, `-Port`, `-Ctx`, `-Slots`, `-Listen 0.0.0.0` (for the
 LAN, together with `-ApiKey`), `-PromptK8 on|off` and `-KvGib <GiB>` (memory for the conversation cache; by default
 4 to 16 GiB, whatever the GPU share has free, and less than 4 when even that does not fit), `-Models <folder>` (a
-models folder such as an installation's `%LOCALAPPDATA%\Nibbler\models`) and `-W4File <file>` (another dense W4 side
-file; an installation reads `w4File` from its settings.json, as the Nibbler app does). The model loads in about
+models folder such as an installation's `%LOCALAPPDATA%\Nibbler\models`), `-ModelDir <folder>` (the checkpoint's own
+folder, when it is not `qwen4-nvfp4` in the models folder) and `-W4File <file>` (another dense W4 side file; an
+installation reads `modelDir` and `w4File` from its settings.json, as the Nibbler app does). The model loads in about
 10-15 s. `nibbler.exe` itself also takes `--no-vision`, `--image-max-pixels` (default 4,194,304),
 `--image-cache-mib` (default 512) and `--no-image-fetch` (no downloads: picture URLs are refused).
 
@@ -686,5 +710,5 @@ external program that Nibbler runs when it is on the PATH, never linked or shipp
 
 ---
 
-<sub>The pictures are made by code: `docs/readme/stats.py` writes the scoreboard `stats.svg`, and
-`tools/release/make_icon.py` writes the shortcuts' icon `installer/nibbler.ico`.</sub>
+<sub>The pictures are made by code: `docs/readme/stats.py` writes the scoreboard `stats.svg`, `docs/readme/mark.py`
+the title's mark `mark.svg` (the app's icon, the nibble grid), and `tools/release/make_icon.py` writes the shortcuts' icon `installer/nibbler.ico`.</sub>

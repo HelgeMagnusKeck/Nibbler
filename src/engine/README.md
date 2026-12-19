@@ -135,7 +135,7 @@ The Generator writes them itself, in the same pass, as forced rows:
 `engine.cpp` - `fp4::Engine` (src/server/engine_api.h) on `Batch` + `ConvCache`.
 - Up to 32 slots (`Settings::slots`, clamped to `kMaxWindowSlots`). The server's default is 8 (`--slots`).
 - KV pool (the conversation cache): `Settings::kv_gib` (`--kv-gib`), 0 by default = auto (2026-12-10, branch
-  pr-kvauto; core.cpp `kKvAuto*`): 4 GiB plus the free GPU share above the block and a 6 GiB reserve, at most
+  pr-kvauto; memplan.h `kKvAuto*`, see "Memory plan"): 4 GiB plus the free GPU share above the block and a 6 GiB reserve, at most
   16 GiB. 4 GiB holds 197,376 BF16 tokens (kv8: 367,616) for all conversations together, 16 GiB 789,504. A 32 GiB
   share keeps 4 GiB; the 64 GiB share gets 16 (device block 40.7 GiB, 44.6 of 64 GB in use). When even 4 GiB does
   not fit, the pool gives way down to 1 GiB (`kKvAutoFloorGiB`), keeping 1 GiB of headroom for the driver
@@ -145,8 +145,12 @@ The Generator writes them itself, in the same pass, as forced rows:
   after the other pushed the first one out: its next turn read 46,827 tokens again (8,478 ms to the first token);
   with 16 GiB it resumed from the cache (54 ms). Writing speed is the same (new code C++, 3 runs each, 4 GiB
   222.6-223.3 tok/s, auto 221.6-227.2).
-- Snapshot entries: auto (`CoreOptions::snapshots` -1): 32, or 64 when an auto pool grew and the free RAM has room
-  (64 x 74.4 MiB = 4.65 GiB pinned). `NIBBLER_SNAPSHOTS` (0..4096) overrides this; 0 turns the cache off.
+- Snapshot entries: auto (`CoreOptions::snapshots` -1): 32, or 64 when an auto pool grew and the pinned room (the
+  free RAM and the free shared GPU memory) keeps 4 GiB besides (64 x 74.4 MiB = 4.65 GiB pinned); fewer, down to 8,
+  when even 32 do not fit ("Memory plan"). `NIBBLER_SNAPSHOTS` (0..4096) overrides this; 0 turns the cache off.
+- A start that runs out of memory with auto pools (a CUDA "out of memory", the arena's placement check) is tried
+  again with half the KV pool and half the snapshots, at most twice (`kMemoryRetries`); stderr says so ("engine: the
+  start ran out of memory (...); starting again with a smaller conversation cache ...").
 - Host tier: `Settings::host_cache_gib` (`--host-cache-gib`, start script `hostCacheGib`), 0 by default = off;
   `NIBBLER_HOST_CACHE_GIB` when the setting is not given (see "Host tier").
 - `chunk_parts` and `multi_draft` are on when slots > 1.
@@ -176,9 +180,40 @@ one keeps the default). nibbler.exe and nibbler-run.exe take `--models <root>` (
 `<root>\dflash2`, `<root>\w4\dense-nvfp4.safetensors`; default `<exe dir>\..\models` when it exists) and
 `--model-dir`, `--drafter-dir`, `--w4-file` for single paths, and check that the files are there before the engine
 opens (src/server/README.md "nibbler"). `NIBBLER_W4_FILE` still overrides `w4_file`. At open, after the load plan and
-before the first allocation, `check_ram` compares the pinned host memory the start takes (the plan's mapped regions,
-the snapshot pool, the read ring, the token history: ~22.9 GiB with the server's settings) with the free RAM
-(`GlobalMemoryStatusEx` `ullAvailPhys`) and stops with a plain message when it does not fit.
+before the first allocation, the memory plan (below) sizes the pools and stops with a plain message when the
+machine has no room.
+
+### Memory plan (memplan.h, 2026-12-18)
+
+`Core::Impl::configure()` decides everything before a byte is allocated and makes no CUDA call: the options, the load
+plan (file headers), the block's buffers (a dry layout) and then `plan_pool()` (memplan.cpp, pure, CPU-tested by
+`tests/engine/memplan_tests.cpp` on made-up machines). Its input is the machine as `gpu::system_memory()` reads it
+(counters.cpp: DXGI's dedicated video memory = the share and shared system memory = the shared segment of the NVIDIA
+adapter, the adapter's Dedicated / Shared Usage counters, `GlobalMemoryStatusEx`, the modules) and what the start
+needs (the block without the pool, bytes per KV page, the pinned tables, buffers, host tier, bytes per snapshot).
+- The KV pool as before (auto: 4 GiB plus the free share above the block and the 6 GiB reserve, at most 16, down to
+  1 GiB when the share is short); a retry's cap (`CoreOptions::kv_auto_max`) lowers the most.
+- The pinned memory (cudaHostAlloc, mapped) has to fit twice: in the free RAM (`ullAvailPhys`: pinned pages cannot be
+  paged out) and in the free part of the GPU's shared segment, as mapped memory counts as the process's Shared Usage
+  (src/gpu README). The segment is a fixed fraction of Windows' RAM: 74 % on this machine (46.48 of 62.48 GiB), half
+  by Windows' default. The auto snapshot pool takes 64 only with 4 GiB of that room to spare, else 32, halved down to
+  8 when even 32 do not fit (`CoreOptions::snapshots_auto_max` caps it for a retry).
+- Why (2026-12-18, a report from a 128 GB machine of the same class): with a 96 GiB share Windows had 30.5 GiB,
+  17.5 free, and the old RAM check refused (22.9 GiB pinned). With the share lowered to 79.99 GiB (Windows 46.5
+  GiB) the auto pool grew to 16 GiB, the RAM check let 64 snapshots (25.3 GiB pinned) pass, and the first kernel
+  after the pinned allocations failed with "out of memory" (draft_screen_build, or relayout_experts with
+  NIBBLER_DRAFT16); any set kv_gib kept 32 snapshots (22.9 GiB) and ran. A shared segment of half of Windows' RAM
+  (23.25 GiB) explains both; the plan now refuses or shrinks before the start instead.
+- A machine without the room gets one sentence with the numbers and what to do: "not enough GPU memory" (another
+  program holds the share, or the share is small), "not enough memory that the GPU can map" (the segment) or "not
+  enough free memory (RAM)", each with `share_advice_text()`: the NVIDIA app's setting (System > Advanced > GPU
+  memory), the largest share that leaves Windows the RAM (what its programs hold now, at most 16 GiB of it, the
+  pinned memory and 2 GiB; the segment's fraction for the pinned memory and 1 GiB), its percentage of the modules
+  for a slider that shows one, and the caveat that the slider's value and the applied share can differ (Task Manager
+  > Performance > GPU shows the applied one). On the report's machine: at most 80 GB (62 %).
+- The start's report has a line "memory plan: ..." (what was chosen and why, the machine's numbers).
+- `Core::plan()` runs the same without starting (`plan_only`: no hash of the side file, no CUDA), for `nibbler.exe
+  --plan` (src/server/README.md).
 
 ## Where the engine stands (2026-12-10, master 114d7d9)
 
@@ -304,7 +339,7 @@ code) and copies them back when a request matches them best.
   states, TAIL, PLE ring, DFlash ring; already in pinned host memory, 74.4 MiB each). The tier keeps a conversation's
   token ids, all its KV pages and all its snapshot entries (up to 4), so the match after a restore is the one the GPU
   pool would have given: the same restart point, the same takeover or fork, the same bits.
-- Memory: `host_cache_gib` GiB of pinned mapped RAM, taken at start (`check_ram` counts it with the snapshot pool),
+- Memory: `host_cache_gib` GiB of pinned mapped RAM, taken at start (the memory plan counts it with the snapshot pool),
   in blocks of one KV page (kv8 2.85 MiB = 256 tokens, BF16 5.31 MiB). 1 GiB holds 91,929 kv8 tokens or 49,345 BF16
   tokens of KV; a snapshot takes 27 kv8 blocks (15 BF16). A 47K-token kv8 conversation with 4 snapshots takes 0.87 GB,
   120K tokens 1.73 GB; a restore copies its pages and the snapshots up to the restart point (47K: 0.71-0.96 GB).
@@ -1166,6 +1201,38 @@ arithmetic stays f32. Every reader and writer of the streams and of `cY` in a K8
 - Measured (2026-12-16, docs/research/basalt-0.8-plan.md "Step 2 results"): the gate against F passes (forced KLD
   < 2048 0.0172, 95 % bound 0.0200; dNLL -0.0196, S -0.0230); reads A B B A with `prompt_gdnc` on both sides
   +4.9-5.2 % (32K 6,982 -> 7,327). `cache k8` with it and `prompt_gdnc` on: 59/59. Kept as an option, off by default.
+
+### Faster hyper-connection kernels in K8 prompt chunks (prompt_hc2, 2026-12-18, option off by default; measured: reads +3.9-4.6 %)
+
+`CoreOptions::prompt_hc2` (1 / 0; -1 = the environment, `NIBBLER_PROMPT_HC2=1`), the server's `--prompt-hc2`
+(Settings::prompt_hc2), `start-nibbler.ps1 -PromptHc2`, settings.json `"promptHc2": true`. It needs `prompt_r16` (the
+start report says so otherwise) and sets `hc::Read::hc2 = hc::kHc2Level` on the hc reads of the K8 chunk graphs
+(`hc_read` in `record_chunk`); nothing else changes, no memory. What the kernels do: src/kern/hc README "hc2": the
+fold once in a row-wise prep that stores R', up without the fold and with the hardware's approximate exp2 and
+reciprocal in the gates.
+- Bits: the streams (R', what the PLE mix and the next read see) are prompt_r16's bits; the block inputs (mixed) and
+  the injection weights differ in their last bits, which re-rolls the K8 form's rounding downstream like every other
+  change of that form. Rows still do not depend on the chunking.
+- Measured (2026-12-18, serving stage set with kv8, `prompt_r16` and `prompt_gdnc` on both sides):
+  - `forward_tests prompt speed <n> ab=hc2` (the engine opened four times in one process, off on on off; the GPU's
+    clock moved by up to 20 % between separate runs that day): 8K 7,655 -> 8,009 and 7,669 -> 7,986 tok/s (+4.6 %,
+    +4.1 %), 16K 6,874 -> 7,144 and 6,853 -> 7,167 (+3.9 %, +4.6 %), 32K +2.9 %, +2.9 %, +6.5 % (three runs, the
+    last with a drifting clock). 5-6 us per token.
+  - Exclusive kernel time of the hc reads in the same process (nsys, 16K reads): 36.9 -> 30.3 us per token (prep 8.8
+    -> 7.9, down 10.4 -> 10.8, lo 1.9, up 16.0 -> 9.9); hc over everything else 0.321 -> 0.262, which is +4.7 % of
+    reading at an equal clock.
+  - Gate in the prompt form (`NIBBLER_SCORE_FORM=prompt`, against F, cumulative bounds), off / on: forced KLD < 2048
+    0.0106 (95 % bound 0.0129) / 0.0113 (0.0145), p99 0.100 / 0.103, top-1 decided 0.99795 / 0.99826, forced dNLL
+    -0.0147 / -0.0103, free dNLL of the output positions -0.0064 (bound +0.0025) / +0.0034 (+0.0102), safe steps lost
+    0.50 % / 0.43 %: both pass, the differences are the size of the K8 form's own re-roll.
+  - `forward_tests prompt identity short` with `prompt_r16` and it on (`prompt_gdnc` off, whose reads depend on the
+    cuts by design): 51 / 51; `cache k8` with all three on: 59 / 59.
+- The user's speed test (2026-12-19, the installed release build of aad6926, the app's Prefill benchmark, 1M context,
+  8 slots, kv8, `prompt_r16`, `prompt_gdnc`, `prompt_k4x2`, `prompt_a16`, every read on the K8 path, chunks of 16,384,
+  and this option on): 4K 7,889 / 8K 8,246 / 16K 8,382 / 32K 8,298 / 64K 8,139 / 128K 7,614 / 192K 7,179 / 256K
+  6,852 / 512K 6,359 / 1M 5,582 tok/s, mean 7,454; the run of 2026-12-17 without it (0.4.2, 4 slots): mean 7,048.
+  The two runs are two sessions apart, so only the A B B A numbers above say what the option itself is worth.
+- The switch in the app: Nibbler-App, branch pr-hc2 ("Faster hyper-connections while reading").
 
 ### GDN scan in chunked form (2026-12-16, built in 1e158b5, measured below; `prompt_gdnc`, default off)
 

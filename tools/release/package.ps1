@@ -8,16 +8,16 @@
 # Windows PowerShell 5.1 and pwsh 7.
 #   package.ps1                              build\relbuild (tools\release\build-release.ps1), else the newest
 #                                            build under build\ (refused: it names this machine), into build\release
-#   package.ps1 -Build int40 -Version 0.4.2 -Out D:\release
+#   package.ps1 -Build int40 -Version 0.4.3 -Out D:\release
 #   package.ps1 -SideFile <dense-nvfp4.safetensors>   (must match its entry in installer\models.json)
 #   package.ps1 -CudaBin <folder>            where the CUDA DLLs come from when the build has no CMakeCache.txt
 # The smoke test takes its tokenizer from the installed model files (NIBBLER_MODELS, else %LOCALAPPDATA%\Nibbler\models).
 param(
     [string]$Build = '',            # a folder under build\ or a path; empty: the newest build with bin\nibbler.exe
-    [string]$Version = '0.4.2',     # the server's kVersion (src/server/server.h): keep the two equal
+    [string]$Version = '0.4.3',     # the server's kVersion (src/server/server.h): keep the two equal
     [string]$Out = '',              # empty: build\release
     [string]$SideFile = '',         # empty: w4\dense-nvfp4.safetensors of the installed model files
-    [string]$TokenizerDir = '',     # for --fake; empty: qwen4-nvfp4 of the installed model files
+    [string]$TokenizerDir = '',     # for --fake; empty: the checkpoint folder of the installed model files
     [string]$CudaBin = '',          # empty: bin\arm64 of the toolkit in the build's CMakeCache.txt (CMAKE_CUDA_COMPILER)
     [int]$SmokePort = 8089,
     [switch]$NoSmoke,
@@ -30,7 +30,17 @@ $Repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 # The model files live in the installation since 2026-12-11 (AGENTS.md); NIBBLER_MODELS names them for development
 $ModelsRoot = if ($env:NIBBLER_MODELS) { $env:NIBBLER_MODELS } else { Join-Path $env:LOCALAPPDATA 'Nibbler\models' }
 if (-not $SideFile) { $SideFile = Join-Path $ModelsRoot 'w4\dense-nvfp4.safetensors' }
-if (-not $TokenizerDir) { $TokenizerDir = Join-Path $ModelsRoot 'qwen4-nvfp4' }
+# The checkpoint's folder: NIBBLER_MODEL_DIR, else the models root's qwen4-nvfp4, else the model folder the
+# installation keeps it in (settings.json "modelDir" beside the models root: install.ps1 -ModelDir)
+if (-not $TokenizerDir) {
+    $TokenizerDir = if ($env:NIBBLER_MODEL_DIR) { $env:NIBBLER_MODEL_DIR } else { Join-Path $ModelsRoot 'qwen4-nvfp4' }
+    if (-not (Test-Path -LiteralPath (Join-Path $TokenizerDir 'tiktoken.model'))) {
+        try {
+            $md = [string](Get-Content -Raw -LiteralPath (Join-Path (Split-Path -Parent $ModelsRoot) 'settings.json') -ErrorAction Stop | ConvertFrom-Json).modelDir
+            if ($md) { $TokenizerDir = $md }
+        } catch { }
+    }
+}
 # Private strings, taken from this machine at run time (this file is published too, so it names none): the Windows
 # user name, git's user.email and its domain, the LAN prefix 192.168.
 $words = @([regex]::Escape($env:USERNAME), '192\.168\.\d')

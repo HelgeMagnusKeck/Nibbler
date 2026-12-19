@@ -191,6 +191,9 @@ struct Settings {
     bool prompt_r16 = false;        // long prompts' chunks keep the hyper-connection streams in BF16 (CoreOptions::
                                     // prompt_r16): reads long prompts faster, changes the numbers slightly; false: the
                                     // engine's default (off; NIBBLER_PROMPT_R16=1 turns it on)
+    bool prompt_hc2 = false;        // with prompt_r16: the faster hyper-connection kernels in long prompts' chunks
+                                    // (CoreOptions::prompt_hc2); false: the engine's default (off unless
+                                    // NIBBLER_PROMPT_HC2=1)
     bool prompt_a16 = false;        // long prompts' attention with q and P at 16 bits (CoreOptions::prompt_a16; needs
                                     // kv8): the 8-bit prompt chunks only; false: the engine's default (off unless
                                     // NIBBLER_PROMPT_A16=1)
@@ -249,6 +252,11 @@ public:
 
     // Loads, verifies placement, builds graphs (src/engine; not linked into the server yet).
     static Result<std::unique_ptr<Engine>> open(const Settings&);
+    // What a start with these settings would take on this machine as it is now, as one line of JSON (nibbler.exe
+    // --plan, src/server/README.md "Memory plan"): Windows' numbers, the GPU and pinned bytes, the pools the start
+    // would choose, and when it would not fit, why and the GPU share that would. No CUDA context, no weights read.
+    // `device_before`: the device bytes the server takes before the engine (the vision tower). src/engine only.
+    static std::string plan(const Settings&, double device_before);
 
     // Any thread. Queued for the launch thread; the sink must live until its done() has returned.
     virtual Result<SlotId> submit(const RequestSpec&, Sink*) = 0;

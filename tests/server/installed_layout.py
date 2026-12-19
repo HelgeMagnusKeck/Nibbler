@@ -15,10 +15,14 @@ import time
 import urllib.request
 
 DEV_MODEL = r"<models>\RadixArk-Qwen4-35B-A3B-NVFP4"   # src/model/paths.h kDevModelDir
-# Where the tokenizer's two files are copied from: NIBBLER_MODELS's checkpoint since the old folder is gone (2026-12-11)
-TOKENIZER_SRC = (os.path.join(os.environ["NIBBLER_MODELS"], "qwen4-nvfp4") if os.environ.get("NIBBLER_MODELS")
-                 else DEV_MODEL)
-os.environ.pop("NIBBLER_MODELS", None)   # the servers started here must not find it: they test the plain layouts
+# Where the tokenizer's two files are copied from: the checkpoint folder NIBBLER_MODEL_DIR names, else
+# NIBBLER_MODELS's qwen4-nvfp4 (the old folder is gone since 2026-12-11)
+TOKENIZER_SRC = (os.environ.get("NIBBLER_MODEL_DIR")
+                 or (os.path.join(os.environ["NIBBLER_MODELS"], "qwen4-nvfp4") if os.environ.get("NIBBLER_MODELS")
+                     else DEV_MODEL))
+# the servers started here must not find them: they test the plain layouts
+os.environ.pop("NIBBLER_MODELS", None)
+os.environ.pop("NIBBLER_MODEL_DIR", None)
 TOKENIZER_FILES = ("tiktoken.model", "tokenizer_config.json")
 
 failures = 0

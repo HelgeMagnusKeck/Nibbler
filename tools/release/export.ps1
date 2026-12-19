@@ -10,12 +10,22 @@
 param(
     [Parameter(Mandatory = $true)][string]$Out,
     [string]$Commit = 'HEAD',
-    [string]$ModelDir = (Join-Path $env:LOCALAPPDATA 'Nibbler\models\qwen4-nvfp4'),                    # for golden.bin
+    [string]$ModelDir = '',      # the checkpoint folder, for golden.bin; empty: the installed Nibbler's (below)
     [string]$PrivateWords = (Join-Path $env:USERPROFILE '.nibbler-private-words.txt'),
     [string]$Python = (Join-Path $env:USERPROFILE 'basalt\.venv\Scripts\python.exe')                  # with regex
 )
 
 $Repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+# The installed Nibbler's checkpoint: models\qwen4-nvfp4, or the model folder its settings.json names ("modelDir")
+if (-not $ModelDir) {
+    $ModelDir = Join-Path $env:LOCALAPPDATA 'Nibbler\models\qwen4-nvfp4'
+    if (-not (Test-Path -LiteralPath (Join-Path $ModelDir 'tiktoken.model'))) {
+        try {
+            $md = [string](Get-Content -Raw -LiteralPath (Join-Path $env:LOCALAPPDATA 'Nibbler\settings.json') -ErrorAction Stop | ConvertFrom-Json).modelDir
+            if ($md) { $ModelDir = $md }
+        } catch { }
+    }
+}
 $Home_ = $env:USERPROFILE.TrimEnd('\')
 $User = $env:USERNAME
 # This machine's paths, longest first, and what they become.

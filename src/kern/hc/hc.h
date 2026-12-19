@@ -90,7 +90,14 @@ struct Read {
     // rounded where it is read, the bits a BF16 store of y would give), kEmbed stores the embedding values (exact in
     // BF16); every stored stream value is rounded once (RN) and xg, the norms, inject and the mix use the rounded R'.
     uint16_t* R16 = nullptr;
+    // read_chunk with R16 only (prompt_hc2, 2026-12-18; README "hc2"): the faster chunk kernels. Level 1: prep folds
+    // and stores R' (up only reads it) and the gates take the hardware's approximate exp2 and reciprocal; level 2
+    // (kHc2Level, what the engine's option runs): also prep2, one thread per 8 d of all four streams. R' keeps the R16
+    // path's bits; mixed and w differ from it in the last bits (other summation orders, the gates). 0: the R16 path as
+    // it was.
+    int32_t hc2 = 0;
 };
+inline constexpr int kHc2Level = 2;   // Read::hc2 of the engine's prompt_hc2 option
 
 // Scratch of one chain of reads: the grid barrier word and the partial sums. Zero it once at start-up; reads that
 // can run at the same time (other streams) need their own.

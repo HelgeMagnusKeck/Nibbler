@@ -252,6 +252,22 @@ __device__ __forceinline__ float mixed_half(float dlo, float dhi, float rlo, flo
     const float xh = __fmul_rn(__fmul_rn(rhi, shi), ghi);
     return __fmaf_rn(sigmoid(dhi), xh, __fmul_rn(sigmoid(dlo), xl));
 }
+// The same with the hardware's approximate exp2 and reciprocal (two MUFU instructions, no range reduction, no exact
+// division with its slow-path branch): sigmoid within a few ulp, other bits. Only where the bits are free (hc2).
+__device__ __forceinline__ float sigmoid_fast(float x) {
+    float e, r;
+    const float t = __fmul_rn(x, -1.4426950408889634f);
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(t));
+    const float d = __fadd_rn(1.0f, e);
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(d));
+    return r;
+}
+__device__ __forceinline__ float mixed_half_fast(float dlo, float dhi, float rlo, float rhi, float slo, float shi, float glo,
+                                                 float ghi) {
+    const float xl = __fmul_rn(__fmul_rn(rlo, slo), glo);
+    const float xh = __fmul_rn(__fmul_rn(rhi, shi), ghi);
+    return __fmaf_rn(sigmoid_fast(dhi), xh, __fmul_rn(sigmoid_fast(dlo), xl));
+}
 __device__ __forceinline__ float mixed_join(float part, float other) { return __fmul_rn(__fadd_rn(part, other), 0.25f); }
 
 template <class K, class... A>
@@ -289,5 +305,6 @@ cudaError_t setup_window();
 cudaError_t setup_chunk();
 size_t window_workspace_bytes();
 size_t window_timer_offset();   // phase stamps of the window kernel (built with HC_WIN_TIMER)
+size_t chunk_timer_offset();    // phase sums of the chunk kernels in their workspace (HC_CHUNK_TIMER), else 0
 
 }  // namespace fp4::hc::detail

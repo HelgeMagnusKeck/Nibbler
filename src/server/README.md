@@ -240,6 +240,12 @@ the GDN scan in chunked form on tensor cores
 (engine `prompt_gdnc`, src/engine README "GDN scan in chunked form"); `tools\start-nibbler.ps1 -PromptGdnc`, installed
 settings.json `"promptGdnc": true`. Without the flag `NIBBLER_PROMPT_GDNC=1` still turns it on.
 
+`--prompt-hc2` (2026-12-18, default off): with `--prompt-r16`, the hyper-connection reads of those chunks run the
+faster kernels (engine `prompt_hc2`, src/engine README "Faster hyper-connection kernels in K8 prompt chunks"): reads
++3.9-4.6 % at 8K-16K, the numbers change in the last bits (the gate in the prompt form passes);
+`tools\start-nibbler.ps1 -PromptHc2`, installed settings.json `"promptHc2": true`. Without `--prompt-r16` it does
+nothing (the start report says so).
+
 `--prompt-k8-min N` (2026-12-16, for tests): prompts (a request's uncached rest) of N tokens and more read on the
 8-bit path; shorter ones on the 4-bit path, the decode windows' bits (engine `prompt_k8_min`, src/engine README). The
 default stays 4,096 for now. On 2026-12-10 the drafter kept 4.5 % fewer tokens per round after 8-bit short reads. On
@@ -298,8 +304,24 @@ an error: the engine starts without dense_w4 (slower) and says so.
 Other start errors in plain words (stderr, exit code 1): not an N1X ("this build runs only on the NVIDIA N1X (compute
 capability 12.1)"), a driver older than the CUDA runtime ("update the NVIDIA driver to 616.41 or later"), a GPU share
 without room for the device block (the GiB needed and free, and "NVIDIA app > System > Advanced > GPU memory (set at
-least 32 GB), then restart"), and too little free RAM for the pinned tables (checked with `GlobalMemoryStatusEx`
-before the first big allocation, src/engine core.cpp `check_ram`).
+least 32 GB), then restart"), and too little free RAM or shared GPU memory for the pinned tables, or a share another
+program holds (src/engine README "Memory plan": checked before the first big allocation, with the share the NVIDIA
+app should be set to).
+
+`--plan` (2026-12-18): prints what a start with the other options would take on this PC as one line of JSON on
+stdout and ends, exit code 0 when it would fit, 1 when not; it opens no CUDA context and reads only the model files'
+headers (~2 s), so it runs beside a running server or another GPU program (the numbers are then those of the machine
+as it is, with that program's memory in use). The Nibbler app's setup asks it, and so does `installer\install.ps1`
+once the model files are in place (with the settings' memory options; before that it uses the same rule in
+PowerShell, tested by `tests\installer\install_memory_tests.ps1`). Fields: `format` (1), `ok`, `error`
+(the start's sentence when not ok), `system` (`gpuShare`, `gpuShareUsed`, `sharedGpuMemory`, `sharedGpuMemoryUsed`,
+`ramTotal`, `ramFree`, `ramInstalled`: bytes), `need` (`device` = `deviceWeights` + `deviceEngine` (buffers and KV
+pool) + `deviceVision`; `pinned` = `pinnedTables` + `pinnedSnapshots` + `pinnedHostTier` + `pinnedBuffers`;
+`freeShare`, `pinnedRoom` (-1: no limit known)), `plan` (`kvGib`, `kvAuto`, `kvTokens`, `snapshots`, `snapshotsAuto`,
+`context`, `slots`, `why`), `advice` (`minShareGb`, `maxShareGb`, `installedGib`, `text`: empty when the share fits).
+The vision tower is counted from its measured size (0.83 GiB weights, 0.27 GiB workspace per 16,384 patch rows, the
+picture cache) as `--plan` does not load it. On this machine (64 GiB share, defaults): device 41.9 GiB, pinned 25.1
+GiB, a 16 GiB pool, 64 snapshots, share range 32-88 GB.
 
 `tests/server/installed_layout.py <nibbler.exe>` (CPU only, `--fake`, ~5 s) builds the installed layout in a temp
 folder (a copy of nibbler.exe in `bin\`, the tokenizer's two files in `models\qwen4-nvfp4\`) and checks that the
