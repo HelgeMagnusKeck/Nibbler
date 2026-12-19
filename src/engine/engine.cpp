@@ -40,7 +40,7 @@ using Clock = std::chrono::steady_clock;
 
 // Snapshot pool entries (design A17; ~77 MB of pinned host memory each): -1 lets the core choose (32, or 64 with an auto
 // KV pool that grew and pinned room to spare, fewer when it is short; memplan.h kSnapAuto*). NIBBLER_SNAPSHOTS
-// overrides it.
+// overrides it, and the server's --snapshots (Settings::snapshots) both.
 constexpr int kDefaultSnapshots = -1;
 
 // A start that runs out of memory with auto pools tries again with smaller ones, at most this many times: the memory
@@ -66,6 +66,7 @@ engine::CoreOptions core_options(const Settings& s) {
     if (s.copy_wide >= 0) o.wide = s.copy_wide;   // else -1: NIBBLER_COPY_WIDE decides (off by default)
     if (s.host_cache_gib >= 0) o.host_cache_gib = s.host_cache_gib;   // else NIBBLER_HOST_CACHE_GIB (off)
     if (s.qsa_key16) o.qsa_key16 = 1;     // else -1: NIBBLER_QSA_KEY16 decides (off by default)
+    if (s.tables_gpu) o.tables_gpu = 1;   // else -1: NIBBLER_TABLES_GPU decides (off by default)
     if (s.prompt_k8_min >= 0) o.prompt_k8_min = s.prompt_k8_min;   // else NIBBLER_PROMPT_K8_MIN / 4,096
     // stage-2 groups: the gated set (core.h kStageServe; NIBBLER_KV8 adds or drops kv8) unless NIBBLER_STAGE2 /
     // NIBBLER_STAGE choose
@@ -74,6 +75,7 @@ engine::CoreOptions core_options(const Settings& s) {
                    : static_cast<int>(engine::serve_stage2() | (s.kv8 ? engine::kStageKv8 : 0u));
     o.snapshots = kDefaultSnapshots;
     if (const char* e = std::getenv("NIBBLER_SNAPSHOTS")) o.snapshots = std::clamp(std::atoi(e), 0, 4096);
+    if (s.snapshots >= 0) o.snapshots = std::min(s.snapshots, 4096);   // --snapshots wins over NIBBLER_SNAPSHOTS
     o.chunk_parts = o.slots > 1;
     o.multi_draft = o.slots > 1;
     return o;
@@ -514,7 +516,16 @@ std::string Engine::plan(const Settings& s, double device_before) {
         sys(r.system);
         w.key("need").begin_object();
         w.key("device").number(p.device_bytes + r.device_before).key("deviceWeights").number(r.device_weights);
+        w.key("deviceTables").number(r.device_tables);   // of deviceWeights: the tables with --tables-gpu, else 0
         w.key("deviceEngine").number(r.device_engine).key("deviceVision").number(r.device_before);
+        // deviceEngine by what sizes it (core.h EnginePart; docs/memory.md "Which field belongs to which option")
+        w.key("engineRows").number(r.engine_parts[engine::kPartRows]);
+        w.key("enginePrompt").number(r.engine_parts[engine::kPartPrompt]);
+        w.key("engineSlots").number(r.engine_parts[engine::kPartSlots]);
+        w.key("engineDrafter").number(r.engine_parts[engine::kPartDrafter]);
+        w.key("engineKvPool").number(r.engine_parts[engine::kPartKv]);
+        w.key("engineKey16").number(r.engine_parts[engine::kPartKey16]);
+        w.key("engineOther").number(r.engine_parts[engine::kPartOther]);
         w.key("pinned").number(p.pinned_bytes).key("pinnedTables").number(r.pinned_tables);
         w.key("pinnedSnapshots").number(r.pinned_snapshots).key("pinnedHostTier").number(r.pinned_host);
         w.key("pinnedBuffers").number(r.pinned_buffers);

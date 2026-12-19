@@ -3,7 +3,7 @@
 **Streams 4-bit weights at memory speed.**
 
 Nibbler is a high-performance, lightweight inference server for **Qwen4-35B-A3B**, a coding model, in NVIDIA's 4-bit
-NVFP4 format. It is written from scratch in C++ and CUDA for the **NVIDIA RTX Spark** platform, and it does one
+NVFP4 format. It is written from scratch in C++ and CUDA for the **NVIDIA RTX / DGX Spark** platform, and it does one
 thing: run this one model on this one chip as fast as the memory can deliver its weights. It runs on **Windows** (the
 RTX Spark N1X laptops) and on **Linux** (the NVIDIA DGX Spark, whose GB10 is the same chip).
 
@@ -12,7 +12,7 @@ RTX Spark N1X laptops) and on **Linux** (the NVIDIA DGX Spark, whose GB10 is the
 </p>
 
 - **Fast.** 220-260 tokens a second on new code and up to 1,250 rewriting a file. It writes code faster than every
-  other engine we have measured for this model on this machine ([Speed](#speed)).
+  other engine we have measured for this model on the RTX Spark laptop ([Speed](#speed)).
 - **Lightweight.** The whole server is an 8 MB download: one program, with no Python, no runtime and no CUDA
   libraries to install. It loads the model in 10 to 15 seconds. (The model itself is a separate 45 GB download.)
 - **Measured against the original model.** Against Qwen's original BF16 model, run by llama.cpp, Nibbler's output
@@ -80,7 +80,7 @@ A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbl
 
 **Speed and quality**
 
-- **Fast on a laptop:** 220-260 tok/s writing new code, 540-1,250 tok/s rewriting or editing a file with wide copy
+- **Fast on the RTX / DGX Spark** (measured on the RTX Spark laptop): 220-260 tok/s writing new code, 540-1,250 tok/s rewriting or editing a file with wide copy
   rounds on (520-830 without), 130-160 tok/s writing prose, 7,600-8,400 tok/s prefill (reading the prompt) up to 128K tokens and 5,582 at 1M ([Speed](#speed)).
 - **Speculative decoding, chosen every round:** the DFlash 2 drafter guesses 7 tokens, or prompt lookup up to 31 when
   the answer copies the prompt (up to 127 once a copy is confirmed, with wide copy rounds on). Sampled requests use
@@ -487,8 +487,10 @@ The bounds, what the shipped set measures against them and the ideas the gate tu
 
 ## Requirements
 
-Nibbler has been tested on exactly one machine: the **Surface Laptop Ultra with 128 GB**. Every number on this page
-comes from it. Other machines with the same chip may run it too, but none of them has been tried.
+Nibbler runs on the **RTX / DGX Spark** chip: Windows on the RTX Spark laptops, Linux on the DGX Spark. It has been
+tested on exactly one machine, the **Surface Laptop Ultra (RTX Spark) with 128 GB**, and every number on this page
+comes from it. The DGX Spark and other RTX Spark machines have the same chip and may run it too, but none of them has
+been tried yet.
 
 | Machine | 128 GB | 64 GB |
 | --- | --- | --- |
@@ -517,9 +519,12 @@ comes from it. Other machines with the same chip may run it too, but none of the
   would take without starting, and the installer and the Nibbler app's setup check it. The NVIDIA app's slider and
   the share Windows applies can differ: Task Manager → Performance → GPU shows the dedicated GPU memory Windows
   applied.
-- **64 GB may be enough** (not tested): a 32 GB GPU share and the 23 GB of pinned memory leave about 9 GB for Windows
-  and everything else. Nibbler checks the free memory at start and says so when it does not fit. The installer checks
-  for 128 GB; `Install Nibbler.cmd -MinRamGB 60` lets a 64 GB machine through.
+- **64 GB: experimental** (not tested on such a machine). Windows lets the GPU map only about half of its RAM there,
+  too little for the 20 GB of tables the server pins, so the default start does not fit. `--tables-gpu`
+  (settings.json `"tablesGpu": true`) puts the tables into the GPU share instead; with a 48 GB share and a small start
+  (64K context, one request, no pictures) it fits on paper. The installer checks for 128 GB; `Install Nibbler.cmd
+  -MinRamGB 60` lets a 64 GB machine through. What every option costs, and the 64 GB settings:
+  [docs/memory.md](docs/memory.md).
 - **NVIDIA driver 616.41** or newer.
 - **50 GB of free disk space**, and the internet for the 45 GB model download.
 
@@ -528,7 +533,7 @@ comes from it. Other machines with the same chip may run it too, but none of the
 ### The easy way: the Nibbler App (optional)
 
 The [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) is a small Windows app that lives in the tray.
-Its setup checks the laptop, installs the latest server release and downloads the model. Then it loads and unloads
+Its setup checks the PC, installs the latest server release and downloads the model. Then it loads and unloads
 the model with one click, shows the live speed and the experts each token goes through, puts every server setting in
 a form and has a built-in benchmark. It installs into the same folder and layout as the zip below, so either can
 update or repair what the other installed.
@@ -538,7 +543,7 @@ update or repair what the other installed.
 The server runs without the app. Download `Nibbler-<version>-win-arm64.zip` from the
 [releases](https://github.com/HelgeMagnusKeck/Nibbler/releases), unpack it and double-click
 **`Install Nibbler.cmd`**.
-- It checks the laptop first and says how to fix anything that is missing. A GPU share too large for the memory it
+- It checks the PC first and says how to fix anything that is missing. A GPU share too large for the memory it
   leaves Windows is a warning with the largest share that fits (the server's own rule), not a stop; once the model is
   in place, the installed `nibbler.exe --plan` checks again with the settings.
 - It copies Nibbler to `%LOCALAPPDATA%\Nibbler` (no admin rights needed).

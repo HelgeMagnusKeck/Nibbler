@@ -39,6 +39,10 @@ auto w     = fp4::load::load(std::move(*plan), **arena, stream);     // ~5.2-6.6
 | `model.visual.*`, `mtp.*` (364 tensors) | not loaded (design 16) | | |
 | read ring 24 x 4 MiB, piece tables | mapped host | | 100,663,296 + 11 MiB |
 
+`LoadOptions::tables_device` (engine `tables_gpu`, server `--tables-gpu`, experimental, 2026-12-19) places the three
+"mapped host" rows above in device regions of their own instead ("tables: ...", after the others, so the rest keeps
+its offsets): device 45,041,132,544 B, mapped only the ring. Only kernels read them; one copy either way.
+
 Device total 23,289,275,392 B = 21.690 GiB: exactly the design's 22,753,225,244 B of text weights without the
 embedding plus 536,037,888 B of drafter, plus 12,260 B of alignment. Mapped 20.258 GiB of weights.
 

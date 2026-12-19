@@ -41,6 +41,11 @@
 #   start-nibbler.ps1 -QsaKey16        decode selects the attention's keys from a 16-bit copy of the index keys
 #                                      (--qsa-key16; +660 B per token inside the KV pool): faster writing at long
 #                                      context, the same tokens
+#   start-nibbler.ps1 -TablesGpu       experimental, for 64 GB machines: the lookup tables (embedding, n-gram table, codebooks;
+#                                      20.3 GiB) in the GPU share instead of pinned Windows RAM (--tables-gpu), for
+#                                      when Windows lets the GPU map too little of its RAM; the share needs ~20 GiB more
+#   start-nibbler.ps1 -Snapshots 8     the snapshot pool's entries (--snapshots; resume points of the conversation
+#                                      cache, 74.4 MiB of pinned RAM each; 0 none); -1: auto (the default)
 # Installed by installer\install.ps1 (bin\nibbler.exe next to this script): that nibbler.exe, the model files in
 # models\, the defaults from settings.json (the options above still win), the log in logs\nibbler-<port>.log.
 # settings.json keys, as the Nibbler app's settings page writes them: port, ctx, slots, listen, apiKey, kvGib, w4File,
@@ -54,7 +59,8 @@
 # promptA16 (true: --prompt-a16), promptK8Min (tokens, --prompt-k8-min;
 # absent: the server's 4,096), copyWide (rows, --copy-wide; absent or 0: off), snapStride (tokens, --snap-stride;
 # absent or 0: off), hostCacheGib (GiB of Windows RAM, --host-cache-gib; absent or 0: off),
-# qsaKey16 (true: --qsa-key16);
+# qsaKey16 (true: --qsa-key16), tablesGpu (true: --tables-gpu, experimental, for 64 GB machines),
+# snapshots (entries, --snapshots; absent: auto);
 # a key that is absent leaves the server default.
 param(
     [string]$Build = '',        # a folder under build\; empty: the newest build that has bin\nibbler.exe
@@ -94,6 +100,9 @@ param(
                                 # -1: the server's default (off); installed: settings.json "hostCacheGib"
     [switch]$QsaKey16,          # decode selects from a 16-bit copy of the attention index keys (--qsa-key16): faster
                                 # writing at long context, same tokens; installed: settings.json "qsaKey16": true
+    [int]$Snapshots = -1,       # snapshot pool entries (--snapshots; 0 none); -1: auto; installed: settings.json "snapshots"
+    [switch]$TablesGpu,         # the lookup tables in the GPU share instead of pinned Windows RAM (--tables-gpu):
+                                # experimental, for 64 GB machines; installed: settings.json "tablesGpu": true
     [switch]$Fake,              # tests only: the fake engine (no GPU, no weights; it still reads the tokenizer)
     [switch]$Minimized,         # the server window starts minimized
     [switch]$PrintOnly          # tests only: print nibbler.exe's arguments, start nothing
@@ -144,6 +153,8 @@ if ($Installed) {
         if (-not $PSBoundParameters.ContainsKey('CopyWide') -and "$($s.copyWide)".Trim() -ne '') { $CopyWide = [int]$s.copyWide }
         if (-not $PSBoundParameters.ContainsKey('SnapStride') -and "$($s.snapStride)".Trim() -ne '') { $SnapStride = [int]$s.snapStride }
         if (-not $PSBoundParameters.ContainsKey('QsaKey16') -and $s.qsaKey16 -eq $true) { $QsaKey16 = $true }
+        if (-not $PSBoundParameters.ContainsKey('TablesGpu') -and $s.tablesGpu -eq $true) { $TablesGpu = $true }
+        if (-not $PSBoundParameters.ContainsKey('Snapshots') -and "$($s.snapshots)".Trim() -ne '') { $Snapshots = [int]$s.snapshots }
         if (-not $PSBoundParameters.ContainsKey('PromptK8Min') -and "$($s.promptK8Min)".Trim() -ne '') { $PromptK8Min = [int]$s.promptK8Min }
         if (-not $PSBoundParameters.ContainsKey('HostCacheGib') -and "$($s.hostCacheGib)".Trim() -ne '') { $HostCacheGib = [double]$s.hostCacheGib }
     }
@@ -213,6 +224,8 @@ if ($PromptA16) { $serverArgs += ' --prompt-a16' }
 if ($CopyWide -gt 0) { $serverArgs += ' --copy-wide ' + $CopyWide }
 if ($SnapStride -gt 0) { $serverArgs += ' --snap-stride ' + $SnapStride }
 if ($QsaKey16) { $serverArgs += ' --qsa-key16' }
+if ($TablesGpu) { $serverArgs += ' --tables-gpu' }
+if ($Snapshots -ge 0) { $serverArgs += ' --snapshots ' + $Snapshots }
 if ($PromptK8Min -ge 0) { $serverArgs += ' --prompt-k8-min ' + $PromptK8Min }
 if ($HostCacheGib -gt 0) { $serverArgs += ' --host-cache-gib ' + $HostCacheGib.ToString([Globalization.CultureInfo]::InvariantCulture) }
 # the fake engine takes only the tokenizer's folder (the checkpoint's: the model folder when there is one); the real

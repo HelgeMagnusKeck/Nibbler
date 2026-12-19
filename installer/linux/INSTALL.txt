@@ -59,8 +59,8 @@ Settings
   (requests at once), listen (127.0.0.1; 0.0.0.0 for the local network, then also set apiKey) and apiKey. More
   keys, each optional (absent means the server's default): kvGib (conversation cache, GiB), modelDir (the
   checkpoint's folder when it is not in the install folder; --model-dir above sets it), w4File, promptK8
-  ("on"/"off"), alias, thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists) and
-  buildInfo; the comment at the top of start-nibbler.sh lists all of them. They apply at the next start.
+  ("on"/"off"), alias, thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists),
+  snapshots (resume points of the conversation cache, 74.4 MiB each; absent: automatic) and buildInfo; the comment at the top of start-nibbler.sh lists all of them. They apply at the next start.
 
 Uninstall
   ~/.local/share/nibbler/uninstall.sh. It stops the server, removes the service and the program, and asks whether

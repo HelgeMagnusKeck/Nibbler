@@ -17,7 +17,8 @@
 # NIBBLER_PROMPT_K8), alias, images (false: --no-vision), imageMaxPixels, imageCacheMib, imageFetch (false:
 # --no-image-fetch), thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists), buildInfo,
 # promptChunk, kv8, promptR16, promptHc2, promptGdnc, promptK4x2 (false: --no-prompt-k4x2), promptA16, promptK8Min,
-# copyWide, snapStride, hostCacheGib, qsaKey16. A key that is absent leaves the server's default.
+# copyWide, snapStride, hostCacheGib, qsaKey16, tablesGpu (experimental, for 64 GB machines), snapshots
+# (entries; absent: auto). A key that is absent leaves the server's default.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -90,6 +91,9 @@ if wide and wide > 0: a += ['--copy-wide', wide]
 stride = number(s.get('snapStride'), int)
 if stride and stride > 0: a += ['--snap-stride', stride]
 if s.get('qsaKey16') is True: a += ['--qsa-key16']
+if s.get('tablesGpu') is True: a += ['--tables-gpu']
+snaps = number(s.get('snapshots'), int)
+if snaps is not None and snaps >= 0: a += ['--snapshots', snaps]
 k8min = number(s.get('promptK8Min'), int)
 if k8min is not None and k8min >= 0: a += ['--prompt-k8-min', k8min]
 host_cache = number(s.get('hostCacheGib'), float)

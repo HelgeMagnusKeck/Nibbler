@@ -348,10 +348,10 @@ cat > "$A/settings.json" <<'EOF'
  "thinkingLoop": 0, "answerRoom": -1, "lateSystemAsUser": true, "allowedHosts": ["spark.local", "*"],
  "trustedOrigins": ["http://a"], "buildInfo": "x y", "promptChunk": 16384, "kv8": true, "promptR16": true,
  "promptHc2": true, "promptGdnc": true, "promptK4x2": false, "promptA16": true, "promptK8Min": 0, "copyWide": 128,
- "snapStride": 8192, "hostCacheGib": 8, "qsaKey16": true, "w4File": "/nowhere/dense.safetensors"}
+ "snapStride": 8192, "hostCacheGib": 8, "qsaKey16": true, "tablesGpu": true, "snapshots": 8, "w4File": "/nowhere/dense.safetensors"}
 EOF
 run bash "$A/start-nibbler.sh" --print-only
-WANT="nibbler --port 8123 --ctx 524288 --slots 4 --host 0.0.0.0 --api-key 'se cret' --kv-gib 12.5 --prompt-chunk 16384 --kv8 --prompt-r16 --prompt-hc2 --prompt-gdnc --no-prompt-k4x2 --prompt-a16 --copy-wide 128 --snap-stride 8192 --qsa-key16 --prompt-k8-min 0 --host-cache-gib 8 --models '$A/models' --alias 'my model' --no-vision --image-max-pixels 1048576 --image-cache-mib 64 --no-image-fetch --thinking-loop 0 --answer-room -1 --late-system-as-user --allowed-host spark.local --allowed-host '*' --trusted-origin http://a --build-info 'x y'"
+WANT="nibbler --port 8123 --ctx 524288 --slots 4 --host 0.0.0.0 --api-key 'se cret' --kv-gib 12.5 --prompt-chunk 16384 --kv8 --prompt-r16 --prompt-hc2 --prompt-gdnc --no-prompt-k4x2 --prompt-a16 --copy-wide 128 --snap-stride 8192 --qsa-key16 --tables-gpu --snapshots 8 --prompt-k8-min 0 --host-cache-gib 8 --models '$A/models' --alias 'my model' --no-vision --image-max-pixels 1048576 --image-cache-mib 64 --no-image-fetch --thinking-loop 0 --answer-room -1 --late-system-as-user --allowed-host spark.local --allowed-host '*' --trusted-origin http://a --build-info 'x y'"
 expect 'every key of settings.json becomes the option start-nibbler.ps1 gives it, in its order' '[ "$CODE" = 0 ] && [ "$(printf "%s\n" "$OUT" | tail -n 1)" = "$WANT" ]'
 expect 'a W4 file that does not exist is a note, not an option' 'has "$OUT" "the W4 file /nowhere/dense.safetensors does not exist" && ! has "$OUT" "--w4-file"'
 install "$A"

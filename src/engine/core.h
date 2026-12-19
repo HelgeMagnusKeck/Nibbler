@@ -6,6 +6,7 @@
 // and tests need no CUDA headers; the Engine of src/server/engine_api.h (engine.cpp) is built on it.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -237,6 +238,11 @@ struct CoreOptions {
                                     // fewer kv8 tokens), from which decode windows select (a lower bound per group, exact
                                     // scores only where it cannot decide): the same selection and output bits, fewer
                                     // bytes per round at long context. 1 on, 0 off, -1: NIBBLER_QSA_KEY16=1, else off
+    int tables_gpu = -1;            // the gather tables (embedding, n-gram table, drafter codebooks: ~20.3 GiB) in the
+                                    // device block instead of mapped pinned Windows RAM (README "Tables in the GPU
+                                    // share"): for a machine whose GPU can map too little of Windows' RAM (64 GB: about
+                                    // half). The block grows by them, the pinned memory shrinks by them; same bits.
+                                    // 1 on, 0 off, -1: NIBBLER_TABLES_GPU=1, else off
 };
 
 // A conversation's non-positional state saved from a slot (design A17): GDN states + conv history, QSA TAIL, the
@@ -382,12 +388,22 @@ struct OpenInfo {
     bool snapshots_auto = false;
 };
 
+// The engine's buffers in the device block, by what sizes them (MemoryReport::engine_parts, --plan's need.engine*):
+// rows: the decode window's row buffers and scratch ("engine:" tags; --copy-wide); prompt: the prompt chunk's
+// buffers (--prompt-chunk); slots: per-slot state (--slots); drafter: the DFlash 2 drafter's buffers and rings; kv: the
+// KV pool's pages (--kv-gib, --kv8, --ctx through the auto pool); key16: Key16's copy (--qsa-key16, inside kv_gib);
+// other: the rest (control copies, head tables, logits, debug). The parts sum to the block less the weights and the
+// 16 MiB margin.
+enum EnginePart : int { kPartRows, kPartPrompt, kPartSlots, kPartDrafter, kPartKv, kPartKey16, kPartOther, kEngineParts };
+
 // What a start with these options would take, from Core::plan (no CUDA context, no weights read).
 struct MemoryReport {
+    std::array<double, kEngineParts> engine_parts{};   // of device_engine, by EnginePart
     SystemMemory system;
     PoolPlan pool;                  // pool.ok false: pool.error says why the start would fail and what to do;
                                     // pool.advice: the GPU share range that fits
     double device_weights = 0;      // the weights' part of the device block
+    double device_tables = 0;       // of it, the gather tables (CoreOptions::tables_gpu; else 0: they are pinned)
     double device_engine = 0;       // the engine's buffers with the KV pool (the rest of the block)
     double device_before = 0;       // as given: what the server takes before the engine (the vision tower)
     double pinned_tables = 0, pinned_snapshots = 0, pinned_buffers = 0, pinned_host = 0;

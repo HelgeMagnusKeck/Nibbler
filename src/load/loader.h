@@ -31,6 +31,11 @@ struct LoadOptions {
     uint32_t slots = 24;                 // pinned read buffers (96 MiB)
     uint32_t in_flight = 16;             // reads in flight (S15: 16 x 4 MiB); the other buffers wait for conversion
     uint32_t block_bytes = 4u << 20;     // read size
+    // The gather tables (embedding, n-gram table, drafter codebooks; ~20.3 GiB) in the device block instead of mapped
+    // host memory (CoreOptions::tables_gpu, server --tables-gpu): for a machine whose GPU can map too little of
+    // Windows' RAM (a 64 GB machine: about half of it). Only kernels read them, through Region::ptr, so the place
+    // changes no reader; there is still one copy.
+    bool tables_device = false;
 };
 
 enum class Where : uint8_t { device, mapped, skip };
@@ -43,6 +48,7 @@ struct Region {
     uint64_t bytes = 0;
     void* ptr = nullptr;    // after load: device address (mapped: the device-side pointer)
     void* host = nullptr;   // after load, mapped only: CPU address
+    bool table = false;     // a gather table (LoadOptions::tables_device decides its place)
 };
 
 // Where one tensor goes.
@@ -93,6 +99,7 @@ public:
 
     uint64_t device_bytes() const;   // the device block the weights need (regions with their alignment)
     uint64_t mapped_bytes() const;   // mapped regions (without the loader's own ring)
+    uint64_t table_bytes() const;    // the gather tables, mapped or in the device block (LoadOptions::tables_device)
     uint64_t read_bytes() const;     // what the chunks read from disk
 };
 

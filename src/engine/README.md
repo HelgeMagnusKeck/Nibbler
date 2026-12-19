@@ -605,6 +605,24 @@ the tokens do not change.
   65.4 -> 85.1 tok/s (+4 / +16 / +30 %), the same token hashes; reads unchanged. With prompt-lookup copy rounds (~31
   rows) at 128K: 39.16 -> 35.66 ms per round (726 -> 797 tok/s). Raw numbers: src/kern/qsa README "Key16".
 
+## Tables in the GPU share (2026-12-19, option off by default: `NIBBLER_TABLES_GPU=1`, `CoreOptions::tables_gpu`)
+
+- Why: the gather tables (embed_tokens 0.95 GiB, the PLE n-gram table 19.07 GiB, the drafter's codebooks 2 x 0.12 GiB)
+  live in mapped pinned host memory, and pinned memory must fit Windows' shared GPU memory, a fixed part of Windows'
+  RAM. On a 64 GB laptop (one user's report, server 0.4.4) that is 15.4 of 30.7 GiB: the smallest start needs 20.4 GiB
+  pinned, so no share setting lets it start.
+- What: `LoadOptions::tables_device` makes them device regions of their own after the others (src/load/plan.cpp; tags
+  "tables: ..."), so with the option off every region, offset and allocation is as before. Only kernels read the
+  tables, through `Region::ptr` / `WeightRef::ptr` (hc embed rows, ple gather, the drafter's lattice and embedding);
+  no CPU code reads their rows (the PLE constants copied to the host are small device tensors either way). One copy.
+- Memory plan: the tables count in `weights_device` (the block) instead of `pinned_tables`; `PoolAsk::tables_movable`
+  lets a refusal for want of pinned room say when the start fits with the option, or would with another share
+  (memplan.cpp, tests/engine/memplan_tests.cpp "64 GB machine"). `--plan`: `need.deviceTables`.
+- Measured (2026-12-19, this laptop, 64 GiB share): `--plan` off equals master's installed 0.4.4 byte for byte in
+  device and pinned; defaults on: block 54.8 GiB (auto pool 10.2 GiB instead of 16), pinned 4.8 GiB. Server A B B A
+  (defaults, greedy 1,536-token coding request, 32K read): writing 227.8 / 246.1 / 238.6 / 236.4 tok/s, reading 6,407 /
+  6,616 / 6,389 / 6,284 tok/s (off, on, on, off); the same tokens in all four, and in the smallest start off and on.
+
 ## Speculative sampling (server default for sampled requests, design A14 "rs" / spec 11 I8)
 
 Since 2026-12-08 the server (engine.cpp) runs sampled requests with rs: about +7 % in think mode over four seeds,

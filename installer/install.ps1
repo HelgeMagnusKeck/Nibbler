@@ -235,6 +235,8 @@ function Get-PlanArguments($Settings, [string]$Models) {
     if ([int]$Settings['promptChunk'] -gt 0) { $a += ' --prompt-chunk ' + [int]$Settings['promptChunk'] }
     if ($Settings['kv8'] -eq $true) { $a += ' --kv8' }
     if ($Settings['qsaKey16'] -eq $true) { $a += ' --qsa-key16' }
+    if ($Settings['tablesGpu'] -eq $true) { $a += ' --tables-gpu' }
+    if ("$($Settings['snapshots'])".Trim() -ne '' -and [int]$Settings['snapshots'] -ge 0) { $a += ' --snapshots ' + [int]$Settings['snapshots'] }
     if ($Settings['images'] -eq $false) { $a += ' --no-vision' }
     if ($null -ne $Settings['imageMaxPixels']) { $a += ' --image-max-pixels ' + [long]$Settings['imageMaxPixels'] }
     if ($null -ne $Settings['imageCacheMib']) { $a += ' --image-cache-mib ' + [long]$Settings['imageCacheMib'] }

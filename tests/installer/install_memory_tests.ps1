@@ -138,11 +138,11 @@ $defaults = [ordered]@{ port = 8085; ctx = 196608; slots = 8; listen = '127.0.0.
 $a = Get-PlanArguments $defaults 'C:\Some Folder\models'
 Expect ($a -eq '--plan --models "C:\Some Folder\models" --ctx 196608 --slots 8') "the installer's defaults: $a"
 $s = [ordered]@{ ctx = [int64]262144; slots = [int64]4 }
-foreach ($prop in ('{"kvGib":12.5,"hostCacheGib":4,"promptChunk":16384,"kv8":true,"qsaKey16":true,"images":false,"imageCacheMib":256}' | ConvertFrom-Json).PSObject.Properties) { $s[$prop.Name] = $prop.Value }
+foreach ($prop in ('{"kvGib":12.5,"hostCacheGib":4,"promptChunk":16384,"kv8":true,"qsaKey16":true,"tablesGpu":true,"snapshots":8,"images":false,"imageCacheMib":256}' | ConvertFrom-Json).PSObject.Properties) { $s[$prop.Name] = $prop.Value }
 $culture = [Threading.Thread]::CurrentThread.CurrentCulture
 try { [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('de-DE'); $a = Get-PlanArguments $s 'C:\m' }
 finally { [Threading.Thread]::CurrentThread.CurrentCulture = $culture }
-Expect ($a -eq '--plan --models "C:\m" --ctx 262144 --slots 4 --kv-gib 12.5 --host-cache-gib 4 --prompt-chunk 16384 --kv8 --qsa-key16 --no-vision --image-cache-mib 256') "every memory setting, a decimal point under de-DE: $a"
+Expect ($a -eq '--plan --models "C:\m" --ctx 262144 --slots 4 --kv-gib 12.5 --host-cache-gib 4 --prompt-chunk 16384 --kv8 --qsa-key16 --tables-gpu --snapshots 8 --no-vision --image-cache-mib 256') "every memory setting, a decimal point under de-DE: $a"
 
 # ---- Running --plan: cmd.exe stands in for nibbler.exe --------------------------------------------------------------
 Write-Host 'the --plan runner'

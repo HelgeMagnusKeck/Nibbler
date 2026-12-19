@@ -241,6 +241,30 @@ PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a) {
     // Pinned pages cannot be paged out, so only what Windows can hand over at once counts (ullAvailPhys); and they are
     // mapped for the GPU, so they have to fit the shared segment beside what other processes have mapped.
     if (p.pinned_bytes > p.pinned_room) {
+        // The same start with the gather tables in the device block (--tables-gpu, PoolAsk::tables_movable): a 64 GB
+        // machine's GPU maps only about half of Windows' RAM, too little for the tables beside the rest, but its share
+        // can hold them. When that start fits, or would with another share, the refusal says so first: it is the fix,
+        // and the share advice of this start ("too little memory") is no longer true with it.
+        std::string fix;
+        if (a.tables_movable > 0) {
+            PoolAsk b = a;
+            b.device_fixed += a.tables_movable;
+            b.pinned_tables = std::max(0.0, a.pinned_tables - a.tables_movable);
+            b.tables_movable = 0;
+            const PoolPlan q = plan_pool(m, b);
+            const std::string start = "start with --tables-gpu (experimental; settings.json \"tablesGpu\": true)";
+            if (q.ok)
+                fix = std::format("{}: the {:.1f} GiB of tables then sit in the GPU's memory share, where this start has "
+                                  "room (GPU memory {:.1f} GiB of {:.1f} GiB free, pinned {:.1f} GiB)",
+                                  start, gib(a.tables_movable), gib(q.device_bytes), gib(q.free_share), gib(q.pinned_bytes));
+            else if (q.advice.max_gb >= q.advice.min_gb && !q.advice_text.empty())
+                fix = std::format("{}, so the {:.1f} GiB of tables sit in the GPU's memory share, and {}", start,
+                                  gib(a.tables_movable), lower_first(q.advice_text));
+        }
+        auto upper_first = [](std::string s) {
+            if (!s.empty() && s[0] >= 'a' && s[0] <= 'z') s[0] = static_cast<char>(s[0] - 'a' + 'A');
+            return s;
+        };
         const std::string parts = std::format("{:.1f} GiB of tables, {:.1f} GiB of conversation snapshots{}, {:.1f} GiB of "
                                               "buffers",
                                               gib(a.pinned_tables), gib(n_want * a.snapshot_bytes),
@@ -253,13 +277,19 @@ PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a) {
                                   "has (shared GPU memory), {:.1f} GiB of it free. {}",
                                   gib(pinned_want), parts, gib(static_cast<double>(m.shared_segment)),
                                   gib(static_cast<double>(m.ram_total)), gib(seg_free),
-                                  advice.empty() ? "Close the other programs that use the GPU and start again" : advice);
+                                  !fix.empty() ? upper_first(fix) + (!advice.empty() && p.advice.max_gb >= p.advice.min_gb
+                                                                         ? ". Or: " + lower_first(advice)
+                                                                         : std::string())
+                                  : advice.empty() ? std::string("Close the other programs that use the GPU and start again")
+                                                   : advice);
         } else {
             p.error = std::format("not enough free memory (RAM) for the model: it keeps {:.1f} GiB in Windows memory ({}), "
                                   "but only {:.1f} GiB of the {:.1f} GiB that Windows has are free. Close other programs "
                                   "and start again{}",
                                   gib(pinned_want), parts, gib(ram_free), gib(static_cast<double>(m.ram_total)),
-                                  advice.empty() ? std::string() : ". If that is not enough: " + lower_first(advice));
+                                  !fix.empty()      ? ". If that is not enough: " + fix
+                                  : advice.empty() ? std::string()
+                                                   : ". If that is not enough: " + lower_first(advice));
         }
         if (a.pinned_host > 0) p.error += ". The host tier can also be made smaller (hostCacheGib, --host-cache-gib)";
         return p;

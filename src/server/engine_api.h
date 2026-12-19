@@ -224,6 +224,13 @@ struct Settings {
                                     // prompt_k8_min; 0: every prompt): lower reads short prompts faster, writing speed
                                     // about the same (2026-12-16); -1: the engine's default (4,096, or
                                     // NIBBLER_PROMPT_K8_MIN)
+    int32_t snapshots = -1;         // the snapshot pool's entries (CoreOptions::snapshots): resume points of the
+                                    // conversation cache, 74.4 MiB of pinned RAM each; 0 none; -1: auto (memplan.h
+                                    // kSnapAuto*), or NIBBLER_SNAPSHOTS when set. The option wins over the variable
+    bool tables_gpu = false;        // the gather tables (embedding, n-gram table, drafter codebooks, ~20.3 GiB) in the
+                                    // GPU share instead of pinned Windows RAM (CoreOptions::tables_gpu): experimental, for 64 GB
+                                    // machines, whose GPU maps too little of Windows' RAM; same tokens. false: the
+                                    // engine's default (off unless NIBBLER_TABLES_GPU=1)
 };
 
 // The model view (GET /api/routes, src/server/README.md "Model view"): per token a decode round ran through the model,

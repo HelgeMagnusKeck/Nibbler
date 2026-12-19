@@ -51,7 +51,9 @@ Settings
   in the install folder; -ModelDir above sets it), w4File, promptK8 ("on"/"off"), alias, images
   (false turns images off), imageMaxPixels, imageCacheMib, imageFetch (false: picture links are not downloaded),
   thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists) and buildInfo. They apply at
-  the next start.
+  the next start. snapshots (resume points of the conversation cache, 74.4 MiB of RAM each; absent: automatic) and
+  tablesGpu (true: experimental, for 64 GB machines: the model's tables in the GPU memory share; set the share to
+  48 GB). What each setting costs in memory: docs/memory.md in the source repository.
 
 Uninstall
   Start Menu > Nibbler > Uninstall Nibbler. It asks whether to keep the model files (kept by default). A model

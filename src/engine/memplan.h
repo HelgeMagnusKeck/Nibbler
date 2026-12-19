@@ -2,6 +2,8 @@
 // what the engine needs, the size of the automatic KV pool and of the snapshot pool, whether the pinned Windows RAM
 // fits, and for a machine without the room one sentence that says what to do, with the NVIDIA app's numbers.
 // Pure arithmetic: Core::open and Core::plan feed it real numbers, tests/engine/memplan_tests.cpp made-up machines.
+// A start refused for want of pinned room is planned once more with the gather tables in the device block
+// (--tables-gpu, PoolAsk::tables_movable); when that fits, or would with another share, the refusal says so.
 //
 // Unified memory (SystemMemory::unified: the DGX Spark under Linux, where cudaMalloc and pinned host memory come out
 // of the one pool the programs use too) runs the same plan. There the "share" is all the memory and its free part is
@@ -66,6 +68,9 @@ struct PoolAsk {
                                  // yet (Core::plan: the vision tower; a real start has allocated it already)
     double page_cost = 0;        // bytes of the pool per KV page (the page, and with Key16 its copy's block)
     double pinned_tables = 0;    // pinned Windows RAM of the weights (n-gram table, embedding)
+    double tables_movable = 0;   // the bytes of pinned_tables that --tables-gpu would move into the device block (0
+                                 // when it is on: the tables are in device_fixed then). A refusal for want of pinned
+                                 // room says whether the start would fit with them moved
     double pinned_buffers = 0;   // pinned buffers: the loader's read ring, the token history, the small ones
     double pinned_host = 0;      // the conversation cache's host tier
     double snapshot_bytes = 0;   // one entry of the snapshot pool (pinned)

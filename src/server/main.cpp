@@ -189,6 +189,16 @@ void usage() {
         "  --qsa-key16            writing picks the attended groups from a 16-bit copy of the index keys (the same\n"
         "                         groups, the same tokens): +4 %% at 128K tokens, +16 %% at 512K, +30 %% at 1M; the copy\n"
         "                         takes 660 bytes per token inside --kv-gib (5 %% fewer tokens fit; default off)\n"
+        "  --tables-gpu           experimental, for machines with 64 GB: the model's lookup tables (embedding, n-gram\n"
+        "                         table, drafter codebooks, 20.3 GiB) go into the GPU's memory share instead of pinned " FP4_HOST_RAM "\n"
+        "                         (Windows lets the GPU map only part of its RAM, about half on a 64 GB machine). The\n"
+        "                         share then needs about 20 GiB more (with 64 GB: a 48 GB share); the same tokens\n"
+        "                         (default off)\n"
+        "  --snapshots N|auto     resume points of the conversation cache: a saved conversation state (74.4 MiB of\n"
+        "                         pinned " FP4_HOST_RAM " each, up to 4 per conversation) from which a later turn goes on\n"
+        "                         in ~60 ms instead of reading the whole conversation again (47K tokens: 6.3 s). auto\n"
+        "                         (default): 32, or 64 when the GPU share and the RAM have room, fewer when short; 0:\n"
+        "                         none, every turn reads its whole prompt again. Wins over NIBBLER_SNAPSHOTS\n"
         "  --build-info TEXT      /props build_info (\"basalt-compatible nibbler <version>\": llmtop reads /metrics then)\n"
         "  --late-system-as-user  system messages after the first become user turns (Basalt's choice)\n"
         "  --answer-room N        tokens of a thinking request's cap kept for the answer (-1 Basalt's rule, 0 off)\n"
@@ -232,6 +242,8 @@ int main(int argc, char** argv) {
     int copy_wide = -1;         // --copy-wide: -1 = the engine's default (off or NIBBLER_COPY_WIDE)
     double host_cache_gib = -1; // --host-cache-gib: -1 = the engine's default (off or NIBBLER_HOST_CACHE_GIB)
     bool qsa_key16 = false;     // --qsa-key16
+    bool tables_gpu = false;    // --tables-gpu
+    int snapshots = -1;         // --snapshots: -1 = auto (or NIBBLER_SNAPSHOTS)
     int prompt_k8_min = -1;     // --prompt-k8-min: -1 = the engine's default (4,096 or NIBBLER_PROMPT_K8_MIN)
     int snap_stride = -1;       // --snap-stride: -1 = the engine's default (off or NIBBLER_SNAP_STRIDE)
     for (int i = 1; i < argc; ++i) {
@@ -262,6 +274,11 @@ int main(int argc, char** argv) {
         else if (a == "--copy-wide" && has) copy_wide = std::max(0, std::atoi(next().c_str()));
         else if (a == "--host-cache-gib" && has) host_cache_gib = std::max(0.0, std::atof(next().c_str()));
         else if (a == "--qsa-key16") qsa_key16 = true;
+        else if (a == "--tables-gpu") tables_gpu = true;
+        else if (a == "--snapshots" && has) {
+            const std::string v = next();
+            snapshots = v == "auto" ? -1 : std::max(0, std::atoi(v.c_str()));
+        }
         else if (a == "--prompt-k8-min" && has) prompt_k8_min = std::max(0, std::atoi(next().c_str()));
         else if (a == "--snap-stride" && has) snap_stride = std::max(0, std::atoi(next().c_str()));
         else if (a == "--build-info" && has) cfg.build_info = next();
@@ -292,6 +309,7 @@ int main(int argc, char** argv) {
     // The engine's options are read above and have no user in this build (GCC warns about each otherwise).
     (void)kv_gib, (void)prompt_chunk, (void)kv8, (void)prompt_r16, (void)prompt_hc2, (void)prompt_gdnc, (void)prompt_k4x2;
     (void)prompt_a16, (void)copy_wide, (void)host_cache_gib, (void)qsa_key16, (void)prompt_k8_min, (void)snap_stride;
+    (void)tables_gpu, (void)snapshots;
 #endif
 
     // 4,194,304 pixels = 16,384 patch rows, the largest call the tower's workspace is sized and measured for.
@@ -327,6 +345,8 @@ int main(int argc, char** argv) {
         es.snap_stride = snap_stride;
         es.host_cache_gib = host_cache_gib;
         es.qsa_key16 = qsa_key16;
+        es.tables_gpu = tables_gpu;
+        es.snapshots = snapshots;
         return es;
     };
 #endif

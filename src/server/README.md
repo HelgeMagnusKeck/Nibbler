@@ -279,6 +279,20 @@ writing (decode) +4 % at 128K tokens, +16 % at 512K, +30 % at 1M (65 -> 85 tok/s
 same pool (kv8). `tools\start-nibbler.ps1 -QsaKey16`, installed settings.json `"qsaKey16": true`; without the flag
 `NIBBLER_QSA_KEY16=1` still turns it on.
 
+`--tables-gpu` (2026-12-19, default off, experimental: for 64 GB machines, not tested on one): the gather tables
+(embedding, n-gram table, drafter codebooks, 20.26 GiB) go into the device block in the GPU share instead of mapped
+pinned Windows RAM (engine `tables_gpu`, src/engine README "Tables in the GPU share"). Windows lets the GPU map only a
+part of its RAM (half on a 64 GB laptop: 15.4 of 30.7 GiB), too little for the tables; the share has room for them
+when it is set to 48 GB. The block grows by 20.26 GiB, the pinned memory shrinks by as much; the same tokens, the same
+speed (A B B A on this laptop). A start refused for want of pinned room says when it would fit with it.
+`tools\start-nibbler.ps1 -TablesGpu`, settings.json `"tablesGpu": true`; without the flag `NIBBLER_TABLES_GPU=1`.
+
+`--snapshots N|auto` (2026-12-19): the snapshot pool's entries, the conversation cache's resume points (74.4 MiB of
+pinned RAM each); auto (no option) is the choice it always was (32, 64 with room, fewer when short), 0 turns the
+conversation cache off. It wins over `NIBBLER_SNAPSHOTS`. settings.json `"snapshots": N`, `start-nibbler.ps1
+-Snapshots N`. What every option costs: docs/memory.md; `--plan`'s fields: docs/memory.md "Which --plan field belongs
+to which option".
+
 Vision: the tower and the embedding cache start before the engine (the GPU tower from the checkpoint's
 `model.visual.*` tensors; the fake tower with `--fake`); a tower that does not start stops nibbler with "the vision
 tower did not start: ... (start with --no-vision to serve text only)". `--no-vision` loads no tower and allocates

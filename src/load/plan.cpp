@@ -6,6 +6,8 @@
 //   layers.L.mlp.experts.E.{gate,up,down}_proj.*  device: codes and scales in fragment order, scalars gathered
 //   drafter candidate_selector.*_codebook         mapped host
 //   everything else                               device, as stored, 256-byte aligned
+// LoadOptions::tables_device puts the three "mapped host" kinds in device regions of their own instead (after the
+// others, so the rest of the block keeps its offsets).
 #include <algorithm>
 #include <charconv>
 #include <format>
@@ -59,7 +61,7 @@ bool is_shape(const model::TensorInfo& t, model::DType d, std::initializer_list<
 }
 
 uint32_t add_region(LoadPlan& p, std::string tag, Where where, uint64_t bytes) {
-    p.regions.push_back(Region{std::move(tag), where, bytes, nullptr, nullptr});
+    p.regions.push_back(Region{std::move(tag), where, bytes, nullptr, nullptr, false});
     return static_cast<uint32_t>(p.regions.size() - 1);
 }
 
@@ -76,6 +78,13 @@ uint64_t LoadPlan::mapped_bytes() const {
     uint64_t sum = 0;
     for (const Region& r : regions)
         if (r.where == Where::mapped) sum += r.bytes;
+    return sum;
+}
+
+uint64_t LoadPlan::table_bytes() const {
+    uint64_t sum = 0;
+    for (const Region& r : regions)
+        if (r.table) sum += r.bytes;
     return sum;
 }
 
@@ -121,8 +130,11 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
     p.expert_scale2 = add_region(p, "weights: expert weight_scale_2", Where::device, L * E * 3 * 4);
     p.expert_input_scale = add_region(p, "weights: expert input_scale", Where::device, L * E * 3 * 4);
     const uint32_t drafter = with_drafter ? add_region(p, "drafter: weights (BF16 as stored)", Where::device, 0) : 0;
-    p.embedding_region = add_region(p, "host: embedding", Where::mapped, 0);
-    p.ngram_region = add_region(p, "host: n-gram table", Where::mapped, 0);
+    const Where tw = options.tables_device ? Where::device : Where::mapped;   // the gather tables' place
+    const std::string tt = options.tables_device ? "tables: " : "host: ";
+    p.embedding_region = add_region(p, tt + "embedding", tw, 0);
+    p.ngram_region = add_region(p, tt + "n-gram table", tw, 0);
+    p.regions[p.embedding_region].table = p.regions[p.ngram_region].table = true;
 
     // ---- main tensors
     std::vector<uint8_t> filled(static_cast<size_t>(L * E * 12), 0);
@@ -138,7 +150,7 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
         int layer, expert, proj, kind;
         if (n == "model.language_model.embed_tokens.weight") {
             if (!is_shape(t, model::DType::bf16, {c.vocab, H})) return fail("{} is {} {}", n, model::dtype_name(t.dtype), t.shape_text());
-            pl = {p.embedding_region, 0, Where::mapped, Layout::as_stored, 0};
+            pl = {p.embedding_region, 0, tw, Layout::as_stored, 0};
             p.regions[p.embedding_region].bytes = t.bytes;
         } else if (std::string_view s = n; eat(s, std::format("model.language_model.layers.{}.ple.ple_embedding.ngram_embedding.shard_", c.ple_layer)) &&
                                            s.ends_with(".weight")) {
@@ -147,7 +159,7 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
             if (t.dtype != model::DType::f8_e4m3 || t.ndim != 2) return fail("{} is {} {}", n, model::dtype_name(t.dtype), t.shape_text());
             if (shard_bytes < 0) shard_bytes = static_cast<int64_t>(t.bytes);
             if (static_cast<int64_t>(t.bytes) != shard_bytes) return fail("n-gram shards differ in size ({})", n);
-            pl = {p.ngram_region, static_cast<uint64_t>(k) * t.bytes, Where::mapped, Layout::as_stored, 0};
+            pl = {p.ngram_region, static_cast<uint64_t>(k) * t.bytes, tw, Layout::as_stored, 0};
             ++shards;
         } else if (parse_expert(n, layer, expert, proj, kind)) {
             if (layer < 0 || layer >= L || expert < 0 || expert >= E) return fail("expert tensor out of range: {}", n);
@@ -188,8 +200,9 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
             const model::TensorInfo& t = p.drafter.tensors()[i];
             if (t.offset % 4 || t.bytes % 4) return fail("drafter tensor {} is not 4-byte aligned", t.name);
             if (t.name.ends_with("_codebook")) {
-                const uint32_t r = add_region(p, "host: drafter " + t.name.substr(t.name.rfind('.') + 1), Where::mapped, t.bytes);
-                p.drafter_placed[i] = {r, 0, Where::mapped, Layout::as_stored, 0};
+                const uint32_t r = add_region(p, tt + "drafter " + t.name.substr(t.name.rfind('.') + 1), tw, t.bytes);
+                p.drafter_placed[i] = {r, 0, tw, Layout::as_stored, 0};
+                p.regions[r].table = true;
             } else {
                 Region& r = p.regions[drafter];
                 r.bytes = align_up(r.bytes, kAlign);

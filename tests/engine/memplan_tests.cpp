@@ -5,6 +5,7 @@
 // and a 128 GB machine of the same class whose start failed with a 96 GiB and then an 80 GiB share (2026-12-18).
 // And unified memory (SystemMemory::unified, the DGX Spark under Linux): a 128 GB machine with enough free memory,
 // too little, and the borderline, where the block and the pinned memory are planned out of one free figure.
+// And a 64 GB machine (a user's report, 2026-12-19) with the gather tables pinned and in the share (--tables-gpu).
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -219,6 +220,104 @@ void test_advice() {
     expect(has(share_advice_text(low, l), "larger memory share") && l.min_gb == 32, "a 24 GiB share: at least 32 GB");
 }
 
+// The smallest start of a 64 GB user's machine (server 0.4.4, 2026-12-19): --ctx 32768 --slots 1 --kv8 --kv-gib 0.45
+// --no-vision, NIBBLER_SNAPSHOTS=0, as --plan measured it on this laptop: weights 23,289,275,392 B in the block, the
+// block 23.97 GiB with the pool, the tables 21,751,857,152 B (20.26 GiB) and buffers 167,903,232 B pinned. With
+// tables_gpu (CoreOptions::tables_gpu) the tables move from pinned_tables into device_fixed.
+PoolAsk small_start(bool tables_gpu) {
+    PoolAsk a;
+    const double tables = 21751857152.0;
+    a.device_fixed = 25738287872.0 - 0.45 * kGiB;   // --plan's device less the 0.45 GiB pool
+    a.page_cost = 3001000.0;                        // kv8: 161 pages (41,216 tokens) in 0.45 GiB, as --plan said
+    a.pinned_buffers = 167903232.0;
+    a.snapshot_bytes = 76.8 * kMiB;
+    a.kv_gib = 0.45;
+    a.snapshots = 0;
+    if (tables_gpu) a.device_fixed += tables;
+    else a.pinned_tables = tables, a.tables_movable = tables;
+    return a;
+}
+
+// A 64 GB machine as the user's error message gave it: Windows 30.7 GiB, shared GPU memory 15.4 GiB (half), so a share
+// of ~32 GiB; and the same machine with a 48 GiB share (Windows ~14.7 GiB, its half 7.35 GiB). What Windows holds
+// besides was not reported: 8 GiB held, little else on the GPU.
+SystemMemory laptop64(double share_gib) {
+    SystemMemory m;
+    m.ram_installed = gib(64);
+    m.share = gib(share_gib - 0.01);
+    m.share_used = gib(1.2);   // the display
+    m.ram_total = gib(share_gib < 40 ? 30.7 : 14.7);
+    m.shared_segment = gib(share_gib < 40 ? 15.4 : 7.35);
+    m.shared_used = gib(0.1);
+    m.ram_free = m.ram_total - gib(share_gib < 40 ? 8.0 : 5.0);
+    return m;
+}
+
+void test_tables_gpu() {
+    std::printf("64 GB machine, the tables in the GPU share (--tables-gpu)\n");
+    // 32 GiB share: refused off (the segment); on, the block (44.2 GiB) does not fit the share: the refusal names the
+    // option together with the share that would fit
+    PoolPlan off = plan_pool(laptop64(32), small_start(false));
+    std::printf("  32 GiB share, off: device %.2f GiB, pinned %.2f GiB of room %.2f GiB\n  error: %s\n",
+                off.device_bytes / kGiB, off.pinned_bytes / kGiB, off.pinned_room / kGiB, off.error.c_str());
+    expect(!off.ok && has(off.error, "the GPU can map only 15.4 GiB"), "32 GiB share, off: refused, the shared segment named");
+    expect(has(off.error, "--tables-gpu") && has(off.error, "\"tablesGpu\": true") && has(off.error, "(experimental"), "32 GiB share, off: the option and its key named");
+    expect(has(off.error, "at least 48 GB"), "32 GiB share, off: with the option a share of at least 48 GB");
+    expect(!has(off.error, "too little memory"), "32 GiB share, off: no 'too little memory' (the option makes room)");
+    PoolPlan on = plan_pool(laptop64(32), small_start(true));
+    std::printf("  32 GiB share, on: device %.2f GiB of %.2f GiB free, pinned %.2f GiB\n  error: %s\n",
+                on.device_bytes / kGiB, on.free_share / kGiB, on.pinned_bytes / kGiB, on.error.c_str());
+    expect(!on.ok && has(on.error, "not enough GPU memory") && has(on.error, "at least 48 GB"),
+           "32 GiB share, on: the block does not fit the share; at least 48 GB");
+
+    // 48 GiB share: off refused (7.35 GiB of shared memory for 20.4 GiB pinned), on fits
+    off = plan_pool(laptop64(48), small_start(false));
+    std::printf("  48 GiB share, off: device %.2f GiB, pinned %.2f GiB of room %.2f GiB\n  error: %s\n",
+                off.device_bytes / kGiB, off.pinned_bytes / kGiB, off.pinned_room / kGiB, off.error.c_str());
+    expect(!off.ok && (has(off.error, "the GPU can map only") || has(off.error, "not enough free memory (RAM)")),
+           "48 GiB share, off: refused for the pinned memory");
+    expect(has(off.error, "Start with --tables-gpu") && has(off.error, "where this start has room"),
+           "48 GiB share, off: the refusal says the start fits with --tables-gpu");
+    on = plan_pool(laptop64(48), small_start(true));
+    std::printf("  48 GiB share, on: %s\n", on.why.c_str());
+    expect(on.ok, "48 GiB share, on: fits");
+    expect(on.device_bytes <= on.free_share && on.pinned_bytes <= on.pinned_room, "48 GiB share, on: both within their room");
+    expect(on.pinned_bytes < 0.2 * kGiB && on.device_bytes > 44 * kGiB, "48 GiB share, on: 0.16 GiB pinned, a 44.2 GiB block");
+
+    // the suggested 64 GB start (docs/memory.md): --tables-gpu --ctx 65536 --slots 1 --kv8 --kv-gib 1 --no-vision
+    // --snapshots 8, as --plan measured it here: 44.85 GiB in the share (with the 1 GiB pool), 0.74 GiB pinned
+    PoolAsk s8 = small_start(true);
+    s8.device_fixed = 44.85 * kGiB - 1.0 * kGiB;
+    s8.kv_gib = 1.0;
+    s8.snapshots = 8;
+    s8.pinned_buffers = 167903232.0 + 65536.0 * 4;
+    const PoolPlan p8 = plan_pool(laptop64(48), s8);
+    std::printf("  48 GiB share, suggested start with 8 snapshots: %s\n", p8.why.c_str());
+    expect(p8.ok && p8.snapshots == 8, "48 GiB share: the suggested start with 8 snapshots fits");
+    expect(p8.pinned_bytes < 0.8 * kGiB && p8.free_share - p8.device_bytes > 1.5 * kGiB,
+           "48 GiB share, 8 snapshots: 0.74 GiB pinned, ~1.9 GiB of the share to spare");
+    s8.snapshots = 32;
+    expect(plan_pool(laptop64(48), s8).ok, "48 GiB share: 32 snapshots (2.3 GiB pinned) fit as well");
+    expect(!plan_pool(laptop64(32), s8).ok, "32 GiB share: the suggested start does not fit");
+
+    // the option changes nothing for a start that fits (this machine), and a refusal for want of GPU memory names
+    // no tables option (it would only make the block larger)
+    PoolAsk d = server_defaults();
+    d.tables_movable = d.pinned_tables;
+    const PoolPlan a = plan_pool(surface64(), d), b = plan_pool(surface64(), server_defaults());
+    expect(a.ok && b.ok && a.kv_gib == b.kv_gib && a.snapshots == b.snapshots && a.device_bytes == b.device_bytes &&
+               a.pinned_bytes == b.pinned_bytes,
+           "a start that fits: the same plan with tables_movable given");
+    SystemMemory busy = surface64();
+    busy.share = gib(31.99), busy.share_used = gib(10);
+    expect(!has(plan_pool(busy, d).error, "tables-gpu"), "a share too full: no tables option in the refusal");
+    // the 96 GiB report machine: its RAM is short too, but the option makes room only in the share it already has
+    const PoolPlan r = plan_pool(share96(true), d);
+    std::printf("  96 GiB share: %s\n", r.error.c_str());
+    expect(!r.ok && has(r.error, "--tables-gpu") && has(r.error, "where this start has room"),
+           "96 GiB share: the option fits there (the share has the room)");
+}
+
 // A 128 GB machine with unified memory as gpu::system_memory() fills it on Linux (system_memory.h): the share is all
 // the memory, its use is what is not available, no shared segment. 120 GiB of MemTotal is made up (what the system
 // keeps of the 128 GB was not measured here); `free_gib` is MemAvailable.
@@ -357,6 +456,7 @@ int main() {
     test_device();
     test_unknowns();
     test_advice();
+    test_tables_gpu();
     test_unified();
     test_memory_failure();
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

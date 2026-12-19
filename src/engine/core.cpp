@@ -455,7 +455,9 @@ struct Core::Impl {
     bool plan_only = false;
     double device_before = 0;
     double pinned_tables = 0, pinned_buffers = 0, weights_device = 0, engine_device = 0;
-    bool kv8 = false;                         // stage-2 group kv8: int8 KV pages (qsa.h), fixed at start
+    double device_tables = 0;   // the gather tables in the block (CoreOptions::tables_gpu), else 0
+    std::array<double, kEngineParts> dry_parts{};   // the last dry layout's bytes by EnginePart (Core::plan)
+    bool kv8 = false;                        // stage-2 group kv8: int8 KV pages (qsa.h), fixed at start
     int kvq = 0;                              // gate emulation of kv8 in BF16 pages (NIBBLER_KV8_EMU=<group>), 0 = off
     // gate emulation of D3 (NIBBLER_GATE_DFAKE, score mode in the prompt form; tests/gate README "D3 again"): dfa the
     // activation form (kern::kFake*) of the K8 chunk products, dfw: their weights as MXFP8 values in BF16 instead of
@@ -752,6 +754,12 @@ Result<load::LoadPlan> Core::Impl::configure() {
     drafter = opt.drafter;
     if (drafter) lo.drafter_dir = std::filesystem::path(opt.drafter_dir);
     else lo.drafter_dir.clear();
+    // the gather tables in the block (CoreOptions::tables_gpu; README "Tables in the GPU share")
+    if (opt.tables_gpu >= 0) lo.tables_device = opt.tables_gpu > 0;
+    else if (const char* e = std::getenv("NIBBLER_TABLES_GPU"); e && *e) {
+        if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_TABLES_GPU: {} (0, 1)", e);
+        lo.tables_device = std::string_view(e) == "1";
+    }
     chunk_cap = 0;
     for (int b = 0; b < kChunkBucketCount; ++b)
         if (kChunkBuckets[b] <= opt.prompt_chunk) chunk_cap = kChunkBuckets[b], chunk_graphs = b + 1;
@@ -959,7 +967,8 @@ Result<load::LoadPlan> Core::Impl::configure() {
     FP4_TRY(layout(true, &mine0));
     snap_layout();
     weights_device = static_cast<double>(plan->device_bytes());
-    pinned_tables = static_cast<double>(plan->mapped_bytes());
+    pinned_tables = static_cast<double>(plan->mapped_bytes());   // 0 with the tables in the block (tables_gpu)
+    device_tables = plan->options.tables_device ? static_cast<double>(plan->table_bytes()) : 0.0;
     pinned_buffers = static_cast<double>(plan->options.slots) * plan->options.block_bytes +
                      static_cast<double>(opt.slots) * opt.max_context * 4 + 64.0 * 1024 * 1024;
     PoolAsk ask;
@@ -967,6 +976,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
     ask.device_before = device_before;
     ask.page_cost = kv_page_cost;
     ask.pinned_tables = pinned_tables;
+    ask.tables_movable = plan->options.tables_device ? 0.0 : static_cast<double>(plan->table_bytes());
     ask.pinned_buffers = pinned_buffers;
     ask.pinned_host = host_gib * kGiB;
     ask.snapshot_bytes = static_cast<double>(snap_bytes);
@@ -1382,10 +1392,20 @@ SharePlan share_plan(int cap, int yfmt) {
 Result<void> Core::Impl::layout(bool dry, size_t* total) {
     size_t sum = 0;
     Result<void> err{};
+    if (dry) dry_parts = {};
     auto take = [&](size_t bytes, std::string_view tag) -> void* {
         bytes = (bytes + 255) & ~size_t{255};
         if (dry) {
             sum += bytes;
+            // --plan's parts of the block (MemoryReport::engine_parts), by the tag's first word
+            const int part = tag == "KV pool: key16 copy" ? kPartKey16
+                             : tag.starts_with("KV pool") ? kPartKv
+                             : tag.starts_with("prompt:") ? kPartPrompt
+                             : tag.starts_with("slots:")  ? kPartSlots
+                             : tag.starts_with("drafter:") ? kPartDrafter
+                             : tag.starts_with("engine:") ? kPartRows
+                                                          : kPartOther;
+            dry_parts[part] += static_cast<double>(bytes);
             return nullptr;
         }
         auto s = arena->device(bytes, 256, tag);
@@ -4303,6 +4323,13 @@ bool Core::plan(const CoreOptions& options, double device_before, MemoryReport* 
     r.system = m.sys;
     r.pool = m.pool;
     r.device_weights = m.weights_device;
+    r.device_tables = m.device_tables;
+    r.engine_parts = m.dry_parts;
+    if (!m.pool.ok) {   // the last dry layout had no pool: the planned pool's bytes (with Key16's copy) as the KV part
+        double rest = m.pool.device_bytes - m.weights_device - static_cast<double>(16ull << 20);
+        for (double x : r.engine_parts) rest -= x;
+        r.engine_parts[kPartKv] += std::max(0.0, rest);
+    }
     // without the pool's final layout (a plan that failed): the block less the weights
     r.device_engine = m.pool.ok ? m.engine_device : m.pool.device_bytes - m.weights_device;
     r.device_before = device_before;
