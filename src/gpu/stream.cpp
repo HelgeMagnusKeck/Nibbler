@@ -1,7 +1,11 @@
 // stream.cpp - stream, graph, done word, event timer, read probe.
 #include "src/gpu/stream.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "src/sys/linux.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -59,7 +63,11 @@ Result<void> DoneWord::wait(uint32_t seq, cudaStream_t stream, double timeout_ms
     const auto start = std::chrono::steady_clock::now();
     for (uint32_t spins = 1;; ++spins) {
         if (load() == seq) return {};
+#ifdef _WIN32
         YieldProcessor();
+#else
+        sys::cpu_pause();
+#endif
         if ((spins & 0xFFFF) == 0) {
             cudaError_t e = cudaStreamQuery(stream);
             if (e != cudaSuccess && e != cudaErrorNotReady) return check(e, "waiting for the done word");

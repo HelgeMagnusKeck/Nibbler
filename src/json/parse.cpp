@@ -278,6 +278,36 @@ const uint8_t* read_string(const uint8_t* p, const uint8_t* const end, StringAre
 
 // ---- numbers ----------------------------------------------------------------------------------------------
 
+#ifndef _MSC_VER
+// For a number out of range MSVC's from_chars stores what the text rounds to (zero with the text's sign, or
+// infinity); libstdc++'s stores nothing. Which of the two it would be shows in the text: a double's range ends
+// below 1e-323 and above 1e308, so the number is too small exactly when its first digit that is not 0 counts
+// less than one. [p, last) is a number as read_number() accepts it, and not zero.
+bool below_one(const uint8_t* p, const uint8_t* const last) noexcept {
+    if (*p == '-') ++p;
+    int64_t power = 0;   // of ten, of the first digit that is not 0, before the exponent
+    if (*p != '0') {
+        const uint8_t* const whole = p;
+        while (p != last && is_digit(*p)) ++p;
+        power = (p - whole) - 1;
+    } else if (++p != last && *p == '.') {
+        const uint8_t* const fraction = ++p;
+        while (p != last && *p == '0') ++p;
+        power = -(p - fraction) - 1;
+    }
+    while (p != last && (*p | 0x20) != 'e') ++p;   // the rest of the digits
+    if (p == last) return power < 0;
+    const bool down = *++p == '-';
+    if (*p == '-' || *p == '+') ++p;
+    int64_t written = 0;
+    for (; p != last; ++p) {
+        // Capped far above the length of any text: more cannot change which side of one the number is on.
+        if (written < 1'000'000'000'000'000) written = written * 10 + (*p - '0');
+    }
+    return power + (down ? -written : written) < 0;
+}
+#endif
+
 // The nearest double of a number text of any length. The standard library rounds correctly; when the result is
 // out of range, this compiler's from_chars stores what the text rounds to. Zero is accepted, as Python does.
 // Infinity is not: no value of a parsed tree is ever infinite.
@@ -285,6 +315,9 @@ bool to_double(const uint8_t* first, const uint8_t* last, double& d) noexcept {
     d = std::numeric_limits<double>::quiet_NaN();
     const std::from_chars_result result =
         std::from_chars(reinterpret_cast<const char*>(first), reinterpret_cast<const char*>(last), d);
+#ifndef _MSC_VER
+    if (result.ec == std::errc::result_out_of_range && below_one(first, last)) d = *first == '-' ? -0.0 : 0.0;
+#endif
     return result.ec == std::errc() || d == 0.0;
 }
 

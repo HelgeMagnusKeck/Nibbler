@@ -6,6 +6,10 @@
 #include <format>
 #include <map>
 
+#ifndef _WIN32
+#include "src/gpu/device_linux.h"
+#endif
+
 namespace fp4::gpu {
 
 namespace {
@@ -14,6 +18,7 @@ constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 
 Result<std::unique_ptr<Arena>> Arena::create(size_t device_capacity) {
     std::unique_ptr<Arena> a(new Arena());
+#ifdef _WIN32
     auto before = process_memory();
     if (!before) return std::unexpected(before.error());
     a->before_ = *before;
@@ -37,6 +42,25 @@ Result<std::unique_ptr<Arena>> Arena::create(size_t device_capacity) {
                                        "again, or give the GPU a larger share. ",
                     want_gb);
     }
+#else
+    // No share and no per-process counters: the room is what is free of the memory the GPU allocates from. As on
+    // Windows this only catches the hopeless case. With unified memory the pinned allocations that follow come out
+    // of the same room (the start's plan adds the two up); under WSL the figure counts lent Windows RAM as room, so
+    // a block larger than the free part of the Windows share passes here and lies partly outside the share.
+    const DeviceInfo& d = ::fp4::gpu::device();
+    if (d.share_bytes == 0) return fail("Arena::create before gpu::start");
+    auto pool = detail::memory_pool();
+    if (!pool) return std::unexpected(pool.error());
+    a->pool_used_before_ = pool->total - pool->free;
+    if (device_capacity > pool->free)
+        return fail("not enough GPU memory: the model needs {:.1f} GiB of GPU memory, but only {:.1f} GiB of the {:.1f} "
+                    "GiB are free (other programs hold {:.1f} GiB). Close the other programs that use the memory "
+                    "(another Nibbler server?) and start again{}",
+                    device_capacity / kGiB, pool->free / kGiB, pool->total / kGiB, a->pool_used_before_ / kGiB,
+                    pool->unified ? ". The GPU and all programs share this computer's memory; files the system keeps "
+                                    "in memory are counted as free"
+                                  : "");
+#endif
     if (device_capacity > 0) {
         FP4_CUDA(cudaMalloc(&a->base_, device_capacity));
         a->capacity_ = device_capacity;
@@ -127,6 +151,30 @@ std::string Arena::budget() const {
 
 Result<Placement> Arena::verify(uint64_t tolerance) const {
     Placement p;
+#ifndef _WIN32
+    // Nothing on Linux says where the block lies (gpu.h: process_memory). With unified memory there is one pool and
+    // no "where"; under WSL a block past the Windows share spills as it does on Windows, unseen from here. The
+    // report gives the pool's use, which all programs move, as information: nothing is concluded from it.
+    (void)tolerance;
+    auto pool = detail::memory_pool();
+    if (!pool) return std::unexpected(pool.error());
+    p.device_bytes = capacity_;
+    p.mapped_bytes = mapped_total();
+    p.share_bytes = pool->total;
+    p.adapter_dedicated = pool->total - pool->free;
+    p.checked = false;
+    p.ok = true;
+    p.report = std::format(
+        "  device block {:.3f} GiB, mapped {:.3f} GiB: placement not checked ({})\n"
+        "  the GPU allocates from {:.2f} GiB, in use by all programs now {:.2f} GiB ({:+.3f} GiB since before the "
+        "block)\n",
+        p.device_bytes / kGiB, p.mapped_bytes / kGiB,
+        pool->unified ? "unified memory: one pool, no share to spill out of"
+                      : "not unified, /dev/dxg: the Windows share and a spill out of it cannot be seen from Linux",
+        p.share_bytes / kGiB, p.adapter_dedicated / kGiB,
+        (static_cast<double>(p.adapter_dedicated) - static_cast<double>(pool_used_before_)) / kGiB);
+    return p;
+#else
     auto now = process_memory();
     if (!now) return std::unexpected(now.error());
     auto adapter = adapter_dedicated_used();
@@ -154,6 +202,7 @@ Result<Placement> Arena::verify(uint64_t tolerance) const {
         before_.shared, now->shared, tolerance / kGiB, shared_only_mapped ? "ok" : "TOO MUCH SHARED",
         p.share_bytes / kGiB, p.adapter_dedicated / kGiB);
     return p;
+#endif
 }
 
 }  // namespace fp4::gpu

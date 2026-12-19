@@ -12,6 +12,11 @@
 #include <stdexcept>
 #include <thread>
 
+#ifndef _WIN32
+#include <csetjmp>
+#include <sys/mman.h>
+#endif
+
 using namespace fp4::net;
 using t::Client;
 using t::Out;
@@ -195,7 +200,7 @@ void h_throw_late(Request&, Response& r) {
 
 void h_sleep(Request& q, Response& r) {
     g_inside.fetch_add(1);
-    Sleep(static_cast<DWORD>(query_int(q, "ms", 100)));
+    t::sleep_ms(static_cast<unsigned>(query_int(q, "ms", 100)));
     g_inside.fetch_sub(1);
     r.send(200, "text/plain", "slept");
 }
@@ -206,7 +211,7 @@ void h_gate(Request& q, Response& r) {
     const int now = g_gate.fetch_add(1) + 1;
     for (int peak = g_gate_peak.load(); peak < now && !g_gate_peak.compare_exchange_weak(peak, now);) {}
     const int64_t t0 = ticks();
-    while (g_gate_peak.load() < want && ms_since(t0) < 5000) Sleep(1);
+    while (g_gate_peak.load() < want && ms_since(t0) < 5000) t::sleep_ms(1);
     r.send(200, "text/plain", g_gate_peak.load() >= want ? "together" : "alone");
     g_gate.fetch_sub(1);
 }
@@ -232,7 +237,7 @@ void h_forever(Request&, Response& r) {
 void h_stuck(Request&, Response& r) {
     g_inside.fetch_add(1);
     const int64_t t0 = ticks();
-    while (!r.cancelled() && ms_since(t0) < 20000) Sleep(1);
+    while (!r.cancelled() && ms_since(t0) < 20000) t::sleep_ms(1);
     if (r.cancelled()) g_cancel_seen.fetch_add(1);
     r.send(200, "text/plain", "cancelled");
     g_inside.fetch_sub(1);
@@ -264,7 +269,7 @@ void h_events(Request& q, Response& r) {
         next += t::ticks_from_us(gap);
         if (spin) t::spin_until(next);
         else t::sleep_us(gap);
-        std::snprintf(payload.data() + 7, 8, "%07d", 1000000 + i);
+        std::snprintf(payload.data() + 7, 8, "%07d", (1000000 + i) % 10000000);  // seven digits whatever n is
         payload[14] = ',';
         const int64_t t0 = ticks();
         const bool ok = r.event(payload);
@@ -304,6 +309,7 @@ void h_watch(Request& q, Response& r) {
         run->t_detect.store(ticks());
         run->noticed.store(r.cancelled());
     } else if (mode == 1) {  // the handler's thread sleeps in the kernel, another thread asks
+#ifdef _WIN32
         const HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         std::thread other([&] {
             while (!r.cancelled() && ms_since(t0) < 5000) {}
@@ -314,6 +320,14 @@ void h_watch(Request& q, Response& r) {
         WaitForSingleObject(done, INFINITE);
         other.join();
         CloseHandle(done);
+#else
+        std::thread other([&] {
+            while (!r.cancelled() && ms_since(t0) < 5000) {}
+            run->t_detect.store(ticks());
+            run->noticed.store(r.cancelled());
+        });
+        other.join();  // waiting for a thread's end is a sleep in the kernel
+#endif
     } else {  // nobody asks: an event every half millisecond until a send fails
         while (ms_since(t0) < 5000) {
             t::sleep_us(500);
@@ -422,7 +436,7 @@ bool wait_for(const std::function<bool()>& condition, double limit_ms) {
     const int64_t t0 = ticks();
     while (!condition()) {
         if (ms_since(t0) > limit_ms) return false;
-        Sleep(1);
+        t::sleep_ms(1);
     }
     return true;
 }
@@ -436,6 +450,7 @@ struct Guarded {
     char* region = nullptr;
     size_t page = 4096;
     size_t room = 0;
+#ifdef _WIN32
     explicit Guarded(size_t bytes) {
         SYSTEM_INFO info;
         GetSystemInfo(&info);
@@ -447,6 +462,17 @@ struct Guarded {
         VirtualProtect(region + page + room, page, PAGE_NOACCESS, &old);
     }
     ~Guarded() { VirtualFree(region, 0, MEM_RELEASE); }
+#else
+    explicit Guarded(size_t bytes) {
+        page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        room = (bytes + page - 1) / page * page;
+        region = static_cast<char*>(
+            mmap(nullptr, room + 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        mprotect(region, page, PROT_NONE);
+        mprotect(region + page + room, page, PROT_NONE);
+    }
+    ~Guarded() { munmap(region, room + 2 * page); }
+#endif
     Guarded(const Guarded&) = delete;
     Guarded& operator=(const Guarded&) = delete;
     char* at_end(size_t n) const { return region + page + room - n; }
@@ -595,6 +621,7 @@ void fuzz_round(void* context) {
 }
 
 // Runs a step and reports an access violation instead of dying of it.
+#ifdef _WIN32
 bool survives(void (*step)(void*), void* context) {
     __try {
         step(context);
@@ -603,6 +630,38 @@ bool survives(void (*step)(void*), void* context) {
         return false;
     }
 }
+#else
+// On Linux an access outside the mapped pages is the signal SIGSEGV (SIGBUS in some cases), delivered to the thread
+// that did it: its handler jumps back to where the step was started. A fault of any other thread, or of this one
+// outside a step, is not ours: for it the signal gets its usual effect back, and the access, tried again, ends
+// the process.
+thread_local sigjmp_buf t_step_start;
+thread_local volatile bool t_in_step = false;
+
+void on_fault(int signal_number) {
+    if (t_in_step) siglongjmp(t_step_start, 1);
+    signal(signal_number, SIG_DFL);
+}
+
+bool survives(void (*step)(void*), void* context) {
+    static const bool installed = [] {
+        struct sigaction action {};
+        action.sa_handler = on_fault;
+        action.sa_flags = SA_NODEFER;  // the jump leaves the handler without returning: the signal must stay open
+        sigemptyset(&action.sa_mask);
+        return sigaction(SIGSEGV, &action, nullptr) == 0 && sigaction(SIGBUS, &action, nullptr) == 0;
+    }();
+    if (!installed) return false;
+    if (sigsetjmp(t_step_start, 0) != 0) {  // 0: the signal mask is not saved, which would be a system call per step
+        t_in_step = false;
+        return false;
+    }
+    t_in_step = true;
+    step(context);
+    t_in_step = false;
+    return true;
+}
+#endif
 
 std::string encode_chunked(t::Rng& rng, std::string_view payload, bool extras) {
     std::string out;
@@ -1030,13 +1089,13 @@ void test_big(Out& out) {
 
     // the connection idles: the memory of the large bodies goes back, and the next large body commits it anew
     const uint64_t held = t::committed_bytes();
-    Sleep(800);
+    t::sleep_ms(800);
     const uint64_t left = t::committed_bytes();
     CHECK(held > left && held - left > (60ull << 20));
     const double fresh_ms = upload(c, "/size", blob, r);
     CHECK_EQ(r.body, size_text);
     const double eight_fresh_ms = [&] {
-        Sleep(800);
+        t::sleep_ms(800);
         return upload(c, "/size", blob.substr(0, 8u << 20), r);
     }();
     // and the connection is still good for a small request
@@ -1376,8 +1435,10 @@ bool read_stream(Client& c, int n, StreamResult& res, bool spin = false) {
     std::string text;
     int64_t at = ticks();
     const int64_t give_up = at + t::ticks_from_us(15'000'000);
+#ifdef _WIN32
     u_long mode = spin ? 1 : 0;
     ioctlsocket(c.s, FIONBIO, &mode);
+#endif
     bool ok = true;
     char chunk[65536];
     for (;;) {
@@ -1416,10 +1477,18 @@ bool read_stream(Client& c, int n, StreamResult& res, bool spin = false) {
         if (!raw.empty()) ++res.partial;
         int got;
         for (;;) {
+#ifdef _WIN32
             got = recv(c.s, chunk, sizeof chunk, 0);
             at = ticks();
             if (got >= 0 || !spin || WSAGetLastError() != WSAEWOULDBLOCK || at > give_up) break;
             YieldProcessor();
+#else
+            // no mode of the socket to switch: each call says whether it may wait
+            got = static_cast<int>(recv(c.s, chunk, sizeof chunk, spin ? MSG_DONTWAIT : 0));
+            at = ticks();
+            if (got >= 0 || !spin || errno != EAGAIN || at > give_up) break;
+            fp4::sys::cpu_pause();
+#endif
         }
         if (got <= 0) {
             ok = false;
@@ -1428,8 +1497,10 @@ bool read_stream(Client& c, int n, StreamResult& res, bool spin = false) {
         ++res.recvs;
         raw.append(chunk, static_cast<size_t>(got));
     }
+#ifdef _WIN32
     mode = 0;
     ioctlsocket(c.s, FIONBIO, &mode);
+#endif
     return ok;
 }
 
@@ -1535,7 +1606,7 @@ void test_stream(Out& out) {
         if (CHECK(broken.open(g_port))) {
             CHECK(broken.send("GET /abort HTTP/1.0\r\n\r\n"));
             broken.reply(r);
-            CHECK(broken.err == WSAECONNRESET || broken.err == WSAECONNABORTED);
+            CHECK(t::was_reset(broken.err));
         }
     }
     CHECK(wait_for([] { return g_main->stats().active == 0; }, 3000));
@@ -1590,9 +1661,15 @@ void watch_trial(int mode, bool reset, Gone& g) {
     }
     const int64_t t0 = ticks();
     run->t_close.store(t0);
+#ifdef _WIN32
     closesocket(c.s);
     const int64_t t1 = ticks();
     c.s = INVALID_SOCKET;
+#else
+    close(c.s);
+    const int64_t t1 = ticks();
+    c.s = -1;
+#endif
     const bool finished = wait_for([&] { return run->finished.load(); }, 7000);
     g_watch.store(nullptr);
     if (!finished) {
@@ -1656,7 +1733,7 @@ void test_disconnect(Out& out) {
         StreamResult res;
         if (CHECK(c.open(g_port))) {
             CHECK(c.send(GET("/events?n=40&gap=2000")));
-            Sleep(20);                     // the stream is running
+            t::sleep_ms(20);                     // the stream is running
             CHECK(c.send(GET("/hello")));  // pipelined behind it
             CHECK(read_stream(c, 40, res));
             CHECK_EQ(res.events, 40);
@@ -1864,7 +1941,7 @@ void test_fuzz(Out& out) {
                 c.send(bytes);
                 c.half_close();
                 while (c.more()) {}  // until the server closes
-                if (c.err == WSAETIMEDOUT) hung.fetch_add(1);
+                if (c.err == t::kTimedOut) hung.fetch_add(1);
                 if (c.buf.rfind("HTTP/1.1 ", 0) == 0 && c.buf.size() >= 12) {
                     answered.fetch_add(1);
                     by_class[std::clamp(c.buf[9] - '0', 0, 5)].fetch_add(1);
@@ -1989,7 +2066,7 @@ void slow_begin() {
         const int64_t t0 = ticks();
         for (const char ch : request) {
             c.send(std::string_view(&ch, 1));
-            Sleep(100);
+            t::sleep_ms(100);
         }
         Reply r;
         if (c.reply(r)) {
@@ -2007,11 +2084,16 @@ void slow_begin() {
             const char ch = i < static_cast<int>(first.size()) ? first[static_cast<size_t>(i)] : 'a';
             if (!c.send(std::string_view(&ch, 1))) break;
             ++s->cut_sent;
+#ifdef _WIN32
             fd_set readable;
             FD_ZERO(&readable);
             FD_SET(c.s, &readable);
             timeval wait{0, 100000};
             if (select(0, &readable, nullptr, nullptr, &wait) == 1) break;  // the server has spoken
+#else
+            pollfd readable{c.s, POLLIN, 0};
+            if (poll(&readable, 1, 100) == 1) break;  // the server has spoken
+#endif
         }
         s->cut_ms = ms_since(t0);
         Reply r;
@@ -2019,7 +2101,7 @@ void slow_begin() {
         s->cut_closed = c.closed_within(3000);
     });
     s->other = std::thread([s, port] {  // meanwhile the server serves others as if nothing were going on
-        Sleep(500);
+        t::sleep_ms(500);
         Client c;
         if (!c.open(port)) return;
         Reply r;
@@ -2165,7 +2247,7 @@ void test_shutdown(Out& out) {
         CHECK(partial_head.open(port) && partial_head.send("GET /hel"));
         CHECK(partial_body.open(port) && partial_body.send("POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\nabc"));
         CHECK(wait_for([] { return g_inside.load() == 4; }, 3000));
-        Sleep(30);
+        t::sleep_ms(30);
         CHECK_EQ(server->stats().active, 8u);
         const int64_t t0 = ticks();
         server->stop(5000);
@@ -2212,7 +2294,7 @@ void test_shutdown(Out& out) {
         Client deaf;  // its handler is blocked in a send, because this client never reads
         CHECK(deaf.open(port) && deaf.send(GET("/flood")));
         CHECK(wait_for([] { return g_inside.load() == 6; }, 3000));
-        Sleep(100);
+        t::sleep_ms(100);
         const int64_t t0 = ticks();
         server->stop(200);
         hard_ms = ms_since(t0);
@@ -2247,7 +2329,11 @@ void test_shutdown(Out& out) {
         {
             Server second(same);
             CHECK(!second.start());
+#ifdef _WIN32
             CHECK(std::strstr(second.error(), "10048") != nullptr || std::strstr(second.error(), "10013") != nullptr);
+#else
+            CHECK(std::strstr(second.error(), "Address already in use") != nullptr);
+#endif
         }
         Client c;
         Reply r;
@@ -2326,7 +2412,7 @@ void test_attack(Out& out) {
             CHECK(c.reply(r) && r.status == 200 && r.body == inner);
             CHECK(c.reply(r) && r.status == 200 && r.body == "list");
             c.timeout(300);
-            CHECK(!c.more() && c.err == WSAETIMEDOUT && c.buf.empty());  // nothing else was answered
+            CHECK(!c.more() && c.err == t::kTimedOut && c.buf.empty());  // nothing else was answered
         }
     }
     // ---- a pipeline ten times the size of the server's input window, read while it is being sent
@@ -2410,7 +2496,9 @@ void test_attack(Out& out) {
         std::atomic<bool> polled_true{false};
         std::atomic<int64_t> t_noticed{0};
         std::atomic<bool> handler_done{false};
-        Server server(Config{.port = 0});
+        Config any_port;
+        any_port.port = 0;
+        Server server(any_port);
         server.route(Method::kGet, "/thread", [&](Request& q, Response& resp) {
             const int64_t n = query_int(q, "n", 40);
             std::atomic<bool> done{false};
@@ -2424,7 +2512,7 @@ void test_attack(Out& out) {
             });
             while (!done.load()) {
                 if (resp.cancelled() && !polled_true.exchange(true)) t_noticed.store(ticks());
-                Sleep(1);
+                t::sleep_ms(1);
             }
             // The worker asks cancelled() too and may end within one Sleep(1) of the close, before this loop's next
             // look: ask once more (a cancel stays true until the handler returns).
@@ -2489,7 +2577,7 @@ void test_attack(Out& out) {
                 }
             });
         }
-        Sleep(60);
+        t::sleep_ms(60);
         stopping.store(true);
         const int64_t t0 = ticks();
         server->stop(1000);
@@ -2521,9 +2609,15 @@ void test_attack(Out& out) {
 // curl as the client
 
 std::string temp_file(const char* name, std::string_view content) {
+#ifdef _WIN32
     char dir[MAX_PATH];
     GetTempPathA(sizeof dir, dir);
     const std::string path = std::string(dir) + "fp4_net_tests_" + std::to_string(GetCurrentProcessId()) + "_" + name;
+#else
+    const char* const dir = std::getenv("TMPDIR");
+    const std::string path = std::string(dir != nullptr && dir[0] != '\0' ? dir : "/tmp") + "/fp4_net_tests_" +
+                             std::to_string(getpid()) + "_" + name;
+#endif
     FILE* f = std::fopen(path.c_str(), "wb");
     if (f != nullptr) {
         std::fwrite(content.data(), 1, content.size(), f);
@@ -2617,7 +2711,7 @@ void test_curl(Out& out) {
     CHECK(ends_with(text, "data: [DONE]\n\n"));
 
     // an error status, and a stream that the handler gives up: curl must notice
-    code = t::run(curl + " -sS -o NUL -w %{http_code} " + base + "/nope", pieces);
+    code = t::run(curl + " -sS -o " + t::kNowhere + " -w %{http_code} " + base + "/nope", pieces);
     CHECK_EQ(code, 0);
     CHECK_EQ(t::joined(pieces), "404");
     code = t::run(curl + " -sS " + base + "/abort", pieces);
@@ -2629,15 +2723,20 @@ void test_curl(Out& out) {
     cfg.api_key = "curl-key";
     const auto keyed = start(cfg);
     const std::string keyed_base = "http://127.0.0.1:" + std::to_string(keyed->port());
-    int key_code = t::run(curl + " -sS -o NUL -w %{http_code} " + keyed_base + "/hello", pieces);
+    int key_code = t::run(curl + " -sS -o " + t::kNowhere + " -w %{http_code} " + keyed_base + "/hello", pieces);
     CHECK_EQ(key_code, 0);
     CHECK_EQ(t::joined(pieces), "401");
     key_code = t::run(curl + " -sS -H \"Authorization: Bearer curl-key\" " + keyed_base + "/hello", pieces);
     CHECK_EQ(key_code, 0);
     CHECK_EQ(t::joined(pieces), "hello");
 
+#ifdef _WIN32
     DeleteFileA(json_file.c_str());
     DeleteFileA(big_file.c_str());
+#else
+    unlink(json_file.c_str());
+    unlink(big_file.c_str());
+#endif
     out.line("%s: GET with head, POST of JSON, POST of 2 MiB with Expect: 100-continue, the same chunked,", version.c_str());
     out.line("HEAD, two requests on one connection, HTTP/1.0, 404, bearer key; a stream with -N came out in %zu pieces",
              stream_pieces);
@@ -2677,12 +2776,21 @@ const Test kTests[] = {
     {"slow", "a client that sends one byte per 100 ms (ran beside the tests above)", test_slow, slow_begin},
 };
 
+#ifdef _WIN32
 DWORD WINAPI watchdog(void*) {
     Sleep(90000);
     std::printf("\nFAILED: the tests did not end within 90 s\n");
     std::fflush(stdout);
     ExitProcess(1);
 }
+#else
+void* watchdog(void*) {
+    t::sleep_ms(90000);
+    std::printf("\nFAILED: the tests did not end within 90 s\n");
+    std::fflush(stdout);
+    _exit(1);
+}
+#endif
 
 }  // namespace
 
@@ -2696,11 +2804,20 @@ int main(int argc, char** argv) {
     // Server and clients share this process, and the times measured here are meant to be theirs. When other
     // programs keep every core busy, each wake-up of a thread at normal priority waits for a scheduler quantum
     // (15 ms and more); at high priority the tests see the machine as if it were idle.
+#ifdef _WIN32
     if (high) SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     std::setvbuf(stdout, nullptr, _IOFBF, 1 << 16);
     CloseHandle(CreateThread(nullptr, 0, watchdog, nullptr, 0, nullptr));
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
+#else
+    // A higher priority is a lower nice value, which every thread started from here on inherits. Linux grants it
+    // only to root or within RLIMIT_NICE; when it is refused, the tests run at normal priority and say so.
+    if (high && setpriority(PRIO_PROCESS, 0, -10) != 0) high = false;
+    std::setvbuf(stdout, nullptr, _IOFBF, 1 << 16);
+    pthread_t dog;
+    if (pthread_create(&dog, nullptr, watchdog, nullptr) == 0) pthread_detach(dog);
+#endif
     const int64_t t0 = ticks();
     const t::Load run_load = t::Load::now();
 
@@ -2748,14 +2865,21 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(stats.accepted), static_cast<unsigned long long>(stats.requests),
                 static_cast<unsigned long long>(stats.errors), stop_ms);
     main_server.reset();
+#ifdef _WIN32
     WSACleanup();
+#endif
 
     const int failed = t::g_failed.load();
     const t::Cores cores = t::cores_since(run_load);
+#ifdef _WIN32
     SYSTEM_INFO info;
     GetSystemInfo(&info);
     std::printf("machine: %lu cores; on average %.1f busy with these tests and %.1f with other programs\n",
                 info.dwNumberOfProcessors, cores.own, cores.others);
+#else
+    std::printf("machine: %ld cores; on average %.1f busy with these tests and %.1f with other programs\n",
+                sysconf(_SC_NPROCESSORS_ONLN), cores.own, cores.others);
+#endif
     std::printf("%s: %d tests, %d checks, %d failed, %.1f s\n", failed == 0 && ran > 0 ? "PASSED" : "FAILED", ran,
                 t::g_checks.load(), failed, ms_since(t0) / 1000);
     return failed == 0 && ran > 0 ? 0 : 1;

@@ -1,7 +1,19 @@
 // main.cpp - nibbler.exe, the server program: the real engine (src/engine, linked when that component is built), or with
 // --fake the FakeEngine, which serves every route with deterministic replies at a chosen speed. Images and video: the
 // GPU tower (src/vision, when built) before the engine, or the CPU fake tower with --fake; --no-vision leaves it out.
+// On Linux the program is `nibbler`; SIGINT (Ctrl+C), SIGTERM (systemd, kill) and SIGHUP (the terminal went away) stop
+// it as Ctrl+C and a closed console do on Windows.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/eventfd.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <csignal>
+
+#include "src/sys/linux.h"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -23,6 +35,7 @@
 
 namespace {
 
+#ifdef _WIN32
 HANDLE g_quit = nullptr;
 
 BOOL WINAPI on_ctrl(DWORD) {
@@ -38,17 +51,74 @@ std::filesystem::path exe_dir() {
     path.resize(n);
     return std::filesystem::path(path).parent_path();
 }
+#else
+// The stop signal's way to the main thread: the handler adds to this eventfd's counter and main sleeps in a read of
+// it. write() is on the list of calls a signal handler may make, the counter keeps a signal that arrives before the
+// read, and nothing has to be blocked: threads and the programs the server starts (ffmpeg) keep the default signal
+// mask, which blocking the signals for sigwait() would have handed down to them.
+int g_quit = -1;
+
+void on_stop_signal(int) {
+    const int saved = errno;   // the interrupted code may be between a call and its look at errno
+    const uint64_t one = 1;
+    (void)!write(g_quit, &one, sizeof one);
+    errno = saved;
+}
+
+// Sleeps until SIGINT or SIGTERM (or SIGHUP, unless the program was started with it ignored, as nohup does).
+// The first signal starts the clean stop; then the signals get their default action back, so a second one ends a
+// stop that hangs. Returns false when the wait could not be set up.
+bool wait_for_stop_signal() {
+    g_quit = eventfd(0, EFD_CLOEXEC);
+    if (g_quit < 0) return false;
+    struct sigaction sa {};
+    sa.sa_handler = on_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;   // a thread the signal lands on goes on with the call it was in
+    struct sigaction hup {};
+    const bool with_hup = sigaction(SIGHUP, nullptr, &hup) == 0 && hup.sa_handler != SIG_IGN;
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+    if (with_hup) sigaction(SIGHUP, &sa, nullptr);
+    uint64_t n = 0;
+    while (read(g_quit, &n, sizeof n) < 0 && errno == EINTR) {
+    }
+    std::signal(SIGINT, SIG_DFL);
+    std::signal(SIGTERM, SIG_DFL);
+    if (with_hup) std::signal(SIGHUP, SIG_DFL);
+    return true;
+}
+
+// The folder of nibbler: an installed server finds its models in <program dir>/../models.
+std::filesystem::path exe_dir() { return fp4::sys::exe_path().parent_path(); }
+#endif
+
+// The words of the option texts that differ between the systems.
+#ifdef _WIN32
+#define FP4_SEP "\\"
+#define FP4_HOST_RAM "Windows RAM"
+#define FP4_HOST_MEMORY "Windows memory"
+#else
+#define FP4_SEP "/"
+#define FP4_HOST_RAM "system RAM"
+#define FP4_HOST_MEMORY "system memory"
+#endif
 
 // The vision tower's device bytes for --plan, which does not load it: weights 0.83 GiB and workspace 0.27 GiB at
 // 16,384 patch rows (docs/design/vision.md 5, measured 2026-12-11), the embedding cache as set.
-double vision_plan_bytes(int64_t max_patch_rows, int64_t cache_rows) {
+[[maybe_unused]] double vision_plan_bytes(int64_t max_patch_rows, int64_t cache_rows) {   // unused without the engine
+#ifdef FP4_WITH_VISION
     constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
     return 0.83 * kGiB + 0.27 * kGiB * static_cast<double>(max_patch_rows) / 16384.0 +
            static_cast<double>(cache_rows) * fp4::server::kVisionWidth * 2.0;
+#else   // built without src/vision: a start loads no tower (see "built without src/vision" below), so none is counted
+    (void)max_patch_rows, (void)cache_rows;
+    return 0.0;
+#endif
 }
 
 // --plan's answer when no plan can be made (no model files): the same JSON shape with ok false.
-std::string plan_error(const std::string& message) {
+[[maybe_unused]] std::string plan_error(const std::string& message) {   // unused without the engine
     std::string out(message.size() * 6 + 64, '\0');
     fp4::json::Writer w(out.data(), out.size());
     w.begin_object().key("format").integer(1).key("ok").boolean(false).key("error").string(message).end_object();
@@ -63,8 +133,8 @@ void usage() {
         "  --host ADDR            listen address (127.0.0.1; 0.0.0.0 for the LAN)\n"
         "  --port N               port (8086)\n"
         "  --alias NAME           model id (qwen4-35b-a3b-nibbler)\n"
-        "  --models DIR           models folder: DIR\\qwen4-nvfp4, DIR\\dflash2, DIR\\w4\\dense-nvfp4.safetensors\n"
-        "                         (default: the program's ..\\models if it exists, else this machine's own folders)\n"
+        "  --models DIR           models folder: DIR" FP4_SEP "qwen4-nvfp4, DIR" FP4_SEP "dflash2, DIR" FP4_SEP "w4" FP4_SEP "dense-nvfp4.safetensors\n"
+        "                         (default: the program's .." FP4_SEP "models if it exists, else this machine's own folders)\n"
         "  --model-dir DIR        checkpoint folder (overrides the one in --models; the fake engine reads the tokenizer)\n"
         "  --drafter-dir DIR      DFlash 2 drafter folder (overrides the one in --models)\n"
         "  --w4-file FILE         dense_w4 side file (overrides the one in --models; NIBBLER_W4_FILE overrides this)\n"
@@ -73,7 +143,7 @@ void usage() {
         "  --slots N              requests at once (8)\n"
         "  --kv-gib G             memory for the conversation cache in GiB (0: auto, 4..16 from the free GPU share)\n"
         "  --plan                 print what a start with these options would take on this PC as one line of JSON\n"
-        "                         (GPU and pinned Windows memory, the cache it would choose, and if it would not fit,\n"
+        "                         (GPU and pinned " FP4_HOST_MEMORY ", the cache it would choose, and if it would not fit,\n"
         "                         why and which GPU share would) and end: no GPU work, the model is not loaded\n"
         "  --prompt-chunk N       largest prompt chunk: 8192 (default) or 16384 (long prompts read in half as many\n"
         "                         chunks, maybe 1-2 %% faster, ~1.2 GB more GPU memory taken from the conversation cache)\n"
@@ -111,7 +181,7 @@ void usage() {
         "                         resumes near its end (104K-token document, new question: 15.5 s -> 0.9 s, a third\n"
         "                         question 0.03 s); 0 off (default); reads give the same tokens on and off (a\n"
         "                         resumed read rounds like any cache hit); no extra GPU memory\n"
-        "  --host-cache-gib N     keep conversations the GPU cache evicts in N GiB of Windows RAM (pinned, taken at\n"
+        "  --host-cache-gib N     keep conversations the GPU cache evicts in N GiB of " FP4_HOST_RAM " (pinned, taken at\n"
         "                         start; 0 off, the default): a later turn copies them back instead of reading the\n"
         "                         whole prompt again (47K tokens: 72 ms to the first token instead of 6.3 s, 120K:\n"
         "                         89 ms instead of 17.8 s); the same tokens. 1 GiB holds ~92K tokens with --kv8\n"
@@ -141,6 +211,11 @@ void usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifndef _WIN32
+    // A client that hangs up while it is written to, or an ffmpeg that ends before it has read its input, must give
+    // the writer an error (EPIPE), not end the server. Set before any thread starts.
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     fp4::server::ServerConfig cfg;
     fp4::server::FakeOptions fo;
     fp4::model::ModelFlags mf;
@@ -214,6 +289,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "nibbler: built without src/engine; start with --fake\n");
         return 2;
     }
+    // The engine's options are read above and have no user in this build (GCC warns about each otherwise).
+    (void)kv_gib, (void)prompt_chunk, (void)kv8, (void)prompt_r16, (void)prompt_hc2, (void)prompt_gdnc, (void)prompt_k4x2;
+    (void)prompt_a16, (void)copy_wide, (void)host_cache_gib, (void)qsa_key16, (void)prompt_k8_min, (void)snap_stride;
 #endif
 
     // 4,194,304 pixels = 16,384 patch rows, the largest call the tower's workspace is sized and measured for.
@@ -340,9 +418,17 @@ int main(int argc, char** argv) {
         std::printf("nibbler: engine, %s on http://%s:%u, context %d\n", cfg.model_id.c_str(), cfg.address.c_str(),
                     server.port(), engine->status().n_ctx);
     std::fflush(stdout);
+#ifdef _WIN32
     g_quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     SetConsoleCtrlHandler(on_ctrl, TRUE);
     WaitForSingleObject(g_quit, INFINITE);
+#else
+    if (!wait_for_stop_signal()) {
+        std::fprintf(stderr, "nibbler: the wait for a stop signal could not be set up (%s)\n", std::strerror(errno));
+        server.stop(2000);
+        return 1;
+    }
+#endif
     std::printf("nibbler: stopping\n");
     server.stop(2000);
     return 0;

@@ -62,8 +62,13 @@ int main(int argc, char** argv) {
         if (e > p) docs.emplace_back(all.data() + p, e - p);
         p = e + 3;
     }
+#ifdef _MSC_VER
     _putenv_s("NIBBLER_STAGE2", stage.c_str());
     _putenv_s("NIBBLER_W4_HESS", out_dir.c_str());
+#else
+    setenv("NIBBLER_STAGE2", stage.c_str(), 1);
+    setenv("NIBBLER_W4_HESS", out_dir.c_str(), 1);
+#endif
     engine::CoreOptions o;
     text::Tokenizer tok;
     std::string err;

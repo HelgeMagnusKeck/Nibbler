@@ -17,7 +17,9 @@
 //                    ab=hc2: the engine is opened four times in this one process, prompt_hc2 off, on, on, off, and
 //                    each length is read reps times per opening (default 2): the A B B A of one GPU session that
 //                    separate runs cannot give while other jobs heat the GPU between them.
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <chrono>

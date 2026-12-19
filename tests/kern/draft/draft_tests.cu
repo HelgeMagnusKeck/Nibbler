@@ -57,7 +57,11 @@ std::map<std::string, DTensor> drafter_index() {
 bool read_file(const char* path, uint64_t off, uint64_t bytes, void* dst) {
     FILE* f = std::fopen(path, "rb");
     if (!f) return false;
+#ifdef _MSC_VER
     bool ok = _fseeki64(f, (long long)off, SEEK_SET) == 0 && std::fread(dst, 1, bytes, f) == bytes;
+#else   // glibc: fseeko with its 64-bit off_t
+    bool ok = fseeko(f, (off_t)off, SEEK_SET) == 0 && std::fread(dst, 1, bytes, f) == bytes;
+#endif
     std::fclose(f);
     return ok;
 }
@@ -141,6 +145,9 @@ bool load(Loaded& L) {
         CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&dp), L.emb, 0));
         L.w.embed = dp;
     }
+    // The weights came through cudaMemcpy from pageable memory: it may return before the bytes are in device memory,
+    // and the kernels' stream (non-blocking) does not wait for the default stream. So wait here, once.
+    CK(cudaDeviceSynchronize());
     return true;
 }
 
@@ -166,6 +173,9 @@ struct Gpu {
     DraftModel m;
     DraftRings rings;
     void* scratch = nullptr;
+    // Non-blocking: not ordered with the default stream, where plain cudaMemcpy and cudaMemset run. Everything a
+    // kernel on st reads is therefore written on st too (cudaMemcpyAsync / cudaMemsetAsync), and st is synchronized
+    // before the host buffer of such a copy changes or goes away.
     cudaStream_t st = nullptr;
     // small device tables
     DraftSlot* slots = nullptr;
@@ -200,8 +210,8 @@ struct RoundResult {
 };
 RoundResult run_round(Gpu& G, const std::vector<DraftSlot>& sl, int ncap = 0, int live = -1) {
     if (ncap == 0) ncap = int(sl.size());
-    CK(cudaMemcpy(G.slots, sl.data(), sl.size() * sizeof(DraftSlot), cudaMemcpyHostToDevice));
-    if (live >= 0) CK(cudaMemcpy(G.n_live, &live, 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpyAsync(G.slots, sl.data(), sl.size() * sizeof(DraftSlot), cudaMemcpyHostToDevice, G.st));
+    if (live >= 0) CK(cudaMemcpyAsync(G.n_live, &live, 4, cudaMemcpyHostToDevice, G.st));
     CK(draft_round(G.m, G.rings, G.slots, ncap, live >= 0 ? G.n_live : nullptr, G.out, G.scratch, G.st));
     CK(cudaStreamSynchronize(G.st));
     const int n = live >= 0 ? live : ncap;
@@ -464,13 +474,14 @@ int run_checks(Gpu& G, const fix::Fixture& fx, Checks& ck) {
     // ---- a captured graph (commit of 8 rows + round of 4 slots) equals plain launches
     {
         std::vector<int> ends = {1 << 30, 1 << 30, 1 << 30, 1 << 30};
-        CK(cudaMemcpy(G.ring_end, ends.data(), 16, cudaMemcpyHostToDevice));
+        CK(cudaMemcpyAsync(G.ring_end, ends.data(), 16, cudaMemcpyHostToDevice, G.st));
         std::vector<DraftCommitRow> rows(8);
         for (int i = 0; i < 8; ++i) rows[i] = {3, 100 + i};
-        CK(cudaMemcpy(G.crows, rows.data(), sizeof(DraftCommitRow) * 8, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(G.taps, tp + size_t(100) * kDraftTapWidth, size_t(8) * kDraftTapWidth * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpyAsync(G.crows, rows.data(), sizeof(DraftCommitRow) * 8, cudaMemcpyHostToDevice, G.st));
+        CK(cudaMemcpyAsync(G.taps, tp + size_t(100) * kDraftTapWidth, size_t(8) * kDraftTapWidth * 4, cudaMemcpyHostToDevice,
+                           G.st));
         std::vector<DraftSlot> gs = {real[0], real[1], {3, 77, 108, 100}, real[3]};
-        CK(cudaMemcpy(G.slots, gs.data(), sizeof(DraftSlot) * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpyAsync(G.slots, gs.data(), sizeof(DraftSlot) * 4, cudaMemcpyHostToDevice, G.st));
         auto body = [&] {
             CK(draft_commit(G.m, G.rings, G.taps, kDraftTapWidth, G.crows, 8, nullptr, G.ring_end, G.scratch, G.st));
             CK(draft_round(G.m, G.rings, G.slots, 4, nullptr, G.out, G.scratch, G.st));
@@ -676,14 +687,15 @@ void run_speed(Gpu& G) {
     // Ring 3 full of context (2047 positions) so attention reads its worst case; ring 0 keeps the real cells.
     std::vector<DraftCommitRow> rows(32);
     std::vector<float> taps(size_t(32) * kDraftTapWidth, 0.01f);
-    CK(cudaMemcpy(G.taps, taps.data(), taps.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpyAsync(G.taps, taps.data(), taps.size() * 4, cudaMemcpyHostToDevice, G.st));
     for (int i0 = 0; i0 < 2100; i0 += 32) {
         for (int i = 0; i < 32; ++i) rows[i] = {3, i0 + i};
-        CK(cudaMemcpy(G.crows, rows.data(), sizeof(DraftCommitRow) * 32, cudaMemcpyHostToDevice));
+        CK(cudaMemcpyAsync(G.crows, rows.data(), sizeof(DraftCommitRow) * 32, cudaMemcpyHostToDevice, G.st));
         CK(draft_commit(G.m, G.rings, G.taps, kDraftTapWidth, G.crows, 32, nullptr, nullptr, G.scratch, G.st));
+        CK(cudaStreamSynchronize(G.st));   // rows is filled again for the next commit
     }
     for (int i = 0; i < 32; ++i) rows[i] = {3, 2100 + i};
-    CK(cudaMemcpy(G.crows, rows.data(), sizeof(DraftCommitRow) * 32, cudaMemcpyHostToDevice));
+    CK(cudaMemcpyAsync(G.crows, rows.data(), sizeof(DraftCommitRow) * 32, cudaMemcpyHostToDevice, G.st));
     CK(cudaStreamSynchronize(G.st));
     const double gbs = 280e9;
     const double b_block = 5.0 * 98607616 + 4096 + 8192, b_walk = 1017118720.0 + 1048576 + 107008;
@@ -709,7 +721,8 @@ void run_speed(Gpu& G) {
     };
     std::vector<DraftSlot> sl(kDraftMaxSlots);
     for (int j = 0; j < kDraftMaxSlots; ++j) sl[j] = {3, 1000 + j, 2100, 0};
-    CK(cudaMemcpy(G.slots, sl.data(), sizeof(DraftSlot) * kDraftMaxSlots, cudaMemcpyHostToDevice));
+    CK(cudaMemcpyAsync(G.slots, sl.data(), sizeof(DraftSlot) * kDraftMaxSlots, cudaMemcpyHostToDevice, G.st));
+    CK(cudaStreamSynchronize(G.st));
     std::printf("speed (graph of 5 calls; ring full: 2,047 context positions per row; byte model at 280 GB/s)\n");
     for (const Case& c : cases) {
         const int reps = 5;
@@ -903,7 +916,8 @@ void run_hotsel(Checks& ck) {
     CK(cudaMalloc(&nr, 4));
     std::vector<int> hh(Tmax);
     for (int i = 0; i < Tmax; ++i) hh[i] = 3 * i + 7;
-    CK(cudaMemcpy(hot, hh.data(), Tmax * 4, cudaMemcpyHostToDevice));
+    // on st, as everything draft_hot_select reads or writes: st does not wait for the default stream (see Gpu::st)
+    CK(cudaMemcpyAsync(hot, hh.data(), Tmax * 4, cudaMemcpyHostToDevice, st));
     auto key = [](float f) {
         uint32_t b;
         std::memcpy(&b, &f, 4);
@@ -930,10 +944,10 @@ void run_hotsel(Checks& ck) {
                 }
             }
         }
-        CK(cudaMemcpy(z, hz.data(), hz.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpyAsync(z, hz.data(), hz.size() * 4, cudaMemcpyHostToDevice, st));
         for (int live : {R, R - 2}) {
-            CK(cudaMemcpy(nr, &live, 4, cudaMemcpyHostToDevice));
-            CK(cudaMemset(sid, 0xFF, Rmax * kDraftScreenK * 4));
+            CK(cudaMemcpyAsync(nr, &live, 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemsetAsync(sid, 0xFF, Rmax * kDraftScreenK * 4, st));
             CK(draft_hot_select(z, T, R, nr, hot, sid, st));
             CK(cudaStreamSynchronize(st));
             std::vector<int> got = fix::to_host(sid, size_t(R) * kDraftScreenK);
@@ -961,7 +975,8 @@ void run_hotsel(Checks& ck) {
              "n_live; %d of them also in its order)", cases - bad, cases, ordered);
     std::printf("  hot selection speed, T 131,072:");
     for (int R : {7, 28, 112}) {
-        CK(cudaMemcpy(nr, &R, 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpyAsync(nr, &R, 4, cudaMemcpyHostToDevice, st));
+        CK(cudaStreamSynchronize(st));
         cudaGraph_t gr;
         cudaGraphExec_t ge;
         CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
@@ -1058,7 +1073,6 @@ int main(int argc, char** argv) {
     G.rings.count = 4;
     CK(cudaMalloc(&G.rings.kv, kDraftRingKvBytes * 4));
     CK(cudaMalloc(&G.rings.tag, kDraftRingTagBytes * 4));
-    CK(cudaMemset(G.rings.kv, 0, kDraftRingKvBytes * 4));
     CK(cudaMalloc(&G.scratch, draft_scratch_bytes(kDraftMaxSlots)));
     CK(cudaStreamCreateWithFlags(&G.st, cudaStreamNonBlocking));
     CK(cudaMalloc(&G.slots, sizeof(DraftSlot) * kDraftMaxSlots));
@@ -1069,6 +1083,7 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&G.out.drafts, 4 * 7 * kDraftMaxSlots));
     CK(cudaMalloc(&G.out.q, 4 * 7 * kDraftMaxSlots));
     CK(draft_rings_clear(G.rings, -1, G.st));
+    CK(cudaMemsetAsync(G.rings.kv, 0, kDraftRingKvBytes * 4, G.st));   // on st: the commits that write kv run there
     std::printf("scratch %.1f MB, rings 4 x %.2f MB\n", draft_scratch_bytes(kDraftMaxSlots) / 1e6, (kDraftRingKvBytes + kDraftRingTagBytes) / 1e6);
     Checks ck;
     if (mode == "all" || mode == "check") run_checks(G, fx, ck);

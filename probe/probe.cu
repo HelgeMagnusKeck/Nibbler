@@ -3,6 +3,8 @@
 //   2. how fast the GPU reads memory from its own share (cudaMalloc) and from Windows RAM (pinned, mapped;
 //      managed; plain pageable when the GPU can address it) - this decides where the weights live;
 //   3. what a kernel launch costs: plain, with a synchronize after each, and as nodes of a CUDA graph.
+// On Linux the two memories are the device memory (cudaMalloc) and pinned host RAM; with unified memory (the DGX
+// Spark) both are the same RAM, reached two ways.
 // usage: probe [MiB per buffer, default 1024]
 #include <cuda_runtime.h>
 
@@ -22,8 +24,20 @@
         }                                                                                                  \
     } while (0)
 
+#ifndef _WIN32
+// The labels in main() name the Windows memories; Linux prints what the same allocations are there.
+static const char* linux_label(const char* what) {
+    if (!std::strcmp(what, "GPU share (cudaMalloc)")) return "device memory (cudaMalloc)";
+    if (!std::strcmp(what, "Windows RAM, pinned + mapped")) return "host RAM, pinned + mapped";
+    return what;
+}
+#endif
+
 static bool soft(cudaError_t e, const char* what) {
     if (e == cudaSuccess) return true;
+#ifndef _WIN32
+    what = linux_label(what);
+#endif
     std::printf("  %-34s not available: %s\n", what, cudaGetErrorString(e));
     cudaGetLastError();
     return false;
@@ -83,6 +97,9 @@ static Bw read_bandwidth(const void* dev_ptr, size_t bytes, int sms, unsigned* o
 }
 
 static void report(const char* what, const Bw& r) {
+#ifndef _WIN32
+    what = linux_label(what);
+#endif
     std::printf("  %-34s best %7.1f GB/s   median %7.1f GB/s   (%d blocks x %d threads)\n", what, r.best, r.median,
                 r.blocks, r.threads);
 }

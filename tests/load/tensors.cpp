@@ -32,7 +32,11 @@ struct TsvRow {
 
 std::vector<TsvRow> read_tsv(const std::filesystem::path& path) {
     std::vector<TsvRow> rows;
+#ifdef _MSC_VER
     std::FILE* f = _wfopen(path.c_str(), L"rb");
+#else
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+#endif
     if (!f) return rows;
     std::string text;
     char buf[1 << 16];

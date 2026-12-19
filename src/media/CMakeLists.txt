@@ -13,3 +13,8 @@ add_library(fp4_media STATIC
     internal.h
     stb.h
 )
+# Linux: ffmpeg / ffprobe (no .exe) from PATH; the child process, the PATH lookup and the temporary files of
+# process.cpp have their Linux side in a file of its own.
+if(NOT WIN32)
+    target_sources(fp4_media PRIVATE process_linux.cpp)
+endif()

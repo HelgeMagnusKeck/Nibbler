@@ -89,3 +89,23 @@ scales at `e * 196,608` (down at +131,072).
   load (src/engine `convert_stage2`, M7), staging through the KV pool. Two-plane head and E4M3 HC: not yet.
 - No K1 scale layout (only needed if M-A picks calibrated A4).
 - No partial loads or a cache file; the vision and MTP weights are never read.
+
+## Linux (DGX Spark; WSL for development)
+
+`reader_linux.cpp` is the read queue there: the files opened with `O_DIRECT` (the page cache and the GPU's memory are
+one pool on the DGX Spark) and a thread per request that calls `pread` straight into the pinned ring. The load report
+has a line `read path:` (`ReadQueue::how()`, `LoadStats::read_path`). Three things can change the path:
+
+- the file system refuses `O_DIRECT` (at open or at the first read, `EINVAL`): the file is read through the page cache
+  and each block dropped from it after the read (`POSIX_FADV_DONTNEED`, the whole file again at close);
+- the kernel cannot pin the ring for direct I/O (`EFAULT`): every thread reads into a bounce buffer of its own and
+  copies. `load_reader` forces this with a read-only ring. Whether pinned CUDA memory needs it on a DGX Spark is not
+  known; under WSL it does not;
+- `ENOMEM` from a read is waited out (20 ms, at most 100 times a request).
+
+Measured under WSL (2026-12-19, the checkpoint on a Windows drive seen through 9p, `/mnt/d`): `O_DIRECT` is taken, the
+page cache does not grow, and the queue reads 0.27 GB/s (16 in flight; one `dd` 0.07-0.17 GB/s). A full load of main
+model and drafter: **179 s and 194 s** (reads 165 and 183 s, `cudaHostAlloc` of the 20.3 GiB mapped regions 11-14 s);
+Windows the same day 5.2-5.7 s. The 30.5 GiB of the WSL VM are just enough beside the 20.4 GiB of pinned memory: the
+first of three loads, before the wait above was written, ended in an `ENOMEM` (9p could not get 64 KiB in one
+piece); the two after it did not meet one. Nothing here ran on a DGX Spark.

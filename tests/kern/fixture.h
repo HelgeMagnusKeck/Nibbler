@@ -120,7 +120,11 @@ inline bool find_tensor(const std::string& name, TensorLoc& loc) {
 inline bool read_range(const std::string& file, uint64_t offset, uint64_t bytes, void* dst) {
     FILE* f = std::fopen((std::string(kCheckpoint) + file).c_str(), "rb");
     if (!f) return false;
+#ifdef _MSC_VER
     bool ok = _fseeki64(f, (long long)offset, SEEK_SET) == 0 && std::fread(dst, 1, bytes, f) == bytes;
+#else   // glibc: fseeko with its 64-bit off_t
+    bool ok = fseeko(f, (off_t)offset, SEEK_SET) == 0 && std::fread(dst, 1, bytes, f) == bytes;
+#endif
     std::fclose(f);
     return ok;
 }

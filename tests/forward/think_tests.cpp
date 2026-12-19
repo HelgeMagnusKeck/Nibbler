@@ -14,7 +14,11 @@
 //   forward_tests think engine    through fp4::Engine (RealEngine): think_control() is on, forced ids carry TokenInfo
 //                    logprob 0 and no alternatives, predicted_n counts them, the end token is not delivered.
 #include "src/model/devdirs.h"
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "src/sys/linux.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -483,7 +487,11 @@ int run_engine_cases() {
     sb.think.wrap = wrap;
     sb.think.close = close;
     if (!(*e)->submit(sa, &a) || !(*e)->submit(sb, &b)) return std::printf("ERROR: submit\n"), 1;
+#ifdef _WIN32
     while (!a.finished.load(std::memory_order_acquire) || !b.finished.load(std::memory_order_acquire)) Sleep(5);
+#else
+    while (!a.finished.load(std::memory_order_acquire) || !b.finished.load(std::memory_order_acquire)) sys::sleep_ms(5);
+#endif
     // a: 60 thinking tokens with logprobs, then the wrap-up and the opening with logprob 0 and no alternatives
     std::vector<int32_t> own = wrap;
     own.insert(own.end(), opening.begin(), opening.end());

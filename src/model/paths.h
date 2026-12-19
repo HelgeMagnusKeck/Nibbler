@@ -31,7 +31,14 @@ inline int shard_count(const std::filesystem::path& dir) {
     namespace fs = std::filesystem;
     std::error_code ec;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+#ifdef _WIN32
         const std::wstring n = it->path().filename().wstring();
+#else
+        // The name's bytes widened one to one: wstring() converts from UTF-8 on Linux and throws for a file name
+        // that is not UTF-8. The shard names are ASCII, and no other name can match them this way.
+        const std::string bytes = it->path().filename().string();
+        const std::wstring n(bytes.begin(), bytes.end());
+#endif
         constexpr std::wstring_view head = L"model-00001-of-", tail = L".safetensors";
         if (n.size() != head.size() + 5 + tail.size() || !n.starts_with(head) || !n.ends_with(tail)) continue;
         int k = 0;

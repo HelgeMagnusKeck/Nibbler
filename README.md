@@ -4,7 +4,8 @@
 
 Nibbler is a high-performance, lightweight inference server for **Qwen4-35B-A3B**, a coding model, in NVIDIA's 4-bit
 NVFP4 format. It is written from scratch in C++ and CUDA for the **NVIDIA RTX Spark** platform, and it does one
-thing: run this one model on this one chip as fast as the memory can deliver its weights.
+thing: run this one model on this one chip as fast as the memory can deliver its weights. It runs on **Windows** (the
+RTX Spark N1X laptops) and on **Linux** (the NVIDIA DGX Spark, whose GB10 is the same chip).
 
 <p align="center">
   <img src="docs/readme/stats.svg" alt="1,249 tok/s rewriting a C++ file, 575 tok/s editing a file, 264 tok/s writing new code, 572 tok/s with 8 requests at once, 8,382 tok/s prefill at its fastest, 411 tok/s mean speed of 15 writing tests" width="100%">
@@ -21,8 +22,10 @@ thing: run this one model on this one chip as fast as the memory can deliver its
   4-bit format itself ([Accuracy against the original BF16 model](#accuracy-against-the-original-bf16-model)).
 - **Made for coding agents.** It speaks the OpenAI and Anthropic APIs, with tool calls, thinking, pictures, videos
   (with FFmpeg installed), a context of up to 1M tokens, several requests at once and a cache for long conversations ([Features](#features)).
-- **Yours alone.** It runs entirely on the laptop, with no cloud and no account, and it answers only this computer
+- **Yours alone.** It runs entirely on your machine, with no cloud and no account, and it answers only this computer
   unless you open it to your network.
+- **Windows and Linux.** The same server, the same APIs and settings on both: a zip with an installer for Windows 11
+  on Arm, a tar.gz with an installer and a systemd service for DGX OS ([Install](#install)).
 
 <p align="center">
   <a href="https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4"><img src="docs/readme/nvidia.svg" alt="nvidia/Qwen4-35B-A3B-NVFP4: NVIDIA's NVFP4 checkpoint, now Nibbler's default; GPQA Diamond 86.7 (BF16 86.5), mean NLL 3.7262 (RadixArk 3.7257)" width="100%"></a>
@@ -33,26 +36,33 @@ thing: run this one model on this one chip as fast as the memory can deliver its
 > Qwen's official Qwen4-35B-A3B. It is the default for new installations, and on Nibbler's quality set it scores the
 > same as the RadixArk checkpoint Nibbler was built on ([The model files](#the-model-files)).
 
+> **New in 0.4.4: Nibbler for Linux on the NVIDIA DGX Spark.** The same server on DGX OS, with its own installer
+> (`Nibbler-<version>-linux-arm64.tar.gz`, [Linux (DGX Spark)](#linux-dgx-spark), [docs/linux.md](docs/linux.md)).
+> **It has not been run on a DGX Spark yet:** it was built and tested under WSL 2 on the laptop, which has the same
+> chip, and there its answers match the Windows server's bit for bit. Have a DGX Spark?
+> [Please test it](docs/linux-spark-tests.md): about an hour, and a report to paste into an issue.
+
 Nibbler serves **Qwen4-35B-A3B** (the 4-bit NVFP4 checkpoint) with the **DFlash 2** drafter, and nothing else. It
-is built for **one machine**: the Surface Laptop Ultra with the NVIDIA N1X (Blackwell GPU, sm_121a, 48 SMs,
-128 GB LPDDR5X that the GPU and Windows share). It has no portability layer, no fallbacks and no "if the GPU
-supports" branches. Every kernel is written for this chip, and every trick is kept only if a measurement on this
-machine says it pays.
+is built for **one chip**: the NVIDIA N1X of the Surface Laptop Ultra (Blackwell GPU, sm_121a, 48 SMs, 128 GB
+LPDDR5X that the GPU and the system share), which is also the GB10 of the DGX Spark. It has no portability layer, no
+fallbacks and no "if the GPU supports" branches. Every kernel is written for this chip, and every trick is kept only
+if a measurement on it says it pays.
 
 The server is **our own code** where the speed is: about 47,000 lines of C++23 and CUDA, built on the C++ standard
-library, the Win32 API and the CUDA runtime, with no Python. Every GPU kernel is our own, the vision tower's
+library, the CUDA runtime and the system's own calls (the Win32 API on Windows, POSIX and libcurl on Linux), with no
+Python. Every GPU kernel is our own, the vision tower's
 included. The one library by others in the server is stb_image, which decodes pictures (see [License](#license)).
 Other engines (Basalt, Strata, llama.cpp) and the reference PyTorch model were read to understand the model, never
 copied.
 
 A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbler eats them at memory speed.
 
-**Want to run it?** You need the laptop above ([Requirements](#requirements)). Then there are two ways
-([Install](#install)):
+**Want to run it?** You need a machine with this chip ([Requirements](#requirements)). Then ([Install](#install)):
 
-- **The server on its own:** unpack the release zip and double-click its installer. It needs nothing else.
-- **With the [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App):** an optional Windows app that sets up
-  the server and the model for you and starts and stops it with one click.
+- **Windows, the server on its own:** unpack the release zip and double-click its installer. It needs nothing else.
+- **Windows, with the [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App):** an optional Windows app that
+  sets up the server and the model for you and starts and stops it with one click.
+- **Linux (DGX Spark):** unpack the release tar.gz and run `./install.sh`. No `sudo`, no Docker.
 
 ## Contents
 
@@ -121,58 +131,65 @@ b13358 on
 
 ```
 Writing new code, one request             (█ = 10 tok/s, ▒ = spread over C++ / C# / JS)
-  llama.cpp  FP4  ██████ 57-58
-  Basalt     FP4  ███████████████▒▒ 149-166
-  Nibbler    FP4  ██████████████████████▒▒▒▒ 224-257
+  llama.cpp          FP4  ██████ 57-58
+  Basalt             FP4  ███████████████▒▒ 149-166
+  Nibbler RTX Spark  FP4  ██████████████████████▒▒▒▒ 224-257
+  Nibbler DGX Spark  FP4  0 (not measured yet)
 
 Rewriting a whole file                    (█ = 20 tok/s, ▒ = spread over C++ / C# / JS)
-  llama.cpp  FP4  ████ 74-81
-  Basalt     FP4  ███████████████▒▒▒ 291-358
-  Nibbler    FP4  ████████████████████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 563-1,249 (wide copy rounds on)
+  llama.cpp          FP4  ████ 74-81
+  Basalt             FP4  ███████████████▒▒▒ 291-358
+  Nibbler RTX Spark  FP4  ████████████████████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 563-1,249 (wide copy rounds on)
+  Nibbler DGX Spark  FP4  0 (not measured yet)
 
 Writing prose: story, essay, letter, translation  (█ = 5 tok/s, mean of 6 tests)
-  llama.cpp  FP4  ██████████ 48
-  Basalt     FP4  █████████████████████ 103
-  Nibbler    FP4  ███████████████████████████████████ 174
+  llama.cpp          FP4  ██████████ 48
+  Basalt             FP4  █████████████████████ 103
+  Nibbler RTX Spark  FP4  ███████████████████████████████████ 174
+  Nibbler DGX Spark  FP4  0 (not measured yet)
 
 8 requests at once, all together          (█ = 20 tok/s)
-  llama.cpp  FP4  ███████ 134                          ~35 tok/s each (4 slots: the other 4 wait)
-  Basalt     FP4  ████████████████████████ 481         ~61 tok/s each
-  Nibbler    FP4  █████████████████████████████ 572    ~76 tok/s each
+  llama.cpp          FP4  ███████ 134                          ~35 tok/s each (4 slots: the other 4 wait)
+  Basalt             FP4  ████████████████████████ 481         ~61 tok/s each
+  Nibbler RTX Spark  FP4  █████████████████████████████ 572    ~76 tok/s each
+  Nibbler DGX Spark  FP4  0 (not measured yet)
 
 Prefill: reading a 32K-token prompt       (█ = 200 tok/s)
-  llama.cpp  FP4  █████████████ 2,547
-  Basalt     FP4  ████████████████████████████████████ 7,198
-  Nibbler    FP4  █████████████████████████████████████████ 8,298
+  llama.cpp          FP4  █████████████ 2,547
+  Basalt             FP4  ████████████████████████████████████ 7,198
+  Nibbler RTX Spark  FP4  █████████████████████████████████████████ 8,298
+  Nibbler DGX Spark  FP4  0 (not measured yet)
 
 Prefill: reading a 256K-token prompt      (█ = 200 tok/s)
-  llama.cpp  FP4  ██████████ 2,000
-  Basalt     FP4  █████████████████████████████████ 6,665
-  Nibbler    FP4  ██████████████████████████████████ 6,852
+  llama.cpp          FP4  ██████████ 2,000
+  Basalt             FP4  █████████████████████████████████ 6,665
+  Nibbler RTX Spark  FP4  ██████████████████████████████████ 6,852
+  Nibbler DGX Spark  FP4  0 (not measured yet)
 
 Prefill: reading a 1M-token prompt        (█ = 200 tok/s)
-  llama.cpp  FP4  out of GPU memory
-  Basalt     FP4  ████████████████████ 4,051
-  Nibbler    FP4  ████████████████████████████ 5,582
+  llama.cpp          FP4  out of GPU memory
+  Basalt             FP4  ████████████████████ 4,051
+  Nibbler RTX Spark  FP4  ████████████████████████████ 5,582
+  Nibbler DGX Spark  FP4  0 (not measured yet)
 ```
 
 The full run:
 
-| Test (C++ / C# / JS) | Nibbler, speed options | Nibbler, defaults | Basalt 0.8.0 | llama.cpp b13358 |
-| --- | ---: | ---: | ---: | ---: |
-| Write new code | 224 / 257 / 254 | 232 / 257 / 254 | 149 / 151 / 166 | 57 / 58 / 58 |
-| Rewrite a whole file | **1,249** / 563 / 603 | 832 / 520 / 559 | 358 / 291 / 304 | 81 / 74 / 77 |
-| Edit a file as an agent does | 575 / 543 / 560 | 544 / 520 / 530 | 314 / 284 / 287 | 81 / 78 / 77 |
-| Write tests | 235 / 287 / 289 | 236 / 299 / 311 | 161 / 206 / 204 | 51 / 66 / 61 |
-| Think, then code | 176 / 174 / 182 | 185 / 184 / 191 | 119 / 99 / 110 | 51 / 50 / 46 |
-| **Writing, mean of the 15 tests' speeds** | **411** | 377 | 214 | 64 |
-| Writing, all tokens over their writing time | 255 | 272 | 152 | 57 |
-| Prose, mean of the 6 tests' speeds (story, essay, explanation, letter, rewrite, translation) | 174 | not measured | 103 | 48 |
-| Prefill, a 4K / 32K / 128K-token prompt | 7,889 / 8,298 / 7,614 | 6,070 / 6,232 / 5,826 | 7,571 / 7,198 / 7,301 | 2,444 / 2,547 / 2,279 |
-| Prefill, a 256K / 512K / 1M-token prompt | 6,852 / 6,359 / 5,582 | not measured | 6,665 / 5,469 / 4,051 | 2,000 / 1,623 / out of memory |
-| 1 / 2 / 4 / 8 requests at once, all together | 262 / 419 / 466 / 572 | 256 / 344 / 451 / 589 | 155 / 257 / 370 / 481 | 49 / 89 / 138 / 134 |
+| Test (C++ / C# / JS) | Nibbler RTX Spark, speed options | Nibbler RTX Spark, defaults | Nibbler DGX Spark | Basalt 0.8.0 | llama.cpp b13358 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Write new code | 224 / 257 / 254 | 232 / 257 / 254 | 0 / 0 / 0 | 149 / 151 / 166 | 57 / 58 / 58 |
+| Rewrite a whole file | **1,249** / 563 / 603 | 832 / 520 / 559 | 0 / 0 / 0 | 358 / 291 / 304 | 81 / 74 / 77 |
+| Edit a file as an agent does | 575 / 543 / 560 | 544 / 520 / 530 | 0 / 0 / 0 | 314 / 284 / 287 | 81 / 78 / 77 |
+| Write tests | 235 / 287 / 289 | 236 / 299 / 311 | 0 / 0 / 0 | 161 / 206 / 204 | 51 / 66 / 61 |
+| Think, then code | 176 / 174 / 182 | 185 / 184 / 191 | 0 / 0 / 0 | 119 / 99 / 110 | 51 / 50 / 46 |
+| **Writing, mean of the 15 tests' speeds** | **411** | 377 | 0 | 214 | 64 |
+| Writing, all tokens over their writing time | 255 | 272 | 0 | 152 | 57 |
+| Prose, mean of the 6 tests' speeds (story, essay, explanation, letter, rewrite, translation) | 174 | not measured | 0 | 103 | 48 |
+| Prefill, a 4K / 32K / 128K-token prompt | 7,889 / 8,298 / 7,614 | 6,070 / 6,232 / 5,826 | 0 / 0 / 0 | 7,571 / 7,198 / 7,301 | 2,444 / 2,547 / 2,279 |
+| Prefill, a 256K / 512K / 1M-token prompt | 6,852 / 6,359 / 5,582 | not measured | 0 / 0 / 0 | 6,665 / 5,469 / 4,051 | 2,000 / 1,623 / out of memory |
+| 1 / 2 / 4 / 8 requests at once, all together | 262 / 419 / 466 / 572 | 256 / 344 / 451 / 589 | 0 / 0 / 0 / 0 | 155 / 257 / 370 / 481 | 49 / 89 / 138 / 134 |
 
-- **Nibbler, speed options:** 2026-12-17, server 0.4.2 (commit 37437a8), the app's benchmark with 128K
+- **Nibbler RTX Spark, speed options:** the Surface Laptop Ultra under Windows; 2026-12-17, server 0.4.2 (commit 37437a8), the app's benchmark with 128K
   context, 4 slots, wide copy rounds at 128, the 16-bit index copy (Key16) and the 8-bit prompt path with the chunked
   GDN scan and the two-term 4-bit experts. Requests at once in a second run the same day with 8 slots. Prefill on
   2026-12-19 with what became server 0.4.3 (commit aad6926: 0.4.2 plus `--prompt-hc2`, the faster hyper-connection
@@ -180,7 +197,8 @@ The full run:
   the 8-bit path with all its options ([Benchmarks](BENCHMARKS.md) has the reads at every length, and the run of
   2026-12-17 without the new kernels: 7,048 in the mean against 7,454 now). Rewrites and edits gain from wide copy rounds; new code, tests and
   thinking never take a wide pass, and their differences from the defaults run are within the run-to-run noise below.
-- **Nibbler, defaults:** 2026-12-10, master 114d7d9, server defaults, 192K context, 8 slots.
+- **Nibbler RTX Spark, defaults:** 2026-12-10, master 114d7d9, server defaults, 192K context, 8 slots.
+- **Nibbler DGX Spark:** not measured yet (0): the Linux version has not been run on a DGX Spark ([please test it](docs/linux-spark-tests.md)).
 - **Basalt 0.8.0:** the fastest engine for this model on this machine before Nibbler. Its own pack of RadixArk's
   NVFP4 checkpoint with the DFlash 2 drafter, 1M context, 8 requests at once, 8-bit conversation cache. Its prefill is
   close to Nibbler's up to 256K: Nibbler is faster at every length but 8K, by 3 to 5 % at 4K and from 64K to 256K and
@@ -476,11 +494,13 @@ comes from it. Other machines with the same chip may run it too, but none of the
 | --- | --- | --- |
 | Surface Laptop Ultra (NVIDIA RTX Spark N1X) | **tested** | not tested, could work |
 | Other RTX Spark (N1X) laptops | not tested | not tested, could work |
-| NVIDIA DGX Spark (GB10) | not tested, needs Windows (see below) | - |
+| NVIDIA DGX Spark (GB10) | not tested; the Linux version is built for it ([docs/linux.md](docs/linux.md)). Have one? [Please test it](docs/linux-spark-tests.md) | - |
 
 **What every machine needs:**
-- **Windows 11 on Arm.** Nibbler is a Windows program (Win32 API, MSVC Arm64). The DGX Spark ships with Linux
-  (DGX OS), so it would need Windows 11 on Arm first.
+- **Windows 11 on Arm, or DGX OS on the DGX Spark.** Nibbler is a Windows program (Win32 API, MSVC Arm64) with a Linux
+  version of the same server (GCC, aarch64). The Linux version is built and tested in WSL 2 on the laptop and has not
+  been run on a DGX Spark: [docs/linux.md](docs/linux.md). The points below describe Windows; on Linux there is no GPU
+  memory share to set.
 - **The N1X or GB10 chip:** the Blackwell GPU with compute capability 12.1 (sm_121a) and 48 SMs. The kernels are
   written for exactly this GPU, with no fallbacks for any other.
 - **At least 32 GB of GPU memory.** On these machines the GPU's memory is a share of the main memory, set in
@@ -513,7 +533,7 @@ the model with one click, shows the live speed and the experts each token goes t
 a form and has a built-in benchmark. It installs into the same folder and layout as the zip below, so either can
 update or repair what the other installed.
 
-### The server on its own: the zip
+### Windows: the zip
 
 The server runs without the app. Download `Nibbler-<version>-win-arm64.zip` from the
 [releases](https://github.com/HelgeMagnusKeck/Nibbler/releases), unpack it and double-click
@@ -529,7 +549,41 @@ The server runs without the app. Download `Nibbler-<version>-win-arm64.zip` from
 - Downloads run through Windows BITS: a download that stops resumes when you run the installer again.
 - Running it again repairs or updates an installation and keeps model files that are already right.
 
-### After the install
+### Linux (DGX Spark)
+
+Not yet run on a DGX Spark: see the note at the top, and [please test it](docs/linux-spark-tests.md) if you can.
+Download `Nibbler-<version>-linux-arm64.tar.gz` from the [releases](https://github.com/HelgeMagnusKeck/Nibbler/releases),
+then:
+
+```bash
+tar -xzf Nibbler-<version>-linux-arm64.tar.gz
+cd Nibbler-<version>-linux-arm64
+./install.sh
+```
+
+- It checks the machine first (the GPU and its driver, the memory, the disk, the libraries) and says how to fix what
+  is missing.
+- It installs into `~/.local/share/nibbler`, for your user: no `sudo`, nothing system-wide, no Docker.
+- It downloads the same model files as the Windows installer and checks every one by its SHA-256; a download that
+  stops resumes when you run it again. `--source <folder>`, `--model-dir <folder>` and `--checkpoint` work as on
+  Windows.
+- It writes a systemd user service and asks whether Nibbler should start with your session.
+
+**Use:**
+
+```bash
+~/.local/share/nibbler/start-nibbler.sh             # in this terminal; Ctrl+C stops it
+~/.local/share/nibbler/start-nibbler.sh --service   # in the background, as the systemd user service
+~/.local/share/nibbler/stop-nibbler.sh
+~/.local/share/nibbler/start-nibbler.sh --plan      # what a start would take of the memory; starts nothing
+```
+
+The server listens on `http://127.0.0.1:8085`, with the same APIs, dashboard and `settings.json` keys as on Windows.
+Linux and the GPU share the DGX Spark's 128 GB, so there is no GPU memory share to set. Video needs FFmpeg on the
+PATH (`sudo apt install ffmpeg`). `uninstall.sh` removes it again and asks whether to keep the model files. The
+Nibbler App is Windows only. Everything else, and the differences from Windows: [docs/linux.md](docs/linux.md).
+
+### After the install (Windows)
 
 **Use:** Start Menu → Nibbler → **Start Nibbler**. The server listens on `http://127.0.0.1:8085`. Settings (port,
 context, slots, LAN access, API key, cache size, images and the server's other options) are in `settings.json` in the
@@ -598,7 +652,7 @@ again comes from a cache.
 
 Pictures and videos come inside the request, as `data:` URLs or base64, or by `http://` or `https://` URL. Nibbler
 fetches a URL itself: at most 20 MB, about 10 s per wait and 20 s in all, redirects followed, through the system's
-proxy settings. It keeps 64 MB of fetched pictures by URL, so an agent that sends its whole conversation every round
+proxy settings (on Linux `http_proxy`, `https_proxy` and `no_proxy`). It keeps 64 MB of fetched pictures by URL, so an agent that sends its whole conversation every round
 does not make it download a picture again, and a link that failed gives the same error for a minute without a new
 try.
 
@@ -672,6 +726,17 @@ installation reads `modelDir` and `w4File` from its settings.json, as the Nibble
 
 **Making the release zip:** `tools\release\build-release.ps1`, then `tools\release\package.ps1`.
 
+**On Linux** (DGX OS or Ubuntu 24.04 on aarch64, g++-14, CUDA 13.5; also in WSL 2 on the laptop):
+
+```bash
+./build.sh main all                          # GCC 14 + CUDA 13.5 + CMake/Ninja; binaries in build/main/bin
+build/main/bin/nibbler --models ~/.local/share/nibbler/models --port 8085
+tools/gpu.sh <program>                       # one GPU program at a time, like gpu.ps1
+```
+
+The release package is made by `tools/release/build-release.sh`, then `tools/release/package.sh`
+([docs/linux.md](docs/linux.md)).
+
 ## Repository map
 
 ```
@@ -686,11 +751,17 @@ docs/design/    the architecture and the measurement behind every decision
 docs/research/  decode and kernel techniques from other engines and papers
 lab/            GPU micro-benchmarks: one question, one program, one number
 probe/          the hardware probe
-tools/          gpu.ps1 (one GPU program at a time), start/stop scripts, gate and calibration tools
+installer/      the Windows installer; installer/linux/ the Linux one
+tools/          gpu.ps1 and gpu.sh (one GPU program at a time), start/stop scripts, gate and calibration tools,
+                release/ (the Windows zip and the Linux tar.gz)
+build.cmd, build.sh   the Windows and the Linux build
 ```
 
+Platform code is a pair, `#ifdef _WIN32` and `#else`, or a `<name>_linux.cpp` beside the Windows file; small shared
+Linux calls are in `src/sys/linux.h`.
+
 `AGENTS.md` holds the house rules:
-- this machine only;
+- this chip only (the N1X laptop under Windows, the DGX Spark's GB10 under Linux);
 - our own code, and code by others only under a license that keeps Nibbler MIT and where it pays (today stb_image
   and FFmpeg, both for the image support, see below);
 - references are read, never copied;

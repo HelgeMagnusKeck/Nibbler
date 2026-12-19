@@ -11,8 +11,12 @@ Every decision is questioned and every claim is measured on this machine.
 
 - **Roles.** The orchestrator is the main session the user works with. The rules below on installs, root files,
   commits and pushes bind the agents it starts for tasks; every other rule holds for both.
-- **This machine only.** CUDA arch `sm_121a`, MSVC Arm64, CUDA 13.5. No fallbacks, no portability layers, no
-  "if the GPU supports" branches.
+- **This machine only, and its chip under Linux.** CUDA arch `sm_121a`, MSVC Arm64, CUDA 13.5. No fallbacks, no
+  portability layers, no "if the GPU supports" branches. The one other target is the same chip under Linux: the DGX
+  Spark (GB10), built with GCC 14 by `build.sh`, developed and tested in WSL 2 on this laptop (`docs/linux.md`; the
+  user's decision, 2026-12-19). Platform code is a pair, `#ifdef _WIN32` (the Windows code, its text unchanged) /
+  `#else` (Linux calls used directly, no Win32 emulation), or a `<name>_linux.cpp` beside the Windows file. The
+  Windows version must not lose anything by it: every port change is built and tested on Windows too.
 - **The server is our own C++ and CUDA, plus libraries by others where they pay.** No Python in the server (Python
   is fine for tools and tests, `tools/`, `tests/`). The base is the C++ standard library, the Win32 API and the CUDA
   runtime. Code by others is allowed (the user's decision, 2026-12-11) where its license lets Nibbler stay MIT, and
@@ -31,10 +35,12 @@ Every decision is questioned and every claim is measured on this machine.
 - **One copy of every weight** in memory. No backup copies, no lending memory between weights and caches.
 - **Tests take about a minute at most**, each. A test is a program that prints what it checked and exits 0 or 1.
 - **GPU programs run one at a time**, through `pwsh -File tools\gpu.ps1 <exe> [args]` (a lock plus a time limit).
-  Never start a program that opens a CUDA context any other way.
+  Never start a program that opens a CUDA context any other way. A Linux program in WSL:
+  `pwsh -File tools\gpu.ps1 -TimeoutSec <s> tools\wslgpu.cmd [env NAME=value ...] <linux program> [args]` (takes the
+  Windows lock and `tools/gpu.sh`'s Linux one).
 - **Never install software or Python packages.** Only the orchestrator does that.
 - **Stay in your files.** Change only the files your task names. The root files (`AGENTS.md`, `CMakeLists.txt`,
-  `components.cmake`, `build.cmd`) belong to the orchestrator. Never delete another task's files.
+  `components.cmake`, `build.cmd`, `build.sh`) belong to the orchestrator. Never delete another task's files.
 - **No git commits**, no pushes. Nothing about this machine or its user goes into a request to another computer.
 - **Report what is true.** A test that fails, a number that disappoints, a step you skipped: say so.
 
@@ -44,6 +50,12 @@ Every decision is questioned and every claim is measured on this machine.
 - Python for tools and tests: `<basalt>\.venv\Scripts\python.exe -I` (3.13 with numpy, regex, PIL,
   jinja2, yaml; no pip, no torch, no tiktoken, no transformers).
 - Shell: PowerShell 7 (`pwsh`). `curl.exe` is there for downloads (public documentation and source only).
+- Linux (WSL 2, `wsl.exe -d Ubuntu-24.04`, arm64, 30 GB RAM, the laptop's GPU through the Windows driver): g++-14,
+  CUDA 13.5 (`/usr/local/cuda-13.5`, compiler and headers only), CMake 3.28, Ninja, gdb, libcurl headers, python3,
+  FFmpeg 8.1.4 in `~/ffmpeg-8.1/bin` (Ubuntu's 6.1 in `/usr/bin` rounds video frames differently from the goldens).
+  Build: `wsl.exe -d Ubuntu-24.04 -- bash /mnt/c/<work tree>/build.sh <name> <components> [targets]`; from a Windows
+  drive the build lands in `~/nibbler-build/<work tree's folder>/<name>`. In PowerShell, `[IO.File]` calls take
+  absolute paths: .NET's current folder does not follow `cd`.
 
 ## Model files
 
@@ -53,6 +65,11 @@ Since 2026-12-11 the model files live in the Nibbler installation, `%LOCALAPPDAT
 `NIBBLER_MODELS` to that folder: development builds and tests then take their default paths from it
 (`src/model/devdirs.h`); programs that take `--models`, `--model-dir` or a path argument can be given it directly.
 Never create links or copies of the model files.
+
+Since 2026-12-19 (found during the Linux port) the installed server keeps the checkpoint in a folder of the user's
+own (settings.json `modelDir`): `D:\Models\nvidia-Qwen4-35B-NVFP4` (NVIDIA's 4 shards), so `%LOCALAPPDATA%\Nibbler\
+models` holds only `dflash2\` and `w4\`. Tests with stored references need RadixArk's 11-shard checkpoint
+`D:\Models\RadixArk-Qwen4-35B-A3B-NVFP4`: set `NIBBLER_MODEL_DIR` to it, `NIBBLER_MODELS` as above.
 
 - `qwen4-nvfp4\` - the checkpoint: 43.6 GiB in 11 safetensors shards, `config.json`, `tiktoken.model`,
   `tokenizer_config.json` (only what the server needs).
@@ -117,14 +134,16 @@ Never create links or copies of the model files.
 ## Layout
 
 ```
-AGENTS.md  CMakeLists.txt  components.cmake  build.cmd      root files (orchestrator only)
+AGENTS.md  CMakeLists.txt  components.cmake  build.cmd  build.sh   root files (orchestrator only)
 docs/spec/      how the model works: one file per part, with formulas, tensor names and shapes
 docs/design/    decisions and the measurements behind them
 probe/          hardware probe
 lab/            GPU micro-benchmarks: one question, one program, one number
 src/<part>/     the server, one folder per component, each with its own CMakeLists.txt
 tests/<part>/   test programs and their data
-tools/          Python and PowerShell helpers (converter, reference model, gpu.ps1)
+tools/          Python, PowerShell and shell helpers (converter, reference model, gpu.ps1, gpu.sh, wslgpu.cmd)
+installer/      the Windows installer; installer/linux/ the Linux one (install.sh and its scripts)
+src/sys/        linux.h: the Linux side's small system calls, shared by the components
 ```
 
 ## Build

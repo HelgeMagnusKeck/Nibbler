@@ -1,11 +1,28 @@
 // support.h - what the HTTP tests stand on: checks that count, a clock, a small blocking HTTP client on raw
 // sockets (so that the tests decide every byte and every pause), and a way to run curl.exe and read its output.
+// What the system does is here in pairs: Win32 and Winsock, or POSIX sockets, /proc and posix_spawn on Linux.
 #pragma once
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <psapi.h>
+#else
+#include "src/sys/linux.h"
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -28,7 +45,11 @@ inline std::atomic<int> g_failed{0};
 
 inline bool fail_at(const char* file, int line, const char* what) {
     g_failed.fetch_add(1);
+#ifdef _WIN32
     const char* name = std::strrchr(file, '\\');
+#else
+    const char* name = std::strrchr(file, '/');
+#endif
     std::printf("    FAILED %s:%d  %s\n", name != nullptr ? name + 1 : file, line, what);
     std::fflush(stdout);
     return false;
@@ -72,6 +93,7 @@ bool check_eq(const char* file, int line, const char* text, const A& a, const B&
 
 // ---- time and numbers ------------------------------------------------------------------------------------------
 
+#ifdef _WIN32
 inline int64_t ticks() {
     LARGE_INTEGER v;
     QueryPerformanceCounter(&v);
@@ -85,12 +107,17 @@ inline int64_t ticks_per_second() {
     }();
     return f;
 }
+#else
+inline int64_t ticks() { return static_cast<int64_t>(fp4::sys::monotonic_ns()); }
+inline int64_t ticks_per_second() { return 1'000'000'000; }
+#endif
 inline double us_between(int64_t a, int64_t b) {
     return static_cast<double>(b - a) * 1e6 / static_cast<double>(ticks_per_second());
 }
 inline double ms_since(int64_t a) { return us_between(a, ticks()) / 1000.0; }
 inline int64_t ticks_from_us(int64_t us) { return us * ticks_per_second() / 1000000; }
 
+#ifdef _WIN32
 // Sleeps with the resolution of the high-resolution waitable timer (about half a millisecond), not of the 15.6 ms tick.
 inline void sleep_us(int64_t us) {
     thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* high resolution */, TIMER_ALL_ACCESS);
@@ -103,9 +130,23 @@ inline void sleep_us(int64_t us) {
     SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
     WaitForSingleObject(timer, INFINITE);
 }
+// Sleeps as Sleep() does, with the resolution of the system's tick.
+inline void sleep_ms(unsigned ms) { Sleep(ms); }
 inline void spin_until(int64_t tick) {
     while (ticks() < tick) YieldProcessor();
 }
+#else
+// Linux sleeps to the microsecond, plus the 50 us of slack the kernel gives a thread's timers.
+inline void sleep_us(int64_t us) {
+    timespec ts{static_cast<time_t>(us / 1'000'000), static_cast<long>(us % 1'000'000) * 1000};
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+    }
+}
+inline void sleep_ms(unsigned ms) { fp4::sys::sleep_ms(ms); }
+inline void spin_until(int64_t tick) {
+    while (ticks() < tick) fp4::sys::cpu_pause();
+}
+#endif
 
 struct Dist {
     double best = 0, median = 0, p99 = 0, worst = 0;
@@ -152,6 +193,7 @@ inline uint64_t hash_bytes(const char* p, size_t n) {
 struct Load {
     uint64_t idle = 0, total = 0, own = 0;
     int64_t at = 0;
+#ifdef _WIN32
     static uint64_t units(const FILETIME& f) { return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; }
     static Load now() {
         Load l;
@@ -164,6 +206,28 @@ struct Load {
         l.at = ticks();
         return l;
     }
+#else
+    // The same in the same units of 100 ns. The first line of /proc/stat is all cores together, in ticks of
+    // 1/_SC_CLK_TCK s: user, nice, system, idle, iowait, irq, softirq, steal.
+    static Load now() {
+        Load l;
+        if (FILE* const f = std::fopen("/proc/stat", "r")) {
+            unsigned long long v[8] = {};
+            if (std::fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5],
+                            &v[6], &v[7]) >= 4) {
+                const uint64_t unit = 10'000'000 / static_cast<uint64_t>(sysconf(_SC_CLK_TCK));
+                l.idle = (v[3] + v[4]) * unit;
+                for (const unsigned long long ticks_of_kind : v) l.total += ticks_of_kind * unit;
+            }
+            std::fclose(f);
+        }
+        timespec cpu{};
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu);
+        l.own = static_cast<uint64_t>(cpu.tv_sec) * 10'000'000 + static_cast<uint64_t>(cpu.tv_nsec) / 100;
+        l.at = ticks();
+        return l;
+    }
+#endif
 };
 struct Cores {
     double own = 0;     // cores this process kept busy, on average
@@ -178,6 +242,7 @@ inline Cores cores_since(const Load& a) {
     return Cores{own / wall, std::max(0.0, busy - own) / wall};
 }
 
+#ifdef _WIN32
 // Bytes of memory this process has committed.
 inline uint64_t committed_bytes() {
     PROCESS_MEMORY_COUNTERS_EX counters{};
@@ -185,6 +250,20 @@ inline uint64_t committed_bytes() {
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof counters);
     return counters.PrivateUsage;
 }
+#else
+// Bytes of memory of its own that this process holds: its anonymous pages in RAM (RssAnon in /proc/self/status).
+// Linux hands a page out when it is first written, so this is what the system gets back when memory is released.
+inline uint64_t committed_bytes() {
+    uint64_t kib = 0;
+    if (FILE* const f = std::fopen("/proc/self/status", "r")) {
+        char line[128];
+        while (std::fgets(line, sizeof line, f) != nullptr)
+            if (std::strncmp(line, "RssAnon:", 8) == 0) kib = std::strtoull(line + 8, nullptr, 10);
+        std::fclose(f);
+    }
+    return kib << 10;
+}
+#endif
 
 // A line of a test's report. Tests that run beside others collect their lines and print them when they are done.
 struct Out {
@@ -227,20 +306,36 @@ struct Reply {
 };
 
 // Not inheritable: curl.exe, started by these tests, must not hold copies of the tests' connections.
+#ifdef _WIN32
 inline SOCKET tcp_socket(int family) {
     return WSASocketW(family, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
 }
 
+// What Client::err holds after a receive ran into the socket's timeout, and whether it tells of a reset.
+inline constexpr int kTimedOut = WSAETIMEDOUT;
+inline bool was_reset(int err) { return err == WSAECONNRESET || err == WSAECONNABORTED; }
+#else
+inline int tcp_socket(int family) { return socket(family, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP); }
+
+inline constexpr int kTimedOut = EAGAIN;
+inline bool was_reset(int err) { return err == ECONNRESET; }
+#endif
+
 struct Client {
+#ifdef _WIN32
     SOCKET s = INVALID_SOCKET;
+#else
+    int s = -1;
+#endif
     std::string buf;  // received, not yet used
-    int err = 0;      // why more() last returned false: 0 for an orderly end, else the Winsock error
+    int err = 0;      // why more() last returned false: 0 for an orderly end, else the Winsock error (Linux: errno)
 
     Client() = default;
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
     ~Client() { close(); }
 
+#ifdef _WIN32
     bool open(uint16_t port, bool v6 = false, DWORD recv_timeout_ms = 10000) {
         close();
         buf.clear();
@@ -291,6 +386,63 @@ struct Client {
         buf.append(chunk, static_cast<size_t>(n));
         return true;
     }
+#else
+    bool open(uint16_t port, bool v6 = false, uint32_t recv_timeout_ms = 10000) {
+        close();
+        buf.clear();
+        s = tcp_socket(v6 ? AF_INET6 : AF_INET);
+        if (s < 0) return false;
+        int r;
+        if (v6) {
+            sockaddr_in6 a{};
+            a.sin6_family = AF_INET6;
+            a.sin6_port = htons(port);
+            a.sin6_addr = in6addr_loopback;
+            r = connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof a);
+        } else {
+            sockaddr_in a{};
+            a.sin_family = AF_INET;
+            a.sin_port = htons(port);
+            a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            r = connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof a);
+        }
+        if (r != 0) {
+            close();
+            return false;
+        }
+        const int on = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+        timeout(recv_timeout_ms);
+        return true;
+    }
+    void timeout(uint32_t ms) {
+        const timeval tv{static_cast<time_t>(ms / 1000), static_cast<suseconds_t>(ms % 1000 * 1000)};
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    }
+
+    // MSG_NOSIGNAL: the tests write to connections that the server has closed, and that must fail the send, not
+    // end the process. SIGPIPE is not ignored as a whole, so that a send of the server without the flag would show.
+    bool send(std::string_view data) {
+        while (!data.empty()) {
+            const ssize_t n = ::send(s, data.data(), std::min<size_t>(data.size(), 1u << 20), MSG_NOSIGNAL);
+            if (n <= 0) return false;
+            data.remove_prefix(static_cast<size_t>(n));
+        }
+        return true;
+    }
+
+    // One recv appended to buf. False at the end of the connection, on a reset and on a timeout.
+    bool more() {
+        char chunk[65536];
+        const ssize_t n = recv(s, chunk, sizeof chunk, 0);
+        if (n <= 0) {
+            err = n < 0 ? errno : 0;
+            return false;
+        }
+        buf.append(chunk, static_cast<size_t>(n));
+        return true;
+    }
+#endif
 
     // Status line and fields of the next response; the body stays in buf / on the wire.
     bool head(Reply& r) {
@@ -348,6 +500,7 @@ struct Client {
         return true;
     }
 
+#ifdef _WIN32
     // True if the server closes (or resets) the connection within the time without sending anything more.
     bool closed_within(DWORD ms) {
         if (!buf.empty()) return false;
@@ -370,8 +523,32 @@ struct Client {
         setsockopt(s, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&hard), sizeof hard);
         close();
     }
+#else
+    // True if the server closes (or resets) the connection within the time without sending anything more.
+    bool closed_within(uint32_t ms) {
+        if (!buf.empty()) return false;
+        timeout(ms);
+        char chunk[4096];
+        const ssize_t n = recv(s, chunk, sizeof chunk, 0);
+        if (n > 0) buf.append(chunk, static_cast<size_t>(n));
+        return n == 0 || (n < 0 && errno == ECONNRESET);
+    }
+
+    void half_close() { shutdown(s, SHUT_WR); }
+    void close() {
+        if (s >= 0) ::close(s);
+        s = -1;
+    }
+    // Closes with a reset instead of an orderly end.
+    void reset() {
+        const linger hard{1, 0};
+        setsockopt(s, SOL_SOCKET, SO_LINGER, &hard, sizeof hard);
+        close();
+    }
+#endif
 };
 
+#ifdef _WIN32
 // True if a connection to the loopback port is accepted within the time. (Windows takes 2 s to refuse one.)
 inline bool can_connect(uint16_t port, DWORD within_ms) {
     const SOCKET s = tcp_socket(AF_INET);
@@ -390,6 +567,27 @@ inline bool can_connect(uint16_t port, DWORD within_ms) {
     closesocket(s);
     return connected;
 }
+#else
+// True if a connection to the loopback port is accepted within the time. (Linux refuses one at once.)
+inline bool can_connect(uint16_t port, uint32_t within_ms) {
+    const int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bool connected = connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof a) == 0;
+    if (!connected && errno == EINPROGRESS) {
+        // writable says only that the attempt is over: the socket's error tells how it ended
+        pollfd over{s, POLLOUT, 0};
+        int how = 0;
+        socklen_t length = sizeof how;
+        connected = poll(&over, 1, static_cast<int>(within_ms)) == 1 &&
+                    getsockopt(s, SOL_SOCKET, SO_ERROR, &how, &length) == 0 && how == 0;
+    }
+    close(s);
+    return connected;
+}
+#endif
 
 // ---- curl ------------------------------------------------------------------------------------------------------
 
@@ -400,6 +598,7 @@ struct Piece {
 
 // Runs a command line, gathers what it writes to stdout and stderr with the time each piece arrived, and returns
 // its exit code (-1: could not start, -2: did not end in time and was killed).
+#ifdef _WIN32
 inline int run(const std::string& command, std::vector<Piece>& pieces, DWORD limit_ms = 20000) {
     pieces.clear();
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
@@ -447,6 +646,53 @@ inline int run(const std::string& command, std::vector<Piece>& pieces, DWORD lim
     CloseHandle(rd);
     return code == 99 ? -2 : static_cast<int>(code);
 }
+#else
+inline int run(const std::string& command, std::vector<Piece>& pieces, uint32_t limit_ms = 20000) {
+    pieces.clear();
+    int ends[2];
+    if (pipe2(ends, O_CLOEXEC) != 0) return -1;
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
+    posix_spawn_file_actions_adddup2(&actions, ends[1], 2);
+    // The shell takes the command line apart, quotes and all, as the program's start-up code does on Windows.
+    // "exec": the shell then becomes the program, so that the process to wait for, and to kill, is the program.
+    // Priority needs no word here: a child process inherits it.
+    const std::string line = "exec " + command;
+    char* const argv[] = {const_cast<char*>("sh"), const_cast<char*>("-c"), const_cast<char*>(line.c_str()), nullptr};
+    pid_t child = 0;
+    const int64_t t0 = ticks();
+    const int failed = posix_spawn(&child, "/bin/sh", &actions, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(ends[1]);
+    if (failed != 0) {
+        close(ends[0]);
+        return -1;
+    }
+    // Every wait for output has the time limit in it, so a curl that hangs is ended and reading cannot hang either.
+    bool killed = false;
+    for (;;) {
+        const double left_ms = static_cast<double>(limit_ms) - ms_since(t0);
+        pollfd output{ends[0], POLLIN, 0};
+        if (left_ms <= 0 || poll(&output, 1, static_cast<int>(left_ms) + 1) == 0) {
+            kill(child, SIGKILL);
+            killed = true;
+            break;
+        }
+        char chunk[16384];
+        const ssize_t n = read(ends[0], chunk, sizeof chunk);
+        if (n <= 0) break;  // the writing end has closed
+        pieces.push_back(Piece{ms_since(t0), std::string(chunk, static_cast<size_t>(n))});
+    }
+    close(ends[0]);
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (killed) return -2;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+#endif
 
 inline std::string joined(const std::vector<Piece>& pieces) {
     std::string all;
@@ -454,10 +700,16 @@ inline std::string joined(const std::vector<Piece>& pieces) {
     return all;
 }
 
+#ifdef _WIN32
 inline std::string curl_path() {
     char dir[MAX_PATH];
     const UINT n = GetSystemDirectoryA(dir, sizeof dir);
     return std::string(dir, n) + "\\curl.exe";
 }
+inline constexpr const char* kNowhere = "NUL";  // a file name for output that nobody wants
+#else
+inline std::string curl_path() { return "/usr/bin/curl"; }  // where Ubuntu's curl package puts it
+inline constexpr const char* kNowhere = "/dev/null";
+#endif
 
 }  // namespace t

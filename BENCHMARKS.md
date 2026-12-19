@@ -132,6 +132,8 @@ In the charts below, Nibbler's numbers are these runs.
 
 ## Against Basalt 0.8.0 and llama.cpp b13358
 
+"Nibbler RTX Spark" is Nibbler on the Surface Laptop Ultra under Windows, the machine of every number here. "Nibbler DGX Spark" is the Linux version on the NVIDIA DGX Spark: not measured yet, so its rows say 0 ([please test it](docs/linux-spark-tests.md)).
+
 2026-12-17. The app's tests sent by a script ([`tools/appbench.py`](tools/appbench.py): the same prompts, request body and figures as the app),
 one test after another, each engine alone on the GPU.
 
@@ -145,34 +147,40 @@ one test after another, each engine alone on the GPU.
 
 ```
 Writing, mean of the 15 tests             (█ = 10 tok/s)
-  llama.cpp  ██████ 64
-  Basalt     █████████████████████ 214
-  Nibbler    █████████████████████████████████████████ 411
+  llama.cpp          ██████ 64
+  Basalt             █████████████████████ 214
+  Nibbler RTX Spark  █████████████████████████████████████████ 411
+  Nibbler DGX Spark  0 (not measured yet)
 
 Write new code                            (█ = 10 tok/s, ▒ = spread over C++ / C# / JS)
-  llama.cpp  ██████ 57 / 58 / 58
-  Basalt     ███████████████▒▒ 149 / 151 / 166
-  Nibbler    ██████████████████████▒▒▒▒ 224 / 257 / 254
+  llama.cpp          ██████ 57 / 58 / 58
+  Basalt             ███████████████▒▒ 149 / 151 / 166
+  Nibbler RTX Spark  ██████████████████████▒▒▒▒ 224 / 257 / 254
+  Nibbler DGX Spark  0 (not measured yet)
 
 Rewrite a whole file                      (█ = 20 tok/s, ▒ = spread over C++ / C# / JS)
-  llama.cpp  ████ 81 / 74 / 77
-  Basalt     ███████████████▒▒▒ 358 / 291 / 304
-  Nibbler    ████████████████████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 1,249 / 563 / 603
+  llama.cpp          ████ 81 / 74 / 77
+  Basalt             ███████████████▒▒▒ 358 / 291 / 304
+  Nibbler RTX Spark  ████████████████████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 1,249 / 563 / 603
+  Nibbler DGX Spark  0 (not measured yet)
 
 Edit a file as an agent does              (█ = 10 tok/s, ▒ = spread over C++ / C# / JS)
-  llama.cpp  ████████ 81 / 78 / 77
-  Basalt     ████████████████████████████▒▒▒ 314 / 284 / 287
-  Nibbler    ██████████████████████████████████████████████████████▒▒▒▒ 575 / 543 / 560
+  llama.cpp          ████████ 81 / 78 / 77
+  Basalt             ████████████████████████████▒▒▒ 314 / 284 / 287
+  Nibbler RTX Spark  ██████████████████████████████████████████████████████▒▒▒▒ 575 / 543 / 560
+  Nibbler DGX Spark  0 (not measured yet)
 
 Write tests                               (█ = 10 tok/s, ▒ = spread over C++ / C# / JS)
-  llama.cpp  █████▒▒ 51 / 66 / 61
-  Basalt     ████████████████▒▒▒▒▒ 161 / 206 / 204
-  Nibbler    ███████████████████████▒▒▒▒▒▒ 235 / 287 / 289
+  llama.cpp          █████▒▒ 51 / 66 / 61
+  Basalt             ████████████████▒▒▒▒▒ 161 / 206 / 204
+  Nibbler RTX Spark  ███████████████████████▒▒▒▒▒▒ 235 / 287 / 289
+  Nibbler DGX Spark  0 (not measured yet)
 
 Think, then code                          (█ = 10 tok/s, ▒ = spread over C++ / C# / JS)
-  llama.cpp  █████ 51 / 50 / 46
-  Basalt     ██████████▒▒ 119 / 99 / 110
-  Nibbler    █████████████████▒ 176 / 174 / 182
+  llama.cpp          █████ 51 / 50 / 46
+  Basalt             ██████████▒▒ 119 / 99 / 110
+  Nibbler RTX Spark  █████████████████▒ 176 / 174 / 182
+  Nibbler DGX Spark  0 (not measured yet)
 ```
 
 All tokens over their writing time: Nibbler 255, Basalt 152, llama.cpp 57.
@@ -185,35 +193,42 @@ the mean of two runs.
 
 ```
 Prose, mean of the 6 tests                (█ = 5 tok/s)
-  llama.cpp  ██████████ 48
-  Basalt     █████████████████████ 103
-  Nibbler    ███████████████████████████████████ 174
+  llama.cpp          ██████████ 48
+  Basalt             █████████████████████ 103
+  Nibbler RTX Spark  ███████████████████████████████████ 174
+  Nibbler DGX Spark  0 (not measured yet)
 
 Prose, each test                          (█ = 5 tok/s)
   Short story, ~800 words
-    llama.cpp  ████████ 40
-    Basalt     █████████████████ 83
-    Nibbler    ████████████████████████████ 139
+    llama.cpp          ████████ 40
+    Basalt             █████████████████ 83
+    Nibbler RTX Spark  ████████████████████████████ 139
+    Nibbler DGX Spark  0 (not measured yet)
   Essay, ~800 words
-    llama.cpp  █████████ 43
-    Basalt     █████████████████ 86
-    Nibbler    ████████████████████████████ 139
+    llama.cpp          █████████ 43
+    Basalt             █████████████████ 86
+    Nibbler RTX Spark  ████████████████████████████ 139
+    Nibbler DGX Spark  0 (not measured yet)
   Explain a fridge to a 14-year-old
-    llama.cpp  ████████ 42
-    Basalt     ██████████████████ 91
-    Nibbler    █████████████████████████████ 146
+    llama.cpp          ████████ 42
+    Basalt             ██████████████████ 91
+    Nibbler RTX Spark  █████████████████████████████ 146
+    Nibbler DGX Spark  0 (not measured yet)
   Letter to a landlord
-    llama.cpp  ██████████ 48
-    Basalt     ██████████████████ 91
-    Nibbler    ████████████████████████████████ 160
+    llama.cpp          ██████████ 48
+    Basalt             ██████████████████ 91
+    Nibbler RTX Spark  ████████████████████████████████ 160
+    Nibbler DGX Spark  0 (not measured yet)
   Rewrite a passage in the present tense
-    llama.cpp  ███████████████ 76
-    Basalt     ██████████████████████████████████████ 189
-    Nibbler    ███████████████████████████████████████████████████████████████████ 334
+    llama.cpp          ███████████████ 76
+    Basalt             ██████████████████████████████████████ 189
+    Nibbler RTX Spark  ███████████████████████████████████████████████████████████████████ 334
+    Nibbler DGX Spark  0 (not measured yet)
   Translate a passage into German
-    llama.cpp  ████████ 41
-    Basalt     ███████████████ 77
-    Nibbler    ██████████████████████████ 128
+    llama.cpp          ████████ 41
+    Basalt             ███████████████ 77
+    Nibbler RTX Spark  ██████████████████████████ 128
+    Nibbler DGX Spark  0 (not measured yet)
 ```
 
 - **All tokens over their writing time:** Nibbler 148, Basalt 89, llama.cpp 44.
@@ -230,45 +245,55 @@ Nibbler's numbers are its run of 2026-12-19 above; Basalt's and llama.cpp's are 
 ```
 Prefill: reading a prompt of source code  (█ = 200 tok/s)
   4K
-    llama.cpp  ████████████ 2,444
-    Basalt     ██████████████████████████████████████ 7,571
-    Nibbler    ███████████████████████████████████████ 7,889
+    llama.cpp          ████████████ 2,444
+    Basalt             ██████████████████████████████████████ 7,571
+    Nibbler RTX Spark  ███████████████████████████████████████ 7,889
+    Nibbler DGX Spark  0 (not measured yet)
   8K
-    llama.cpp  ████████████ 2,408
-    Basalt     ██████████████████████████████████████████ 8,348
-    Nibbler    █████████████████████████████████████████ 8,246
+    llama.cpp          ████████████ 2,408
+    Basalt             ██████████████████████████████████████████ 8,348
+    Nibbler RTX Spark  █████████████████████████████████████████ 8,246
+    Nibbler DGX Spark  0 (not measured yet)
   16K
-    llama.cpp  █████████████ 2,584
-    Basalt     █████████████████████████████████████ 7,426
-    Nibbler    ██████████████████████████████████████████ 8,382
+    llama.cpp          █████████████ 2,584
+    Basalt             █████████████████████████████████████ 7,426
+    Nibbler RTX Spark  ██████████████████████████████████████████ 8,382
+    Nibbler DGX Spark  0 (not measured yet)
   32K
-    llama.cpp  █████████████ 2,547
-    Basalt     ████████████████████████████████████ 7,198
-    Nibbler    █████████████████████████████████████████ 8,298
+    llama.cpp          █████████████ 2,547
+    Basalt             ████████████████████████████████████ 7,198
+    Nibbler RTX Spark  █████████████████████████████████████████ 8,298
+    Nibbler DGX Spark  0 (not measured yet)
   64K
-    llama.cpp  ████████████ 2,498
-    Basalt     ███████████████████████████████████████ 7,764
-    Nibbler    █████████████████████████████████████████ 8,139
+    llama.cpp          ████████████ 2,498
+    Basalt             ███████████████████████████████████████ 7,764
+    Nibbler RTX Spark  █████████████████████████████████████████ 8,139
+    Nibbler DGX Spark  0 (not measured yet)
   128K
-    llama.cpp  ███████████ 2,279
-    Basalt     █████████████████████████████████████ 7,301
-    Nibbler    ██████████████████████████████████████ 7,614
+    llama.cpp          ███████████ 2,279
+    Basalt             █████████████████████████████████████ 7,301
+    Nibbler RTX Spark  ██████████████████████████████████████ 7,614
+    Nibbler DGX Spark  0 (not measured yet)
   192K
-    llama.cpp  ███████████ 2,199
-    Basalt     ███████████████████████████████████ 6,988
-    Nibbler    ████████████████████████████████████ 7,179
+    llama.cpp          ███████████ 2,199
+    Basalt             ███████████████████████████████████ 6,988
+    Nibbler RTX Spark  ████████████████████████████████████ 7,179
+    Nibbler DGX Spark  0 (not measured yet)
   256K
-    llama.cpp  ██████████ 2,000
-    Basalt     █████████████████████████████████ 6,665
-    Nibbler    ██████████████████████████████████ 6,852
+    llama.cpp          ██████████ 2,000
+    Basalt             █████████████████████████████████ 6,665
+    Nibbler RTX Spark  ██████████████████████████████████ 6,852
+    Nibbler DGX Spark  0 (not measured yet)
   512K
-    llama.cpp  ████████ 1,623 (no drafter)
-    Basalt     ███████████████████████████ 5,469
-    Nibbler    ████████████████████████████████ 6,359
+    llama.cpp          ████████ 1,623 (no drafter)
+    Basalt             ███████████████████████████ 5,469
+    Nibbler RTX Spark  ████████████████████████████████ 6,359
+    Nibbler DGX Spark  0 (not measured yet)
   1M
-    llama.cpp  out of GPU memory
-    Basalt     ████████████████████ 4,051
-    Nibbler    ████████████████████████████ 5,582
+    llama.cpp          out of GPU memory
+    Basalt             ████████████████████ 4,051
+    Nibbler RTX Spark  ████████████████████████████ 5,582
+    Nibbler DGX Spark  0 (not measured yet)
 ```
 
 ### Requests at once
@@ -276,21 +301,25 @@ Prefill: reading a prompt of source code  (█ = 200 tok/s)
 ```
 The same request sent N times at once, all tokens together  (█ = 20 tok/s)
   1 at once
-    llama.cpp  ██ 49                                ~56 tok/s each
-    Basalt     ████████ 155                         ~159 tok/s each
-    Nibbler    █████████████ 262                    ~264 tok/s each
+    llama.cpp          ██ 49                                ~56 tok/s each
+    Basalt             ████████ 155                         ~159 tok/s each
+    Nibbler RTX Spark  █████████████ 262                    ~264 tok/s each
+    Nibbler DGX Spark  0 (not measured yet)
   2 at once
-    llama.cpp  ████ 89                              ~47 tok/s each
-    Basalt     █████████████ 257                    ~129 tok/s each
-    Nibbler    █████████████████████ 419            ~210 tok/s each
+    llama.cpp          ████ 89                              ~47 tok/s each
+    Basalt             █████████████ 257                    ~129 tok/s each
+    Nibbler RTX Spark  █████████████████████ 419            ~210 tok/s each
+    Nibbler DGX Spark  0 (not measured yet)
   4 at once
-    llama.cpp  ███████ 138                          ~36 tok/s each
-    Basalt     ██████████████████ 370               ~93 tok/s each
-    Nibbler    ███████████████████████ 466          ~121 tok/s each
+    llama.cpp          ███████ 138                          ~36 tok/s each
+    Basalt             ██████████████████ 370               ~93 tok/s each
+    Nibbler RTX Spark  ███████████████████████ 466          ~121 tok/s each
+    Nibbler DGX Spark  0 (not measured yet)
   8 at once
-    llama.cpp  ███████ 134                          ~35 tok/s each (4 slots: the other 4 wait)
-    Basalt     ████████████████████████ 481         ~61 tok/s each (8 slots)
-    Nibbler    █████████████████████████████ 572    ~76 tok/s each (8 slots)
+    llama.cpp          ███████ 134                          ~35 tok/s each (4 slots: the other 4 wait)
+    Basalt             ████████████████████████ 481         ~61 tok/s each (8 slots)
+    Nibbler RTX Spark  █████████████████████████████ 572    ~76 tok/s each (8 slots)
+    Nibbler DGX Spark  0 (not measured yet)
 ```
 
 The number after each bar is all requests together; "each" is what one request writes on its own, the speed

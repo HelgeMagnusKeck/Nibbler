@@ -1,6 +1,7 @@
 # The server component: the HTTP API of S14 on fp4_net and fp4_chat, the engine interface (engine_api.h), the
 # FakeEngine that stands in for src/engine, images and video (vision.cpp on fp4_media; http(s) URLs fetched with
-# WinHTTP in fetch.cpp; the GPU tower in gpu_tower.cpp, nibbler.exe only), the dashboard page and nibbler.exe.
+# WinHTTP in fetch.cpp, on Linux with the system's libcurl in fetch_linux.cpp; the GPU tower in gpu_tower.cpp,
+# nibbler.exe only), the dashboard page and nibbler.exe (Linux: nibbler).
 
 # The dashboard page (GET /, /dashboard) is compiled in: embed.cmake writes its bytes into a generated header.
 set(FP4_DASHBOARD_H "${CMAKE_CURRENT_BINARY_DIR}/generated/dashboard_html.h")
@@ -43,7 +44,14 @@ add_library(fp4_server STATIC
     "${FP4_DASHBOARD_H}"
 )
 target_include_directories(fp4_server PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+if(WIN32)
 target_link_libraries(fp4_server PUBLIC fp4_net fp4_chat fp4_json fp4_text fp4_media bcrypt synchronization winhttp)
+else()
+    # The download of fetch.cpp: libcurl as the system has it (libcurl4-openssl-dev to build), linked dynamically.
+    find_package(CURL REQUIRED)
+    target_sources(fp4_server PRIVATE fetch_linux.cpp fetch_linux.h)
+    target_link_libraries(fp4_server PUBLIC fp4_net fp4_chat fp4_json fp4_text fp4_media CURL::libcurl)
+endif()
 
 # The real engine and the GPU tower when src/engine and src/vision are part of the build (generator expressions:
 # they are added after this folder).

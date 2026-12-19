@@ -152,7 +152,11 @@ public:
     void read_into(const Tensor& t, void* dst) const {
         const std::string path = std::string(kModelDir) + "/" + t.file;
         FILE* f = std::fopen(path.c_str(), "rb");
+#ifdef _MSC_VER
         if (!f || _fseeki64(f, t.offset, SEEK_SET) != 0 || std::fread(dst, 1, t.bytes, f) != t.bytes) {
+#else   // glibc: fseeko with its 64-bit off_t
+        if (!f || fseeko(f, static_cast<off_t>(t.offset), SEEK_SET) != 0 || std::fread(dst, 1, t.bytes, f) != t.bytes) {
+#endif
             std::printf("FAIL reading %s\n", path.c_str());
             std::exit(1);
         }

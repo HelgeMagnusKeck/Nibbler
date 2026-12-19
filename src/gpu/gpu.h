@@ -1,6 +1,7 @@
 // gpu.h - start-up of the one GPU and of the process around it: CUDA flags before the context exists, the
 // machine checks, keep-awake, power-throttling opt-out, the launch thread's core, display-off/suspend gating, and
 // Windows' per-process GPU memory counters (the only way to see where an allocation landed, docs/spec/15 2.2).
+// On Linux (device_linux.cpp) the comments marked "Linux:" say what each of these is there.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -25,6 +26,7 @@ struct StartOptions {
     bool spin_wait = true;      // cudaDeviceScheduleSpin: 0.1 us notice instead of a 155 us median (lab/graph 3)
     bool keep_awake = true;     // power request: system and display stay on while the process runs (S15 2.12)
     bool high_qos = true;       // opt the process out of power throttling (S15 2.10)
+                                // Linux: neither does anything (device_linux.cpp says why)
 };
 
 struct DeviceInfo {
@@ -38,6 +40,12 @@ struct DeviceInfo {
     uint64_t share_used = 0;                          // all processes' Dedicated Usage of this adapter at start
     uint32_t luid_low = 0;
     int32_t luid_high = 0;
+    // Linux: there is no share. share_bytes is the memory cudaMalloc takes from and share_used what is in use of it
+    // at start: with unified memory (the DGX Spark: the GPU allocates from the kernel's RAM) MemTotal and
+    // MemTotal - MemAvailable of /proc/meminfo; where the GPU is reached through /dev/dxg (WSL: its memory belongs
+    // to the Windows host) what cudaMemGetInfo says, which there counts neither the Windows share nor what other
+    // programs hold of it. The LUID is zero.
+    bool unified_memory = false;                      // Linux: the first of the two cases; always false on Windows
 };
 
 // Call once, first, before any other CUDA call of the process. Fails unless the device is the N1X this engine
@@ -52,6 +60,7 @@ std::string describe(const DeviceInfo& info);
 
 // Windows' view of this process's GPU memory on the CUDA adapter (\GPU Process Memory(pid_N_luid_*)\...):
 // dedicated = in the share (carve-out), shared = Windows RAM, which includes all pinned/mapped host memory.
+// Linux: not available, always an error. Linux counts GPU memory per process only through NVML, which is not linked.
 struct MemoryCounters {
     uint64_t dedicated = 0;
     uint64_t shared = 0;
@@ -59,21 +68,27 @@ struct MemoryCounters {
 Result<MemoryCounters> process_memory();
 
 // All processes' dedicated usage of the CUDA adapter (\GPU Adapter Memory(luid_*)\Dedicated Usage).
+// Linux: what is in use of the memory cudaMalloc takes from (DeviceInfo::share_bytes), read now. After start() only.
 Result<uint64_t> adapter_dedicated_used();
 
 // The machine's memory for the start's plan (src/engine/memplan.h): the share and the shared segment (DXGI), what
 // all processes use of each (the adapter counters), the RAM Windows has and has free, the modules. Opens no CUDA
 // context: after start() it reads CUDA's adapter, before it (Core::plan) the NVIDIA adapter with the largest share.
+// Linux: /proc/meminfo, and for a GPU whose memory is not the kernel's RAM cudaMemGetInfo after start() and the
+// device's size alone before it (system_memory.h).
 Result<SystemMemory> system_memory();
 
 // Puts the calling thread on one fast core (Cortex-X925; by CPU set, the soft form of affinity) and raises it to
 // THREAD_PRIORITY_HIGHEST (base priority 10, below the 11 that hurts the system; S15 2.10, checklist 5-6).
 // `preferred_logical` is tried first; any X925 core otherwise. Returns the logical processor chosen.
+// Linux: affinity to one of the cores with the highest cpu_capacity (hard: Linux has no soft form), and a nice value
+// of -5 where the process is allowed one (it is not by default; the thread then keeps its priority).
 Result<int> pin_launch_thread(int preferred_logical = 19);
 
 // Display-off and suspend gating (S15 checklist 2): Windows calls back on display off/on/dim and on
 // suspend/resume; gpu_allowed() is false from display-off or suspend until display-on or resume. The engine
 // starts no new GPU work while it is false and lets running work end.
+// Linux: the gate is always open (device_linux.cpp says why).
 class PowerGate {
 public:
     static Result<std::unique_ptr<PowerGate>> open();
@@ -86,8 +101,10 @@ public:
 
 private:
     PowerGate() = default;
+#ifdef _WIN32
     static unsigned long __stdcall on_display(void* context, unsigned long type, void* setting);
     static unsigned long __stdcall on_suspend(void* context, unsigned long type, void* setting);
+#endif
     std::atomic<bool> display_on_{true};
     std::atomic<bool> suspended_{false};
     std::atomic<uint32_t> changes_{0};

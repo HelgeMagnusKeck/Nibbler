@@ -5,9 +5,13 @@
 // per-family profile and the state fingerprints of the identity tests.
 #include "src/engine/core.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
+#else
+#include "src/engine/sha256_linux.h"
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -1154,6 +1158,11 @@ Result<void> Core::Impl::init() {
                           load_s, w->stats().gbps(), relayout_s, seconds_since(t0), graph_s, kBucketCount,
                           g_full[0].nodes(), g_full[kBucketCount - 1].nodes(), nodes_full, nodes_body,
                           nodes_draft, nodes_chunk, opt.debug ? std::format(", debug {} nodes", g_debug.nodes()) : std::string());
+#ifndef _WIN32
+    // Which way the weights came off the disk (O_DIRECT, or what stood in for it): the first thing to look at when a
+    // load on a DGX Spark is slow or fills the page cache
+    if (!w->stats().read_path.empty()) report += "load read path: " + w->stats().read_path + "\n";
+#endif
     report += std::format("precision: {}{}{}\n", stage_name(stage2g),
                           null_weight ? " with one weight changed by one ulp (NIBBLER_GATE_NULL)" : "",
                           stage2g ? std::format(", converted in {:.2f} s, {:.2f} GB of BF16 bytes left unused in place", convert_s,
@@ -1220,10 +1229,23 @@ Result<void> Core::Impl::init() {
                                   : std::string(),
                           opt.snapshots, snap_bytes / 1048576.0, opt.snapshots * double(snap_bytes) / kGiB,
                           parts_note, have_multi ? ", multi-slot drafter" : "");
+#ifdef _WIN32
     report += std::format("memory plan: {}; the machine: share {:.2f} GiB ({:.2f} used), shared GPU memory {:.2f} GiB "
                           "({:.2f} used), Windows RAM {:.2f} GiB ({:.2f} free)\n",
                           pool.why, sys.share / kGiB, sys.share_used / kGiB, sys.shared_segment / kGiB,
                           sys.shared_used / kGiB, sys.ram_total / kGiB, sys.ram_free / kGiB);
+#else
+    // Linux has two cases and nobody could try the first one here, so the line says which one was taken
+    // (gpu::system_memory decides it: src/gpu/system_memory.h).
+    report += sys.unified
+                  ? std::format("memory plan: {}; the machine: UNIFIED memory (the GPU allocates from the RAM), {:.2f} GiB, "
+                                "{:.2f} free\n",
+                                pool.why, sys.ram_total / kGiB, sys.ram_free / kGiB)
+                  : std::format("memory plan: {}; the machine: NOT unified memory (the GPU's memory is apart from this "
+                                "system's RAM, as under WSL): GPU memory {:.2f} GiB ({:.2f} used) as CUDA reports it, RAM "
+                                "{:.2f} GiB ({:.2f} free)\n",
+                                pool.why, sys.share / kGiB, sys.share_used / kGiB, sys.ram_total / kGiB, sys.ram_free / kGiB);
+#endif
     if (host_n)
         report += std::format("host tier: {} blocks = {} tokens ({:.2f} GiB pinned Windows RAM), a snapshot takes {} blocks\n",
                               host_n, static_cast<int64_t>(host_n) * 256, host_n * double(page_b) / kGiB,
@@ -2020,6 +2042,7 @@ uint32_t e2m1_host(float x) {
     return (x < 0.f && m ? 8u : 0u) | m;
 }
 
+#ifdef _WIN32
 // SHA-256 of a file (Windows CNG), lower-case hex; empty on failure.
 std::string sha256_file(const std::filesystem::path& p) {
     std::FILE* f = _wfopen(p.c_str(), L"rb");
@@ -2042,6 +2065,10 @@ std::string sha256_file(const std::filesystem::path& p) {
     std::fclose(f);
     return hex;
 }
+#else
+// SHA-256 of a file (our own, on the Arm SHA2 instructions: sha256_linux.h), lower-case hex; empty on failure.
+std::string sha256_file(const std::filesystem::path& p) { return sha256_file_hex(p); }
+#endif
 
 }  // namespace
 
@@ -2141,7 +2168,11 @@ Result<void> Core::Impl::w4_open() {
     auto idx = model::TensorIndex::open(p.parent_path());
     if (!idx) return off(std::format("side file {}: {}", p.string(), idx.error().message));
     w4_index = std::make_unique<model::TensorIndex>(std::move(*idx));
+#ifdef _MSC_VER
     w4_fp = _wfopen(p.c_str(), L"rb");
+#else
+    w4_fp = std::fopen(p.c_str(), "rb");
+#endif
     if (!w4_fp) return off(std::format("side file {} cannot be opened", p.string()));
     w4_note = std::format("dense_w4: side file {} ({}, sha256 checked in {:.2f} s)\n", p.string(), what, seconds_since(t));
     return {};
@@ -2159,8 +2190,13 @@ Result<bool> Core::Impl::w4_side(const kern::ProdMatrix& m, const std::vector<W4
         return false;
     };
     auto rd = [&](const model::TensorInfo* ti, void* dst) {
+#ifdef _MSC_VER
         return _fseeki64(w4_fp, static_cast<long long>(ti->offset), SEEK_SET) == 0 &&
                std::fread(dst, 1, ti->bytes, w4_fp) == ti->bytes;
+#else
+        return fseeko(w4_fp, static_cast<off_t>(ti->offset), SEEK_SET) == 0 &&
+               std::fread(dst, 1, ti->bytes, w4_fp) == ti->bytes;
+#endif
     };
     FP4_TRY(stream.sync());   // earlier conversions run on the stream; the copies below are plain cudaMemcpy
     float s2 = 0.f;

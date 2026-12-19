@@ -71,3 +71,27 @@ Header rule: `.cu` files are C++20 (nvcc), host code is C++23; headers that `.cu
 - `PowerGate` is tested only for opening and the initial state; display-off and suspend were not triggered.
 - The host notice latency of a round whose last kernel calls `signal_done` itself was not measured here (lab/graph:
   0.1 us after the write).
+
+## Linux (DGX Spark; WSL for development)
+
+`device_linux.cpp` stands for `counters.cpp` and for the Windows parts of `device.cpp`; `device_linux.h` is internal.
+
+- **Memory.** There is no share. `DeviceInfo::share_bytes` / `share_used` and `SystemMemory::share` / `share_used` are
+  the memory `cudaMalloc` takes from and what is in use of it. Two cases, told apart by `/dev/dxg` (WSL's paravirtual
+  GPU device), never by comparing numbers, and named in `describe()`:
+  - **unified** (no `/dev/dxg`: the DGX Spark): `MemTotal` and `MemTotal - MemAvailable` of `/proc/meminfo`;
+    `SystemMemory::unified` and `DeviceInfo::unified_memory` are true, `ram_total` / `ram_free` are the same pool, and
+    device memory and pinned memory come out of it together. `cudaMemGetInfo` is kept in `cuda_free` / `cuda_total`.
+  - **not unified** (`/dev/dxg`: WSL): `cudaMemGetInfo` after `start()` (109.7 GiB total with a 64 GiB share: share
+    plus lent Windows RAM; it showed 103 GiB free while another Windows program held 47 GiB of the share). Before
+    `start()` `system_memory()` gives the device's size and `share_used` 0 = not known; it creates no context
+    (`gpu_basics` checks that the spin wait is still set afterwards). `ram_total` / `ram_free` are the VM's.
+  `shared_segment`, `shared_used` are 0; `ram_installed` is `MemTotal` when unified, else 0.
+- **`process_memory()`** is always an error: only NVML counts a process's GPU memory, and it is not linked.
+  `adapter_dedicated_used()` is what is in use of the memory above.
+- **`Arena`**: the same block and mapped allocations. `create()` checks the block against the free part of that memory;
+  `verify()` returns `checked = false`, `ok = true` and says why in the report.
+- **`keep_awake`, `high_qos`, `PowerGate`** do nothing (the reasons are in `device_linux.cpp`); the gate is always open.
+- **`pin_launch_thread()`**: hard affinity to a core with the highest `cpu_capacity`, nice -5 if the process may.
+- Measured under WSL (2026-12-19): `gpu_basics` launch to done word median 58 us, p99 137 us (Windows the same day:
+  28 us, p99 611 us). Nothing here ran on a DGX Spark.

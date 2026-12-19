@@ -3,6 +3,8 @@
 // and the GPU's shared segment, the refusals and their advice (the NVIDIA app's share, with the numbers), the caps a
 // retry sets, and which start errors count as out of memory. The machines: this one (64 GiB share), a 32 GiB share,
 // and a 128 GB machine of the same class whose start failed with a 96 GiB and then an 80 GiB share (2026-12-18).
+// And unified memory (SystemMemory::unified, the DGX Spark under Linux): a 128 GB machine with enough free memory,
+// too little, and the borderline, where the block and the pinned memory are planned out of one free figure.
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -217,6 +219,121 @@ void test_advice() {
     expect(has(share_advice_text(low, l), "larger memory share") && l.min_gb == 32, "a 24 GiB share: at least 32 GB");
 }
 
+// A 128 GB machine with unified memory as gpu::system_memory() fills it on Linux (system_memory.h): the share is all
+// the memory, its use is what is not available, no shared segment. 120 GiB of MemTotal is made up (what the system
+// keeps of the 128 GB was not measured here); `free_gib` is MemAvailable.
+SystemMemory unified128(double free_gib) {
+    SystemMemory m;
+    m.unified = true;
+    m.share = m.ram_total = m.ram_installed = gib(120);
+    m.ram_free = gib(free_gib);
+    m.share_used = m.ram_total - m.ram_free;
+    return m;
+}
+
+void test_unified() {
+    std::printf("unified memory, 128 GB\n");
+    const PoolAsk a = server_defaults();
+    const double tables_buffers = a.pinned_tables + a.pinned_buffers;
+    const double pinned32 = tables_buffers + 32 * a.snapshot_bytes;   // 22.89 GiB
+    auto fits_free = [](const PoolPlan& p, double free_gib) { return p.device_bytes + p.pinned_bytes <= free_gib * kGiB; };
+
+    // enough: both pools at their most, like this machine with a 64 GiB share
+    PoolPlan p = plan_pool(unified128(110), a);
+    std::printf("  %s\n", p.why.c_str());
+    expect(p.ok, "110 GiB free: the defaults fit");
+    expect(std::abs(p.kv_gib - kKvAutoMaxGiB) < 1e-9 && p.snapshots == kSnapAutoLarge, "110 GiB free: 16 GiB pool, 64 snapshots");
+    expect(fits_free(p, 110), "110 GiB free: block + pinned within the free memory");
+    expect(has(p.why, "unified memory") && !has(p.why, "share"), "the log line says unified and names no share");
+    expect(p.advice_text.empty() && p.advice.min_gb == 0 && p.advice.max_gb == 0, "unified: no share advice, no share range");
+    expect(std::abs(p.advice.installed_gib - 120) < 1e-9, "unified: the advice's memory is the machine's");
+
+    // The reason for the rule: 45 GiB free hold the block (40.9 GiB with a 16 GiB pool) and hold the pinned memory
+    // (25.3 GiB), but not both. Counted apart, as a machine with a share is, the plan would pass and the start fail.
+    SystemMemory apart = unified128(45);
+    apart.unified = false;
+    p = plan_pool(apart, a);
+    expect(p.ok && !fits_free(p, 45), "45 GiB free counted apart: passes, though block + pinned exceed the free memory");
+    p = plan_pool(unified128(45), a);
+    std::printf("  45 GiB free: %s\n", p.error.c_str());
+    expect(!p.ok, "45 GiB free, unified: refused");
+    expect(has(p.error, "not enough free memory for the model") && has(p.error, "45.0 GiB of this machine's 120.0 GiB"),
+           "too little: one sentence with the free and the whole memory");
+    expect(has(p.error, "for the GPU") && has(p.error, "of pinned memory") && has(p.error, "22.9 GiB"),
+           "too little: both needs are named, the pinned one with the default snapshot pool");
+    expect(has(p.error, "other programs hold 75.0 GiB") && has(p.error, "Close other programs"),
+           "too little: what the others hold, and what to do");
+    expect(!has(p.error, "NVIDIA app") && !has(p.error, "Windows") && !has(p.error, "share") && !has(p.error, "Task Manager"),
+           "too little: no word of a share, the NVIDIA app or Windows");
+    expect(!memory_failure(p.error), "the plan's refusal is final (no retry)");
+
+    // in between: the KV pool gives way step by step, the pinned memory keeps its 32 snapshots
+    p = plan_pool(unified128(60), a);   // 60 - 22.89 pinned = 37.11 for the block: 2.21 above a 4 GiB pool + reserve
+    std::printf("  60 GiB free: %s\n", p.why.c_str());
+    expect(p.ok && p.kv_gib > 6.1 && p.kv_gib < 6.3, "60 GiB free: the pool grows by what is free above the reserve (6.2 GiB)");
+    expect(p.snapshots == kSnapAuto && has(p.why, "64 would leave less than"), "60 GiB free: 32 snapshots, 64 would leave too little");
+    expect(fits_free(p, 60), "60 GiB free: block + pinned within the free memory");
+    p = plan_pool(unified128(53), a);
+    expect(p.ok && std::abs(p.kv_gib - kKvAutoMinGiB) < 1e-9 && p.snapshots == kSnapAuto && fits_free(p, 53),
+           "53 GiB free: the 4 GiB minimum, 32 snapshots");
+    p = plan_pool(unified128(50), a);
+    std::printf("  50 GiB free: %s\n", p.why.c_str());
+    expect(p.ok && p.kv_gib < kKvAutoMinGiB && p.kv_gib >= kKvAutoFloorGiB && fits_free(p, 50),
+           "50 GiB free: the pool gives way below 4 GiB");
+    expect(has(p.why, "the free memory is") && p.snapshots == kSnapAuto, "50 GiB free: the line says the memory is short");
+
+    // the borderline: the block with the pool at its 1 GiB floor (25.9 GiB) beside the pinned 22.89 GiB = 48.79 GiB
+    const double least = (a.device_fixed + pinned32) / kGiB + kKvAutoFloorGiB;
+    p = plan_pool(unified128(least + 0.05), a);
+    expect(p.ok && p.kv_gib < kKvAutoFloorGiB + 0.01 && p.snapshots == kSnapAuto && fits_free(p, least + 0.05),
+           "just above the least: starts with the pool at its floor");
+    p = plan_pool(unified128(least - 0.05), a);
+    expect(!p.ok && has(p.error, "not enough free memory for the model"), "just below the least: refused");
+    // every free figure in steps of 0.25 GiB: a plan that passes fits the free memory, and it passes from the least on
+    bool sound = true, edge = true;
+    for (double f = 20; f <= 119; f += 0.25) {
+        const PoolPlan q = plan_pool(unified128(f), a);
+        sound = sound && (!q.ok || fits_free(q, f));
+        edge = edge && (q.ok == (f >= least));
+    }
+    expect(sound, "any free memory: a plan that passes keeps block + pinned within it");
+    expect(edge, "any free memory: refused below the least (48.79 GiB), a start from there on");
+
+    // set values are kept or refused, never shrunk; the refusal says which setting helps
+    PoolAsk set = a;
+    set.kv_gib = 16;
+    p = plan_pool(unified128(60), set);
+    expect(!p.ok && !p.kv_auto && has(p.error, "kvGib"), "kv_gib 16 with 60 GiB free: refused, with the setting to lower");
+    set.kv_gib = 8;
+    p = plan_pool(unified128(60), set);
+    expect(p.ok && std::abs(p.kv_gib - 8) < 1e-9 && p.snapshots == kSnapAuto && fits_free(p, 60), "kv_gib 8 with 60 GiB free: as set");
+    PoolAsk host = a;
+    host.pinned_host = 8 * kGiB;
+    p = plan_pool(unified128(52), host);
+    expect(!p.ok && has(p.error, "host tier") && has(p.error, "hostCacheGib"), "a host tier that does not fit: named, with its setting");
+
+    // memory the server takes before the engine counts once, like memory in use
+    PoolAsk before = a;
+    before.device_before = 1.6 * kGiB;
+    const PoolPlan q = plan_pool(unified128(61.6), before), r = plan_pool(unified128(60), a);
+    expect(q.ok && r.ok && std::abs(q.kv_gib - r.kv_gib) < 1e-6 && q.snapshots == r.snapshots,
+           "device_before counts like memory already in use");
+    // a retry's caps
+    PoolAsk cap = a;
+    cap.kv_auto_max = 8, cap.snapshots_auto_max = 16;
+    p = plan_pool(unified128(110), cap);
+    expect(p.ok && std::abs(p.kv_gib - 8) < 1e-9 && p.snapshots == 16, "caps 8 GiB / 16 hold on unified memory");
+
+    // a machine too small as a whole: said so, with the need
+    SystemMemory small = unified128(44);
+    small.share = small.ram_total = small.ram_installed = gib(46);
+    small.share_used = small.ram_total - small.ram_free;
+    p = plan_pool(small, a);
+    std::printf("  46 GiB machine: %s\n", p.error.c_str());
+    expect(!p.ok && has(p.error, "This machine has too little memory for the model") && has(p.error, "of 46 GiB"),
+           "a 46 GiB unified machine: too little memory as a whole");
+}
+
 void test_memory_failure() {
     std::printf("which errors are out of memory\n");
     expect(memory_failure("kern::draft_screen_build(dmodel, draft_screen, ...): out of memory (2)"),
@@ -240,6 +357,7 @@ int main() {
     test_device();
     test_unknowns();
     test_advice();
+    test_unified();
     test_memory_failure();
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("engine_memplan_tests: %lld checks, %lld failed (%.2f s)\n", g_checks, g_fails, s);

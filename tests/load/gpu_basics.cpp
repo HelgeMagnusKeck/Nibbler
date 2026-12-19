@@ -14,11 +14,34 @@ cudaError_t enqueue_chain(uint32_t* values, int kernels, const uint32_t* step, c
 
 using namespace fp4;
 
+namespace {
+void print_memory(const char* when, const SystemMemory& m) {
+    const double gib = test::kGiB;
+    std::printf("system memory %s: share %.2f GiB (%.2f used), shared segment %.2f GiB (%.2f used), RAM %.2f GiB "
+                "(%.2f free), installed %.2f GiB, unified %d\n",
+                when, m.share / gib, m.share_used / gib, m.shared_segment / gib, m.shared_used / gib, m.ram_total / gib,
+                m.ram_free / gib, m.ram_installed / gib, m.unified ? 1 : 0);
+}
+}  // namespace
+
 int main() {
     test::Checks ck;
+    // The start's plan reads the machine's memory before the engine starts (Core::plan): that must leave the device
+    // untouched, or start() could no longer set the spin wait.
+    auto before = gpu::system_memory();
+    if (!before) return test::die(before.error());
+    print_memory("before start", *before);
     auto d = gpu::start();
     if (!d) return test::die(d.error());
     std::printf("%s", gpu::describe(*d).c_str());
+    unsigned flags = 0;
+    ck.expect(cudaGetDeviceFlags(&flags) == cudaSuccess && (flags & cudaDeviceScheduleMask) == cudaDeviceScheduleSpin,
+              "the spin wait is not set after a system_memory() before start (flags 0x%x)", flags);
+    auto after = gpu::system_memory();
+    if (!after) return test::die(after.error());
+    print_memory("after start", *after);
+    ck.expect(after->share > 0 && after->ram_total > 0 && after->ram_free > 0 && after->ram_free <= after->ram_total,
+              "system_memory() has no share or no RAM");
     auto core = gpu::pin_launch_thread();
     if (!core) return test::die(core.error());
     std::printf("launch thread on logical processor %d\n", *core);

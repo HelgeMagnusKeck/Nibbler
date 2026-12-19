@@ -5,7 +5,9 @@
 // (generate.h, A10/A14). Each request talks to its Sink. Cancel is honoured between rounds (A12). The thinking's ends
 // (ThinkControl: wrap-up at the budget, close at a loop or an end token, a forced call's opening after </think>) are
 // written by the Generator as forced rows of the next round (M8), in the same pass.
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -495,6 +497,11 @@ std::string Engine::plan(const Settings& s, double device_before) {
         w.key("sharedGpuMemory").unsigned_integer(m.shared_segment).key("sharedGpuMemoryUsed").unsigned_integer(m.shared_used);
         w.key("ramTotal").unsigned_integer(m.ram_total).key("ramFree").unsigned_integer(m.ram_free);
         w.key("ramInstalled").unsigned_integer(m.ram_installed);
+#ifndef _WIN32
+        // Linux only (Windows' plan stays as it was, byte for byte): which of the two cases gpu::system_memory took.
+        // true: one pool for the GPU and the RAM (the DGX Spark); false: the GPU's memory apart (WSL).
+        w.key("unified").boolean(m.unified);
+#endif
         w.end_object();
     };
     w.begin_object().key("format").integer(1);

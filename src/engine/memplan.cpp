@@ -1,5 +1,7 @@
 // memplan.cpp - the start's memory plan (memplan.h): the two pools' sizes, the pinned-RAM test against both limits
 // Windows sets (the free RAM and the GPU's shared segment), and the sentences for a machine without the room.
+// On unified memory (SystemMemory::unified, the DGX Spark under Linux) the same plan with one difference: the block
+// and the pinned memory are tested against one free figure, each against what the other leaves.
 #include "src/engine/memplan.h"
 
 #include <algorithm>
@@ -45,6 +47,11 @@ double segment_free(const SystemMemory& m) {
 ShareAdvice share_advice(const SystemMemory& m, double device_need, double pinned_need) {
     ShareAdvice s;
     const double total = static_cast<double>(m.ram_total);
+    if (m.unified) {   // no share to set: min_gb and max_gb stay 0; windows_gib is what the model needs of the memory
+        s.installed_gib = gib(total);
+        s.windows_gib = gib(device_need + pinned_need + kWindowsMarginGiB * kGiBp);
+        return s;
+    }
     const double installed = m.ram_installed > 0 ? static_cast<double>(m.ram_installed) : total + static_cast<double>(m.share);
     s.installed_gib = gib(installed);
     s.min_gb = std::max(32, static_cast<int>(std::ceil((gib(device_need) + kShareOverheadGiB) / 8.0)) * 8);
@@ -65,6 +72,11 @@ ShareAdvice share_advice(const SystemMemory& m, double device_need, double pinne
 }
 
 std::string share_advice_text(const SystemMemory& m, const ShareAdvice& s) {
+    if (m.unified)   // nothing to set: only a machine that is too small as a whole gets a sentence
+        return s.windows_gib <= s.installed_gib
+                   ? std::string()
+                   : std::format("This machine has too little memory for the model: it needs about {:.0f} GiB, of {:.0f} GiB",
+                                 std::ceil(s.windows_gib), s.installed_gib);
     const double share = gib(static_cast<double>(m.share));
     // windows_gib is then what Windows needs (the modules less max_gb)
     if (s.max_gb < s.min_gb)
@@ -93,6 +105,16 @@ PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a) {
     p.snapshots_auto = a.snapshots < 0;
     const double used = static_cast<double>(m.share_used);
     p.free_share = std::max(0.0, static_cast<double>(m.share) - used - a.device_before);
+    // Unified memory (SystemMemory::unified): the block and the pinned memory come out of the same free memory, so
+    // each is planned against what the other leaves. The pinned memory goes first at its usual size (the snapshot
+    // pool as set, or the 32 of an auto pool that did not grow): the tables and buffers are not a choice, and the KV
+    // pool is the part that can give way. The block may take the rest.
+    const double pinned_first =
+        a.pinned_tables + a.pinned_buffers + a.pinned_host +
+        (p.snapshots_auto ? std::clamp(std::min(a.snapshots_auto_max, kSnapAutoLarge), kSnapAutoMin, kSnapAuto) : a.snapshots) *
+            a.snapshot_bytes;
+    const double pool_free = std::max(0.0, static_cast<double>(m.share) - used);   // unified: all that is free now
+    if (m.unified) p.free_share = std::max(0.0, p.free_share - pinned_first);
 
     // The KV pool: as asked, or the free share above the block and the reserve.
     std::string kv_why;
@@ -107,9 +129,14 @@ PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a) {
             kv = std::min(cap, base + spare / kGiBp);
             kv_why = std::format("{:.1f} GiB of the share free above the block and the {:.0f} GiB reserve{}", gib(spare),
                                  kKvAutoReserveGiB, cap < kKvAutoMaxGiB ? std::format(", at most {:.1f} GiB", cap) : "");
+            if (m.unified)
+                kv_why = std::format("{:.1f} GiB free above the block, the pinned memory and the {:.0f} GiB reserve{}",
+                                     gib(spare), kKvAutoReserveGiB,
+                                     cap < kKvAutoMaxGiB ? std::format(", at most {:.1f} GiB", cap) : "");
         } else if (short_by > 0) {
             kv = std::max(kKvAutoFloorGiB, base - short_by / kGiBp);
             kv_why = std::format("the share is {:.2f} GiB short of a {:.0f} GiB pool", gib(short_by), base);
+            if (m.unified) kv_why = std::format("the free memory is {:.2f} GiB short of a {:.0f} GiB pool", gib(short_by), base);
         } else {
             kv = base;
             kv_why = "the minimum";
@@ -123,6 +150,8 @@ PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a) {
     const double ram_free = m.ram_free > 0 ? static_cast<double>(m.ram_free) : kNoLimit;   // no answer: no test
     const double seg_free = segment_free(m);
     p.pinned_room = std::min(ram_free, seg_free);
+    // unified: what the block and the memory taken before the engine leave of it
+    if (m.unified && p.pinned_room < kNoLimit) p.pinned_room = std::max(0.0, p.pinned_room - a.device_before - p.device_bytes);
     const double fixed = a.pinned_tables + a.pinned_buffers + a.pinned_host;
     auto need = [&](int n) { return fixed + n * a.snapshot_bytes; };
     std::string snap_why;
@@ -156,6 +185,14 @@ PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a) {
                         kv, p.kv_auto ? "auto" : "as set", kv_why.empty() ? "" : " (" + kv_why + ")", n,
                         p.snapshots_auto ? "auto" : "as set", snap_why.empty() ? "" : " (" + snap_why + ")",
                         gib(p.device_bytes), gib(p.free_share), gib(p.pinned_bytes), room_text());
+    if (m.unified)
+        p.why = std::format("unified memory, the GPU's block and the pinned memory out of one pool: KV pool {:.2f} GiB {}{}, "
+                            "{} snapshots {}{}; device block {:.2f} GiB + pinned {:.2f} GiB of {:.2f} GiB free ({:.2f} GiB "
+                            "in all)",
+                            kv, p.kv_auto ? "auto" : "as set", kv_why.empty() ? "" : " (" + kv_why + ")", n,
+                            p.snapshots_auto ? "auto" : "as set", snap_why.empty() ? "" : " (" + snap_why + ")",
+                            gib(p.device_bytes), gib(p.pinned_bytes), gib(pool_free),
+                            gib(static_cast<double>(m.ram_total)));
 
     // What a start with the default snapshot pool needs: the advice and a refusal speak of that, not of the smallest
     // pool the auto rule tried. The device side's least is the block with the auto pool at its floor (a 32 GiB share
@@ -168,6 +205,25 @@ PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a) {
     p.advice_text = share_advice_text(m, p.advice);
     const std::string& advice = p.advice_text;
 
+    // Unified memory: one refusal, with both needs against the one free figure (the block's test below is then the
+    // whole test: the pinned memory was taken off the free memory first).
+    if (m.unified && (p.device_bytes > p.free_share || p.pinned_bytes > p.pinned_room)) {
+        const double free_now = pool_free;
+        const double total = static_cast<double>(m.ram_total);
+        p.error = std::format("not enough free memory for the model: it needs {:.1f} GiB ({:.1f} GiB for the GPU and {:.1f} "
+                              "GiB of pinned memory: {:.1f} GiB of tables, {:.1f} GiB of conversation snapshots{}, {:.1f} "
+                              "GiB of buffers), but only {:.1f} GiB of this machine's {:.1f} GiB are free (other programs "
+                              "hold {:.1f} GiB). {}",
+                              gib(p.device_bytes + pinned_want), gib(p.device_bytes), gib(pinned_want),
+                              gib(a.pinned_tables), gib(n_want * a.snapshot_bytes),
+                              a.pinned_host > 0 ? std::format(" and the host tier's {:.1f} GiB", gib(a.pinned_host)) : "",
+                              gib(a.pinned_buffers), gib(free_now), gib(total), gib(std::max(0.0, total - free_now)),
+                              advice.empty() ? "Close other programs (another Nibbler server?) and start again" : advice);
+        if (advice.empty() && !p.kv_auto) p.error += ". Or give the conversation cache less memory (kvGib, --kv-gib)";
+        if (advice.empty() && a.pinned_host > 0)
+            p.error += ". The host tier can also be made smaller (hostCacheGib, --host-cache-gib)";
+        return p;
+    }
     if (p.device_bytes > p.free_share) {
         const bool share_small = p.device_bytes + kShareOverheadGiB * kGiBp > static_cast<double>(m.share);
         p.error = std::format("not enough GPU memory: the model needs {:.1f} GiB of the GPU's memory share, but only {:.1f} "

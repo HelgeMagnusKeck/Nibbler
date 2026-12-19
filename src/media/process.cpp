@@ -1,7 +1,10 @@
 // process.cpp - ffmpeg and ffprobe run as child processes (never linked): standard output read through a pipe while
 // the program runs, standard error kept for the error message, a time limit, and a job object so that a child never
 // outlives the server. Also the PATH lookup, temporary files and the reader of the PPM / PAM frames ffmpeg writes.
+// The child process, the PATH lookup and the temporary files are Windows code; process_linux.cpp is their Linux side.
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -13,6 +16,7 @@
 
 namespace fp4::media::detail {
 
+#ifdef _WIN32
 std::wstring widen(std::string_view s) {
     if (s.empty()) return {};
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
@@ -243,6 +247,7 @@ Result<void> TempFile::write(std::span<const uint8_t> bytes) {
     }
     return {};
 }
+#endif   // _WIN32
 
 // --- NetpbmReader: "P6\n<w> <h>\n255\n" + rgb24 (ffmpeg's ppm) or "P7\nWIDTH w\nHEIGHT h\nDEPTH 4\nMAXVAL 255\n
 // TUPLTYPE RGB_ALPHA\nENDHDR\n" + rgba (pam), one after the other.

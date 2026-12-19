@@ -2,8 +2,16 @@
 // The pre-split scanner is split.h, the merging bpe.cpp.
 #include "src/text/tokenizer.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <intrin.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -21,6 +29,7 @@ namespace {
 constexpr TokenId kSpecialSlots = 276;
 constexpr TokenId kExpectedVocab = 248320;
 
+#ifdef _WIN32
 bool read_file(const std::string& path, std::vector<char>& out, std::string* error) {
     const int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), static_cast<int>(path.size()), nullptr, 0);
     std::wstring wpath(static_cast<std::size_t>(wn > 0 ? wn : 0), L'\0');
@@ -45,6 +54,31 @@ bool read_file(const std::string& path, std::vector<char>& out, std::string* err
     if (!ok) *error = "cannot read " + path;
     return ok;
 }
+#else
+// Linux: the path is bytes as they are (no "bad path"); open, the size from fstat, read until all of it is there.
+bool read_file(const std::string& path, std::vector<char>& out, std::string* error) {
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        *error = "cannot open " + path;
+        return false;
+    }
+    struct stat st{};
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 && st.st_size < (1ll << 30);
+    if (ok) {
+        out.resize(static_cast<std::size_t>(st.st_size));
+        std::size_t got = 0;
+        while (got < out.size()) {  // read may return less than asked for, or stop for a signal
+            const ssize_t n = read(fd, out.data() + got, out.size() - got);
+            if (n > 0) got += static_cast<std::size_t>(n);
+            else if (n == 0 || errno != EINTR) break;
+        }
+        ok = got == out.size();
+    }
+    close(fd);
+    if (!ok) *error = "cannot read " + path;
+    return ok;
+}
+#endif
 
 struct Base64Table {
     std::int8_t v[256];
@@ -337,7 +371,11 @@ bool Tokenizer::load(std::string_view model_dir, std::string* error) {
                                         offset[id + 1] - offset[id]);
     constexpr TokenId kAhead = 16;
     for (TokenId id = 0; id < base; ++id) {
+#ifdef _MSC_VER
         if (id + kAhead < base) __prefetch(&slots[static_cast<std::uint32_t>(hashes[id + kAhead] >> 32) & mask]);
+#else   // GCC's name for the same instruction (prfm pldl1keep)
+        if (id + kAhead < base) __builtin_prefetch(&slots[static_cast<std::uint32_t>(hashes[id + kAhead] >> 32) & mask]);
+#endif
         const auto* b = reinterpret_cast<const std::uint8_t*>(blob.data() + offset[id]);
         const std::size_t n = offset[id + 1] - offset[id];
         const std::uint64_t h = hashes[id];

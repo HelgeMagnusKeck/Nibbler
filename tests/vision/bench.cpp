@@ -53,20 +53,28 @@ int main(int argc, char** argv) {
     auto stream = gpu::Stream::create();
     CHECK(stream);
     const cudaStream_t s = stream->get();
+#ifdef _WIN32
     auto before = gpu::process_memory();
     CHECK(before);
+#endif   // Linux does not count a process's GPU memory (src/gpu/gpu.h: process_memory is an error there)
 
     auto tower = Tower::load(opt, s);
     CHECK(tower);
     Tower& t = **tower;
+#ifdef _WIN32
     auto after = gpu::process_memory();
     CHECK(after);
+#endif
     std::printf("load %.2f s; weights %.1f MiB, workspace %.1f MiB (max %d rows, %.2f KiB per row)\n",
                 t.load_seconds(), t.memory().weights / 1048576.0, t.memory().workspace / 1048576.0, t.max_rows(),
                 t.memory().workspace / 1024.0 / t.max_rows());
+#ifdef _WIN32
     std::printf("process GPU memory: dedicated +%.1f MiB, shared +%.1f MiB after load\n",
                 (static_cast<double>(after->dedicated) - before->dedicated) / 1048576.0,
                 (static_cast<double>(after->shared) - before->shared) / 1048576.0);
+#else
+    std::printf("process GPU memory: not counted on Linux (the tower's own sums are in the line above)\n");
+#endif
 
     // Input rows in device memory, values in [-1, 1].
     const size_t max_values = static_cast<size_t>(t.max_rows()) * kRow;

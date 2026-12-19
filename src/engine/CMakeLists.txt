@@ -10,11 +10,20 @@ add_library(fp4_engine_mrope STATIC mrope.cpp mrope.h)
 # host code, so its tests run without CUDA
 add_library(fp4_engine_memplan STATIC memplan.cpp memplan.h ../gpu/system_memory.h)
 
+# fp4_engine_sha256 (Linux only): SHA-256 on the Arm SHA2 instructions for the side file's checksum (sha256_linux.h);
+# Windows asks CNG (bcrypt) in core.cpp. A library of its own, so its test runs without CUDA.
+if(NOT WIN32)
+    add_library(fp4_engine_sha256 STATIC sha256_linux.cpp sha256_linux.h)
+endif()
+
 add_library(fp4_engine STATIC core.cpp kernels.cu score.cu sampler.cpp lookup.cpp policy.cpp generate.cpp cache.cpp batch.cpp engine.cpp
             core.h kernels.h sampler.h cache.h batch.h
             lookup.h policy.h generate.h)
 target_link_libraries(fp4_engine PUBLIC fp4_engine_mrope fp4_engine_memplan fp4_load fp4_kern_prod fp4_kern_hc fp4_kern_gdn fp4_kern_qsa fp4_kern_moe
                       fp4_kern_ple fp4_kern_head fp4_kern_draft fp4_chat)
+if(NOT WIN32)
+    target_link_libraries(fp4_engine PUBLIC fp4_engine_sha256)
+endif()
 target_compile_options(fp4_engine PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
 
 add_executable(nibbler-run run.cpp)

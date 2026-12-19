@@ -2,6 +2,15 @@
 // what the engine needs, the size of the automatic KV pool and of the snapshot pool, whether the pinned Windows RAM
 // fits, and for a machine without the room one sentence that says what to do, with the NVIDIA app's numbers.
 // Pure arithmetic: Core::open and Core::plan feed it real numbers, tests/engine/memplan_tests.cpp made-up machines.
+//
+// Unified memory (SystemMemory::unified: the DGX Spark under Linux, where cudaMalloc and pinned host memory come out
+// of the one pool the programs use too) runs the same plan. There the "share" is all the memory and its free part is
+// MemAvailable, the same figure as the free RAM, so the two tests would each count the other's memory as free. The
+// rule: the pinned memory is taken off the free memory first, at its usual size (tables, buffers, host tier, the
+// snapshot pool as set or 32 entries), and the block with the KV pool is planned against the rest with the same
+// reserve, floor and headroom; the snapshot pool then grows to 64 only with kPinnedGrowRoomGiB left after the block.
+// So a short machine loses KV pool first (down to the floor), never the tables, and is refused with one sentence
+// that names both needs. No share advice there: nothing can be set.
 #pragma once
 
 #include <string>
@@ -46,6 +55,8 @@ struct ShareAdvice {
     int max_gb = 0;
     double installed_gib = 0;    // the memory modules (or Windows' RAM + the share where unknown)
     double windows_gib = 0;      // what Windows has with a share of max_gb
+    // Unified memory: min_gb and max_gb are 0 (no share to set), installed_gib is the machine's memory and
+    // windows_gib what the model needs of it.
 };
 
 // What the start needs; the plan sizes the two pools from it.
@@ -71,10 +82,12 @@ struct PoolPlan {
     int kv_pages = 0;            // pages of page_cost bytes in kv_gib
     int snapshots = 0;
     bool kv_auto = false, snapshots_auto = false;
-    double free_share = 0;       // the share's free bytes the block may take (less device_before)
+    double free_share = 0;       // the share's free bytes the block may take (less device_before); unified memory:
+                                 // the free memory less device_before and the pinned memory at its usual size
     double device_bytes = 0;     // the block with the pool
     double pinned_bytes = 0;     // pinned RAM with the snapshot pool
-    double pinned_room = 0;      // what pinning may take: the free RAM, and the free part of the shared segment
+    double pinned_room = 0;      // what pinning may take: the free RAM, and the free part of the shared segment;
+                                 // unified memory: the free memory less device_before and the block
     std::string why;             // one line for the log: what was chosen and why
     ShareAdvice advice;          // the share range for the default pools (the auto KV pool at its floor, at least
                                  // 32 snapshots), also when the plan fits

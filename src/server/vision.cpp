@@ -4,7 +4,11 @@
 // the monitor's short form of a request with pictures.
 #include "src/server/vision.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "src/sys/linux.h"
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -277,7 +281,11 @@ private:
         bool done;
     };
     void loop() {
+#ifdef _WIN32
         SetThreadDescription(GetCurrentThread(), L"vision tower");
+#else
+        sys::name_thread("vision tower");
+#endif
         for (;;) {
             Task* t = nullptr;
             {
@@ -567,7 +575,11 @@ bool Vision::prepare(chat::Prompt& prompt, const text::Tokenizer& tok, MediaBatc
         const bool image = part.kind == chat::MediaKind::image;
         const std::string name = part_name(part.kind, image ? ++n_images : ++n_videos);
         if (!image && !m.video) {
+#ifdef _WIN32
             err = {400, name + ": videos are not served: ffmpeg.exe and ffprobe.exe are not on this server's PATH", "invalid_image"};
+#else
+            err = {400, name + ": videos are not served: ffmpeg and ffprobe are not on this server's PATH", "invalid_image"};
+#endif
             return false;
         }
         if (!m.fetch(part.value, name, it.bytes, err)) return false;

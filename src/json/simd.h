@@ -2,7 +2,9 @@
 #pragma once
 
 #include <arm_neon.h>
+#ifdef _MSC_VER
 #include <intrin.h>
+#endif
 
 #include <cstdint>
 
@@ -17,7 +19,12 @@ inline uint64_t nibbles(uint8x16_t mask) noexcept {
 // The index of the first byte that nibbles() marked; `bits` must not be zero. std::countr_zero says the same,
 // but this compiler's library computes it on Arm64 with a loop of six steps: measured, that loop was two thirds
 // of what an escape cost. The intrinsic is the two instructions rbit and clz.
+#ifdef _MSC_VER
 inline unsigned first_marked(uint64_t bits) noexcept { return _CountTrailingZeros64(bits) >> 2; }
+#else
+// GCC's builtin is the same two instructions.
+inline unsigned first_marked(uint64_t bits) noexcept { return static_cast<unsigned>(__builtin_ctzll(bits)) >> 2; }
+#endif
 
 inline constexpr uint8_t kIndexFrom[32] = {0,    1,    2,    3,    4,    5,    6,    7,    8,    9,    10,
                                            11,   12,   13,   14,   15,   0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,

@@ -199,7 +199,11 @@ int main(int argc, char** argv) {
             if (v == "1") stage = 0;
             else if (v == "2") stage = static_cast<int>(engine::kStageAvailable);
             else {
+#ifdef _MSC_VER
                 _putenv_s("NIBBLER_STAGE2", v.c_str());
+#else
+                setenv("NIBBLER_STAGE2", v.c_str(), 1);
+#endif
                 stage = static_cast<int>(engine::stage2_from_env());
             }
         } else {
@@ -248,11 +252,19 @@ int main(int argc, char** argv) {
     }
 
     if (!fakeq.empty()) {   // the audit's emulated int8 parts (engine NIBBLER_GATE_FAKEQ): stage 1 otherwise
+#ifdef _MSC_VER
         _putenv_s("NIBBLER_GATE_FAKEQ", fakeq.c_str());
+#else
+        setenv("NIBBLER_GATE_FAKEQ", fakeq.c_str(), 1);
+#endif
         stage = 0;
     }
     if (null_cand) {
+#ifdef _MSC_VER
         _putenv_s("NIBBLER_GATE_NULL", null_sel.c_str());
+#else
+        setenv("NIBBLER_GATE_NULL", null_sel.c_str(), 1);
+#endif
         stage = 0;
     }
     engine::CoreOptions o;

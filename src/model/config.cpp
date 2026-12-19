@@ -11,7 +11,11 @@ namespace fp4::model {
 namespace {
 
 Result<std::string> read_text(const std::filesystem::path& path) {
+#ifdef _MSC_VER
     std::FILE* f = _wfopen(path.c_str(), L"rb");
+#else
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+#endif
     if (!f) return fail("cannot open {}", path.string());
     std::string text;
     char buf[65536];

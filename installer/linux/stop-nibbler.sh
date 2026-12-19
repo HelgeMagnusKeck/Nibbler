@@ -1,0 +1,109 @@
+#!/bin/bash
+# stop-nibbler.sh - stops the Nibbler server on a port, which gives its memory back. The server gets SIGTERM, its own
+# way to stop (it ends the requests and closes); one started as the systemd user service is stopped through systemd.
+# A server that is still working on requests is left running unless --force is given. The twin of stop-nibbler.ps1.
+#   stop-nibbler.sh              the server on the port of settings.json (8085)
+#   stop-nibbler.sh --force      also when requests are running
+#   stop-nibbler.sh --port 8086
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+STOP_SEC=15   # how long a server may take to end after SIGTERM before it is killed
+
+if [ -t 1 ]; then
+    C_RED=$'\e[31m' C_GREEN=$'\e[32m' C_YELLOW=$'\e[33m' C_OFF=$'\e[0m'
+else
+    C_RED='' C_GREEN='' C_YELLOW='' C_OFF=''
+fi
+say() { printf '%s\n' "$*"; }
+good() { printf '%s%s%s\n' "$C_GREEN" "$*" "$C_OFF"; }
+note() { printf '%s%s%s\n' "$C_YELLOW" "$*" "$C_OFF"; }
+bad() { printf '%s%s%s\n' "$C_RED" "$*" "$C_OFF" >&2; }
+
+# The program that listens on a TCP port, as "pid name"; "0 ?" when it is another user's (ss names no process
+# then); nothing when the port is free
+listener() {
+    local line
+    line=$(ss -ltnpH "sport = :$1" 2> /dev/null | head -n 1) || true
+    if [ -z "$line" ]; then return 0; fi
+    if [[ $line =~ users:\(\(\"([^\"]*)\",pid=([0-9]+) ]]; then echo "${BASH_REMATCH[2]} ${BASH_REMATCH[1]}"; else echo '0 ?'; fi
+}
+alive() { kill -0 "$1" 2> /dev/null; }
+wait_gone() {   # pid, seconds
+    local t0=$SECONDS
+    while alive "$1" && [ $((SECONDS - t0)) -lt "$2" ]; do sleep 0.2; done
+    ! alive "$1"
+}
+
+main() {
+    local PORT='' FORCE=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --force) FORCE=1; shift ;;
+            --port)
+                if [ $# -lt 2 ]; then bad '--port needs a value'; exit 2; fi
+                PORT=$2; shift 2 ;;
+            -h | --help) sed -n '2,/^set -euo pipefail/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+            *) bad "stop-nibbler.sh: unknown option $1"; exit 2 ;;
+        esac
+    done
+    if [ -z "$PORT" ] && [ -f "$HERE/settings.json" ]; then
+        PORT=$(python3 -I -c 'import json, sys; print(int(json.load(open(sys.argv[1], encoding="utf-8-sig")).get("port") or 0) or "")' "$HERE/settings.json" 2> /dev/null) || PORT=''
+    fi
+    PORT=${PORT:-8085}
+    case $PORT in *[!0-9]*) bad "--port: $PORT is not a port number"; exit 2 ;; esac
+
+    local owner pid name
+    owner=$(listener "$PORT")
+    pid=${owner%% *} name=${owner#* }
+    if [ -z "$owner" ]; then note "Nibbler is not running on port $PORT."; exit 0; fi
+    if [ "$name" != nibbler ]; then
+        if [ "$pid" = 0 ]; then note "Port $PORT belongs to another user's program, not to your Nibbler."
+        else note "Port $PORT belongs to $name (PID $pid), not to Nibbler."; fi
+        exit 0
+    fi
+
+    # Requests in progress? (the server answers /slots without a key only on its own machine)
+    if [ "$FORCE" = 0 ]; then
+        local busy
+        busy=$(curl -fsS -m 3 "http://127.0.0.1:$PORT/slots" 2> /dev/null | python3 -I -c '
+import json, sys
+try: slots = json.load(sys.stdin)
+except Exception: slots = []
+for s in slots if isinstance(slots, list) else []:
+    if isinstance(s, dict) and s.get("is_processing"):
+        print("  slot %s: %s, %s tokens written" % (s.get("id"), s.get("state"), s.get("generated")))
+' 2> /dev/null) || busy=''
+        if [ -n "$busy" ]; then
+            note "Nibbler is working on $(printf '%s\n' "$busy" | wc -l) request(s); it keeps running. Use --force to stop it anyway."
+            say "$busy"
+            exit 1
+        fi
+    fi
+
+    # The service's own server is stopped by systemd (it sends SIGTERM and waits), so the service does not count as
+    # failed and is not started again; any other server gets the signal directly.
+    local main_pid=''
+    if command -v systemctl > /dev/null 2>&1; then
+        main_pid=$(systemctl --user show nibbler.service -p MainPID --value 2> /dev/null) || main_pid=''
+    fi
+    if [ -n "$main_pid" ] && [ "$main_pid" = "$pid" ]; then
+        say "Stopping nibbler.service (Nibbler on port $PORT, PID $pid) ..."
+        systemctl --user stop nibbler.service || true
+    else
+        say "Stopping Nibbler on port $PORT (PID $pid) ..."
+        kill -TERM "$pid" 2> /dev/null || true
+    fi
+    if ! wait_gone "$pid" "$STOP_SEC"; then
+        note "Nibbler did not end within $STOP_SEC s of SIGTERM; killing it."
+        kill -KILL "$pid" 2> /dev/null || true
+        if ! wait_gone "$pid" 5; then bad 'Nibbler is still running.'; exit 1; fi
+    fi
+    good 'Nibbler stopped; its memory is free.'
+    local total avail
+    total=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)
+    avail=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
+    awk -v a="$avail" -v t="$total" 'BEGIN { printf "Memory available now: %.1f of %.0f GB\n", a / 1048576, t / 1048576 }'
+}
+
+main "$@"

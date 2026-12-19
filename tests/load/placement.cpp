@@ -10,6 +10,10 @@
 
 #include "tests/load/common.h"
 
+#ifndef _WIN32
+#include "src/sys/linux.h"
+#endif
+
 using namespace fp4;
 using test::kGiB;
 
@@ -71,8 +75,12 @@ int main(int argc, char** argv) {
     // 3. Windows' counters.
     auto placement = arena.verify();
     if (!placement) return test::die(placement.error());
+#ifdef _WIN32
     std::printf("\nbudget (arena):\n%s\nplacement (Windows counters, this process):\n%s", arena.budget().c_str(),
                 placement->report.c_str());
+#else
+    std::printf("\nbudget (arena):\n%s\nplacement:\n%s", arena.budget().c_str(), placement->report.c_str());
+#endif
     ck.expect(placement->ok, "placement check failed (see above)");
 
     // 4. Read speed: the block in the share reads at ~280 GB/s; spilled memory at 242-263 (lab/memory 1).
@@ -101,7 +109,11 @@ int main(int argc, char** argv) {
             auto all = gpu::read_gbps(base, used, loaded->stream.get(), 2);
             auto h = gpu::read_gbps(ngram.ptr, size_t{1} << 30, loaded->stream.get(), 5);
             std::printf("  | whole block %6.1f | mapped 1 GiB %6.1f GB/s\n", all ? *all : -1.0, h ? *h : -1.0);
+#ifdef _WIN32
             Sleep(1000);
+#else
+            sys::sleep_ms(1000);
+#endif
         }
     }
 

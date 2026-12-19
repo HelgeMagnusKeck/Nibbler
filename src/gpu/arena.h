@@ -3,6 +3,9 @@
 // what the GPU gathers rows from (n-gram table, embedding, codebooks) and for mailboxes. verify() reads Windows'
 // counters to prove that the block landed in the share: past the share cudaMalloc silently spills (lab/memory 1).
 // Never cudaHostRegister, never managed memory (lab/memory 2).
+// Linux has no share and no counters that say where a block lies: the block and the mapped memory are allocated
+// the same way, create() checks the room in the memory the GPU allocates from (gpu.h, DeviceInfo), and verify()
+// says that the placement was not checked (Placement::checked).
 #pragma once
 
 #include <cstddef>
@@ -50,6 +53,10 @@ struct Placement {
     uint64_t adapter_dedicated = 0; // all processes' dedicated usage now
     bool ok = false;
     std::string report;             // a few lines for the log
+    // Linux: checked is false and ok true: no counter says where the block lies, and with unified memory there is
+    // no share it could spill out of. before, now, the two growths and spilled_bytes stay 0; share_bytes is the
+    // memory the GPU allocates from and adapter_dedicated what all programs use of it now.
+    bool checked = true;            // false: the counters were not there to compare
 };
 
 class Arena {
@@ -87,6 +94,9 @@ private:
     size_t capacity_ = 0;
     size_t used_ = 0;
     MemoryCounters before_;
+#ifndef _WIN32
+    uint64_t pool_used_before_ = 0;   // of the memory the GPU allocates from, all programs, before the block
+#endif
     mutable std::mutex mutex_;
     std::vector<Allocation> allocations_;
 };

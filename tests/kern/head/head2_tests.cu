@@ -20,8 +20,16 @@ namespace {
 
 int g_fail = 0;
 constexpr int V = kHeadVocab, H = kHeadHidden;
+#ifdef _WIN32
 const char* kRealH = "<ref>/scratch/07-output-head-verify/H64.npy";   // 34 x 2048 f64, spec 07
 const char* kRealZ = "<ref>/scratch/07-output-head-verify/Z64.npy";   // 34 x 248320 f64 logits
+#else
+// Linux: the folder with the same two files is named by NIBBLER_SPEC07_DIR; not set, the test runs on random rows only.
+const std::string kRealDir = std::getenv("NIBBLER_SPEC07_DIR") ? std::getenv("NIBBLER_SPEC07_DIR") : ".";
+const std::string kRealHPath = kRealDir + "/H64.npy", kRealZPath = kRealDir + "/Z64.npy";
+const char* kRealH = kRealHPath.c_str();
+const char* kRealZ = kRealZPath.c_str();
+#endif
 
 void check(bool ok, const char* fmt, ...) {
     std::printf("CHECK %s ", ok ? "ok  " : "FAIL");
@@ -543,12 +551,20 @@ int main(int argc, char** argv) {
             FILE* fh = std::fopen(argv[3], "rb");
             if (!fh) return std::printf("FAIL cannot open %s\n", argv[3]), 1;
             std::fseek(fh, 0, SEEK_END);
+#ifdef _MSC_VER
             const long long total = _ftelli64(fh) / (4LL * H);
+#else   // glibc: ftello and fseeko with their 64-bit off_t
+            const long long total = ftello(fh) / (4LL * H);
+#endif
             const long long stride = std::max(1LL, total / nscreen);
             na = int(std::min<long long>(nscreen, total));
             ha.assign(size_t(na) * H, 0.f);
             for (int i = 0; i < na; ++i) {
+#ifdef _MSC_VER
                 _fseeki64(fh, (long long)i * stride * H * 4, SEEK_SET);
+#else
+                fseeko(fh, (off_t)i * stride * H * 4, SEEK_SET);
+#endif
                 if (std::fread(&ha[size_t(i) * H], 4, H, fh) != size_t(H)) return std::printf("FAIL short read\n"), 1;
             }
             std::fclose(fh);

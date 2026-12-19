@@ -1,13 +1,20 @@
 // util.cpp - time, random ids and the Python-spaced JSON builder of util.h.
 #include "src/server/util.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
+#else
+#include <ctime>
+
+#include "src/sys/linux.h"
+#endif
 
 #include <cmath>
 
 namespace fp4::server {
 
+#ifdef _WIN32
 double unix_now() noexcept {
     FILETIME ft;
     GetSystemTimePreciseAsFileTime(&ft);
@@ -35,6 +42,22 @@ uint64_t random_u64() noexcept {
     }
     return v;
 }
+#else
+double unix_now() noexcept {
+    timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+}
+
+double mono_ms() noexcept { return static_cast<double>(sys::monotonic_ns()) * 1e-6; }
+
+uint64_t random_u64() noexcept {
+    uint64_t v = 0;
+    // never expected to fail; a clock is still a different seed every time
+    if (!sys::random_bytes(&v, sizeof v)) v = sys::monotonic_ns() * 0x9E3779B97F4A7C15ull;
+    return v;
+}
+#endif
 
 std::string random_hex(int digits) {
     static constexpr char kHex[] = "0123456789abcdef";

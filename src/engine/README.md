@@ -214,6 +214,17 @@ needs (the block without the pool, bytes per KV page, the pinned tables, buffers
 - The start's report has a line "memory plan: ..." (what was chosen and why, the machine's numbers).
 - `Core::plan()` runs the same without starting (`plan_only`: no hash of the side file, no CUDA), for `nibbler.exe
   --plan` (src/server/README.md).
+- Linux (2026-12-19, the port for the DGX Spark; never run on one). `gpu::system_memory()` reports one of two cases
+  (src/gpu/system_memory.h) and the start report's "memory plan" line and `--plan`'s `system.unified` say which:
+  - `unified` (the DGX Spark: cudaMalloc and pinned host memory come out of the RAM, free = MemAvailable): the same
+    plan, but the block and the pinned memory are tested against the ONE free figure, each against what the other
+    leaves. The pinned memory comes off first at its usual size (tables, buffers, host tier, the snapshot pool as set
+    or 32), the block with the KV pool is planned against the rest (same reserve, floor and headroom), and 64
+    snapshots need 4 GiB left after the block. A short machine loses KV pool first and is refused below block (pool
+    at 1 GiB) + pinned, about 48.8 GiB free with the server's defaults, with one sentence that names both needs.
+    No share advice. Counted apart, as on Windows, 45 GiB free would pass both tests and fail at the start.
+  - not unified (WSL: the GPU's memory is the Windows host's, only pinned memory comes out of the VM's RAM): the
+    Windows arithmetic as it is, the "share" being what CUDA reports.
 
 ## Where the engine stands (2026-12-10, master 114d7d9)
 

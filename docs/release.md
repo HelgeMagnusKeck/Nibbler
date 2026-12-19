@@ -7,7 +7,7 @@ only when the owner decides to publish.
 
 ```powershell
 pwsh -File tools\release\build-release.ps1     # build\relbuild\bin\nibbler.exe: NIBBLER_RELEASE, no private strings
-pwsh -File tools\release\package.ps1 -Version 0.4.3   # side file and tokenizer from NIBBLER_MODELS, else the
+pwsh -File tools\release\package.ps1 -Version 0.4.4   # side file and tokenizer from NIBBLER_MODELS, else the
                                                 # installed %LOCALAPPDATA%\Nibbler\models (-SideFile, -TokenizerDir)
 ```
 
@@ -20,12 +20,28 @@ installer requires. It refuses to zip when:
 - the exe or a text file holds a private string;
 - the side file does not match `installer\models.json`.
 
+Linux (in WSL or on the DGX Spark):
+
+```bash
+tools/release/build-release.sh    # <build root>/relbuild/bin/nibbler: NIBBLER_RELEASE, no private strings
+tools/release/package.sh          # <build root>/release/Nibbler-<version>-linux-arm64.tar.gz and SHA256SUMS
+```
+
+`package.sh` takes the tokenizer for its smoke test from `NIBBLER_MODEL_DIR` or `NIBBLER_MODELS`. It refuses to make
+the archive when the program needs a shared library other than glibc's, `libcurl.so.4` and `libcuda.so.1`, has an
+RPATH, holds a private string, or does not stop with exit code 0 on SIGTERM. `--out` must be on a Linux file system
+(file modes). Add `NIBBLER_CMAKE_ARGS=-DNIBBLER_MCPU=<cores>` when the build machine's cores are not the DGX Spark's.
+
 ## 2. Test the zip
 
 - Unpack it into a new folder and run `Install Nibbler.cmd -Source <models folder> -Link`.
 - Start Nibbler from the Start Menu.
 - Run `speed-test.ps1 -Quick` against it, and send one picture (`/health` says `images`).
 - Uninstall.
+
+Linux: unpack the tar.gz, run `sha256sum -c SHA256SUMS`, then `./install.sh --source <models folder> --link`,
+`start-nibbler.sh --plan`, `start-nibbler.sh --service`, `stop-nibbler.sh`, `uninstall.sh`.
+`bash tests/installer/linux/install_tests.sh` runs the scripts without GPU or network.
 
 ## 3. The public commit
 

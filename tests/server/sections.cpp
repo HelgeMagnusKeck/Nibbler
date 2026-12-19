@@ -1,7 +1,13 @@
 // sections.cpp - the server tests beyond the goldens: the status and helper routes, refusals before the engine,
 // stream details (progress, keep-alive, stop strings, caps, forced calls, errors mid-stream, raw completions),
-// cancellation, parallel requests with status polling, and curl.exe as an independent client.
+// cancellation, parallel requests with status polling, and curl.exe (Linux: curl) as an independent client.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
+
+#include "src/sys/linux.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -528,7 +534,11 @@ void test_parallel(const text::Tokenizer& tok) {
             started_ok = started_ok && row["started"].is_number();
         }
         max_busy = std::max(max_busy, busy);
+#ifdef _WIN32
         Sleep(5);
+#else
+        sys::sleep_ms(5);
+#endif
     }
     for (auto& t : threads) t.join();
     int64_t sum = 0;
@@ -585,12 +595,20 @@ void test_curl(const text::Tokenizer& tok) {
     fo.decode_tok_s = 5000;
     fo.prompt_tok_s = 5e6;   // the 2 MB prompt is read in a tenth of a second
     Rig rig(tok, fo);
+#ifdef _WIN32
     char tmp[MAX_PATH];
     GetTempPathA(MAX_PATH, tmp);
     const std::string dir = std::string(tmp) + "fp4_server_tests_" + std::to_string(GetCurrentProcessId());
+#else
+    const std::string dir = (std::filesystem::temp_directory_path() / ("fp4_server_tests_" + std::to_string(getpid()))).string();
+#endif
     std::filesystem::create_directories(dir);
     auto write = [&](const std::string& name, const std::string& text) {
+#ifdef _WIN32
         const std::string p = dir + "\\" + name;
+#else
+        const std::string p = dir + "/" + name;
+#endif
         std::FILE* f = std::fopen(p.c_str(), "wb");
         if (f) {
             std::fwrite(text.data(), 1, text.size(), f);
@@ -599,14 +617,24 @@ void test_curl(const text::Tokenizer& tok) {
         return p;
     };
     auto run = [&](const std::string& args) {
+#ifdef _WIN32
         const std::string cmd = "curl.exe -s -m 20 " + args + " 2>&1";
         std::string out;
         std::FILE* p = _popen(cmd.c_str(), "rb");
+#else
+        const std::string cmd = "curl -s -m 20 " + args + " 2>&1";
+        std::string out;
+        std::FILE* p = popen(cmd.c_str(), "r");
+#endif
         if (!p) return out;
         char buf[4096];
         size_t n;
         while ((n = std::fread(buf, 1, sizeof buf, p)) > 0) out.append(buf, n);
+#ifdef _WIN32
         _pclose(p);
+#else
+        pclose(p);
+#endif
         return out;
     };
     const std::string url = "http://127.0.0.1:" + std::to_string(rig.port);

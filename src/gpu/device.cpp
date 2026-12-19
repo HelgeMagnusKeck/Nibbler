@@ -1,8 +1,13 @@
 // device.cpp - start-up of the GPU and the process: CUDA flags and checks, keep-awake, QoS, CPU sets, the
 // display/suspend gate. Everything here runs once at start; nothing is on a hot path.
+// The Linux side of the Windows parts (memory, power, the launch thread's core) is device_linux.cpp.
+#ifdef _WIN32
 #include <windows.h>
 #include <powrprof.h>
 #include <dxgi.h>
+#else
+#include "src/gpu/device_linux.h"
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -16,6 +21,7 @@ namespace fp4::gpu {
 namespace {
 
 DeviceInfo g_device;
+#ifdef _WIN32
 HANDLE g_power_request = nullptr;   // lives until the process ends
 
 Result<uint64_t> share_size(uint32_t luid_low, int32_t luid_high) {
@@ -38,6 +44,7 @@ Result<uint64_t> share_size(uint32_t luid_low, int32_t luid_high) {
     if (!found) return fail("no DXGI adapter has the CUDA device's LUID");
     return bytes;
 }
+#endif
 
 }  // namespace
 
@@ -101,6 +108,7 @@ Result<DeviceInfo> start(const StartOptions& options) {
     std::memcpy(&d.luid_high, prop.luid + 4, 4);
     g_device = d;   // the counters below filter by this LUID
 
+#ifdef _WIN32
     auto share = share_size(d.luid_low, d.luid_high);
     if (!share) return std::unexpected(share.error());
     d.share_bytes = *share;
@@ -131,11 +139,17 @@ Result<DeviceInfo> start(const StartOptions& options) {
         if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state))
             return fail("SetProcessInformation(ProcessPowerThrottling) failed ({})", GetLastError());
     }
+#else
+    // The memory the GPU allocates from; keep_awake and high_qos have no Linux counterpart (device_linux.cpp).
+    FP4_TRY(detail::start_memory(d));
+    g_device = d;
+#endif
     return d;
 }
 
 std::string describe(const DeviceInfo& d) {
     constexpr double gib = 1024.0 * 1024.0 * 1024.0;
+#ifdef _WIN32
     return std::format(
         "device: {}, cc {}.{}, {} SMs, L2 {} MiB, driver {}, runtime {}, stream priorities {}..{}\n"
         "memory: share {:.2f} GiB (DXGI dedicated), {:.2f} GiB of it used by all processes at start; "
@@ -143,8 +157,19 @@ std::string describe(const DeviceInfo& d) {
         d.name, d.cc_major, d.cc_minor, d.sms, d.l2_bytes >> 20, d.driver_version, d.runtime_version,
         d.priority_least, d.priority_greatest, d.share_bytes / gib, d.share_used / gib, d.cuda_free / gib,
         d.cuda_total / gib);
+#else
+    // The same first line; the second says which of the two Linux cases was found and where its numbers come from
+    return std::format(
+        "device: {}, cc {}.{}, {} SMs, L2 {} MiB, driver {}, runtime {}, stream priorities {}..{}\n"
+        "memory: {:.2f} GiB the GPU allocates from ({}), {:.2f} GiB of it in use at start; "
+        "cudaMemGetInfo {:.1f} GiB free of {:.1f} GiB\n",
+        d.name, d.cc_major, d.cc_minor, d.sms, d.l2_bytes >> 20, d.driver_version, d.runtime_version,
+        d.priority_least, d.priority_greatest, d.share_bytes / gib, detail::memory_source(d.unified_memory),
+        d.share_used / gib, d.cuda_free / gib, d.cuda_total / gib);
+#endif
 }
 
+#ifdef _WIN32
 Result<int> pin_launch_thread(int preferred_logical) {
     ULONG length = 0;
     GetSystemCpuSetInformation(nullptr, 0, &length, GetCurrentProcess(), 0);
@@ -225,5 +250,6 @@ PowerGate::~PowerGate() {
     if (suspend_handle_) PowerUnregisterSuspendResumeNotification(static_cast<HPOWERNOTIFY>(suspend_handle_));
     delete[] static_cast<DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS*>(params_);
 }
+#endif   // _WIN32: Linux has its pin_launch_thread and PowerGate in device_linux.cpp
 
 }  // namespace fp4::gpu

@@ -111,7 +111,11 @@ std::unique_ptr<engine::Core> open(bool score, bool debug, int stage, int max_co
 int parse_stage(const std::string& v) {
     if (v == "1") return 0;
     if (v == "2") return static_cast<int>(engine::kStageAvailable);
+#ifdef _MSC_VER
     _putenv_s("NIBBLER_STAGE2", v.c_str());
+#else
+    setenv("NIBBLER_STAGE2", v.c_str(), 1);
+#endif
     return static_cast<int>(engine::stage2_from_env());
 }
 
@@ -340,8 +344,13 @@ int run_trace(const std::vector<std::string>& args) {
     std::vector<Trace> ref, force;
     if (!ref_dir.empty() && !read_trace(ref_dir, docs, ref)) return 1;
     if (!force_dir.empty() && !read_trace(force_dir, docs, force)) return 1;
+#ifdef _MSC_VER
     if (null_cand) _putenv_s("NIBBLER_GATE_NULL", null_sel.c_str()), stage = 0;
     if (!fakeq.empty()) _putenv_s("NIBBLER_GATE_FAKEQ", fakeq.c_str()), stage = 0;
+#else
+    if (null_cand) setenv("NIBBLER_GATE_NULL", null_sel.c_str(), 1), stage = 0;
+    if (!fakeq.empty()) setenv("NIBBLER_GATE_FAKEQ", fakeq.c_str(), 1), stage = 0;
+#endif
     auto core = open(false, true, stage, static_cast<int>(longest) + 64);
     if (!core) return 1;
     const std::string form = engine::stage_name(core->stage2()) + (null_cand ? " + one ulp (null candidate " + null_sel + ")" : "") +

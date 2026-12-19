@@ -4,7 +4,15 @@
 // on the caller's thread, so the launch thread only copies ids.
 #include "src/server/fake_engine.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+
+#include "src/sys/linux.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -152,8 +160,29 @@ struct FakeEngine::Impl {
     mutable std::shared_mutex snap_mu;
     StatusSnapshot snap;
 
+#ifdef _WIN32
     HANDLE wake = nullptr;
     HANDLE timer = nullptr;
+#else
+    // The wake as an eventfd: a submit or a cancel adds to its counter, the launch thread waits on it with ppoll
+    // (whose time limit has the kernel's timer resolution, as the Windows side's high-resolution timer has) and
+    // reads the counter back to zero when it wakes, which is what an auto-reset event does.
+    int wake = -1;
+    void wake_up() const {
+        const uint64_t one = 1;
+        (void)!write(wake, &one, sizeof one);   // cannot block: the counter would have to reach 2^64 - 1
+    }
+    // Waits until a wake-up or until `ms` pass; a wake-up that came before the call ends it at once.
+    void wait_wake(double ms) const {
+        pollfd p{wake, POLLIN, 0};
+        const auto ns = static_cast<int64_t>(ms * 1e6);
+        const timespec limit{static_cast<time_t>(ns / 1'000'000'000), static_cast<long>(ns % 1'000'000'000)};
+        if (ppoll(&p, 1, &limit, nullptr) > 0) {
+            uint64_t n;
+            (void)!read(wake, &n, sizeof n);
+        }
+    }
+#endif
     std::atomic<bool> stop{false};
     std::thread thread;
 
@@ -169,17 +198,27 @@ struct FakeEngine::Impl {
         tok.encode("This is a deterministic reply from the fake engine. It repeats this paragraph until it has "
                    "written as many tokens as it was asked for.\n",
                    cycle_ids);
+#ifdef _WIN32
         wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#else
+        wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+#endif
         thread = std::thread([this] { run(); });
     }
 
     ~Impl() {
         stop.store(true);
+#ifdef _WIN32
         SetEvent(wake);
         if (thread.joinable()) thread.join();
         if (wake) CloseHandle(wake);
         if (timer) CloseHandle(timer);
+#else
+        wake_up();
+        if (thread.joinable()) thread.join();
+        if (wake >= 0) close(wake);
+#endif
     }
 
     // The text of a call to the tool `want` (the first tool when empty) of the prompt's tool block, with its first
@@ -540,6 +579,7 @@ struct FakeEngine::Impl {
 
     void sleep_ms(double ms) {
         if (ms <= 0.05) return;
+#ifdef _WIN32
         if (ms < 0.3) {
             SwitchToThread();
             return;
@@ -552,6 +592,13 @@ struct FakeEngine::Impl {
         } else {
             Sleep(static_cast<DWORD>(ms));
         }
+#else
+        if (ms < 0.3) {
+            sys::yield_thread();
+            return;
+        }
+        wait_wake(ms);   // a submit wakes the loop early here too
+#endif
     }
 
     void run() {
@@ -636,7 +683,11 @@ struct FakeEngine::Impl {
             bool active = !queue.empty() || waiting;
             for (auto& r : rows) active = active || r != nullptr;
             if (!any && !active) {
+#ifdef _WIN32
                 WaitForSingleObject(wake, 100);
+#else
+                wait_wake(100);
+#endif
                 prev = mono_ms();
                 continue;
             }
@@ -744,7 +795,11 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
         impl_->seen.push_back(std::move(seen));
         if (impl_->seen.size() > 64) impl_->seen.pop_front();
     }
+#ifdef _WIN32
     SetEvent(impl_->wake);
+#else
+    impl_->wake_up();
+#endif
     return id;
 }
 
@@ -753,7 +808,11 @@ void FakeEngine::cancel(SlotId id) {
     const auto it = impl_->by_id.find(id);
     if (it == impl_->by_id.end()) return;
     if (!it->second->cancel.exchange(true)) it->second->cancel_at = mono_ms();
+#ifdef _WIN32
     SetEvent(impl_->wake);
+#else
+    impl_->wake_up();
+#endif
 }
 
 bool FakeEngine::think_control() const { return impl_->opt.think_control; }

@@ -15,7 +15,11 @@
 //
 // Each mode loads the model once (~6 s). Run through tools\gpu.ps1. Exit 0 = pass.
 #include "src/model/devdirs.h"
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "src/sys/linux.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -428,7 +432,11 @@ int run_greedy() {
         std::printf("ERROR: submit: %s\n", id.error().message.c_str());
         return 1;
     }
+#ifdef _WIN32
     while (!sink.finished.load(std::memory_order_acquire)) Sleep(5);
+#else
+    while (!sink.finished.load(std::memory_order_acquire)) sys::sleep_ms(5);
+#endif
     const double total = since_s(t1);
     Checks ck;
     int run = 0;

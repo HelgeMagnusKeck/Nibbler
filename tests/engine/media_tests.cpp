@@ -71,7 +71,11 @@ bool embed_rows(const std::string& dir, std::span<const int32_t> ids, std::vecto
         out->resize(ids.size() * kHidden);
         for (size_t i = 0; i < ids.size(); ++i) {
             const uint64_t pos = 8 + len + a + static_cast<uint64_t>(ids[i]) * kHidden * 2;
+#ifdef _MSC_VER
             if (_fseeki64(f, static_cast<long long>(pos), SEEK_SET) != 0 ||
+#else
+            if (fseeko(f, static_cast<off_t>(pos), SEEK_SET) != 0 ||
+#endif
                 std::fread(out->data() + i * kHidden, 2, kHidden, f) != static_cast<size_t>(kHidden)) {
                 std::fclose(f);
                 *err = "reading embed_tokens rows from " + path + " failed";

@@ -5,7 +5,11 @@
 // picture larger than --image-max-pixels is resized, not refused; the embedding cache hits on a resent picture,
 // evicts, and answers 503 while running requests hold all of it. Pictures and a clip from tests/media/data, and BMPs
 // made here.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "src/sys/linux.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -402,7 +406,11 @@ void test_vision(const text::Tokenizer& tok, const std::string& repo) {
         for (int tries = 0; tries < 20; ++tries) {
             later = rs.post("/v1/chat/completions", chat_image(url("image/bmp", bmp(64, 64, 22))));
             if (later.status != 503) break;
+#ifdef _WIN32
             Sleep(50);
+#else
+            sys::sleep_ms(50);
+#endif
         }
         expect(later.status == 200, "after the running request ended the same picture is served (HTTP %d)", later.status);
         // a request whose pictures alone need more rows than the cache has

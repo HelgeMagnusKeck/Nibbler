@@ -10,6 +10,14 @@ target_compile_definitions(engine_mrope_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOUR
 add_executable(engine_memplan_tests memplan_tests.cpp)
 target_link_libraries(engine_memplan_tests PRIVATE fp4_engine_memplan)
 
+# engine_sha256_tests (Linux only): the Linux build's SHA-256 (src/engine/sha256_linux.h) on the standard's example
+# messages, every length and split against a plain C++ SHA-256, the speed; with a file name, that file's checksum.
+# CPU only, no model.
+if(NOT WIN32)
+    add_executable(engine_sha256_tests sha256_tests.cpp)
+    target_link_libraries(engine_sha256_tests PRIVATE fp4_engine_sha256)
+endif()
+
 # engine_routes_tests: the model view's host parts (src/engine/route_rows.h, src/server/routes.h): which window row's
 # experts belong to which token, and the route log's since rules, ring and seqlocks. CPU only, no model.
 add_executable(engine_routes_tests routes_tests.cpp)

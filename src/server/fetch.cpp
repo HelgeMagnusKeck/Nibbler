@@ -1,11 +1,16 @@
 // fetch.cpp - UrlFetcher (fetch.h): WinHTTP in its synchronous mode on the request's own connection thread, one
 // session for the server (opened on first use, so the system proxy is looked up once), the bodies by URL in one LRU
 // list with a map into it, and failed URLs with their error and expiry in another; one short lock around each
-// lookup and each insert, never around a download.
+// lookup and each insert, never around a download. On Linux the download is fetch_linux.cpp (libcurl); the cache
+// and the failures are this file on both systems.
 #include "src/server/fetch.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <winhttp.h>
+#else
+#include "src/server/fetch_linux.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -23,6 +28,7 @@ using Clock = std::chrono::steady_clock;
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
+#ifdef _WIN32
 bool starts_with_ci(std::string_view s, std::string_view prefix) {
     if (s.size() < prefix.size()) return false;
     for (size_t i = 0; i < prefix.size(); ++i) {
@@ -167,14 +173,19 @@ Result<std::vector<uint8_t>> download(HINTERNET session, std::string_view url, c
     }
     return body;
 }
+#endif
 
 }  // namespace
 
 struct UrlFetcher::Impl {
     FetchLimits lim;
     std::once_flag opened;
+#ifdef _WIN32
     HINTERNET session = nullptr;
     DWORD open_error = 0;
+#else
+    FetchSession* session = nullptr;
+#endif
 
     mutable std::mutex mu;
     std::list<std::pair<std::string, FetchedBytes>> lru;   // newest first
@@ -227,7 +238,11 @@ struct UrlFetcher::Impl {
 UrlFetcher::UrlFetcher(const FetchLimits& limits) : impl_(std::make_unique<Impl>()) { impl_->lim = limits; }
 
 UrlFetcher::~UrlFetcher() {
+#ifdef _WIN32
     if (impl_->session) WinHttpCloseHandle(impl_->session);
+#else
+    fetch_session_close(impl_->session);
+#endif
 }
 
 Result<FetchedBytes> UrlFetcher::get(std::string_view url) {
@@ -247,6 +262,7 @@ Result<FetchedBytes> UrlFetcher::get(std::string_view url) {
             m.forget_failure(it->second);   // expired: try again
         }
     }
+#ifdef _WIN32
     std::call_once(m.opened, [&] {
         // A plain name and nothing about this machine; the system's proxy settings (and its automatic proxy
         // script) as every other program here uses them.
@@ -257,6 +273,12 @@ Result<FetchedBytes> UrlFetcher::get(std::string_view url) {
     if (!m.session) return fail("WinHTTP could not start (error {})", m.open_error);
     const auto t0 = Clock::now();
     Result<std::vector<uint8_t>> r = download(m.session, url, m.lim);
+#else
+    std::call_once(m.opened, [&] { m.session = fetch_session_open(); });
+    if (!m.session) return fail("libcurl could not start");
+    const auto t0 = Clock::now();
+    Result<std::vector<uint8_t>> r = fetch_download(*m.session, url, m.lim);
+#endif
     {
         std::lock_guard lock(m.mu);
         ++m.st.downloads;

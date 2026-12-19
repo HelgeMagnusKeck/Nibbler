@@ -4,7 +4,14 @@
 // Prints what it checked and exits with 0 when everything holds, with 1 otherwise.
 #include "tests/json/check.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <sched.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include <cstdlib>
 #include <cstring>
@@ -86,6 +93,7 @@ std::string random_text(Random& random, size_t length, bool valid_utf8) {
     return text;
 }
 
+#ifdef _WIN32
 Guarded::Guarded(size_t capacity) {
     SYSTEM_INFO info;
     GetSystemInfo(&info);
@@ -104,6 +112,24 @@ Guarded::Guarded(size_t capacity) {
 }
 
 Guarded::~Guarded() { VirtualFree(base_, 0, MEM_RELEASE); }
+#else
+Guarded::Guarded(size_t capacity) {
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const size_t body = (capacity / page + 1) * page;
+    // all of it without access first, then the body opened: the page in front and the page behind stay closed
+    void* const all = mmap(nullptr, body + 2 * page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (all == MAP_FAILED || mprotect(static_cast<char*>(all) + page, body, PROT_READ | PROT_WRITE) != 0) {
+        std::printf("cannot set up guarded memory\n");
+        std::exit(1);
+    }
+    base_ = static_cast<char*>(all);
+    begin_ = base_ + page;
+    end_ = begin_ + body;
+    capacity_ = body;
+}
+
+Guarded::~Guarded() { munmap(base_, static_cast<size_t>(end_ - base_) + static_cast<size_t>(begin_ - base_)); }
+#endif
 
 std::string_view Guarded::place(std::string_view text) const {
     char* const at = tail(text.size());
@@ -111,6 +137,7 @@ std::string_view Guarded::place(std::string_view text) const {
     return {at, text.size()};
 }
 
+#ifdef _WIN32
 unsigned use_cores(bool fast) {
     ULONG length = 0;
     GetSystemCpuSetInformation(nullptr, 0, &length, GetCurrentProcess(), 0);
@@ -159,6 +186,82 @@ void install_crash_handler() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     SetUnhandledExceptionFilter(on_fault);
 }
+#else
+namespace {
+// The cores this thread may use, as they were before use_cores() narrowed them.
+cpu_set_t all_cores;
+bool all_cores_known = false;
+
+// Linux tells the kinds of cores apart by capacity: 1024 for the fastest kind, less for the others. 0 where the
+// kernel does not say (the file is there on Arm only).
+long capacity_of(int cpu) {
+    char path[64];
+    std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+    long capacity = 0;
+    if (std::FILE* file = std::fopen(path, "r")) {
+        if (std::fscanf(file, "%ld", &capacity) != 1) capacity = 0;
+        std::fclose(file);
+    }
+    return capacity;
+}
+}  // namespace
+
+// Inside WSL every core reports the same capacity (Windows decides which real core a virtual one runs on), so
+// this returns 0 there, as on a machine with one kind of core.
+unsigned use_cores(bool fast) {
+    if (!all_cores_known) {
+        if (sched_getaffinity(0, sizeof all_cores, &all_cores) != 0) return 0;
+        all_cores_known = true;
+    }
+    long lowest = 0, highest = 0;
+    bool first = true;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &all_cores)) continue;
+        const long capacity = capacity_of(cpu);
+        lowest = first || capacity < lowest ? capacity : lowest;
+        highest = first || capacity > highest ? capacity : highest;
+        first = false;
+    }
+    if (lowest >= highest) return 0;
+    cpu_set_t wanted;
+    CPU_ZERO(&wanted);
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &all_cores) && capacity_of(cpu) == (fast ? highest : lowest)) CPU_SET(cpu, &wanted);
+    }
+    // 0: the calling thread. The kernel moves it to an allowed core before the call returns.
+    if (sched_setaffinity(0, sizeof wanted, &wanted) != 0) return 0;
+    return static_cast<unsigned>(CPU_COUNT(&wanted));
+}
+
+void use_all_cores() {
+    if (all_cores_known) sched_setaffinity(0, sizeof all_cores, &all_cores);
+}
+
+namespace {
+// Not what a signal handler should call (printf, memory), but the program is lost anyway and the two lines say
+// which input did it.
+void on_fault(int signal_number, siginfo_t* info, void*) {
+    std::printf("\nFAULT signal %d touching address %p\n   while: %s\n   input: %s\n", signal_number, info->si_addr,
+                context, printable(input, 400).c_str());
+    std::fflush(stdout);
+    _exit(1);
+}
+}  // namespace
+
+void install_crash_handler() {
+    // A stack of its own for the handler: a fault from running out of stack has none left to report on.
+    static char handler_stack[1 << 16];
+    stack_t stack{};
+    stack.ss_sp = handler_stack;
+    stack.ss_size = sizeof handler_stack;
+    sigaltstack(&stack, nullptr);
+    struct sigaction action {};
+    action.sa_sigaction = on_fault;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&action.sa_mask);
+    for (const int signal_number : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(signal_number, &action, nullptr);
+}
+#endif
 
 }  // namespace test
 

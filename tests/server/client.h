@@ -1,4 +1,4 @@
-// client.h - a small blocking HTTP/1.1 client over Winsock for the server tests: whole requests, and streams read
+// client.h - a small blocking HTTP/1.1 client over Winsock (Linux: POSIX sockets) for the server tests: whole requests, and streams read
 // piece by piece (de-chunked) that a test can drop in the middle, by a close or a reset.
 #pragma once
 

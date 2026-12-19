@@ -3,10 +3,19 @@
 // never answers: the tool-result rewrite on Cline's exact shapes (unit), the fetcher and its cache (downloads counted
 // on the picture server), the limits (size, 404, scheme, time), http image_url parts and tool results through the
 // server with the FakeEngine and the fake tower, and --no-image-fetch refusing as before. Nothing reaches the internet.
+#ifdef _WIN32
 #include <winsock2.h>
 #include <windows.h>
+#else
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "src/sys/linux.h"
+#endif
 
 #include <atomic>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -113,6 +122,20 @@ struct PictureServer {
         if (path == "/redirect") {
             res.header("Location", "/photo.jpg");
             res.send(302, "text/plain", "moved");
+        } else if (path.starts_with("/hop/")) {   // /hop/N: N more redirects after this one, then the photo
+            const int n = std::atoi(path.c_str() + 5);
+            res.header("Location", n > 0 ? "/hop/" + std::to_string(n - 1) : std::string("/photo.jpg"));
+            static constexpr int kStatus[] = {301, 302, 303, 307, 308};   // each kind of redirect once in five hops
+            res.send(kStatus[n % 5], "text/plain", "moved");
+        } else if (path == "/moved-nowhere") {   // a redirect that names no place
+            res.send(302, "text/plain", "moved");
+        } else if (path == "/moved-to-ftp") {
+            res.header("Location", "ftp://127.0.0.1/a.png");
+            res.send(302, "text/plain", "moved");
+        } else if (path == "/gzip") {   // "hello, gzip: " and 40 times "abc", compressed
+            static constexpr char kGz[] = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\x48\xcd\xc9\xc9\xd7\x51\x48\xaf\xca\x2c\xb0\x52\x48\x4c\x4a\x1e\x10\x04\x00\x3b\x32\x88\x54\x85\x00\x00\x00";
+            res.header("Content-Encoding", "gzip");
+            res.send(200, "image/png", std::string_view(kGz, sizeof kGz - 1));
         } else if (path == "/big") {   // 21 MiB with a Content-Length
             res.send(200, "image/png", big);
         } else if (path == "/big-chunked") {   // 21 MiB in chunks, no length known before
@@ -123,7 +146,11 @@ struct PictureServer {
             if (!res.begin(200, "image/png")) return;
             for (int i = 0; i < 50; ++i) {
                 if (!res.write("x")) return;
+#ifdef _WIN32
                 Sleep(300);
+#else
+                sys::sleep_ms(300);
+#endif
             }
         } else if (const auto it = files.find(path); it != files.end()) {
             res.send(200, it->second.first, it->second.second);
@@ -134,6 +161,7 @@ struct PictureServer {
 };
 
 // A server that takes every connection and the request on it, and never answers: the time limit's test.
+#ifdef _WIN32
 struct SilentPort {
     SOCKET s = INVALID_SOCKET;
     uint16_t port = 0;
@@ -166,6 +194,42 @@ struct SilentPort {
         for (SOCKET c : held) closesocket(c);
     }
 };
+#else
+struct SilentPort {
+    int s = -1;
+    uint16_t port = 0;
+    std::mutex mu;
+    std::vector<int> held;
+    std::atomic<int> accepted{0};
+    std::thread taker;
+    SilentPort() {
+        s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof a;
+        if (bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0 && listen(s, 8) == 0 &&
+            getsockname(s, reinterpret_cast<sockaddr*>(&a), &len) == 0)
+            port = ntohs(a.sin_port);
+        taker = std::thread([this] {
+            for (;;) {
+                const int c = accept4(s, nullptr, nullptr, SOCK_CLOEXEC);
+                if (c < 0) return;   // the listening socket was shut down
+                ++accepted;
+                std::lock_guard lock(mu);
+                held.push_back(c);
+            }
+        });
+    }
+    ~SilentPort() {
+        // close() alone leaves a thread asleep in accept() on Linux; shutdown() ends its wait with an error
+        shutdown(s, SHUT_RDWR);
+        taker.join();
+        close(s);
+        for (int c : held) close(c);
+    }
+};
+#endif
 
 struct Expected {
     int pads = 0;
@@ -397,7 +461,11 @@ void test_fetch(const text::Tokenizer& tok, const std::string& repo) {
                        s1.failure_hits == 1 && s1.failures_kept == 1 && s1.downloads == 1,
                    "fetcher: a 404 is a sentence, given again without a download (downloads %d, %s)",
                    pics.count("/missing.png") - m0, e2 ? "ok" : e2.error().message.c_str());
+#ifdef _WIN32
             Sleep(450);
+#else
+            sys::sleep_ms(450);
+#endif
             auto e3 = nf.get(pics.url("/missing.png"));
             expect(!e3 && e3.error().message == e1.error().message && pics.count("/missing.png") == m0 + 2 &&
                        nf.stats().failure_hits == 1,
@@ -416,6 +484,24 @@ void test_fetch(const text::Tokenizer& tok, const std::string& repo) {
         }
         auto rd = f.get(pics.url("/redirect"));
         expect(rd && **rd == std::vector<uint8_t>(photo.begin(), photo.end()), "fetcher: a redirect is followed");
+        // the redirect rules: five in a row are followed, a sixth is refused, and so is one without a place or to ftp
+        auto hop5 = f.get(pics.url("/hop/4"));
+        auto hop6 = f.get(pics.url("/hop/5"));
+        expect(hop5 && **hop5 == std::vector<uint8_t>(photo.begin(), photo.end()) && !hop6 &&
+                   hop6.error().message == "a redirect was refused (from https to http, or more than 5)",
+               "fetcher: five redirects followed (%s), six refused: %s", hop5 ? "ok" : hop5.error().message.c_str(),
+               hop6 ? "ok" : hop6.error().message.c_str());
+        auto nowhere = f.get(pics.url("/moved-nowhere"));
+        auto to_ftp = f.get(pics.url("/moved-to-ftp"));
+        expect(!nowhere && !to_ftp && nowhere.error().message == hop6.error().message && to_ftp.error().message == hop6.error().message,
+               "fetcher: a redirect without a Location (%s) and one to ftp (%s) are refused",
+               nowhere ? "ok" : nowhere.error().message.c_str(), to_ftp ? "ok" : to_ftp.error().message.c_str());
+        // a compressed body arrives as its content
+        auto gz = f.get(pics.url("/gzip"));
+        std::string gz_want = "hello, gzip: ";
+        for (int i = 0; i < 40; ++i) gz_want += "abc";
+        expect(gz && std::string((*gz)->begin(), (*gz)->end()) == gz_want, "fetcher: a gzip body is decoded (%zu bytes)",
+               gz ? (*gz)->size() : size_t{0});
         auto big = f.get(pics.url("/big"));
         expect(!big && big.error().message.find("more than the 20 MiB") != std::string::npos, "fetcher: 21 MiB with a length: %s",
                big ? "ok" : big.error().message.c_str());

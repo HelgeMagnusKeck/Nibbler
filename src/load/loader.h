@@ -108,6 +108,7 @@ struct LoadStats {
     uint64_t device_bytes = 0, mapped_bytes = 0;
     uint32_t chunks = 0;
     std::vector<std::pair<const char*, double>> marks;   // seconds since load() began, per step
+    std::string read_path;       // Linux: which way the bytes came (ReadQueue::how); empty on Windows, where there is one
     double gbps() const { return total_s > 0 ? read_bytes / total_s / 1e9 : 0; }
     std::string text() const;
 };

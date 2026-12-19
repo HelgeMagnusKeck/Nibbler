@@ -1,7 +1,8 @@
 # Third-party notices
 
-Nibbler's own code (nibbler.exe and the scripts) is under the MIT License: see LICENSE. One part of the program is
-not Nibbler's work: stb_image, built into nibbler.exe. FFmpeg, which Nibbler can use for video, is not included. The
+Nibbler's own code (nibbler.exe, on Linux nibbler, and the scripts) is under the MIT License: see LICENSE. One part
+of the program is not Nibbler's work: stb_image, built into nibbler.exe. FFmpeg, which Nibbler can use for video, is
+not included, nor is libcurl, which the Linux version loads from the system. The
 model files it runs are not Nibbler's work either. Each keeps its own license, listed here.
 
 ## stb_image (built into nibbler.exe)
@@ -32,10 +33,16 @@ SOFTWARE.
 
 ## FFmpeg (not included)
 
-- For video, and for pictures other than JPEG, PNG, BMP and GIF, nibbler.exe runs `ffmpeg.exe` and `ffprobe.exe` as
-  separate programs when they are on the PATH. Nibbler does not include, link or download FFmpeg. An FFmpeg one
-  installs comes with its own license (the LGPL 2.1 or later, or the GPL, depending on how it was built; see
-  https://ffmpeg.org/legal.html).
+- For video, and for pictures other than JPEG, PNG, BMP and GIF, nibbler.exe runs `ffmpeg.exe` and `ffprobe.exe`
+  (Linux: `ffmpeg`, `ffprobe`) as separate programs when they are on the PATH. Nibbler does not include, link or
+  download FFmpeg. An FFmpeg one installs comes with its own license (the LGPL 2.1 or later, or the GPL, depending on
+  how it was built; see https://ffmpeg.org/legal.html).
+
+## libcurl (Linux only, not included)
+
+- On Linux, nibbler loads the system's libcurl (`libcurl.so.4`) to fetch pictures and videos given by URL. Nibbler
+  does not include or download it; it is part of the operating system and comes with its own license (the curl
+  license, https://curl.se/docs/copyright.html).
 
 ## Qwen4-35B-A3B, NVFP4 checkpoint (downloaded, not included)
 

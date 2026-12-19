@@ -151,6 +151,9 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
     }
     st.io_s = seconds(io_start, io_end);
     st.chunks = static_cast<uint32_t>(n);
+#ifndef _WIN32
+    st.read_path = queue.value()->how();
+#endif
     st.marks.emplace_back("last read done", seconds(t0, io_end));
 
     // 5. Tensor references; host copies of the small constants and of the expert scalars.

@@ -262,6 +262,7 @@ std::string LoadStats::text() const {
     constexpr double gib = 1024.0 * 1024.0 * 1024.0;
     std::string steps = "  steps (s since load began):";
     for (const auto& [what, s] : marks) steps += std::format(" {} {:.3f};", what, s);
+    if (!read_path.empty()) steps += "\n  read path: " + read_path;   // Linux only
     return steps + "\n" + std::format(
         "  read {:.2f} GB ({:.2f} GiB) in {} blocks; load {:.2f} s = {:.2f} GB/s end to end\n"
         "  reads {:.2f} s ({:.2f} GB/s while reading); mapped cudaHostAlloc {:.2f} s before them; waited {:.3f} s for "

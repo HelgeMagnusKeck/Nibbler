@@ -1,6 +1,7 @@
 // fetch.h - pictures and videos by http(s) URL for the vision path (vision.h): one GET with WinHTTP (the system's
 // proxy settings, redirects, gzip and deflate; limits on size and time) and the bodies kept by exact URL, so an agent
 // that resends its whole history every round gets the same bytes (and so the same prompt) without a new download.
+// On Linux the GET is libcurl's (fetch_linux.cpp), with the proxy of the environment and the same limits and rules.
 #pragma once
 
 #include <cstdint>

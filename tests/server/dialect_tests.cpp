@@ -1,8 +1,13 @@
 // dialect_tests.cpp - the M4 additions to the API: Basalt's captured requests rewritten as Anthropic Messages and
 // OpenAI Responses requests (each must give the chat original's prompt ids, so the FakeEngine replays the same
 // scripted reply), count_tokens, Basalt's stable tool order, the ends of the thinking (S14 2.8) with and without the
-// engine's ThinkControl, the Host and Origin checks, per-token timings, and curl.exe on the two new routes.
+// engine's ThinkControl, the Host and Origin checks, per-token timings, and curl.exe (Linux: curl) on the two new
+// routes.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -581,10 +586,17 @@ void test_dialect_details(const text::Tokenizer& tok) {
         rig.engine->set_speed(200, 1e7);
         s.open(rig.port, "POST", "/v1/messages", "{\"max_tokens\": 400, \"stream\": true, \"thinking\": {\"type\": \"disabled\"}, "
                                                  "\"messages\": [{\"role\": \"user\", \"content\": \"slow fake:tokens=300\"}]}");
+        // The stream's head is written right after the submit, the engine takes the request into a slot on its next
+        // round: a look at /slots just after the head can come first (seen on a fast loopback), so look for up to 1 s.
         s.pump(300);
-        J sl(rig.get("/slots").body);
+        J sl;
         bool found = false;
-        for (const json::Value& row : sl.root().items()) found = found || row["api"].as_string() == "anthropic";
+        for (const double until = now_ms() + 1000; !found;) {
+            sl.parse(rig.get("/slots").body);
+            for (const json::Value& row : sl.root().items()) found = found || row["api"].as_string() == "anthropic";
+            if (found || now_ms() > until) break;
+            s.pump(10);
+        }
         expect(found, "slots api anthropic: %s", sl.text.substr(0, 300).c_str());
         s.reset();
         rig.engine->set_speed(50000, 6500);
@@ -845,7 +857,7 @@ void test_security(const text::Tokenizer& tok) {
         int status;
     };
     const Case cases[] = {
-        {"Host IP", "/v1/chat/completions", "Host: <lan-address>:8086\r\n", 200},
+        {"Host IP", "/v1/chat/completions", "Host: 10.0.0.5:8086\r\n", 200},
         {"Host IPv6", "/v1/chat/completions", "Host: [::1]:8086\r\n", 200},
         {"Host localhost", "/v1/chat/completions", "Host: localhost:8086\r\n", 200},
         {"Host *.localhost", "/v1/chat/completions", "Host: app.localhost\r\n", 200},
@@ -923,12 +935,20 @@ void test_dialect_curl(const text::Tokenizer& tok) {
     FakeOptions fo;
     fo.decode_tok_s = 5000;
     Rig rig(tok, fo);
+#ifdef _WIN32
     char tmp[MAX_PATH];
     GetTempPathA(MAX_PATH, tmp);
     const std::string dir = std::string(tmp) + "fp4_server_tests_d" + std::to_string(GetCurrentProcessId());
+#else
+    const std::string dir = (std::filesystem::temp_directory_path() / ("fp4_server_tests_d" + std::to_string(getpid()))).string();
+#endif
     std::filesystem::create_directories(dir);
     auto write = [&](const std::string& name, const std::string& text) {
+#ifdef _WIN32
         const std::string p = dir + "\\" + name;
+#else
+        const std::string p = dir + "/" + name;
+#endif
         if (std::FILE* f = std::fopen(p.c_str(), "wb")) {
             std::fwrite(text.data(), 1, text.size(), f);
             std::fclose(f);
@@ -937,12 +957,20 @@ void test_dialect_curl(const text::Tokenizer& tok) {
     };
     auto run = [&](const std::string& args) {
         std::string out;
+#ifdef _WIN32
         std::FILE* p = _popen(("curl.exe -s -m 20 " + args + " 2>&1").c_str(), "rb");
+#else
+        std::FILE* p = popen(("curl -s -m 20 " + args + " 2>&1").c_str(), "r");
+#endif
         if (!p) return out;
         char buf[4096];
         size_t n;
         while ((n = std::fread(buf, 1, sizeof buf, p)) > 0) out.append(buf, n);
+#ifdef _WIN32
         _pclose(p);
+#else
+        pclose(p);
+#endif
         return out;
     };
     const std::string url = "http://127.0.0.1:" + std::to_string(rig.port);

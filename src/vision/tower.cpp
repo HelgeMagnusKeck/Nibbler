@@ -3,7 +3,15 @@
 // enqueues the whole tower (docs/spec/18-vision-tower.md section 5 lists the steps).
 #include "src/vision/tower.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <system_error>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -42,7 +50,11 @@ constexpr size_t kInBf16 = 6144, kBigPerRow = 9216;
 size_t align_up(size_t v, size_t a) { return (v + a - 1) / a * a; }
 
 Result<std::string> read_text(const std::filesystem::path& path) {
+#ifdef _MSC_VER
     std::FILE* f = _wfopen(path.c_str(), L"rb");
+#else
+    std::FILE* f = std::fopen(path.c_str(), "rbe");   // e: not inherited by a program started later
+#endif
     if (!f) return fail("cannot open {}", path.string());
     std::string text;
     char buf[65536];
@@ -131,6 +143,7 @@ std::vector<Want> wanted() {
     return w;
 }
 
+#ifdef _WIN32
 Result<void> read_at(HANDLE h, uint64_t offset, void* dst, size_t n, const std::filesystem::path& file) {
     auto* p = static_cast<char*>(dst);
     while (n > 0) {
@@ -147,6 +160,24 @@ Result<void> read_at(HANDLE h, uint64_t offset, void* dst, size_t n, const std::
     }
     return {};
 }
+#else
+// pread may give fewer bytes than asked for (a signal, a network or 9p file system): the loop goes on until all n
+// are there. Nothing more before n is a file shorter than its header says; errno says nothing then.
+Result<void> read_at(int fd, uint64_t offset, void* dst, size_t n, const std::filesystem::path& file) {
+    auto* p = static_cast<char*>(dst);
+    while (n > 0) {
+        const ssize_t got = pread(fd, p, n, static_cast<off_t>(offset));
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0)
+            return fail("reading {} at {}: {}", file.string(), offset, std::generic_category().message(errno));
+        if (got == 0) return fail("reading {} at {}: the file ends here", file.string(), offset);
+        p += got;
+        offset += static_cast<uint64_t>(got);
+        n -= static_cast<size_t>(got);
+    }
+    return {};
+}
+#endif
 
 float bf16_to_float(uint16_t u) {
     const uint32_t w = static_cast<uint32_t>(u) << 16;
@@ -210,10 +241,19 @@ Result<std::unique_ptr<Tower>> Tower::load(const TowerOptions& options, cudaStre
     std::vector<float> vec_host((weight_bytes - vec_base) / sizeof(float), 0.f);
     void* stage[2] = {nullptr, nullptr};
     cudaEvent_t done[2] = {nullptr, nullptr};
+#ifdef _WIN32
     std::vector<HANDLE> files(index->files().size(), INVALID_HANDLE_VALUE);
+#else
+    std::vector<int> files(index->files().size(), -1);   // file descriptors
+#endif
     auto cleanup = [&] {
+#ifdef _WIN32
         for (HANDLE h : files)
             if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+#else
+        for (int fd : files)
+            if (fd >= 0) close(fd);
+#endif
         for (int i = 0; i < 2; ++i) {
             if (done[i]) cudaEventDestroy(done[i]);
             if (stage[i]) cudaFreeHost(stage[i]);
@@ -229,12 +269,20 @@ Result<std::unique_ptr<Tower>> Tower::load(const TowerOptions& options, cudaStre
         for (size_t i : order) {
             const Want& w = want[i];
             const auto& path = index->files()[w.info->file];
+#ifdef _WIN32
             HANDLE& h = files[w.info->file];
             if (h == INVALID_HANDLE_VALUE) {
                 h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                 FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
                 if (h == INVALID_HANDLE_VALUE) return fail("cannot open {}: Windows error {}", path.string(), GetLastError());
             }
+#else
+            int& h = files[w.info->file];
+            if (h < 0) {
+                h = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+                if (h < 0) return fail("cannot open {}: {}", path.string(), std::generic_category().message(errno));
+            }
+#endif
             for (size_t pos = 0; pos < w.info->bytes; pos += kStage) {
                 const size_t n = std::min<size_t>(kStage, w.info->bytes - pos);
                 FP4_CUDA(cudaEventSynchronize(done[cur]));

@@ -3,7 +3,20 @@
 // decoding, EXIF orientation, the size and sampling rules, resize and patch rows, a video through ffprobe and ffmpeg,
 // and the time per picture. Prints what it checked; exit 0 if everything passed.
 //   media_tests [base64] [decode] [rules] [patches] [video] [speed]      (no section named: all of them)
+// Linux has one more section, process: the child-process runner of process_linux.cpp against /bin/sh.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <filesystem>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -21,6 +34,12 @@
 
 #ifndef FP4_MEDIA_TEST_DIR
 #error FP4_MEDIA_TEST_DIR must be set by CMake
+#endif
+
+#ifdef __GNUC__
+// golden() returns a reference into g_golden, never into the name it is given. GCC cannot see that and warns at each
+// of its 27 calls.
+#pragma GCC diagnostic ignored "-Wdangling-reference"
 #endif
 
 namespace {
@@ -622,7 +641,11 @@ void test_video() {
                    ci ? (long long)ci->frames : -1L);
             expect(cv && cv->missing_frames == 0 && cv->plan.frame_indices.back() == 23,
                    "edit list: every sampled frame delivered");
+#ifdef _WIN32
             DeleteFileW(cut.c_str());
+#else
+            unlink(detail::narrow(cut).c_str());
+#endif
             // a display matrix of 90 degrees: the probe already says 120x160, the plan made from it holds
             const std::wstring rot = f.path() + L".rot.mp4";
             const std::vector<std::wstring> rargs = {L"-hide_banner", L"-nostdin", L"-v", L"error", L"-y",
@@ -637,7 +660,11 @@ void test_video() {
             expect(rp && rv && rv->patches.width == rp->width && rv->patches.height == rp->height &&
                        rv->patches.height > rv->patches.width,
                    "rotated clip: frames upright, as planned from the probe");
+#ifdef _WIN32
             DeleteFileW(rot.c_str());
+#else
+            unlink(detail::narrow(rot).c_str());
+#endif
         }
     }
     // errors: not a video, a missing file, a URL (never fetched: always a local path)
@@ -697,7 +724,11 @@ std::vector<uint8_t> make_jpeg(int w, int h) {
         L"-q:v", L"3", L"-pix_fmt", L"yuvj420p", out};
     auto r = detail::run_program(detail::ffmpeg_exe(), args, [](std::span<const uint8_t>) { return true; }, 30000);
     std::vector<uint8_t> bytes = read_file(detail::narrow(out));
+#ifdef _WIN32
     DeleteFileW(out.c_str());
+#else
+    unlink(detail::narrow(out).c_str());
+#endif
     return r ? bytes : std::vector<uint8_t>{};
 }
 
@@ -748,6 +779,225 @@ void test_speed() {
     }
 }
 
+#ifndef _WIN32
+// ------------------------------------------------------------------------------------------------ process (Linux)
+
+struct Ran {
+    fp4::Result<detail::ProgramResult> result;
+    std::string out;    // the first 64 MB of the output
+    size_t bytes = 0;   // all of it
+    double ms = 0;
+    bool ok() const { return bool(result); }
+};
+
+// Runs exe with args; stops the program once `stop_after` bytes of output have come.
+Ran run(const std::string& exe, const std::vector<std::string>& args, uint32_t timeout_ms = 10000,
+        size_t stop_after = SIZE_MAX) {
+    std::vector<std::wstring> wide;
+    for (const auto& a : args) wide.push_back(detail::widen(a));
+    Ran ran;
+    const double t0 = now_s();
+    ran.result = detail::run_program(detail::widen(exe), wide, [&](std::span<const uint8_t> c) {
+        if (ran.out.size() < (size_t(64) << 20)) ran.out.append(reinterpret_cast<const char*>(c.data()), c.size());
+        ran.bytes += c.size();
+        return ran.bytes < stop_after;
+    }, timeout_ms);
+    ran.ms = (now_s() - t0) * 1e3;
+    return ran;
+}
+
+Ran sh(const std::string& script, uint32_t timeout_ms = 10000, size_t stop_after = SIZE_MAX) {
+    return run("/bin/sh", {"-c", script}, timeout_ms, stop_after);
+}
+
+// True once the process is gone or only waits for its parent to collect it; looks for up to two seconds, since a
+// kill takes effect a moment after it is sent.
+bool is_dead(long pid) {
+    const std::string stat = "/proc/" + std::to_string(pid) + "/stat";
+    for (int tries = 0; tries < 2000; ++tries) {
+        const auto text = read_file(stat);
+        if (text.empty()) return true;
+        const std::string_view v(reinterpret_cast<const char*>(text.data()), text.size());
+        const size_t paren = v.rfind(')');   // "<pid> (<name>) <state> ..."
+        if (paren != std::string_view::npos && paren + 2 < v.size() && v[paren + 2] == 'Z') return true;
+        usleep(1000);
+    }
+    return false;
+}
+
+size_t open_descriptors() {
+    size_t n = 0;
+    for ([[maybe_unused]] const auto& e : std::filesystem::directory_iterator("/proc/self/fd")) ++n;
+    return n;
+}
+
+void test_process() {
+    const long long f0 = g_fails, c0 = g_checks;
+    const size_t fds_before = open_descriptors();
+
+    // UTF-8 and wide strings: text, and bytes that are not UTF-8 come back as they went in
+    {
+        const std::string text = "a\xc3\xa4\xe2\x82\xac\xf0\x9f\x98\x80z";   // a, a umlaut, the euro sign, an emoji, z
+        const std::wstring w = detail::widen(text);
+        expect(w.size() == 5 && w[1] == 0xE4 && w[2] == 0x20AC && w[3] == 0x1F600 && detail::narrow(w) == text,
+               "widen: one wchar_t per code point, narrow gives the bytes back");
+        std::string any;
+        for (int b = 1; b < 256; ++b) any += char(b);
+        any += "\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80\xe2\x82";   // overlong, a surrogate, above U+10FFFF, cut short
+        expect(detail::narrow(detail::widen(any)) == any, "bytes that are not UTF-8 survive widen and narrow");
+    }
+    // arguments arrive as they are: no shell reads them, nothing to quote
+    {
+        const std::vector<std::string> args = {"a b",  "it's", "say \"hi\"", "back\\slash\\", "$HOME", "*",   "",
+                                               "-n",   "a\tb", ";reboot",    "a\xc3\xa4\xe2\x82\xac",  "\xff\xfe"};
+        std::vector<std::string> all = {"-c", "printf '%s\\n' \"$@\"", "sh"};
+        all.insert(all.end(), args.begin(), args.end());
+        std::string want;
+        for (const auto& a : args) want += a + "\n";
+        const Ran r = run("/bin/sh", all);
+        expect(r.ok() && r.result->exit_code == 0 && r.out == want, "12 awkward arguments arrive unchanged");
+    }
+    // exit code, standard input, standard error
+    {
+        Ran r = sh("exit 7");
+        expect(r.ok() && r.result->exit_code == 7 && !r.result->timed_out && !r.result->stopped, "exit code 7");
+        r = sh("cat; echo end");
+        expect(r.ok() && r.out == "end\n" && r.ms < 5000, "standard input is empty (/dev/null)");
+        r = sh("echo one >&2; echo two; echo three >&2; exit 3");
+        expect(r.ok() && r.out == "two\n" && r.result->errors == "one\nthree\n" && r.result->exit_code == 3,
+               "standard error kept apart from standard output");
+        r = sh("kill -SEGV $$");
+        expect(r.ok() && r.result->exit_code == 128 + SIGSEGV, "a program that dies of a signal: 128 + its number (%d)",
+               r.ok() ? r.result->exit_code : -1);
+    }
+    // both pipes at once: 3 MB of errors before the first byte of output (reading one pipe after the other would
+    // wait for ever), then 50 MB of output
+    {
+        Ran r = sh("head -c 3000000 /dev/zero >&2; head -c 50000000 /dev/zero; echo last >&2");
+        expect(r.ok() && r.out.size() == 50000000 && r.out.find_first_not_of('\0') == std::string::npos,
+               "50 MB of output complete (%zu bytes)", r.out.size());
+        expect(r.ok() && r.result->errors.size() <= 16384 && r.result->errors.ends_with("last\n"),
+               "3 MB of errors: the last few KB kept (%zu bytes)", r.ok() ? r.result->errors.size() : size_t(0));
+    }
+    // the time limit: a silent program, and one that never stops writing
+    double limit_ms = 0;
+    size_t endless_mb = 0;
+    {
+        Ran r = sh("exec sleep 30", 300);
+        limit_ms = r.ms;
+        expect(r.ok() && r.result->timed_out && !r.result->stopped && r.result->exit_code == 1 && r.ms >= 300 &&
+                   r.ms < 1500,
+               "a sleeping program is ended at the limit of 300 ms (%.0f ms)", r.ms);
+        r = sh("exec yes", 300);
+        expect(r.ok() && r.result->timed_out && r.ms >= 300 && r.ms < 1500 && r.bytes > 1000,
+               "a program that writes without end is ended at the limit too (%.0f ms, %zu MB read)", r.ms,
+               r.bytes >> 20);
+        endless_mb = r.bytes >> 20;
+        r = sh("exec yes", 10000, 1 << 20);
+        expect(r.ok() && r.result->stopped && !r.result->timed_out && r.result->exit_code == 1 && r.ms < 1500,
+               "the output callback stops the program (%.0f ms)", r.ms);
+    }
+    // what the program started goes with it
+    {
+        Ran r = sh("sleep 30 & echo $!; wait", 300);
+        long pid = r.out.empty() ? 0 : std::atol(r.out.c_str());
+        expect(r.ok() && r.result->timed_out && pid > 0 && is_dead(pid), "at the time limit the program's own child dies");
+        r = sh("sleep 30 >/dev/null 2>&1 & echo $!");
+        pid = r.out.empty() ? 0 : std::atol(r.out.c_str());
+        expect(r.ok() && r.result->exit_code == 0 && r.ms < 1500 && pid > 0 && is_dead(pid),
+               "a child left behind by a program that ended is killed");
+        r = sh("sleep 30 & echo $!");   // the sleeper holds both pipes open
+        pid = r.out.empty() ? 0 : std::atol(r.out.c_str());
+        expect(r.ok() && r.result->exit_code == 0 && r.ms < 1500 && pid > 0 && is_dead(pid),
+               "a child left behind holding the pipes does not keep us waiting (%.0f ms)", r.ms);
+    }
+    // exactly three descriptors reach the program, whatever this process has open as inheritable
+    {
+        const int leak = open("/dev/null", O_RDONLY);   // no O_CLOEXEC
+        Ran r = sh("test -e /proc/$$/fd/" + std::to_string(leak) + " && echo open || echo closed");
+        expect(r.ok() && r.out.starts_with("closed\n"), "a descriptor without O_CLOEXEC does not reach the program");
+        close(leak);
+    }
+    // programs that cannot start
+    {
+        Ran r = run("/no/such/program", {});
+        expect(!r.ok() && r.result.error().message == "starting /no/such/program: No such file or directory",
+               "a missing program: '%s'", r.ok() ? "" : r.result.error().message.c_str());
+        r = run("/etc/hostname", {});
+        expect(!r.ok() && r.result.error().message == "starting /etc/hostname: Permission denied",
+               "a file that is no program: '%s'", r.ok() ? "" : r.result.error().message.c_str());
+        r = run("/bin/sh", {"-c", "true", std::string(200000, 'x')});
+        expect(!r.ok() && r.result.error().message == "command line of 200016 characters is too long",
+               "an argument the kernel refuses: '%s'", r.ok() ? "" : r.result.error().message.c_str());
+    }
+    // the program dies with the process that started it, even when that one is killed
+    {
+        int to_test[2];
+        bool ok = pipe2(to_test, O_CLOEXEC) == 0;
+        const pid_t server = ok ? fork() : -1;
+        if (server == 0) {   // stands in for the server
+            (void)detail::run_program(L"/bin/sh", {L"-c", L"echo $$; exec sleep 30"},
+                                      [&](std::span<const uint8_t> c) {
+                                          return write(to_test[1], c.data(), c.size()) > 0;
+                                      },
+                                      60000);
+            _exit(0);
+        }
+        char text[32] = {};
+        pollfd wait{to_test[0], POLLIN, 0};
+        ok = server > 0 && poll(&wait, 1, 5000) == 1 && read(to_test[0], text, sizeof text - 1) > 0;
+        const long sleeper = std::atol(text);
+        if (server > 0) {
+            kill(server, SIGKILL);
+            waitpid(server, nullptr, 0);
+        }
+        expect(ok && sleeper > 0 && is_dead(sleeper), "the program dies when the process that started it is killed");
+        if (to_test[0] >= 0) close(to_test[0]);
+        if (to_test[1] >= 0) close(to_test[1]);
+    }
+    // eight threads start programs at the same time
+    {
+        std::atomic<int> good{0};
+        detail::parallel_ranges(8, 8, [&](int lo, int hi) {
+            for (int t = lo; t < hi; ++t)
+                for (int k = 0; k < 25; ++k) {
+                    const std::string word = std::to_string(t * 100 + k);
+                    const Ran r = run("/bin/echo", {word});
+                    good += r.ok() && r.result->exit_code == 0 && r.out == word + "\n";
+                }
+        });
+        expect(good == 200, "200 programs from 8 threads at once (%d good)", good.load());
+    }
+    // a temporary file: there with its bytes, for this user only, gone afterwards
+    {
+        std::string path;
+        {
+            detail::TempFile f;
+            const std::vector<uint8_t> bytes = {1, 2, 3, 0, 255};
+            const bool wrote = bool(f.write(bytes));
+            path = detail::narrow(f.path());
+            struct stat st {};
+            expect(wrote && stat(path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600 && read_file(path) == bytes,
+                   "temporary file %s: the bytes, mode 0600", path.c_str());
+        }
+        expect(!path.empty() && access(path.c_str(), F_OK) != 0, "temporary file deleted");
+    }
+    // what starting a program costs
+    std::vector<double> ms;
+    for (int i = 0; i < 100; ++i) ms.push_back(run("/bin/true", {}).ms);
+    std::sort(ms.begin(), ms.end());
+    // nothing left behind: no child to collect, no descriptor more than at the start
+    errno = 0;
+    expect(waitpid(-1, nullptr, WNOHANG) == -1 && errno == ECHILD, "no child process left to collect");
+    const size_t fds_after = open_descriptors();
+    expect(fds_after == fds_before, "no descriptor left open (%zu before, %zu after)", fds_before, fds_after);
+    std::printf("process: %lld checks, %lld failed (arguments, exit codes, both pipes, time limit %.0f ms for 300, "
+                "%zu MB read from an endless writer in that time, stop, the program's children, its descriptors, death "
+                "of the parent, 8 threads; /bin/true run and collected in %.2f ms best, %.2f median of 100)\n",
+                g_checks - c0, g_fails - f0, limit_ms, endless_mb, ms.front(), ms[ms.size() / 2]);
+}
+#endif   // !_WIN32
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -757,6 +1007,12 @@ int main(int argc, char** argv) {
     for (int a = 1; a < argc; ++a)
         for (int s = 0; s < 6; ++s)
             if (std::strcmp(argv[a], names[s]) == 0) sections[s] = any = true;
+#ifndef _WIN32
+    bool process = false;
+    for (int a = 1; a < argc; ++a)
+        if (std::strcmp(argv[a], "process") == 0) process = any = true;
+    if (!any) process = true;
+#endif
     if (!any)
         for (bool& s : sections) s = true;
     const double t0 = now_s();
@@ -770,6 +1026,9 @@ int main(int argc, char** argv) {
     if (sections[2]) test_rules();
     if (sections[3]) test_patches();
     if (sections[4]) test_video();
+#ifndef _WIN32
+    if (process) test_process();
+#endif
     if (sections[5]) test_speed();
     std::printf("%lld checks, %lld failed, %.1f s\n", g_checks, g_fails, now_s() - t0);
     std::printf("%s\n", g_fails == 0 ? "PASS" : "FAIL");

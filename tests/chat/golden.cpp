@@ -7,6 +7,10 @@
 
 #include "tests/chat/check.h"
 
+#ifndef _WIN32
+#include <glob.h>
+#endif
+
 namespace fp4::chat::test {
 
 namespace {
@@ -91,6 +95,7 @@ void test_goldens(const text::Tokenizer& tok, const std::string& repo) {
     std::vector<std::pair<std::string, std::vector<TokenId>>> outputs_of;
     for (const char* dir : kDirs) {
         for (int n = 1; n <= 14; ++n) {
+#ifdef _WIN32
             WIN32_FIND_DATAA fd;
             char pattern[512];
             std::snprintf(pattern, sizeof pattern, "%s%s/%02d_*.json", base.c_str(), dir, n);
@@ -98,6 +103,18 @@ void test_goldens(const text::Tokenizer& tok, const std::string& repo) {
             if (h == INVALID_HANDLE_VALUE) continue;
             FindClose(h);
             const std::string name = std::string(dir) + "/" + fd.cFileName;
+#else
+            char pattern[512];
+            std::snprintf(pattern, sizeof pattern, "%s%s/%02d_*.json", base.c_str(), dir, n);
+            glob_t found{};
+            if (glob(pattern, 0, nullptr, &found) != 0) {  // no file with this number
+                globfree(&found);
+                continue;
+            }
+            const std::string path = found.gl_pathv[0];
+            globfree(&found);
+            const std::string name = std::string(dir) + "/" + path.substr(path.rfind('/') + 1);
+#endif
             JsonFile f;
             if (!expect(f.load(base + name), "%s: cannot read", name.c_str())) continue;
             ++files;

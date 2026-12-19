@@ -30,7 +30,11 @@ struct Tensor {
 };
 
 inline Result<std::map<std::string, Tensor>> read_safetensors(const std::filesystem::path& path) {
+#ifdef _MSC_VER
     std::FILE* f = _wfopen(path.c_str(), L"rb");
+#else
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+#endif
     if (!f) return fail("cannot open {}", path.string());
     std::vector<unsigned char> all;
     unsigned char buf[1 << 16];
