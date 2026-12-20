@@ -213,7 +213,7 @@ The full run:
   2026-12-17 without the new kernels: 7,048 in the mean against 7,454 now). Rewrites and edits gain from wide copy rounds; new code, tests and
   thinking never take a wide pass, and their differences from the defaults run are within the run-to-run noise below.
 - **Nibbler RTX Spark, defaults:** 2026-12-10, master 114d7d9, server defaults, 192K context, 8 slots.
-- **Nibbler DGX Spark:** 2026-12-20, an NVIDIA DGX Spark (GB10, 128 GB, DGX OS 7.6.0, driver 580.178.04 / CUDA
+- **Nibbler DGX Spark:** 2026-12-20, a DGX Spark design, an ASUS Ascent GX10 (GB10, 128 GB, DGX OS 7.6.0, driver 580.178.04 / CUDA
   13.0), server 0.4.8 built from source with `build.sh` (commit 20a64c6), the installer's model files (NVIDIA's
   checkpoint, the DFlash 2 drafter, the w4 side file), server defaults with 1M context and 8 slots (the KV pool sized
   automatically: 52.4 GiB, 16-bit cache), the app's tests by [`tools/appbench.py`](tools/appbench.py), one run of

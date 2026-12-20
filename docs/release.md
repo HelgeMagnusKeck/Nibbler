@@ -71,9 +71,8 @@ There is no permanent copy of the public tree on the build machine. The script w
 - The file modes are the commit's: Windows git (`core.filemode` false) would add every file as 100644, so the script
   sets the executable bit of each path that is 100755 in the commit (`build.sh`, `tools/gpu.sh`, the Linux
   installer's scripts) and clears it where the commit has none, with `git update-index --chmod`.
-- The commit gets the author of the script's newest public commit (author and committer the same GitHub noreply
-  address: the owner's name with it); a contributor's squash-merged pull request never becomes the author. The script
-  stops if there is no such commit.
+- The commit gets the author of the public repository's first commit (the owner's name with the GitHub noreply
+  address); a contributor's commit never becomes the author. The script stops if that address is not a noreply address.
 - It stops when the public branch holds a commit the source commit's history lacks (an outside pull request, an edit
   on GitHub's website): the new tree would undo it. Bring it over first (Outside contributions, below).
 

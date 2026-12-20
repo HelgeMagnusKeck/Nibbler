@@ -1,7 +1,7 @@
 # public-commit.ps1 - prepares the next commit of the public GitHub repository in a temporary folder and pushes
 # nothing. export.ps1 writes the cleaned tree of a commit (it fails if a private string is left), a fresh clone of
 # the public repository takes the tree over (robocopy /MIR, its .git kept), and the commit gets the author of the
-# script's last public commit: the owner's name with the GitHub noreply address, never this machine's git identity.
+# public repository's first commit: the owner's name with the GitHub noreply address, never this machine's git identity.
 # It refuses when the public branch has a commit the source lacks (an outside pull request not yet brought over),
 # since the new tree would undo it. There is no permanent copy of the public tree on the build machine. The owner
 # pushes when publishing (docs\release.md).
@@ -75,17 +75,15 @@ if ($Clone) {
     if ($LASTEXITCODE -ne 0) { Say "git checkout $Branch failed. Folder: $Work" Red; exit 1 }
 }
 
-# 3. The publishing identity, and no outside commit lost. The identity is the newest public commit made by this
-# script: not a merge, author and committer the same GitHub noreply address (a contributor's squash-merged pull
-# request has GitHub's committer address instead). Every other commit on the branch (an outside pull request, an edit
-# on GitHub's website) must already be in the source commit's history, brought over with `git cherry-pick -x` (its
-# "cherry picked from commit <sha>" line): the tree below replaces the whole public tree and would undo it otherwise.
-$name = ''; $mail = ''
-foreach ($l in (& git -C $pub log --no-merges --format='%an%x09%ae%x09%ce' | Out-String) -split "`n") {
-    $f = $l.TrimEnd("`r").Split("`t")
-    if ($f.Count -eq 3 -and $f[1] -like '*@users.noreply.github.com' -and $f[1] -eq $f[2]) { $name = $f[0]; $mail = $f[1]; break }
-}
-if (-not $mail) { Say "No earlier public commit by this script (author = committer = a GitHub noreply address); not committing. Folder: $Work" Red; exit 1 }
+# 3. The publishing identity, and no outside commit lost. The identity is the author of the repository's first commit,
+# the owner's name with the GitHub noreply address (a contributor's commit merged with a merge commit keeps the
+# contributor's own noreply address as author and committer, so "the newest such commit" would pick the contributor).
+# Every commit committed under another address (an outside pull request, an edit on GitHub's website) must already be
+# in the source commit's history, brought over with `git cherry-pick -x` (its "cherry picked from commit <sha>" line):
+# the tree below replaces the whole public tree and would undo it otherwise.
+$root = ((& git -C $pub log --max-parents=0 --format='%an%x09%ae' | Out-String) -split "`n")[0].TrimEnd("`r").Split("`t")
+$name = $root[0]; $mail = if ($root.Count -eq 2) { $root[1] } else { '' }
+if ($mail -notlike '*@users.noreply.github.com') { Say "The public repository's first commit has no GitHub noreply author address; not committing. Folder: $Work" Red; exit 1 }
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $missing = @()
 foreach ($l in (& git -C $pub log --no-merges --format='%H%x09%ce%x09%an%x09%s' | Out-String) -split "`n") {

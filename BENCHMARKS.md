@@ -132,7 +132,7 @@ In the charts below, Nibbler's numbers are these runs.
 
 ## Against Basalt 0.8.0 and llama.cpp b13358
 
-"Nibbler RTX Spark" is Nibbler on the Surface Laptop Ultra under Windows, the machine of every number here. "Nibbler DGX Spark" is the Linux version on an NVIDIA DGX Spark: 2026-12-20, server 0.4.8 (commit 20a64c6) built with `build.sh`, DGX OS 7.6.0, driver 580.178.04 / CUDA 13.0, NVIDIA's checkpoint, server defaults with 1M context and 8 slots, the same `tools/appbench.py` tests, one run of each (more machines welcome: [test page](docs/linux-spark-tests.md)). Only the RTX Spark's numbers are the runs described above; the DGX Spark ran the defaults, without the speed options.
+"Nibbler RTX Spark" is Nibbler on the Surface Laptop Ultra under Windows, the machine of every number here. "Nibbler DGX Spark" is the Linux version on a DGX Spark design, an ASUS Ascent GX10 (GB10, 128 GB): 2026-12-20, server 0.4.8 (commit 20a64c6) built with `build.sh`, DGX OS 7.6.0, driver 580.178.04 / CUDA 13.0, NVIDIA's checkpoint, server defaults with 1M context and 8 slots, the same `tools/appbench.py` tests, one run of each, from three sessions the same day (more machines welcome: [test page](docs/linux-spark-tests.md)). Only the RTX Spark's numbers are the runs described above; the DGX Spark ran the defaults, without the speed options.
 
 2026-12-17. The app's tests sent by a script ([`tools/appbench.py`](tools/appbench.py): the same prompts, request body and figures as the app),
 one test after another, each engine alone on the GPU.
