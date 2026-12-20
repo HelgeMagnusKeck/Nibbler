@@ -16,6 +16,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -229,6 +230,11 @@ void usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // The start's parts in seconds, for the line before "nibbler: engine" (issues #6/#7 asked where a start's time goes)
+    const auto t_main = std::chrono::steady_clock::now();
+    auto since = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+    };
 #ifndef _WIN32
     // A client that hangs up while it is written to, or an ffmpeg that ends before it has read its input, must give
     // the writer an error (EPIPE), not end the server. Set before any thread starts.
@@ -390,6 +396,7 @@ int main(int argc, char** argv) {
     }
     const std::string& model_dir = mp.model_dir;
 
+    const double t_files = since(t_main);
     fp4::text::Tokenizer tok;
     std::string err;
     if (!tok.load(model_dir, &err)) {
@@ -406,6 +413,7 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    const double t_gpu = since(t_main);
     // The tower first: it must outlive the engine (a running request holds rows of its cache), and on the GPU it is
     // allocated before Engine::open so the automatic KV pool is sized from what is left (design 5 step 7).
     std::unique_ptr<fp4::server::TowerBackend> tower;
@@ -431,6 +439,7 @@ int main(int argc, char** argv) {
     } else {
         std::printf("nibbler: vision off (--no-vision)\n");
     }
+    const double t_tower = since(t_main);
     std::unique_ptr<fp4::Engine> engine;
     if (fake) {
         cfg.model_path = model_dir + " (fake engine)";
@@ -447,11 +456,15 @@ int main(int argc, char** argv) {
         cfg.held_memory = [] { return fp4::gpu::held(); };
 #endif
     }
+    const double t_engine = since(t_main);
     fp4::server::ApiServer server(cfg, *engine, tok, tower.get());
     if (!server.start()) {
         std::fprintf(stderr, "nibbler: %s\n", server.error());
         return 1;
     }
+    std::printf("nibbler: start %.2f s: model files %.2f, tokenizer and GPU %.2f, vision tower %.2f, engine %.2f, "
+                "listening %.2f\n",
+                since(t_main), t_files, t_gpu - t_files, t_tower - t_gpu, t_engine - t_tower, since(t_main) - t_engine);
     if (fake)
         std::printf("nibbler: fake engine, %s on http://%s:%u, %d slots, context %d, %.0f tok/s, read %.0f tok/s\n",
                     cfg.model_id.c_str(), cfg.address.c_str(), server.port(), fo.slots, fo.n_ctx, fo.decode_tok_s,

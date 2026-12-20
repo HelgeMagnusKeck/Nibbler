@@ -173,6 +173,41 @@ token 61-64 s on average, 33 % of the prompt tokens cached; 64 snapshots evicted
 auto sizes give 64 snapshots for 8 slots, 96 with `snapStride`, and, on Linux, a cache that holds every slot's
 whole context, without setting `kvGib` or `snapshots`.
 
+## Start time and pinned memory
+
+A start pins about 25 GiB of host memory that the GPU reads: the n-gram table and the embedding (20.3 GiB), the
+snapshot pool and the loader's buffers. In 0.4.6 and older each piece is one `cudaHostAlloc`, which pins at about
+3 GiB/s on a DGX Spark ([issue #7](https://github.com/HelgeMagnusKeck/Nibbler/issues/7): 6.5 s of a 9.9 s load)
+and at 0.75-2.9 GiB/s under WSL, one thread zeroing and pinning page by page. After 0.4.6 the Linux version maps the
+memory, lets up to 16 threads fault its pages in, and pins it with one `cudaHostRegister`. Under WSL that pins
+20 GiB in 1.7-1.9 s instead of 7.0-10.0 s (A B B A, [lab/pin](../lab/pin/README.md)), and the GPU reads the memory
+as fast as before. Windows keeps `cudaHostAlloc`.
+
+The start log says how it went:
+
+- `load pinning:` how the memory was pinned and how long it took;
+- `start steps (s):` the engine's start by step, in seconds each: `gpu` (CUDA and the kernels' own set-up), `plan`
+  (the file headers, the `dense_w4` side file's hash, the memory plan), `arena` (the device block), `load`,
+  `buffers`, `re-layout` (the experts), `stage 2` (conversions after the load), `slots`, `graphs` (CUDA graphs);
+- `load steps (s since the load began):` the load by step, `mapped regions` being the pinning;
+- `nibbler: start`, just before `nibbler: engine`: the whole start from the process's first instruction, in parts
+  (finding the model files, the tokenizer and the GPU, the vision tower, the engine, opening the port).
+
+Four environment variables change the pinning, for timing it on a DGX Spark. They are read at the start, so with
+`start-nibbler.sh` in a terminal they go before it (`NIBBLER_PIN_MODE=alloc ~/.local/share/nibbler/start-nibbler.sh`;
+for the service, in a drop-in, see [Use](#use)):
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `NIBBLER_PIN_MODE` | `register` | `alloc`: one `cudaHostAlloc` per piece, as in 0.4.6 and older |
+| `NIBBLER_PIN_THREADS` | 16 (fewer with fewer CPUs) | the threads that fault the pages in, 1 to 256 |
+| `NIBBLER_PIN_HUGE` | `0` | `1`: asks for transparent huge pages (`MADV_HUGEPAGE`). Under WSL 1.0-1.2 s for 20 GiB instead of 1.7-2.5 s. Off by default: with memory full of the page cache (after copying the model files, say) the kernel may compact memory to make huge pages, which nobody has timed |
+| `NIBBLER_PIN_OVERLAP` | `0` | `1`: pins on a helper thread while the loader reads the weights that go to the GPU's block; the blocks of the n-gram table and the embedding wait for it. Only the faulting-in overlaps: the `cudaHostRegister` call stops the process's other CUDA calls while it runs (lab/pin). Under WSL the reads take minutes, so whether it pays where they take 3 s is not known |
+
+`NIBBLER_TABLES_GPU=1` (`--tables-gpu`) puts the n-gram table and the embedding into the GPU's block instead
+(`cudaMalloc`), so they need no pinning at all. On a DGX Spark both come out of the same memory; whether that starts
+faster, and how it changes the speed, has not been measured there.
+
 ## Video
 
 Video, and pictures in other formats than JPEG, PNG, BMP and GIF, need FFmpeg (`ffmpeg` and `ffprobe`) on the
@@ -341,7 +376,11 @@ What to look at:
   line says `not unified`. If a Spark says `not unified`, the detection is wrong. First report: `unified memory`.
 - **Loading.** The start's `load read path:` line should say `O_DIRECT` (the weights then leave nothing in the page
   cache). The NVMe can read about 11 GiB/s; a load should take seconds, not the minutes it takes under WSL. First
-  report: load 14.3 s, start-up 17.8 s. Second report: 46 s at 0.97 GB/s from a slower disk.
+  report: load 14.3 s, start-up 17.8 s. Second report: 46 s at 0.97 GB/s from a slower disk. Third report
+  ([issue #7](https://github.com/HelgeMagnusKeck/Nibbler/issues/7), 0.4.5): load 9.91 s, of which 6.5 s went into
+  pinning the mapped memory with `cudaHostAlloc` before the first read, and the reads ran at about 13 GB/s. Pinning
+  is done differently since (see [Start time and pinned memory](#start-time-and-pinned-memory)), and the start log
+  now splits the rest of the start into steps.
 - **Pinned memory.** Whether the kernel reserves a large CMA area (`CmaTotal` in `/proc/meminfo`), which pinned
   memory cannot use, and whether `O_DIRECT` reads go straight into CUDA's pinned memory (if not, the load report names
   the stand-in it took). First report: CmaTotal 0, and straight into pinned memory.

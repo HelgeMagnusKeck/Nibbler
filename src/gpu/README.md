@@ -31,7 +31,7 @@ Build: `build.cmd <name> src/gpu` (with `src/json+src/model+src/load+tests/load`
 |---|---|
 | `Arena::create(device_capacity)` | Checks that the share has room (adapter counter; if not, a message for people: GiB needed and free, and "NVIDIA app > System > Advanced > GPU memory (set at least N GB), then restart", N = block + 2.5 GiB in steps of 8, at least 32), then ONE `cudaMalloc` of the whole capacity, written once with `cudaMemset` so Windows commits every page now (21.69 GiB: 0.57 s). Call it before any other device allocation. |
 | `device(bytes, align, tag)` | A bump-allocated piece of that block. Start-up only. |
-| `mapped(bytes, tag)` | A new `cudaHostAlloc(Mapped \| Portable)` allocation: `HostSpan{host, dev, bytes}`. Thread-safe. Never `cudaHostRegister`, never managed memory (lab/memory 2). |
+| `mapped(bytes, tag)` | A new `cudaHostAlloc(Mapped \| Portable)` allocation: `HostSpan{host, dev, bytes}`. Thread-safe. On Windows never `cudaHostRegister`, never managed memory (lab/memory 2); Linux registers (below). |
 | `verify(tolerance = 64 MiB)` | `Placement`: dedicated growth since `create` must equal the block (+- tolerance) and shared growth must not exceed the mapped allocations (+ tolerance). `ok`, the numbers and a report. |
 | `budget()` | One line per allocation tag, device and mapped totals. |
 | `device_base()`, `device_used()`, `device_capacity()`, `mapped_total()`, `allocations()` | |
@@ -98,8 +98,16 @@ Header rule: `.cu` files are C++20 (nvcc), host code is C++23; headers that `.cu
   arena notes its block and mapped allocations, the server's GPU tower its weights, workspace and cache); not what
   CUDA keeps for itself. The server reports it in `GET /health` "memory".
   `adapter_dedicated_used()` is what is in use of the memory above.
-- **`Arena`**: the same block and mapped allocations. `create()` checks the block against the free part of that memory;
-  `verify()` returns `checked = false`, `ok = true` and says why in the report.
+- **`Arena`**: the same block. `create()` checks the block against the free part of that memory; `verify()` returns
+  `checked = false`, `ok = true` and says why in the report. **Mapped allocations are registered**, not
+  `cudaHostAlloc`'ed (issues #6/#7, lab/pin): `mmap` (private, anonymous, `MADV_DONTFORK`), the pages faulted in by up
+  to `NIBBLER_PIN_THREADS` threads (default 16; one thread below 512 MiB), then `cudaHostRegister(Mapped | Portable)`
+  and `cudaHostGetDevicePointer`; freed with `cudaHostUnregister` and `munmap`. 20 GiB under WSL in 1.7-1.9 s against
+  7.0-10.0 s for one `cudaHostAlloc` (A B B A), the GPU's reads of it as fast. Under WSL the device pointer of
+  registered memory is not its host pointer (`CanUseHostPointerForRegisteredMem` 0), so `HostSpan::dev` and `host`
+  differ there. `NIBBLER_PIN_MODE=alloc` brings back `cudaHostAlloc`; `NIBBLER_PIN_HUGE=1` adds `MADV_HUGEPAGE`
+  (WSL: 1.0-1.2 s for 20 GiB; off by default, see docs/linux.md). The mode is read in `create()`, so a wrong value
+  stops the start before the load; `pin_how()` names it for the load report.
 - **`keep_awake`, `high_qos`, `PowerGate`** do nothing (the reasons are in `device_linux.cpp`); the gate is always open.
 - **`pin_launch_thread()`**: hard affinity to a core with the highest `cpu_capacity`, nice -5 if the process may.
 - Measured under WSL (2026-12-19): `gpu_basics` launch to done word median 58 us, p99 137 us (Windows the same day:

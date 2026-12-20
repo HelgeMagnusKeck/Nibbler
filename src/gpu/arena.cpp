@@ -7,6 +7,14 @@
 #include <map>
 
 #ifndef _WIN32
+#include <sys/mman.h>
+
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+
 #include "src/gpu/device_linux.h"
 #endif
 
@@ -14,7 +22,29 @@ namespace fp4::gpu {
 
 namespace {
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+
+#ifndef _WIN32
+// Faults in every page of [p, p + bytes) by writing one byte of it (the kernel hands out zeroed pages), on up to
+// `threads` threads. A single thread does ~2.4 GiB/s under WSL, 16 threads ~18 GiB/s (lab/pin).
+void fault_in(uint8_t* p, size_t bytes, int threads, size_t page) {
+    const size_t min_share = 256ull << 20;   // smaller allocations are not worth a thread
+    const int n = static_cast<int>(std::clamp<size_t>(bytes / min_share, 1, static_cast<size_t>(threads)));
+    auto touch = [p, page](size_t a, size_t b) {
+        for (size_t o = a; o < b; o += page) reinterpret_cast<volatile uint8_t*>(p)[o] = 0;
+    };
+    if (n == 1) {
+        touch(0, bytes);
+        return;
+    }
+    const size_t per = (bytes / n + page - 1) / page * page;
+    std::vector<std::thread> t;
+    t.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i)
+        t.emplace_back(touch, std::min(bytes, per * static_cast<size_t>(i)), std::min(bytes, per * static_cast<size_t>(i + 1)));
+    for (auto& x : t) x.join();
 }
+#endif
+}  // namespace
 
 Result<std::unique_ptr<Arena>> Arena::create(size_t device_capacity) {
     std::unique_ptr<Arena> a(new Arena());
@@ -52,6 +82,24 @@ Result<std::unique_ptr<Arena>> Arena::create(size_t device_capacity) {
     auto pool = detail::memory_pool();
     if (!pool) return std::unexpected(pool.error());
     a->pool_used_before_ = pool->total - pool->free;
+    // How the mapped memory is pinned (arena.h): read once here, so that a wrong value stops the start before the load.
+    if (const char* e = std::getenv("NIBBLER_PIN_MODE"); e && *e) {
+        const std::string_view m = e;
+        if (m != "register" && m != "alloc") return fail("NIBBLER_PIN_MODE: {} (register or alloc)", m);
+        a->pin_register_ = m == "register";
+    }
+    if (const char* e = std::getenv("NIBBLER_PIN_THREADS"); e && *e) {
+        char* end = nullptr;
+        const long n = std::strtol(e, &end, 10);
+        if (*end || n < 1 || n > 256) return fail("NIBBLER_PIN_THREADS: {} (1..256)", e);
+        a->pin_threads_ = static_cast<int>(n);
+    } else {
+        a->pin_threads_ = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 16u));
+    }
+    if (const char* e = std::getenv("NIBBLER_PIN_HUGE"); e && *e) {
+        if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_PIN_HUGE: {} (0 or 1)", e);
+        a->pin_huge_ = std::string_view(e) == "1";
+    }
     if (device_capacity > pool->free)
         return fail("not enough GPU memory: the model needs {:.1f} GiB of GPU memory, but only {:.1f} GiB of the {:.1f} "
                     "GiB are free (other programs hold {:.1f} GiB). Close the other programs that use the memory "
@@ -73,8 +121,22 @@ Result<std::unique_ptr<Arena>> Arena::create(size_t device_capacity) {
 }
 
 Arena::~Arena() {
+#ifdef _WIN32
     for (const Allocation& x : allocations_)
         if (!x.device) cudaFreeHost(x.ptr), note_held(0, -static_cast<int64_t>(x.bytes));
+#else
+    for (const Allocation& x : allocations_) {
+        if (x.device) continue;
+        auto r = std::find_if(registered_.begin(), registered_.end(), [&](const Registered& g) { return g.ptr == x.ptr; });
+        if (r == registered_.end()) {
+            cudaFreeHost(x.ptr);
+        } else {
+            cudaHostUnregister(r->ptr);
+            munmap(r->ptr, r->length);
+        }
+        note_held(0, -static_cast<int64_t>(x.bytes));
+    }
+#endif
     if (base_) cudaFree(base_), note_held(-static_cast<int64_t>(capacity_), 0);
 }
 
@@ -91,6 +153,9 @@ Result<DevSpan> Arena::device(size_t bytes, size_t align, std::string_view tag) 
 }
 
 Result<HostSpan> Arena::mapped(size_t bytes, std::string_view tag) {
+#ifndef _WIN32
+    if (pin_register_) return mapped_registered(bytes, tag);
+#endif
     void* host = nullptr;
     // Outside the lock: a 19 GiB cudaHostAlloc takes seconds, and device() must not wait for it.
     if (auto r = check(cudaHostAlloc(&host, bytes, cudaHostAllocMapped | cudaHostAllocPortable),
@@ -107,6 +172,48 @@ Result<HostSpan> Arena::mapped(size_t bytes, std::string_view tag) {
     note_held(0, static_cast<int64_t>(bytes));
     return HostSpan{host, dev, bytes};
 }
+
+#ifndef _WIN32
+// Anonymous memory, its pages faulted in by several threads, then pinned and mapped for the GPU in one call. The
+// pinning itself (cudaHostRegister) is fast once the pages exist: 0.25-0.4 s for 8 GiB under WSL (lab/pin).
+Result<HostSpan> Arena::mapped_registered(size_t bytes, std::string_view tag) {
+    const size_t page = pin_huge_ ? (2ull << 20) : 4096;
+    const size_t length = (std::max<size_t>(bytes, 1) + page - 1) / page * page;
+    void* host = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (host == MAP_FAILED)
+        return fail("mmap({}, {:.3f} GiB): {} (NIBBLER_PIN_MODE=alloc pins with cudaHostAlloc instead)", tag,
+                    length / kGiB, std::strerror(errno));
+    // Pinned pages of a private mapping would be copied into a child at fork() (the server's children are made
+    // with CLONE_VM and never fork, but nothing should copy 20 GiB by accident).
+    (void)madvise(host, length, MADV_DONTFORK);
+    if (pin_huge_) (void)madvise(host, length, MADV_HUGEPAGE);
+    fault_in(static_cast<uint8_t*>(host), length, pin_threads_, 4096);
+    if (auto r = check(cudaHostRegister(host, length, cudaHostRegisterMapped | cudaHostRegisterPortable),
+                       std::format("cudaHostRegister({}, {:.3f} GiB) (NIBBLER_PIN_MODE=alloc pins with cudaHostAlloc "
+                                   "instead)", tag, length / kGiB));
+        !r) {
+        munmap(host, length);
+        return std::unexpected(r.error());
+    }
+    void* dev = nullptr;
+    if (auto r = check(cudaHostGetDevicePointer(&dev, host, 0), "cudaHostGetDevicePointer"); !r) {
+        cudaHostUnregister(host);
+        munmap(host, length);
+        return std::unexpected(r.error());
+    }
+    std::lock_guard lock(mutex_);
+    allocations_.push_back({std::string(tag), false, host, bytes});
+    registered_.push_back({host, length});
+    note_held(0, static_cast<int64_t>(bytes));
+    return HostSpan{host, dev, bytes};
+}
+
+std::string Arena::pin_how() const {
+    return pin_register_ ? std::format("cudaHostRegister, pages faulted in by up to {} threads{}", pin_threads_,
+                                       pin_huge_ ? ", huge pages asked for" : "")
+                         : std::string("cudaHostAlloc (NIBBLER_PIN_MODE=alloc)");
+}
+#endif
 
 size_t Arena::mapped_total() const {
     std::lock_guard lock(mutex_);

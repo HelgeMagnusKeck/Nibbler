@@ -1003,6 +1003,14 @@ Result<load::LoadPlan> Core::Impl::configure() {
 
 Result<void> Core::Impl::init() {
     const auto t0 = Clock::now();
+    // Where the start's time goes, step by step (issues #6/#7 asked where a DGX Spark's 14 s went beyond the load).
+    std::string steps;
+    double step_at = 0;
+    auto step = [&](const char* what) {
+        const double now = seconds_since(t0);
+        steps += std::format(" {} {:.2f};", what, now - step_at);
+        step_at = now;
+    };
     auto d = gpu::start();
     if (!d) return std::unexpected(d.error());
     dev = *d;
@@ -1017,14 +1025,17 @@ Result<void> Core::Impl::init() {
     auto sm = gpu::system_memory();
     if (!sm) return std::unexpected(sm.error());
     sys = *sm;
+    step("gpu");
     auto plan = configure();
     if (!plan) return std::unexpected(plan.error());
     if (!pool.ok) return std::unexpected(Error{pool.error});   // a sentence for people: no prefix
+    step("plan");
     const size_t weights = plan->device_bytes();
     const size_t mine = block_mine;
     auto a = gpu::Arena::create(weights + mine + (16ull << 20));
     if (!a) return std::unexpected(a.error());   // its messages are for people (the share too small): no prefix
     arena = std::move(*a);
+    step("arena");
     auto st = gpu::Stream::create(dev.priority_greatest);
     if (!st) return std::unexpected(st.error());
     stream = std::move(*st);
@@ -1032,14 +1043,18 @@ Result<void> Core::Impl::init() {
     if (!lw) return fail_with("load", lw.error());
     w = std::move(*lw);
     load_s = w->stats().total_s;
+    step("load");
     FP4_TRY(layout(false, nullptr));
     auto dw = gpu::DoneWord::create(*arena);
     if (!dw) return std::unexpected(dw.error());
     done = *dw;
     FP4_TRY(describe_layers());
+    step("buffers");
     FP4_TRY(relayout());
+    step("re-layout");
     FP4_TRY(convert_stage2());
     if (drafter) FP4_CUDA(kern::draft_rings_clear(rings, -1, stream.get()));
+    step("stage 2");
     auto pl = arena->verify();
     if (!pl) return std::unexpected(pl.error());
     if (!pl->ok) return fail("placement check failed:\n{}", pl->report);
@@ -1071,6 +1086,7 @@ Result<void> Core::Impl::init() {
         FP4_CUDA(cudaEventCreateWithFlags(&ple_ev.join, cudaEventDisableTiming));
     }
 
+    step("slots");
     // graphs (design F3): one per bucket and form, built and uploaded once
     const auto tg = Clock::now();
     size_t nodes_body = 0, nodes_full = 0, nodes_draft = 0, nodes_chunk = 0;
@@ -1163,6 +1179,7 @@ Result<void> Core::Impl::init() {
     }
     FP4_TRY(stream.sync());
     const double graph_s = seconds_since(tg);
+    step("graphs");
 
     report = gpu::describe(dev);
     report += std::format("load {:.2f} s ({:.2f} GB/s), expert re-layout {:.2f} s, start-up total {:.2f} s, graphs {:.2f} s: "
@@ -1171,10 +1188,18 @@ Result<void> Core::Impl::init() {
                           load_s, w->stats().gbps(), relayout_s, seconds_since(t0), graph_s, kBucketCount,
                           g_full[0].nodes(), g_full[kBucketCount - 1].nodes(), nodes_full, nodes_body,
                           nodes_draft, nodes_chunk, opt.debug ? std::format(", debug {} nodes", g_debug.nodes()) : std::string());
+    report += "start steps (s):" + steps + "\n";
+    report += "load steps (s since the load began):" + w->stats().steps() + "\n";
 #ifndef _WIN32
     // Which way the weights came off the disk (O_DIRECT, or what stood in for it): the first thing to look at when a
     // load on a DGX Spark is slow or fills the page cache
     if (!w->stats().read_path.empty()) report += "load read path: " + w->stats().read_path + "\n";
+    // How the ~20 GiB of pinned memory came to be and how long it took (issues #6/#7: 6.5 s of a DGX Spark's load)
+    if (!w->stats().pin_how.empty())
+        report += std::format("load pinning: {}: {:.2f} s{}\n", w->stats().pin_how, w->stats().mapped_alloc_s,
+                              w->stats().pin_how.find("beside") != std::string::npos
+                                  ? std::format(", the reads waited {:.3f} s for it", w->stats().pin_wait_s)
+                                  : std::string());
 #endif
     report += std::format("precision: {}{}{}\n", stage_name(stage2g),
                           null_weight ? " with one weight changed by one ulp (NIBBLER_GATE_NULL)" : "",

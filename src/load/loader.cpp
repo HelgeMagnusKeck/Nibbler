@@ -5,6 +5,11 @@
 #include <cstring>
 #include <deque>
 #include <format>
+#ifndef _WIN32
+#include <atomic>
+#include <cstdlib>
+#include <thread>
+#endif
 
 #include "src/load/convert.h"
 #include "src/load/loader.h"
@@ -43,6 +48,7 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
 
     // 2. Mapped regions. cudaHostAlloc holds the CUDA context while it pins (0.6-2 s for the 19 GiB n-gram
     // table), so a helper thread would not overlap it with the read loop's kernel launches: done here, first.
+#ifdef _WIN32
     for (Region& r : p.regions) {
         if (r.where != Where::mapped) continue;
         auto span = arena.mapped(r.bytes, r.tag);
@@ -53,6 +59,47 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
     }
     st.mapped_alloc_s = seconds(t0, Clock::now());
     mark("mapped regions");
+#else
+    // Linux: the pages are faulted in by threads and then registered (Arena::mapped), and with NIBBLER_PIN_OVERLAP=1
+    // a helper thread does that while the loop below reads the blocks that only fill device regions; the blocks with
+    // a piece in a mapped region wait for it. Off by default: in WSL the reads take minutes, so whether the overlap
+    // pays where they take 3 s (a DGX Spark) is not measured.
+    st.pin_how = arena.pin_how();
+    bool overlap = false;
+    if (const char* e = std::getenv("NIBBLER_PIN_OVERLAP"); e && *e) {
+        if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_PIN_OVERLAP: {} (0 or 1)", e);
+        overlap = std::string_view(e) == "1";
+    }
+    auto pin_all = [&p, &arena, &st]() -> Result<void> {
+        for (Region& r : p.regions) {
+            if (r.where != Where::mapped) continue;
+            auto span = arena.mapped(r.bytes, r.tag);
+            if (!span) return std::unexpected(span.error());
+            r.ptr = span->dev;
+            r.host = span->host;
+            st.mapped_bytes += r.bytes;
+        }
+        return {};
+    };
+    Result<void> pin_result;
+    double pin_end_s = 0;
+    std::atomic<bool> pinned{false};
+    std::jthread helper;   // joined before anything it uses goes out of scope (declared after them)
+    if (!overlap) {
+        FP4_TRY(pin_all());
+        st.mapped_alloc_s = seconds(t0, Clock::now());
+        mark("mapped regions");
+    } else {
+        st.pin_how += ", beside the reads (NIBBLER_PIN_OVERLAP=1)";
+        helper = std::jthread([&] {
+            const auto a = Clock::now();
+            pin_result = pin_all();
+            st.mapped_alloc_s = seconds(a, Clock::now());
+            pin_end_s = seconds(t0, Clock::now());
+            pinned.store(true, std::memory_order_release);
+        });
+    }
+#endif
 
     // 3. The read ring and the piece tables (pinned mapped: the disk writes the ring, the GPU reads both).
     const uint32_t buffers = p.options.slots, block = p.options.block_bytes;
@@ -86,6 +133,34 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
     const size_t n = p.chunks.size();
     size_t next = 0, done = 0;
     uint32_t reading = 0;
+    // The order the chunks are read in: as planned, or with the overlap the device-only chunks first.
+    std::vector<uint32_t> order;
+#ifndef _WIN32
+    size_t first_mapped = n;   // order[first_mapped..] need the mapped regions
+    if (overlap) {
+        order.reserve(n);
+        std::vector<uint32_t> later;
+        for (uint32_t c = 0; c < n; ++c) {
+            bool mapped = false;
+            for (uint32_t k = 0; k < p.chunks[c].pieces && !mapped; ++k)
+                mapped = p.regions[p.pieces[p.chunks[c].first_piece + k].region].where == Where::mapped;
+            (mapped ? later : order).push_back(c);
+        }
+        first_mapped = order.size();
+        order.insert(order.end(), later.begin(), later.end());
+    }
+    // Whether the mapped regions are there; `wait`: wait for the helper if not.
+    auto pins_ready = [&](bool wait) -> Result<bool> {
+        if (!helper.joinable()) return true;
+        if (!wait && !pinned.load(std::memory_order_acquire)) return false;
+        const auto a = Clock::now();
+        helper.join();
+        st.pin_wait_s = seconds(a, Clock::now());
+        FP4_TRY(pin_result);
+        st.marks.emplace_back("mapped regions", pin_end_s);
+        return true;
+    };
+#endif
 
     // Moves buffers whose conversion has finished to the free list; with `block`, waits for the oldest if none is.
     auto reclaim = [&](bool wait_for_one) -> Result<void> {
@@ -106,12 +181,21 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
     };
     auto issue = [&]() -> Result<void> {
         while (reading < in_flight && next < n) {
+#ifndef _WIN32
+            if (next >= first_mapped) {
+                auto ready = pins_ready(reading == 0);   // nothing in flight: the loop has nothing else to wait for
+                if (!ready) return std::unexpected(ready.error());
+                if (!*ready) break;
+            }
+#endif
             if (free_buffers.empty()) FP4_TRY(reclaim(reading == 0));
             if (free_buffers.empty()) break;
             const uint32_t b = free_buffers.front();
             free_buffers.pop_front();
-            const Chunk& c = p.chunks[next];
-            buffer_chunk[b] = static_cast<uint32_t>(next++);
+            const size_t ci = order.empty() ? next : order[next];
+            ++next;
+            const Chunk& c = p.chunks[ci];
+            buffer_chunk[b] = static_cast<uint32_t>(ci);
             FP4_TRY(queue.value()->submit(c.file, c.offset, c.bytes, ring_host + static_cast<size_t>(b) * block, b));
             ++reading;
         }
@@ -153,6 +237,7 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
     st.chunks = static_cast<uint32_t>(n);
 #ifndef _WIN32
     st.read_path = queue.value()->how();
+    FP4_TRY(pins_ready(true));   // no mapped region at all (not so for this model): the helper is still joined
 #endif
     st.marks.emplace_back("last read done", seconds(t0, io_end));
 

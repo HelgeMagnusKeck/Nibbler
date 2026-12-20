@@ -108,7 +108,8 @@ Result<LoadPlan> make_plan(const LoadOptions& options = {});
 struct LoadStats {
     double total_s = 0;          // load(): from the first allocation to the last byte converted
     double io_s = 0;             // first read submitted -> last read completed
-    double mapped_alloc_s = 0;   // cudaHostAlloc of the mapped regions (before the reads: it blocks CUDA meanwhile)
+    double mapped_alloc_s = 0;   // cudaHostAlloc of the mapped regions (before the reads: it blocks CUDA meanwhile);
+                                 // Linux: their pinning (Arena::mapped), before the reads or beside them
     double gpu_wait_s = 0;       // time the read loop waited for a conversion kernel because no buffer was free
     double tail_s = 0;           // after the last read: last kernels + copies of the host constants
     uint64_t read_bytes = 0;
@@ -116,7 +117,10 @@ struct LoadStats {
     uint32_t chunks = 0;
     std::vector<std::pair<const char*, double>> marks;   // seconds since load() began, per step
     std::string read_path;       // Linux: which way the bytes came (ReadQueue::how); empty on Windows, where there is one
+    std::string pin_how;         // Linux: how the mapped memory was pinned (Arena::pin_how), and whether beside the reads
+    double pin_wait_s = 0;       // Linux, pinning beside the reads: how long the read loop waited for it
     double gbps() const { return total_s > 0 ? read_bytes / total_s / 1e9 : 0; }
+    std::string steps() const;   // the marks: " what s;" each
     std::string text() const;
 };
 

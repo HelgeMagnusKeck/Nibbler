@@ -99,6 +99,10 @@ that takes about 10 s; from a DGX Spark's NVMe it should be seconds too.
 | `memory:` | `unified memory: the RAM of /proc/meminfo` (and **not** `not unified`: that would be a wrong guess of Nibbler's; under WSL it is right) |
 | `load ` | the load time and GB/s |
 | `load read path:` | `O_DIRECT`; anything else names what stood in for it and why |
+| `load pinning:` | how the ~20 GiB of pinned memory was made and how long it took (after 0.4.6; issue #7: 6.5 s with `cudaHostAlloc`) |
+| `start steps (s):` | where the engine's start went, step by step (after 0.4.6) |
+| `nibbler: start` | the whole start in parts: model files, tokenizer and GPU, vision tower, engine (after 0.4.6) |
+| `load steps` | the load by step |
 | `memory plan:` | how much it took and from where |
 
 If the server does not start, the last 30 lines of the output are the report.
@@ -150,6 +154,33 @@ for the server at that address.
 A DGX Spark that nobody is logged in to may suspend after about 20 minutes (reported by other users). Start the
 service, leave the machine alone for half an hour, then run `python3 -I spark-check.py --quick` from another machine
 through an SSH session, or locally. Did it still answer?
+
+## 7b. Optional: time the start's pinning
+
+After 0.4.6 the Linux version pins its host memory differently: threads fault the pages in, then one
+`cudaHostRegister` pins them, where 0.4.6 and older take one `cudaHostAlloc` (6.5 s of a 9.9 s load in
+[issue #7](https://github.com/HelgeMagnusKeck/Nibbler/issues/7)). Under WSL the new way is 4-5 times faster; on a
+DGX Spark nobody has timed it yet. Four starts compare the ways; stop each with Ctrl+C once the line
+`nibbler: engine` appears:
+
+```bash
+s=~/.local/share/nibbler/start-nibbler.sh
+$s 2>&1 | tee pin-default.log
+NIBBLER_PIN_MODE=alloc $s 2>&1 | tee pin-alloc.log      # the old way
+NIBBLER_PIN_HUGE=1 $s 2>&1 | tee pin-huge.log           # transparent huge pages
+NIBBLER_PIN_OVERLAP=1 $s 2>&1 | tee pin-overlap.log     # pinning beside the reads
+grep -E '^load|^start steps|^nibbler: start' pin-*.log
+```
+
+The `grep` lines go into the report. If one way is clearly faster, a `python3 -I spark-check.py --quick` against a
+server started that way shows whether it writes as fast (the pinned memory holds the n-gram table, which every
+token reads from). With the source of [section 8](#8-optional-build-from-source-and-run-the-test-programs), the lab
+program `lab_pin` times the pinning alone and how fast the GPU reads the memory afterwards:
+
+```bash
+./build.sh pin lab/pin
+for a in "alloc 20" "reg 20 16 0" "reg 20 16 1" "reg 20 16 0" "alloc 20"; do tools/gpu.sh build/pin/bin/lab_pin $a; done
+```
 
 ## 8. Optional: build from source and run the test programs
 
@@ -206,7 +237,7 @@ the title "DGX Spark test report" and paste:
    server did not start.
 4. The output of `spark-check.py` (its lines are enough; `spark-check.json` if you like).
 5. The exit code after Ctrl+C, and whether the service started and stopped.
-6. If you did them: section 7's result, and section 8's exit codes and `probe.log`.
+6. If you did them: section 7's result, section 7b's lines, and section 8's exit codes and `probe.log`.
 
 Before you post, look for your user name, host name and network addresses in what you paste, and remove them.
 
