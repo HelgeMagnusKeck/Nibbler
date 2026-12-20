@@ -126,6 +126,7 @@ what each setting costs:
 | `pinnedSnapshots` | the snapshot pool | `--snapshots`, the auto rule, `--copy-wide` (entry size) |
 | `pinnedHostTier` | the host tier | `--host-cache-gib` |
 | `pinnedBuffers` | read ring, token history, small buffers | `--ctx` x `--slots` |
+| `hostNgramCache` | the n-gram page cache, plain Windows RAM (not pinned; taken from the free RAM before the pinned memory) | `--ngram-ssd`, `--ngram-cache-mib` |
 | `deviceGraphs` | not in `device`: the CUDA graphs the start builds after the block, an upper bound (0.17 GiB for the 64 GB start, 0.31 GiB for the defaults, 0.46 GiB for 16 slots with `--copy-wide 128` and `--prompt-chunk 16384`; measured 0.12, 0.23 and 0.38 GiB) | `--slots`, `--prompt-chunk`, `--copy-wide`, `--prompt-k8-min` |
 | `deviceHeadroom` | not in `device`: what the driver keeps of the share beyond Windows' counters, 1 GiB (measured 0.5-0.76 GiB on this laptop) | - |
 

@@ -603,7 +603,7 @@ std::string Engine::plan(const Settings& s, double device_before, int port) {
         w.key("engineOther").number(r.engine_parts[engine::kPartOther]);
         w.key("pinned").number(p.pinned_bytes).key("pinnedTables").number(r.pinned_tables);
         w.key("pinnedSnapshots").number(r.pinned_snapshots).key("pinnedHostTier").number(r.pinned_host);
-        w.key("pinnedBuffers").number(r.pinned_buffers);
+        w.key("pinnedBuffers").number(r.pinned_buffers).key("hostNgramCache").number(r.host_ngram_cache);
         w.key("freeShare").number(p.free_share).key("pinnedRoom").number(std::isfinite(p.pinned_room) ? p.pinned_room : -1.0);
         w.end_object();
         w.key("plan").begin_object();

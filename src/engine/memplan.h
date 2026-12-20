@@ -102,6 +102,8 @@ struct PoolAsk {
                                  // room says whether the start would fit with them moved
     double pinned_buffers = 0;   // pinned buffers: the loader's read ring, the token history, the small ones
     double pinned_host = 0;      // the conversation cache's host tier
+    double host_plain = 0;       // plain (pageable) host memory the start takes besides: --ngram-ssd's page cache. It
+                                 // comes out of the free RAM before the pinned memory, not out of the shared segment
     double snapshot_bytes = 0;   // one entry of the snapshot pool (pinned)
     double kv_gib = 0;           // asked: 0 = auto
     int snapshots = -1;          // asked: -1 = auto

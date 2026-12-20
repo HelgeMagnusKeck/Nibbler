@@ -11,6 +11,7 @@
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
@@ -20,7 +21,6 @@
 #include <cstring>
 #include <format>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "src/load/reader.h"
@@ -36,11 +36,64 @@ constexpr int kStageRow = kHeads * kRowBytes;   // 2048: one token's 16 rows in 
 constexpr int kReaders = 32;                    // reader threads (reads in flight at once)
 constexpr int kQueueDepth = 64;                 // overlapped reads in flight from the calling thread
 // Batches up to this many misses are read by the calling thread (overlapped, no thread to wake: a decode round);
-// larger ones by the reader pool (a prompt chunk). NGRAM_POOL_FROM overrides it (tests).
+// larger ones by the reader pool (a prompt chunk). NIBBLER_NGRAM_POOL_FROM overrides it (tests).
 constexpr size_t kPoolFrom = 512;
 constexpr int kMaxPagesPerRow = 2 * kHeads;     // a row may straddle two pages
 
 uint64_t page_key(int file, uint64_t page) { return (static_cast<uint64_t>(file) << 48) | page; }
+
+// page_key -> cache slot: open addressing with linear probing over a fixed table of at least twice the slots (so at
+// most half full), sized once at open. Erasing shifts the entries behind back into the gap, so no tombstones pile up.
+// No allocation after init: prepare() runs on the launch thread every round.
+class PageTable {
+public:
+    static constexpr uint64_t kEmpty = ~0ull;   // never a page_key (file indices are small)
+
+    void init(size_t entries) {
+        const size_t cap = std::bit_ceil(std::max<size_t>(16, 2 * entries));
+        keys_.assign(cap, kEmpty);
+        vals_.assign(cap, -1);
+        mask_ = cap - 1;
+    }
+    int find(uint64_t key) const {
+        for (size_t i = home(key);; i = (i + 1) & mask_) {
+            if (keys_[i] == key) return vals_[i];
+            if (keys_[i] == kEmpty) return -1;
+        }
+    }
+    void insert(uint64_t key, int val) {   // key not present
+        size_t i = home(key);
+        while (keys_[i] != kEmpty) i = (i + 1) & mask_;
+        keys_[i] = key, vals_[i] = val;
+    }
+    void erase(uint64_t key) {
+        size_t i = home(key);
+        while (keys_[i] != key) {
+            if (keys_[i] == kEmpty) return;
+            i = (i + 1) & mask_;
+        }
+        // Backward shift: an entry may move into the gap at i when its home is not in (i, j] (cyclically).
+        for (size_t j = (i + 1) & mask_; keys_[j] != kEmpty; j = (j + 1) & mask_) {
+            const size_t h = home(keys_[j]);
+            if (((j - h) & mask_) >= ((j - i) & mask_)) {
+                keys_[i] = keys_[j], vals_[i] = vals_[j];
+                i = j;
+            }
+        }
+        keys_[i] = kEmpty, vals_[i] = -1;
+    }
+
+private:
+    size_t home(uint64_t k) const {   // a 64-bit mix (murmur3's finalizer): page numbers are dense
+        k ^= k >> 33;
+        k *= 0xff51afd7ed558ccdull;
+        k ^= k >> 33;
+        return static_cast<size_t>(k) & mask_;
+    }
+    std::vector<uint64_t> keys_;
+    std::vector<int> vals_;
+    size_t mask_ = 0;
+};
 
 // One reader's handle on a checkpoint file, opened for unbuffered reads: the pages land in the cache's own buffers and
 // the system's file cache keeps no second copy (on the DGX Spark that copy would come out of the GPU's memory).
@@ -127,7 +180,14 @@ struct NgramSsd::Impl {
     uint8_t* bufs = nullptr;   // [slots][4096], 4 KiB aligned (unbuffered reads land here directly)
     size_t hand = 0;
     uint32_t epoch = 0;
-    std::unordered_map<uint64_t, int> where;   // page_key -> slot
+    PageTable where;   // page_key -> slot
+    int batch = 1;     // rows per batch in prepare(): small enough that their pages always fit the cache
+
+    // One batch's copies out of the cache into the staging buffer (both pages of a row that spans two); sized at open
+    struct Part {
+        int slot, in_page, dst, len;
+    };
+    std::vector<Part> parts;
 
     // The readers: unbuffered synchronous reads from a pool of threads, each with its own handles (Windows
     // serializes synchronous I/O on one file object; one thread issuing overlapped reads reached ~25K reads/s
@@ -270,20 +330,20 @@ struct NgramSsd::Impl {
     Result<int> want(int file, uint64_t page, NgramSsdTotals& d) {
         ++d.last_requested;
         const uint64_t key = page_key(file, page);
-        if (auto it = where.find(key); it != where.end()) {
-            Slot& s = slots[static_cast<size_t>(it->second)];
+        if (const int at = where.find(key); at >= 0) {
+            Slot& s = slots[static_cast<size_t>(at)];
             s.epoch = epoch;
             s.clock = true;
             ++d.last_hit;
-            return it->second;
+            return at;
         }
         const int v = victim();
         if (v < 0) return fail("ngram-ssd: the page cache is too small for one batch");
         Slot& s = slots[static_cast<size_t>(v)];
         if (s.key != ~0ull) where.erase(s.key);
         s = Slot{key, epoch, true};
-        where[key] = v;
-        misses.push_back({v, file, page});
+        where.insert(key, v);
+        misses.push_back({v, file, page});   // within the capacity reserved at open
         ++d.last_reads;
         return v;
     }
@@ -350,7 +410,12 @@ Result<std::unique_ptr<NgramSsd>> NgramSsd::open(const model::TensorIndex& idx, 
         }
     const size_t nslots = static_cast<size_t>(cache_mib) * (1u << 20) / kPageBytes;
     m.slots.assign(nslots, Impl::Slot{});
-    m.where.reserve(nslots);
+    m.where.init(nslots);
+    // Batches small enough that their pages always fit the cache next to the reads in flight; a batch needs at most
+    // kMaxPagesPerRow pages and copies per row, so parts and misses never grow after this.
+    m.batch = static_cast<int>(std::max<size_t>(1, nslots / kMaxPagesPerRow / 2));
+    m.parts.reserve(static_cast<size_t>(m.batch) * kMaxPagesPerRow);
+    m.misses.reserve(static_cast<size_t>(m.batch) * kMaxPagesPerRow);
     m.bufs = alloc_pages(nslots * kPageBytes);
     if (!m.bufs) return fail("ngram-ssd: cannot allocate {} MiB of page cache", cache_mib);
     // Commit the cache now: a fresh page faults on its first read (~1 s per GiB here), which would land on the first prompt.
@@ -358,7 +423,7 @@ Result<std::unique_ptr<NgramSsd>> NgramSsd::open(const model::TensorIndex& idx, 
     auto q = load::ReadQueue::open(m.paths, kQueueDepth);
     if (!q) return std::unexpected(q.error());
     m.queue = std::move(*q);
-    if (const char* e = std::getenv("NGRAM_POOL_FROM")) m.pool_from = static_cast<size_t>(std::max(1, std::atoi(e)));
+    if (const char* e = std::getenv("NIBBLER_NGRAM_POOL_FROM")) m.pool_from = static_cast<size_t>(std::max(1, std::atoi(e)));
     for (size_t r = 0; r < kReaders; ++r) m.threads.emplace_back([&m, r] { m.worker(r); });
     return s;
 }
@@ -368,13 +433,8 @@ Result<void> NgramSsd::prepare(const ple::Row* rows, int n, uint8_t* staging) {
     if (n < 0) return fail("ngram-ssd: {} rows", n);
     NgramSsdTotals d{};
     const auto t0 = Clock::now();
-    // Batches small enough that their pages always fit the cache next to the reads in flight.
-    const int batch = static_cast<int>(std::max<size_t>(1, m.slots.size() / kMaxPagesPerRow / 2));
-    struct Part {
-        int slot, in_page, dst, len;
-    };
-    std::vector<Part> parts;
-    parts.reserve(static_cast<size_t>(std::min(n, batch)) * kHeads + 64);
+    const int batch = m.batch;
+    std::vector<Impl::Part>& parts = m.parts;
     uint64_t g[kHeads];
     for (int j0 = 0; j0 < n; j0 += batch) {
         const int j1 = std::min(n, j0 + batch);
@@ -413,7 +473,7 @@ Result<void> NgramSsd::prepare(const ple::Row* rows, int n, uint8_t* staging) {
         }
         m.misses.clear();
         // 3. Assemble the batch's rows.
-        for (const Part& p : parts)
+        for (const Impl::Part& p : parts)
             std::memcpy(staging + p.dst, m.bufs + static_cast<size_t>(p.slot) * kPageBytes + p.in_page, static_cast<size_t>(p.len));
     }
     d.last_wait_us = static_cast<uint64_t>(std::chrono::duration<double, std::micro>(Clock::now() - t0).count());

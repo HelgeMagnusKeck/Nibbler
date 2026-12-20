@@ -992,6 +992,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
     ask.tables_movable = plan->options.tables_device ? 0.0 : static_cast<double>(plan->table_bytes());
     ask.pinned_buffers = pinned_buffers;
     ask.pinned_host = host_gib * kGiB;
+    ask.host_plain = opt.ngram_ssd ? static_cast<double>(opt.ngram_cache_mib) * 1048576.0 : 0.0;   // the page cache
     ask.snapshot_bytes = static_cast<double>(snap_bytes);
     ask.kv_gib = opt.kv_gib > 0 ? opt.kv_gib : 0.0;
     ask.snapshots = snap_auto ? -1 : opt.snapshots;
@@ -4463,6 +4464,7 @@ bool Core::plan(const CoreOptions& options, double device_before, const SystemMe
     r.device_before = device_before;
     r.device_graphs = m.graph_bytes;
     r.pinned_tables = m.pinned_tables, r.pinned_buffers = m.pinned_buffers, r.pinned_host = m.host_gib * kGiB;
+    r.host_ngram_cache = m.opt.ngram_ssd ? static_cast<double>(m.opt.ngram_cache_mib) * 1048576.0 : 0.0;
     r.pinned_snapshots = static_cast<double>(m.pool.snapshots) * static_cast<double>(m.snap_bytes);
     r.kv_tokens = m.pool.kv_pages * 256;
     r.max_context = m.opt.max_context, r.slots = m.opt.slots;

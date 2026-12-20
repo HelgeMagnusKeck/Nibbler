@@ -1,7 +1,7 @@
 // ngram_ssd_tests - the PLE n-gram table on the SSD (--ngram-ssd, src/engine/README "N-gram table on the SSD").
 //
 //   ngram_ssd_tests cpu [--model-dir DIR]
-//     No GPU. Tokenizes real text (this repo's docs), and for every token checks that the 16 rows NgramSsd::prepare
+//     No GPU. Tokenizes real text (src/engine's sources), and for every token checks that the 16 rows NgramSsd::prepare
 //     stages are byte for byte the rows read straight from the checkpoint file at the spec 06 4.1 row numbers. Runs
 //     with a large cache (cold, then warm: all hits) and with a 64 MiB cache (many batches, evictions).
 //
@@ -48,7 +48,7 @@ bool read_at(const fs::path& file, uint64_t offset, void* dst, size_t bytes) {
     return static_cast<size_t>(f.gcount()) == bytes;
 }
 
-// Real text, tokenized: this repo's design docs (read-only).
+// Real text, tokenized: the .cpp and .h files of src/engine, sorted by name (read-only; always in the tree).
 bool real_tokens(const std::string& model_dir, size_t want, std::vector<int32_t>& ids) {
     text::Tokenizer tok;
     std::string err;
@@ -57,8 +57,8 @@ bool real_tokens(const std::string& model_dir, size_t want, std::vector<int32_t>
         return false;
     }
     std::vector<fs::path> files;
-    for (const auto& e : fs::recursive_directory_iterator(fs::path(FP4_REPO_DIR) / "docs"))
-        if (e.is_regular_file() && e.path().extension() == ".md") files.push_back(e.path());
+    for (const auto& e : fs::directory_iterator(fs::path(FP4_REPO_DIR) / "src" / "engine"))
+        if (e.is_regular_file() && (e.path().extension() == ".cpp" || e.path().extension() == ".h")) files.push_back(e.path());
     std::sort(files.begin(), files.end());
     for (const fs::path& p : files) {
         std::ifstream f(p, std::ios::binary);
@@ -149,7 +149,7 @@ int cpu(const std::string& model_dir) {
         if (!(*s)->prepare(rows.data(), static_cast<int>(n / 2), got.data())) return std::printf("ERROR: warm-up\n"), 1;
         std::vector<double> us;
         uint64_t reads = 0;
-        const int gap_ms = std::getenv("NGRAM_GAP_MS") ? std::atoi(std::getenv("NGRAM_GAP_MS")) : 0;   // a GPU round between calls
+        const int gap_ms = std::getenv("NIBBLER_NGRAM_GAP_MS") ? std::atoi(std::getenv("NIBBLER_NGRAM_GAP_MS")) : 0;   // a GPU round between calls
         for (size_t j = n / 2; j + 16 <= n && us.size() < 150; j += 16) {
             if (gap_ms > 0) {   // spin like the launch thread waiting for the done word
                 const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(gap_ms);

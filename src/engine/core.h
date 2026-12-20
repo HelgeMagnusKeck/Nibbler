@@ -414,6 +414,7 @@ struct MemoryReport {
     double device_before = 0;       // as given: what the server takes before the engine (the vision tower)
     double device_graphs = 0;       // the CUDA graphs the start builds after the block (an estimate; memplan.h)
     double pinned_tables = 0, pinned_snapshots = 0, pinned_buffers = 0, pinned_host = 0;
+    double host_ngram_cache = 0;    // --ngram-ssd's page cache: plain Windows RAM, not pinned (0 without the option)
     int kv_tokens = 0;              // the KV pool's tokens (all slots together)
     int max_context = 0, slots = 0;
 };
