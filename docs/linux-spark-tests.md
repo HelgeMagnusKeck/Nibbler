@@ -168,7 +168,7 @@ s=~/.local/share/nibbler/start-nibbler.sh
 $s 2>&1 | tee pin-default.log
 NIBBLER_PIN_MODE=alloc $s 2>&1 | tee pin-alloc.log      # the old way
 NIBBLER_PIN_HUGE=1 $s 2>&1 | tee pin-huge.log           # transparent huge pages
-NIBBLER_PIN_OVERLAP=1 $s 2>&1 | tee pin-overlap.log     # pinning beside the reads
+NIBBLER_PIN_OVERLAP=0 $s 2>&1 | tee pin-first.log       # pinning before the reads (0.4.7's default)
 grep -E '^load|^start steps|^nibbler: start' pin-*.log
 ```
 

@@ -105,7 +105,7 @@ private:
         std::vector<std::pair<int, int>> snaps;     // (position, pool entry), ascending
         uint64_t stamp = 0;
         std::string salt;                           // cache_salt of its requests (empty: none)
-        bool branched = false;                      // a request branched off it (Stats::evictions_branched)
+        bool branched = false;                      // a request branched off it: evicted first (lru), Stats
     };
     int new_conv();
     bool save(int conv, int pos, bool staged, std::string* error);

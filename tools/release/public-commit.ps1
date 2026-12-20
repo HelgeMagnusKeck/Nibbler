@@ -77,15 +77,15 @@ if ($Clone) {
 & robocopy $tree $pub /MIR /XD .git /NFL /NDL /NJH /NJS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { Say "robocopy failed (exit $LASTEXITCODE). Folder: $Work" Red; exit 1 }
 
-# 4. The commit, with the source commit's file modes and the author of the public history's last commit (a GitHub
-# noreply address only)
+# 4. The commit, with the source commit's file modes and the author of the public history's last commit that is not a
+# merge (a GitHub noreply address only; the owner's pull request merges carry the address GitHub has for the account)
 & git -C $pub add -A
 $modes = Set-SourceModes (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) $Commit $pub
 if ($null -eq $modes) { Say "Setting the file modes failed. Folder: $Work" Red; exit 1 }
 foreach ($m in $modes) { Say "  mode $m" }
 if (-not (& git -C $pub status --porcelain)) { Say 'The public repository already has this tree: nothing to commit.' Yellow; exit 0 }
-$name = (& git -C $pub log -1 --format=%an | Out-String).Trim()
-$mail = (& git -C $pub log -1 --format=%ae | Out-String).Trim()
+$name = (& git -C $pub log -1 --no-merges --format=%an | Out-String).Trim()
+$mail = (& git -C $pub log -1 --no-merges --format=%ae | Out-String).Trim()
 if ($mail -notlike '*@users.noreply.github.com') {
     Say "The last public commit's author address is not a GitHub noreply address; not committing. Folder: $Work" Red; exit 1
 }

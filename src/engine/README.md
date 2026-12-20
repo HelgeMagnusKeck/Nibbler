@@ -105,7 +105,8 @@ The Generator writes them itself, in the same pass, as forced rows:
   move to the slot); otherwise it is forked (pages shared, the partial page copied). Without a match the slot is
   reset.
 - `snapshot`, `close` (the conversation becomes idle, with a snapshot at the end of the reply), `drop`.
-- `make_room(pages)`: LRU eviction of idle conversations when the KV pool or the snapshot pool runs out.
+- `make_room(pages)`: LRU eviction of idle conversations when the KV pool or the snapshot pool runs out; conversations a
+  later request branched off (older versions of one that went on) go first (issue #6).
 - `prepare`, `wait_copies`: the host tier (option, default off; see "Host tier"): evicted conversations go to pinned
   Windows RAM and come back by copies before a request's `find`/`open`.
 - Exact by F4: a resumed slot holds the bits of a fresh read (the cache identity test).

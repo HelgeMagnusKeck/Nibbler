@@ -292,7 +292,7 @@ room), `snapshots_used` / `snapshots` (the pool), `snapshots_taken`, `host_conve
 `host_restores`, and why (issue #6): `takeovers` / `forks` (hits that continued an idle conversation in place / that
 branched off one, which stays as it was), `evictions_snapshots` / `evictions_pages` (for a snapshot entry / for KV
 pages) and `evictions_branched` (of those, conversations a later request had branched off: older versions of a
-conversation that went on, wanted again only by a request that goes back to the older version), `snapshots_thinned`
+conversation that went on, wanted again only by a request that goes back to the older version; since 0.4.8 they go first), `snapshots_thinned`
 (older snapshots a conversation let go). A pool that stays full while `evictions` climb, and not mostly
 `evictions_branched`, wants more snapshots or a larger KV pool. The FakeEngine fills the ones its small cache has
 (lookups, hits, tokens_reused, evictions, conversations). `/slots` stays llama.cpp's array of slots: the counters belong
