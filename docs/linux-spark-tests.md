@@ -99,9 +99,9 @@ that takes about 10 s; from a DGX Spark's NVMe it should be seconds too.
 | `memory:` | `unified memory: the RAM of /proc/meminfo` (and **not** `not unified`: that would be a wrong guess of Nibbler's; under WSL it is right) |
 | `load ` | the load time and GB/s |
 | `load read path:` | `O_DIRECT`; anything else names what stood in for it and why |
-| `load pinning:` | how the ~20 GiB of pinned memory was made and how long it took (after 0.4.6; issue #7: 6.5 s with `cudaHostAlloc`) |
-| `start steps (s):` | where the engine's start went, step by step (after 0.4.6) |
-| `nibbler: start` | the whole start in parts: model files, tokenizer and GPU, vision tower, engine (after 0.4.6) |
+| `load pinning:` | how the ~20 GiB of pinned memory was made and how long it took (since 0.4.7; issue #7: 6.5 s with `cudaHostAlloc`) |
+| `start steps (s):` | where the engine's start went, step by step (since 0.4.7) |
+| `nibbler: start` | the whole start in parts: model files, tokenizer and GPU, vision tower, engine (since 0.4.7) |
 | `load steps` | the load by step |
 | `memory plan:` | how much it took and from where |
 
@@ -157,7 +157,7 @@ through an SSH session, or locally. Did it still answer?
 
 ## 7b. Optional: time the start's pinning
 
-After 0.4.6 the Linux version pins its host memory differently: threads fault the pages in, then one
+Since 0.4.7 the Linux version pins its host memory differently: threads fault the pages in, then one
 `cudaHostRegister` pins them, where 0.4.6 and older take one `cudaHostAlloc` (6.5 s of a 9.9 s load in
 [issue #7](https://github.com/HelgeMagnusKeck/Nibbler/issues/7)). Under WSL the new way is 4-5 times faster; on a
 DGX Spark nobody has timed it yet. Four starts compare the ways; stop each with Ctrl+C once the line

@@ -36,16 +36,21 @@ RTX Spark N1X laptops) and on **Linux** (the NVIDIA DGX Spark, whose GB10 is the
 > Qwen's official Qwen4-35B-A3B. It is the default for new installations, and on Nibbler's quality set it scores the
 > same as the RadixArk checkpoint Nibbler was built on ([The model files](#the-model-files)).
 
-> **New in 0.4.6: the stock DGX OS driver is enough.** The Linux build now uses CUDA 13.0, so a DGX Spark runs
-> Nibbler on DGX OS's own driver 580: no manual driver upgrade, no Secure Boot change. The installer checks the driver
-> and says plainly what is missing; the start scripts show the address other machines can use when Nibbler listens
-> on the network. Nibbler for Linux on the DGX Spark came in 0.4.4 (`Nibbler-<version>-linux-arm64.tar.gz`,
-> [Linux (DGX Spark)](#linux-dgx-spark), [docs/linux.md](docs/linux.md)); two DGX Spark owners have run 0.4.5: all
-> checks passed, writing 176 tok/s, reading 32K 5,846 tok/s, four requests at once 375 tok/s
-> ([docs/linux.md](docs/linux.md#the-first-run-on-a-dgx-spark)). A third owner built 0.4.5 with CUDA 13.0 and the
-> compiler fix 0.4.6 carries and ran it on the stock driver 580: all checks passed, writing 195 tok/s, reading 32K
-> 6,282 tok/s. The 0.4.6 package itself has not been run on a Spark yet: a report is welcome
-> ([test page](docs/linux-spark-tests.md): about an hour, and a report to paste into an issue).
+> **New in 0.4.7: 64 GB machines, many agents, faster Linux starts.**
+> - **64 GB:** the CUDA graphs no longer take an extra 0.87 GiB of thread stack, and `--plan` now counts the graphs
+>   and the driver's headroom, so it says "does not fit" before a start instead of failing during it. The share advice
+>   stays within the NVIDIA app's cap (3/4 of installed memory: 48 GB on 64). A 64 GB Surface Laptop Ultra runs
+>   pictures, 80K tokens of context and 140-200 tok/s ([docs/memory.md](docs/memory.md)).
+> - **Many agents:** more resume points by default (8 per slot), on Linux a conversation cache that holds every
+>   slot's context (up to 64 GiB), `--prompt-slice-ms` for agents' first tokens, cache counts in `/metrics`
+>   ([docs/linux.md](docs/linux.md#many-agents-long-contexts)).
+> - **Linux starts:** the ~20 GiB of pinned memory is made by several threads (4-5x faster under WSL), and the start
+>   log says where the time goes ([docs/linux.md](docs/linux.md#start-time-and-pinned-memory)).
+> - `cache_prompt: false` now reads cold and keeps nothing, as in llama.cpp.
+>
+> Since 0.4.6 the Linux build uses CUDA 13.0, so a DGX Spark runs Nibbler on DGX OS's own driver 580
+> ([Linux (DGX Spark)](#linux-dgx-spark)). Three DGX Spark owners have run Nibbler; the 0.4.7 package has not been run
+> on a Spark yet: a report is welcome ([test page](docs/linux-spark-tests.md)).
 
 Nibbler serves **Qwen4-35B-A3B** (the 4-bit NVFP4 checkpoint) with the **DFlash 2** drafter, and nothing else. It
 is built for **one chip**: the NVIDIA N1X of the Surface Laptop Ultra (Blackwell GPU, sm_121a, 48 SMs, 128 GB
@@ -505,7 +510,7 @@ been tried yet.
 | --- | --- | --- |
 | Surface Laptop Ultra (NVIDIA RTX Spark N1X) | **tested** | **run by one user** (0.4.5, small settings: below) |
 | Other RTX Spark (N1X) laptops | not tested | not tested, could work |
-| NVIDIA DGX Spark (GB10) | **run by three users** (0.4.5, the Linux version, [docs/linux.md](docs/linux.md)); one of them on the stock driver 580 with their own CUDA 13.0 build; the 0.4.6 package not yet: [please test it](docs/linux-spark-tests.md) | - |
+| NVIDIA DGX Spark (GB10) | **run by three users** (0.4.5, the Linux version, [docs/linux.md](docs/linux.md)); one of them on the stock driver 580 with their own CUDA 13.0 build; the 0.4.7 package not yet: [please test it](docs/linux-spark-tests.md) | - |
 
 **What every machine needs:**
 - **Windows 11 on Arm, or DGX OS on the DGX Spark.** Nibbler is a Windows program (Win32 API, MSVC Arm64) with a Linux
@@ -579,7 +584,7 @@ driver 580 runs; a newer driver runs it too. No driver upgrade by hand, no chang
 the driver and its CUDA version, and the installer checks it. 0.4.5 was built with CUDA 13.5 and refused to start on
 driver 580; one owner updated the driver to R620 by hand (Secure Boot off) and it ran
 ([docs/linux.md](docs/linux.md#the-first-run-on-a-dgx-spark)). Another owner built 0.4.5 with CUDA 13.0 and the
-compiler fix 0.4.6 carries and ran it on the stock driver 580.142: all checks passed. The 0.4.6 package itself has not
+compiler fix 0.4.6 carries and ran it on the stock driver 580.142: all checks passed. The 0.4.7 package itself has not
 been run on a DGX Spark yet: a report is welcome.
 
 Download `Nibbler-<version>-linux-arm64.tar.gz` from the [releases](https://github.com/HelgeMagnusKeck/Nibbler/releases),

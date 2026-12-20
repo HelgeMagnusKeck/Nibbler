@@ -138,8 +138,8 @@ The settings.json keys (all optional; `start-nibbler.sh` and `start-nibbler.ps1`
 | Key | Option | What it does | For 8 agents to 256K |
 | --- | --- | --- | --- |
 | `kv8` | `--kv8` | the cache as 8-bit codes: twice the tokens in the same memory, reads a little faster | `true` |
-| `kvGib` | `--kv-gib G` | the cache's size; absent: auto. On Linux, in servers after 0.4.6, auto takes every slot's whole context and a quarter more (at most 64 GiB, keeping 10 GiB free for other programs): 8 x 256K with kv8 29 GiB, 2.67M tokens (before: 16 GiB, 1.47M) | absent, or 32 |
-| `snapshots` | `--snapshots N` | resume points (74.4 MiB of memory each, up to 4 per conversation); a full pool drops whole idle conversations, whose next turn reads everything again. Absent: auto; in servers after 0.4.6 8 per slot when the cache is larger than 4 GiB (at least 64, at most 128), half as many again with `snapStride` (8 slots: 96) | absent, or 96 |
+| `kvGib` | `--kv-gib G` | the cache's size; absent: auto. On Linux, since 0.4.7, auto takes every slot's whole context and a quarter more (at most 64 GiB, keeping 10 GiB free for other programs): 8 x 256K with kv8 29 GiB, 2.67M tokens (before: 16 GiB, 1.47M) | absent, or 32 |
+| `snapshots` | `--snapshots N` | resume points (74.4 MiB of memory each, up to 4 per conversation); a full pool drops whole idle conversations, whose next turn reads everything again. Absent: auto; since 0.4.7 8 per slot when the cache is larger than 4 GiB (at least 64, at most 128), half as many again with `snapStride` (8 slots: 96) | absent, or 96 |
 | `snapStride` | `--snap-stride N` | long reads also keep a snapshot every N tokens and where a prompt leaves the cached part | 32768 |
 | `promptSliceMs` | `--prompt-slice-ms N` | while others write, a prompt read goes on for up to N ms between two of their rounds (0, the default: a 20th of a prompt chunk per round) | 600 |
 | `ctx`, `slots` | `--ctx`, `--slots` | context per conversation, requests at once | 262144, 8 |
@@ -178,7 +178,7 @@ whole context, without setting `kvGib` or `snapshots`.
 A start pins about 25 GiB of host memory that the GPU reads: the n-gram table and the embedding (20.3 GiB), the
 snapshot pool and the loader's buffers. In 0.4.6 and older each piece is one `cudaHostAlloc`, which pins at about
 3 GiB/s on a DGX Spark ([issue #7](https://github.com/HelgeMagnusKeck/Nibbler/issues/7): 6.5 s of a 9.9 s load)
-and at 0.75-2.9 GiB/s under WSL, one thread zeroing and pinning page by page. After 0.4.6 the Linux version maps the
+and at 0.75-2.9 GiB/s under WSL, one thread zeroing and pinning page by page. Since 0.4.7 the Linux version maps the
 memory, lets up to 16 threads fault its pages in, and pins it with one `cudaHostRegister`. Under WSL that pins
 20 GiB in 1.7-1.9 s instead of 7.0-10.0 s (A B B A, [lab/pin](../lab/pin/README.md)), and the GPU reads the memory
 as fast as before. Windows keeps `cudaHostAlloc`.

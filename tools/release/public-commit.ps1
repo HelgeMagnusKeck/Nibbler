@@ -50,7 +50,7 @@ if (-not $Work) { $Work = Join-Path $env:TEMP ('nibbler-public-' + [guid]::NewGu
 if (Test-Path -LiteralPath $Work) { Say "$Work exists; give a new folder." Red; exit 1 }
 New-Item -ItemType Directory -Path $Work | Out-Null
 $tree = Join-Path $Work 'export'
-$clone = if ($Clone) { $Clone } else { Join-Path $Work 'public' }
+$pub = if ($Clone) { $Clone } else { Join-Path $Work 'public' }
 
 # 1. The cleaned tree, in a process of its own (its exit code is the export's verdict)
 $shell = (Get-Process -Id $PID).Path
@@ -62,38 +62,38 @@ if ($LASTEXITCODE -ne 0) { Say "export.ps1 failed (exit $LASTEXITCODE); nothing 
 
 # 2. The public repository as it is now, on -Branch (made from the default branch when GitHub has none yet)
 if ($Clone) {
-    $on = (& git -C $clone rev-parse --abbrev-ref HEAD | Out-String).Trim()
-    if ($on -ne $Branch) { Say "$clone is on '$on', not '$Branch'. Folder: $Work" Red; exit 1 }
+    $on = (& git -C $pub rev-parse --abbrev-ref HEAD | Out-String).Trim()
+    if ($on -ne $Branch) { Say "$pub is on '$on', not '$Branch'. Folder: $Work" Red; exit 1 }
 } else {
-    & git clone -q $Remote $clone
+    & git clone -q $Remote $pub
     if ($LASTEXITCODE -ne 0) { Say "git clone $Remote failed. Folder: $Work" Red; exit 1 }
-    & git -C $clone ls-remote --exit-code --heads origin $Branch | Out-Null
-    if ($LASTEXITCODE -eq 0) { & git -C $clone checkout -q -B $Branch "origin/$Branch" }
-    else { & git -C $clone checkout -q -b $Branch }
+    & git -C $pub ls-remote --exit-code --heads origin $Branch | Out-Null
+    if ($LASTEXITCODE -eq 0) { & git -C $pub checkout -q -B $Branch "origin/$Branch" }
+    else { & git -C $pub checkout -q -b $Branch }
     if ($LASTEXITCODE -ne 0) { Say "git checkout $Branch failed. Folder: $Work" Red; exit 1 }
 }
 
 # 3. The clone's files become the export's (added, changed and deleted files; .git stays)
-& robocopy $tree $clone /MIR /XD .git /NFL /NDL /NJH /NJS /NP | Out-Null
+& robocopy $tree $pub /MIR /XD .git /NFL /NDL /NJH /NJS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { Say "robocopy failed (exit $LASTEXITCODE). Folder: $Work" Red; exit 1 }
 
 # 4. The commit, with the source commit's file modes and the author of the public history's last commit (a GitHub
 # noreply address only)
-& git -C $clone add -A
-$modes = Set-SourceModes (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) $Commit $clone
+& git -C $pub add -A
+$modes = Set-SourceModes (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) $Commit $pub
 if ($null -eq $modes) { Say "Setting the file modes failed. Folder: $Work" Red; exit 1 }
 foreach ($m in $modes) { Say "  mode $m" }
-if (-not (& git -C $clone status --porcelain)) { Say 'The public repository already has this tree: nothing to commit.' Yellow; exit 0 }
-$name = (& git -C $clone log -1 --format=%an | Out-String).Trim()
-$mail = (& git -C $clone log -1 --format=%ae | Out-String).Trim()
+if (-not (& git -C $pub status --porcelain)) { Say 'The public repository already has this tree: nothing to commit.' Yellow; exit 0 }
+$name = (& git -C $pub log -1 --format=%an | Out-String).Trim()
+$mail = (& git -C $pub log -1 --format=%ae | Out-String).Trim()
 if ($mail -notlike '*@users.noreply.github.com') {
     Say "The last public commit's author address is not a GitHub noreply address; not committing. Folder: $Work" Red; exit 1
 }
-& git -C $clone -c "user.name=$name" -c "user.email=$mail" commit -q -m $Message
+& git -C $pub -c "user.name=$name" -c "user.email=$mail" commit -q -m $Message
 if ($LASTEXITCODE -ne 0) { Say "git commit failed. Folder: $Work" Red; exit 1 }
 
-& git -C $clone --no-pager show --stat --format='%h %an <%ae>%n%n%B' HEAD
+& git -C $pub --no-pager show --stat --format='%h %an <%ae>%n%n%B' HEAD
 Say ''
-Say "Ready, NOT pushed: $clone" Green
-Say "To publish: git -C `"$clone`" push origin $Branch  (main only by the owner's pull request)"
+Say "Ready, NOT pushed: $pub" Green
+Say "To publish: git -C `"$pub`" push origin $Branch  (main only by the owner's pull request)"
 Say "Then delete $Work."
