@@ -12,8 +12,11 @@ pwsh -File tools\release\package.ps1 -Version 0.4.6   # side file and tokenizer 
 ```
 
 `build-release.ps1` fails when the exe has no vision tower (src/vision missing from the build). `package.ps1` makes
-`build\release\Nibbler-<version>-win-arm64.zip` and `SHA256SUMS`; `package.json` lists the files of `bin\`, which the
-installer requires. It refuses to zip when:
+`build\release\Nibbler-<version>-win-arm64.zip` and `build\release\SHA256SUMS` beside it, the zip's checksum for the
+release page (`sha256sum -c SHA256SUMS` checks the download). It keeps the lines of other files in that folder, so the
+Linux tar.gz copied there with its line from package.sh's `SHA256SUMS` stays listed; lines of files that are gone
+are dropped. Inside the zip a second `SHA256SUMS` lists every file of the package. `package.json` lists the files of
+`bin\`, which the installer requires. It refuses to zip when:
 - the exe needs a DLL that is neither Windows' own nor in the package (dumpbin; it would take only a CUDA DLL that
   NVIDIA lets an application ship, unchanged and signed, and none is needed since 2026-12-11);
 - the exe imports the Visual C++ runtime;
@@ -26,6 +29,11 @@ Linux (in WSL or on the DGX Spark):
 tools/release/build-release.sh    # <build root>/relbuild/bin/nibbler: NIBBLER_RELEASE, no private strings
 tools/release/package.sh          # <build root>/release/Nibbler-<version>-linux-arm64.tar.gz and SHA256SUMS
 ```
+
+As on Windows, `SHA256SUMS` beside the tar.gz holds its checksum (and keeps the lines of other files in the folder),
+and the one inside lists the package's files. `package.json`'s `commit` comes from git; in a work tree that Git for
+Windows made (`git worktree add`, a `.git` file naming the repository by a `C:/...` path, which git under WSL cannot
+follow) package.sh maps that path to `/mnt/c/...` and asks git there.
 
 `package.sh` takes the tokenizer for its smoke test from `NIBBLER_MODEL_DIR` or `NIBBLER_MODELS`. It refuses to make
 the archive when the program needs a shared library other than glibc's, `libcurl.so.4` and `libcuda.so.1`, has an
@@ -54,7 +62,12 @@ There is no permanent copy of the public tree on the build machine. The script w
 - `export.ps1` writes the tracked files of `master` with this machine's paths replaced and `tests\text\golden.bin`
   rebuilt. It fails if a private string is left; the private strings come from the machine at run time: the user
   name, git's email and its domain, LAN addresses.
-- A fresh clone of the public repository takes that tree over (added, changed and deleted files).
+- A fresh clone of the public repository, on the branch `development` (`-Branch`; made from `main` when it does not
+  exist yet), takes that tree over (added, changed and deleted files). `main` changes only by the owner's pull
+  request from `development`.
+- One commit per fix: run the script once per merged fix with `-Commit <that merge>` and a message naming it (and
+  "Fixes #N" for a GitHub issue), the second and later runs with `-Clone <the public folder of the first>`, so the
+  commits stack and go out with one push.
 - The file modes are the commit's: Windows git (`core.filemode` false) would add every file as 100644, so the script
   sets the executable bit of each path that is 100755 in the commit (`build.sh`, `tools/gpu.sh`, the Linux
   installer's scripts) and clears it where the commit has none, with `git update-index --chmod`.
@@ -69,13 +82,16 @@ development folders, give `-ModelDir <models>\qwen4-nvfp4` (an installed Nibbler
 
 - **GitHub:**
   - Run `gh auth login`; the owner does this.
-  - Push the commit of step 3: `git -C <folder>\public push origin main` (the folder the script printed). The public
-    history is fresh, one commit per release (and small fixes between); the author is the owner's name with the
-    GitHub noreply address, never a work address.
-  - Make a release with the zip and the tar.gz, and each package's `SHA256SUMS` (the tar.gz's as
-    `SHA256SUMS-linux`). Those lists name the files inside the packages (`sha256sum -c SHA256SUMS` after unpacking),
-    not the packages themselves: for the zip and the tar.gz, GitHub shows a sha256 digest beside each release asset
-    (`gh release view <tag> --json assets` prints it too).
+  - Push the commits of step 3: `git -C <folder>\public push origin development` (the folder the script printed), and
+    open (or update) the pull request development -> main that lists them. The owner merges it. The author is the
+    owner's name with the GitHub noreply address, never a work address.
+  - Make a pre-release from `development` (`gh release create v<version> --prerelease --target development`): testers
+    find it on the release page, and neither the app's self-update nor its server update takes a pre-release. After
+    the owner's merge it becomes the latest release (`gh release edit v<version> --prerelease=false --latest`).
+  - The release has the zip, the tar.gz and `SHA256SUMS`: one file with a line for each archive (copy the tar.gz into
+    `build\release` and add its line from package.sh's `SHA256SUMS`; a later package.ps1 run keeps it). The lists of
+    the files inside each package are in the packages themselves (`sha256sum -c SHA256SUMS` after unpacking). GitHub
+    also shows a sha256 digest beside each release asset (`gh release view <tag> --json assets` prints it).
   - Delete the script's folder.
 - **Hugging Face:**
   - The owner creates a write token.

@@ -6,13 +6,19 @@
 # Plain ASCII source; runs in Windows PowerShell 5.1 and pwsh 7.
 #   public-commit.ps1 -Message "Nibbler 0.1.3"
 #   public-commit.ps1 -Message "README: ..." -Commit master -ModelDir <models>\qwen4-nvfp4
+#   public-commit.ps1 -Message "Fix B" -Commit <sha> -Clone <the public folder of an earlier run>   (stacks a commit)
+# Commits go to the branch `development` (the owner merges it into main by pull request); -Branch main only on the
+# owner's word.
 param(
     [Parameter(Mandatory = $true)][string]$Message,
     [string]$Commit = 'master',
     [string]$Remote = 'https://github.com/HelgeMagnusKeck/Nibbler.git',
     [string]$Work = '',          # a new folder for the export and the clone; empty: one under %TEMP%
     [string]$ModelDir = '',      # the checkpoint folder (its tokenizer rebuilds tests\text\golden.bin); empty: export.ps1's
-    [string]$Python = ''         # Python with the regex module; empty: export.ps1's
+    [string]$Python = '',        # Python with the regex module; empty: export.ps1's
+    [string]$Branch = 'development',   # the public branch the commit goes to; made from main if it does not exist
+    [string]$Clone = ''          # an existing clone (the public folder of an earlier run, on -Branch): the commit is
+                                 # added on top, so several commits go out with one push
 )
 
 function Say([string]$Text, [string]$Color = 'Gray') { Write-Host $Text -ForegroundColor $Color }
@@ -44,7 +50,7 @@ if (-not $Work) { $Work = Join-Path $env:TEMP ('nibbler-public-' + [guid]::NewGu
 if (Test-Path -LiteralPath $Work) { Say "$Work exists; give a new folder." Red; exit 1 }
 New-Item -ItemType Directory -Path $Work | Out-Null
 $tree = Join-Path $Work 'export'
-$clone = Join-Path $Work 'public'
+$clone = if ($Clone) { $Clone } else { Join-Path $Work 'public' }
 
 # 1. The cleaned tree, in a process of its own (its exit code is the export's verdict)
 $shell = (Get-Process -Id $PID).Path
@@ -54,9 +60,18 @@ if ($Python) { $exportArgs += @('-Python', $Python) }
 & $shell @exportArgs
 if ($LASTEXITCODE -ne 0) { Say "export.ps1 failed (exit $LASTEXITCODE); nothing else done. Folder: $Work" Red; exit 1 }
 
-# 2. The public repository as it is now
-& git clone -q $Remote $clone
-if ($LASTEXITCODE -ne 0) { Say "git clone $Remote failed. Folder: $Work" Red; exit 1 }
+# 2. The public repository as it is now, on -Branch (made from the default branch when GitHub has none yet)
+if ($Clone) {
+    $on = (& git -C $clone rev-parse --abbrev-ref HEAD | Out-String).Trim()
+    if ($on -ne $Branch) { Say "$clone is on '$on', not '$Branch'. Folder: $Work" Red; exit 1 }
+} else {
+    & git clone -q $Remote $clone
+    if ($LASTEXITCODE -ne 0) { Say "git clone $Remote failed. Folder: $Work" Red; exit 1 }
+    & git -C $clone ls-remote --exit-code --heads origin $Branch | Out-Null
+    if ($LASTEXITCODE -eq 0) { & git -C $clone checkout -q -B $Branch "origin/$Branch" }
+    else { & git -C $clone checkout -q -b $Branch }
+    if ($LASTEXITCODE -ne 0) { Say "git checkout $Branch failed. Folder: $Work" Red; exit 1 }
+}
 
 # 3. The clone's files become the export's (added, changed and deleted files; .git stays)
 & robocopy $tree $clone /MIR /XD .git /NFL /NDL /NJH /NJS /NP | Out-Null
@@ -80,5 +95,5 @@ if ($LASTEXITCODE -ne 0) { Say "git commit failed. Folder: $Work" Red; exit 1 }
 & git -C $clone --no-pager show --stat --format='%h %an <%ae>%n%n%B' HEAD
 Say ''
 Say "Ready, NOT pushed: $clone" Green
-Say "To publish (the owner's decision): git -C `"$clone`" push origin main"
+Say "To publish: git -C `"$clone`" push origin $Branch  (main only by the owner's pull request)"
 Say "Then delete $Work."

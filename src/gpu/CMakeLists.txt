@@ -15,6 +15,7 @@ add_library(fp4_gpu STATIC
     kernels.cu
     result.h
     gpu.h
+    held.h
     arena.h
     stream.h
     kernels.h

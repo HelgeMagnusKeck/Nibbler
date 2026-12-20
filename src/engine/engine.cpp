@@ -499,7 +499,8 @@ std::string Engine::plan(const Settings& s, double device_before, int port) {
     auto machine = gpu::system_memory();
     // A nibbler server on the port: the start would replace it, so the plan is made as if it had stopped (its memory
     // free again). Otherwise its memory would count as used, and the plan would refuse options that fit once it is
-    // gone, or advise a larger share. Linux cannot count its memory (gpu.h server_on_port): it stays used there.
+    // gone, or advise a larger share. Linux counts it by the server's own report (gpu.h server_on_port); an older
+    // server does not report it, and its memory stays used there.
     const std::optional<gpu::ServerProcess> running = gpu::server_on_port(port);
     if (machine && running && running->counted)
         *machine = engine::without_server(*machine, running->memory.dedicated, running->memory.shared, running->ram);
@@ -521,7 +522,8 @@ std::string Engine::plan(const Settings& s, double device_before, int port) {
         w.key("unified").boolean(m.unified);
 #endif
         // Only when a server listens on the port: the figures above are then as if it had stopped (counted), its
-        // device bytes and Windows RAM given back; not counted (Linux), they still hold its memory.
+        // device bytes and Windows RAM given back; not counted (Linux, a server older than its /health "memory"),
+        // they still hold its memory.
         if (running) {
             w.key("runningServer").begin_object();
             w.key("pid").unsigned_integer(running->pid).key("port").integer(port);

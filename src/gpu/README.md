@@ -90,7 +90,13 @@ Header rule: `.cu` files are C++20 (nvcc), host code is C++23; headers that `.cu
   `shared_segment`, `shared_used` are 0; `ram_installed` is `MemTotal` when unified, else 0.
 - **`process_memory()`** is always an error: only NVML counts a process's GPU memory, and it is not linked.
   **`server_on_port()`** finds the server (`/proc/net/tcp` and `tcp6`, the socket among `/proc/<pid>/fd`, `comm`
-  `nibbler`) with `counted` false: its memory stays counted as used by `--plan`.
+  `nibbler`) and asks it for its memory: `GET /health` on the address it listens on (1 s at most) has its `held()`
+  count (`held.h`, `held_from_health`); `ram` is its `RssAnon` less what of the pinned and device bytes it holds. A
+  server without that field (0.4.6 and before) or without an answer leaves `counted` false: its memory then stays
+  counted as used by `--plan` (docs/memory.md "--plan while a server runs").
+- **`note_held()` / `held()`** (both platforms): the process's own count of its device and pinned allocations (the
+  arena notes its block and mapped allocations, the server's GPU tower its weights, workspace and cache); not what
+  CUDA keeps for itself. The server reports it in `GET /health` "memory".
   `adapter_dedicated_used()` is what is in use of the memory above.
 - **`Arena`**: the same block and mapped allocations. `create()` checks the block against the free part of that memory;
   `verify()` returns `checked = false`, `ok = true` and says why in the report.

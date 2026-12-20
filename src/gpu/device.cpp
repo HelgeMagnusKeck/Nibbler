@@ -56,6 +56,20 @@ Result<void> check(cudaError_t status, std::string_view what) {
 const DeviceInfo& device() { return g_device; }
 
 namespace {
+std::atomic<int64_t> g_held_device{0}, g_held_pinned{0};
+}  // namespace
+
+void note_held(int64_t device_bytes, int64_t pinned_bytes) {
+    g_held_device.fetch_add(device_bytes, std::memory_order_relaxed);
+    g_held_pinned.fetch_add(pinned_bytes, std::memory_order_relaxed);
+}
+
+Held held() {
+    const int64_t d = g_held_device.load(std::memory_order_relaxed), p = g_held_pinned.load(std::memory_order_relaxed);
+    return Held{static_cast<uint64_t>(d > 0 ? d : 0), static_cast<uint64_t>(p > 0 ? p : 0)};
+}
+
+namespace {
 
 #ifdef _WIN32
 constexpr const char* kNotN1X = "this build runs only on the NVIDIA N1X (compute capability 12.1)";

@@ -140,10 +140,24 @@ bytes given back). A server on another port is another program (both would run).
 defaults' server (192K, 8 slots) on port 8095: `--plan` on 8095 gave back 46.3 GB of share, 27.0 GB of shared memory
 and 1.2 GB of other RAM, and said used share 1.268 GB, used shared memory 29 MB, free RAM 51.51 GB; the same `--plan`
 3 s after the server was stopped read 1.268 GB, 29 MB and 51.90 GB, and both chose the same plan (`ok`, 16 GiB pool, 64
-snapshots). `--plan` on 8096 beside the server was refused (1 GiB pool, 8 snapshots, "at most 62 GB" advice). Linux finds the server too (`/proc/net/tcp` and `tcp6`, the socket's
-process, its `comm`), but cannot count its memory (no NVML): `runningServer` has `counted` false and no `device`,
-`pinned` or `ram`, the figures and the plan still hold the server's memory, so there `ok`, the auto choices and the
-advice need the server stopped. The installer's check says when a Nibbler runs.
+snapshots). `--plan` on 8096 beside the server was refused (1 GiB pool, 8 snapshots, "at most 62 GB" advice).
+
+Linux finds the server too (`/proc/net/tcp` and `tcp6`, the socket's process, its `comm`), but no file of `/proc` or
+`/sys` holds a process's GPU memory (only NVML counts it, and NVML is not linked). So `--plan` asks the server: since
+0.4.7 `GET /health` has `"memory": {"device": N, "pinned": N}`, the server's own count of its allocations
+(`gpu::held`: the engine's device block and its pinned mapped memory, the vision tower's weights, workspace and
+embedding cache). `--plan` sends it to the address the server listens on (the loopback for `0.0.0.0` and `::`), 1 s at
+most; `/health` needs no API key. `ram` is the server's `RssAnon` (`/proc/<pid>/status`: its anonymous pages, which
+end with it; the model files it read stay in the page cache, which `MemAvailable` counts as free already), less the
+pinned bytes and less the device bytes where `RssAnon` holds them (the driver's business; nothing is counted twice:
+the server's own heap is about 1 GB, the pinned memory GBs, the device block tens of GB). On the DGX Spark the three
+come out of the one pool, `MemAvailable`, and all three are given back (`without_server`, unified); under WSL the
+device bytes are the Windows host's (the share's use is not known to `--plan` there, 0) and the pinned memory and
+`ram` come back as free RAM. Not counted: what CUDA keeps for itself (the context, modules, graphs; Windows' counters
+include it), so the Linux figures give back a little less than the server held. An older server (0.4.6 and before:
+no `memory`) or one that does not answer within the second keeps `counted` false, and its memory stays counted as
+used: there `ok`, the auto choices and the advice need the server stopped. Windows is unchanged (its counters, not
+`/health`). The installer's check says when a Nibbler runs.
 
 ## Defaults and automatic choices
 

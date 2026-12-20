@@ -299,5 +299,20 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $t0 = Get-Date
 [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
 $zi = Get-Item -LiteralPath $zip
-Say ("Made {0} ({1:N0} MB in {2:N0} s), sha256 {3}" -f $zip, ($zi.Length / 1MB), ((Get-Date) - $t0).TotalSeconds, (Get-Sha256 $zip)) Green
+$zipSha = Get-Sha256 $zip
+Say ("Made {0} ({1:N0} MB in {2:N0} s), sha256 {3}" -f $zip, ($zi.Length / 1MB), ((Get-Date) - $t0).TotalSeconds, $zipSha) Green
+# SHA256SUMS beside the zip, for the release page (docs/release.md): the zip's line; the lines of other files in the
+# folder (the Linux tar.gz, when package.sh's SHA256SUMS lines were put here) are kept while their files are there
+$sumsOut = Join-Path $Out 'SHA256SUMS'
+$lines = @()
+if (Test-Path -LiteralPath $sumsOut) {
+    foreach ($l in [IO.File]::ReadAllLines($sumsOut)) {
+        if ($l -match '^[0-9a-f]{64} \*(.+)$' -and $Matches[1] -ne (Split-Path -Leaf $zip) -and
+            (Test-Path -LiteralPath (Join-Path $Out $Matches[1]) -PathType Leaf)) { $lines += $l }
+    }
+}
+$lines += '{0} *{1}' -f $zipSha, (Split-Path -Leaf $zip)
+$lines = @($lines | Sort-Object { ($_ -split '\*', 2)[1] })
+[IO.File]::WriteAllText($sumsOut, (($lines -join "`n") + "`n"), [Text.Encoding]::ASCII)
+Say ("  {0}: {1} file(s)" -f $sumsOut, $lines.Count)
 exit 0

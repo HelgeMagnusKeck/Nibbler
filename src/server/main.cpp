@@ -436,6 +436,7 @@ int main(int argc, char** argv) {
         }
         engine = std::move(*e);
         cfg.model_path = model_dir;
+        cfg.held_memory = [] { return fp4::gpu::held(); };
 #endif
     }
     fp4::server::ApiServer server(cfg, *engine, tok, tower.get());

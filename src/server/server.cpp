@@ -317,7 +317,13 @@ void ApiServer::Impl::health(net::Response& res) {
     j.obj().kv("status", "ok").kv_int("max_context", n_ctx).kv("model", cfg.model_id).kv_bool("images", vision.images());
     j.kv_bool("image_fetch", vision.image_fetch());
     j.kv_bool("api_key", !cfg.api_key.empty()).kv_bool("loaded", true).kv_bool("loading", false).kv("service", "nibbler");
-    j.kv_null("percent").kv_null("swap").end_obj();
+    j.kv_null("percent").kv_null("swap");
+    if (cfg.held_memory) {
+        const gpu::Held m = cfg.held_memory();
+        j.key("memory").obj().kv_int("device", static_cast<int64_t>(m.device));
+        j.kv_int("pinned", static_cast<int64_t>(m.pinned)).end_obj();
+    }
+    j.end_obj();
     send_json(res, 200, s);
 }
 

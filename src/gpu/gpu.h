@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 
+#include "src/gpu/held.h"
 #include "src/gpu/result.h"
 #include "src/gpu/system_memory.h"
 
@@ -83,8 +84,11 @@ Result<MemoryCounters> process_memory();
 // that is not nibbler (or one this user cannot look into). No CUDA call.
 // `ram`: the rest of its RAM, its working set less the shared usage (that is in the working set: pinned pages are
 // resident), which Windows has free again when it ends too (2026-12-20: 1.2 GB of the defaults' server).
-// Linux: the process is found (/proc/net/tcp and tcp6, /proc/<pid>/fd, its comm), its GPU memory is not: only NVML
-// counts it per process, and NVML is not linked. counted is false there.
+// Linux: the process is found (/proc/net/tcp and tcp6, /proc/<pid>/fd, its comm); its GPU memory is counted only by
+// NVML, which is not linked, so the server is asked: GET /health on the address it listens on (1 s at most) gives
+// its own count (held() below, "memory": device and pinned bytes). `ram` is its RssAnon (/proc/<pid>/status) less
+// the pinned bytes when that holds them. A server that does not answer, or an older one (0.4.6 and before: no
+// "memory"), leaves counted false: its memory then stays counted as used.
 struct ServerProcess {
     uint32_t pid = 0;
     bool counted = false;
@@ -92,6 +96,13 @@ struct ServerProcess {
     uint64_t ram = 0;
 };
 std::optional<ServerProcess> server_on_port(int port);
+
+// What this process holds of the memory the GPU uses, as its own allocations count it (held.h): the arena's device
+// block and mapped allocations (arena.cpp), and what other components note for theirs (the vision tower). Not
+// counted: what CUDA keeps for itself (the context, the modules, graphs), which a process-wide counter (Windows)
+// sees. GET /health reports it, for a --plan beside the server on Linux (server_on_port). Thread-safe.
+void note_held(int64_t device_bytes, int64_t pinned_bytes);   // negative when freed
+Held held();
 
 // All processes' dedicated usage of the CUDA adapter (\GPU Adapter Memory(luid_*)\Dedicated Usage).
 // Linux: what is in use of the memory cudaMalloc takes from (DeviceInfo::share_bytes), read now. After start() only.

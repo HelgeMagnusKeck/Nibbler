@@ -190,7 +190,16 @@ fi
 
 # ---- package.json: what install.sh reads ----------------------------------------------------------------------------
 commit=$(git -C "$root" rev-parse --short HEAD 2> /dev/null || true)
-# A work tree made by Git for Windows names its repository by a Windows path, which git under WSL cannot follow
+# A work tree made by Git for Windows (git worktree add) has a .git file that names its repository by a Windows path
+# ("gitdir: C:/..."), which git under WSL cannot follow: the path is mapped to /mnt/c/... and given as --git-dir.
+if [ -z "$commit" ] && [ -f "$root/.git" ]; then
+    gitdir=$(sed -n 's/^gitdir: //p' "$root/.git" | tr -d '\r')
+    case $gitdir in
+        [A-Za-z]:/*) gitdir=$(wslpath -u "$gitdir" 2> /dev/null ||
+                              printf '/mnt/%s%s' "$(printf '%s' "${gitdir:0:1}" | tr '[:upper:]' '[:lower:]')" "${gitdir:2}") ;;
+    esac
+    if [ -n "$gitdir" ]; then commit=$(git --git-dir="$gitdir" rev-parse --short HEAD 2> /dev/null || true); fi
+fi
 [ -n "$commit" ] || say '  note: git gives no commit for this tree; package.json says none'
 cat > "$stage/package.json" <<EOF
 {
@@ -259,4 +268,20 @@ say "  SHA256SUMS: $(wc -l < "$stage/SHA256SUMS") files"
 if [ "$tar" = 0 ]; then say "Staged in $stage (no archive)."; exit 0; fi
 # Owner 0 and no names in the headers: the archive must not carry this machine's user; gzip -n: no time stamp
 tar --sort=name --owner=0 --group=0 --numeric-owner -C "$out" -cf - "$name" | gzip -n -9 > "$archive"
-say "Made $archive ($(du -h "$archive" | cut -f 1)), sha256 $(sha256sum < "$archive" | cut -d ' ' -f 1)"
+archive_sha=$(sha256sum < "$archive" | cut -d ' ' -f 1)
+say "Made $archive ($(du -h "$archive" | cut -f 1)), sha256 $archive_sha"
+# SHA256SUMS beside the archive, for the release page (docs/release.md): the archive's line; the lines of other files
+# in the folder (the Windows zip, when package.ps1's lines were put here) are kept while their files are there
+sums_out=$out/SHA256SUMS
+{
+    if [ -f "$sums_out" ]; then
+        while IFS= read -r line; do
+            f=${line#* \*}
+            if [[ $line =~ ^[0-9a-f]{64}\ \* ]] && [ "$f" != "$name.tar.gz" ] && [ -f "$out/$f" ]; then printf '%s\n' "$line"; fi
+        done < "$sums_out"
+    fi
+    printf '%s *%s\n' "$archive_sha" "$name.tar.gz"
+} | LC_ALL=C sort -t '*' -k 2 > "$sums_out.new"
+mv -f -- "$sums_out.new" "$sums_out"
+chmod 644 "$sums_out"
+say "  $sums_out: $(wc -l < "$sums_out") file(s)"

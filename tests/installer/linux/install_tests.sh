@@ -60,6 +60,24 @@ start_hub() {   # root, then fake_hub.py's options
     NIBBLER_HF_BASE=http://127.0.0.1:$(cat "$port_file")
     export NIBBLER_HF_BASE
 }
+# A PATH without the given programs: a folder of links to every other program of PATH (the first of a name wins, as
+# PATH has it), for a machine that lacks a package (procps: pgrep, pidof, ps, free)
+path_without() {
+    local dir=$WORK/path-without-${1:-none} d f n skip t
+    if [ ! -d "$dir" ]; then
+        mkdir -p "$dir"
+        local IFS=:
+        for d in $PATH; do
+            for f in "$d"/*; do
+                n=${f##*/}; skip=0
+                for t in "$@"; do if [ "$n" = "$t" ]; then skip=1; fi; done
+                if [ "$skip" = 0 ] && [ -x "$f" ] && [ ! -e "$dir/$n" ]; then ln -s "$f" "$dir/$n"; fi
+            done
+        done
+    fi
+    printf '%s' "$dir"
+}
+NO_PROCPS=''   # path_without procps' programs, made when J starts
 wait_health() {   # port, the address (127.0.0.1); 0 when the server answers within 10 s
     for _ in $(seq 100); do
         if curl -fsS -m 2 -o /dev/null "http://${2:-127.0.0.1}:$1/health" 2> /dev/null; then return 0; fi
@@ -445,6 +463,10 @@ PATH=$NOSS run bash "$A/start-nibbler.sh"
 expect 'without ss, a start says it needs ss (iproute2) and does not guess' '[ "$CODE" = 1 ] && has "$OUT" "start-nibbler.sh needs ss to see whether Nibbler already runs on port $PORT (sudo apt install iproute2)." && ! has "$OUT" "already running"'
 PATH=$NOSS run bash "$A/stop-nibbler.sh"
 expect 'without ss, stop-nibbler.sh says it needs ss, not "not running", and the server runs on' '[ "$CODE" = 1 ] && has "$OUT" "stop-nibbler.sh needs ss to find the server on port $PORT (sudo apt install iproute2)." && ! has "$OUT" "not running" && kill -0 "$SERVER"'
+# a machine without procps (no pgrep): install.sh still sees the running server (it reads /proc itself)
+NO_PROCPS=$(path_without pgrep pidof ps free)
+PATH=$NO_PROCPS install "$A" --port "$PORT"
+expect 'without pgrep (procps), a rerun of install.sh sees the running server' '[ "$CODE" = 0 ] && [ ! -e "$NO_PROCPS/pgrep" ] && has "$OUT" "not checked while Nibbler runs (PID $SERVER)" && has "$OUT" "Nibbler is running (PID $SERVER) and goes on"'
 touch "$A/busy"
 run bash "$A/stop-nibbler.sh"
 expect 'stop-nibbler.sh leaves a server that is working on a request' '[ "$CODE" = 1 ] && has "$OUT" "working on 1 request(s)" && has "$OUT" "slot 0: decode, 12 tokens written" && kill -0 "$SERVER"'
@@ -515,8 +537,13 @@ PATH=$NOSS run bash "$A/uninstall.sh" --unattended
 expect 'without ss, uninstall.sh cannot see the requests: it says it needs ss and removes nothing' '[ "$CODE" = 1 ] && has "$OUT" "uninstall.sh needs ss to see whether Nibbler (PID $SERVER) is working on requests (sudo apt install iproute2)" && has "$OUT" "Nothing was removed" && [ -x "$A/bin/nibbler" ] && kill -0 "$SERVER"'
 run bash "$A/uninstall.sh" --unattended
 expect 'unattended, a busy server (on 127.0.0.2, with an API key) is left and nothing is removed' '[ "$CODE" = 1 ] && has "$OUT" "Nothing was removed" && [ -x "$A/bin/nibbler" ] && kill -0 "$SERVER"'
+PATH=$NO_PROCPS run bash "$A/uninstall.sh" --unattended
+expect 'without pgrep (procps) too: the busy server is found, nothing is removed' '[ ! -e "$NO_PROCPS/pgrep" ] && [ "$CODE" = 1 ] && has "$OUT" "Nothing was removed" && [ -x "$A/bin/nibbler" ] && kill -0 "$SERVER"'
 : > "$FAKE_LOG"
 run bash "$A/uninstall.sh" --unattended --force
+# at most 10 s: an uninstall that did not find the server (the old pgrep fault) must fail here, not hang the test
+for _ in $(seq 100); do if ! kill -0 "$SERVER" 2> /dev/null; then break; fi; sleep 0.1; done
+kill -KILL "$SERVER" 2> /dev/null || true
 SERVER_CODE=0
 wait "$SERVER" || SERVER_CODE=$?
 SERVER=''

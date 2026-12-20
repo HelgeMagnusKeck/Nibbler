@@ -67,14 +67,15 @@ Result<std::unique_ptr<Arena>> Arena::create(size_t device_capacity) {
         // Commit every page now, so that the counters account for the whole block.
         FP4_CUDA(cudaMemset(a->base_, 0, device_capacity));
         FP4_CUDA(cudaDeviceSynchronize());
+        note_held(static_cast<int64_t>(device_capacity), 0);
     }
     return a;
 }
 
 Arena::~Arena() {
     for (const Allocation& x : allocations_)
-        if (!x.device) cudaFreeHost(x.ptr);
-    if (base_) cudaFree(base_);
+        if (!x.device) cudaFreeHost(x.ptr), note_held(0, -static_cast<int64_t>(x.bytes));
+    if (base_) cudaFree(base_), note_held(-static_cast<int64_t>(capacity_), 0);
 }
 
 Result<DevSpan> Arena::device(size_t bytes, size_t align, std::string_view tag) {
@@ -103,6 +104,7 @@ Result<HostSpan> Arena::mapped(size_t bytes, std::string_view tag) {
     }
     std::lock_guard lock(mutex_);
     allocations_.push_back({std::string(tag), false, host, bytes});
+    note_held(0, static_cast<int64_t>(bytes));
     return HostSpan{host, dev, bytes};
 }
 

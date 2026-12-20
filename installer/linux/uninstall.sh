@@ -45,10 +45,20 @@ unit_word() {
     s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//%/%%}; s=${s//\$/\$\$}
     printf '"%s"' "$s"
 }
+# Every process named nibbler (its comm), as pgrep -x nibbler lists them, from /proc alone: pgrep (procps) is not on
+# every machine, and without it the old "pgrep ... || true" found no server, and the uninstall went on under it.
+nibbler_pids() {
+    local d c
+    for d in /proc/[0-9]*; do
+        c=''
+        { IFS= read -r c < "$d/comm"; } 2> /dev/null || continue   # a process that ended in between
+        if [ "$c" = nibbler ]; then echo "${d#/proc/}"; fi
+    done
+}
 # Every running nibbler whose program is <target>/bin/nibbler (as install.sh finds them)
 pids_of_install() {
     local exe=$1 p link a0 a1
-    for p in $(pgrep -x nibbler 2> /dev/null || true); do
+    for p in $(nibbler_pids); do
         link=$(readlink "/proc/$p/exe" 2> /dev/null || true)
         if [ "${link% (deleted)}" = "$exe" ]; then echo "$p"; continue; fi
         a0='' a1=''

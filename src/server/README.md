@@ -53,7 +53,7 @@ FakeEngine checks it again.
 | Route | What |
 |---|---|
 | `GET /`, `/dashboard` | The dashboard page (below), text/html; no API key needed. |
-| `GET /health`, `/api/health` | `{"status": "ok", "max_context", "model", "images": bool, "image_fetch": bool}`; no API key needed. |
+| `GET /health`, `/api/health` | `{"status": "ok", "max_context", "model", "images": bool, "image_fetch": bool}`, and with the engine `"memory": {"device", "pinned"}` (bytes the server holds by its own count, `gpu::held`; a `--plan` beside it on Linux counts them as free); no API key needed. |
 | `GET /props`, `/v1/models`, `/models`, `/v1/models/<id>` | Model id `qwen4-35b-a3b-nibbler` (`--alias`), n_ctx, slots, `build_info`. `/props`: `modalities: {"vision", "video"}` and `nibbler.capabilities` with `"vision"` / `"video"` when served; `/v1/models`: `architecture.input_modalities` `["text", "image", "video"]` as served. |
 | `GET /slots` | Basalt's field names, one row per slot, from the snapshot. |
 | `GET /metrics` | Basalt's JSON: the 12 newest finished requests and the totals (llmtop reads it because `build_info` starts with "basalt"); `engine.vision` holds the image counters (below). |
@@ -348,8 +348,9 @@ PowerShell, tested by `tests\installer\install_memory_tests.ps1`). Fields: `form
 driver sentence of the start, `system` and nothing else), `system` (`gpuShare`, `gpuShareUsed`, `sharedGpuMemory`, `sharedGpuMemoryUsed`,
 `ramTotal`, `ramFree`, `ramInstalled`: bytes; `runningServer` only when a nibbler listens on `--port`: `pid`, `port`,
 `counted`, and when counted `device`, `pinned` and `ram`, its bytes in the share, of Windows RAM mapped for the GPU
-and of its other resident RAM, which the figures before it and the plan then count as free; Linux finds the server but cannot count its memory, `counted`
-false; docs/memory.md "--plan while a server runs"), `need` (`device` = `deviceWeights` + `deviceEngine` (buffers and KV
+and of its other resident RAM, which the figures before it and the plan then count as free; on Linux from the
+server's own `GET /health` "memory" and its `RssAnon`, and `counted` false for a server older than that field;
+docs/memory.md "--plan while a server runs"), `need` (`device` = `deviceWeights` + `deviceEngine` (buffers and KV
 pool) + `deviceVision`; `pinned` = `pinnedTables` + `pinnedSnapshots` + `pinnedHostTier` + `pinnedBuffers`;
 `freeShare`, `pinnedRoom` (-1: no limit known)), `plan` (`kvGib`, `kvAuto`, `kvTokens`, `snapshots`, `snapshotsAuto`,
 `context`, `slots`, `why`), `advice` (`minShareGb`, `maxShareGb`, `installedGib`, `text`: empty when the share fits).
