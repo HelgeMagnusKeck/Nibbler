@@ -29,8 +29,9 @@ Text and pictures work as on Windows (the same answers, bit for bit, in WSL); vi
   set, as there is on Windows. The memory must be free when the server starts: `start-nibbler.sh --plan` prints
   what a start would take and whether it fits now.
 - **50 GB of free disk space**, and the internet for the 45 GB model download.
-- **bash, curl, sha256sum, python3** (standard library only) and **systemd**: all part of DGX OS. Nothing is
-  installed system-wide, the install needs no `sudo`, and there is no Docker image.
+- **bash, curl, sha256sum, python3** (standard library only), **ss** and **systemd**: all part of DGX OS. Nothing is
+  installed system-wide, the install needs no `sudo`, and there is no Docker image. A minimal container may lack `ss`
+  (`sudo apt install iproute2`): the start and stop scripts find the running server with it.
 - The program needs glibc and the system's `libcurl.so.4` (package `libcurl4t64`, which `curl` brings), and the
   driver's `libcuda.so.1`. The C++ runtime and CUDA's own runtime are linked in.
 
@@ -152,8 +153,8 @@ sudo apt install g++-14 cmake ninja-build libcurl4-openssl-dev
 #   https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa
 sudo apt install cuda-minimal-build-13-0 cuda-cccl-13-0
 
-./build.sh main all                                  # everything; binaries in build/main/bin
-./build.sh text src/text+tests/text                  # some components: binaries in build/text/bin
+bash build.sh main all                               # everything; binaries in build/main/bin
+bash build.sh text src/text+tests/text               # some components: binaries in build/text/bin
 ```
 
 `build.sh <build name> [components] [targets]` is the twin of `build.cmd`: a build name of your own, component
@@ -306,7 +307,7 @@ What to look at:
 - **Staying awake.** A DGX Spark without a monitor, at the login screen, may suspend after about 20 minutes
   (reported by users): switch that off in the system's power settings if the server should stay reachable.
 - **Building there.** DGX OS's own GCC is 13; `build.sh` uses `g++-14` (`sudo apt install g++-14`), which is what
-  the project builds and tests with. One user built it with GCC 13.3 too (`NIBBLER_CXX=g++ ./build.sh ...`). A program built
+  the project builds and tests with. One user built it with GCC 13.3 too (`NIBBLER_CXX=g++ bash build.sh ...`). A program built
   on the laptop runs on the Spark: the laptop's CPU features are a subset of the Spark's (same chip).
 
 ## Differences from Windows

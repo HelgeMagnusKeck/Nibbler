@@ -152,6 +152,11 @@ main() {
     if [ -f "$unit" ] && grep -qF -- "ExecStart=$(unit_word "$TARGET/start-nibbler.sh")" "$unit"; then unit_mine=1; fi
     if command -v systemctl > /dev/null 2>&1 && systemctl --user show-environment > /dev/null 2>&1; then reachable=1; fi
     for p in $(pids_of_install "$exe"); do
+        # without ss the ports, and so the requests in progress, are unknown: a busy server would be stopped unasked
+        if [ "$FORCE" = 0 ] && ! command -v ss > /dev/null 2>&1; then
+            bad "uninstall.sh needs ss to see whether Nibbler (PID $p) is working on requests (sudo apt install iproute2), or --force to stop it anyway. Nothing was removed."
+            exit 1
+        fi
         ports=$(ports_of "$p"); busy=0
         for port in $ports; do
             n=$(busy_on "$port" "$TARGET/settings.json"); busy=$((busy + ${n:-0}))

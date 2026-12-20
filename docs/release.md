@@ -55,6 +55,9 @@ There is no permanent copy of the public tree on the build machine. The script w
   rebuilt. It fails if a private string is left; the private strings come from the machine at run time: the user
   name, git's email and its domain, LAN addresses.
 - A fresh clone of the public repository takes that tree over (added, changed and deleted files).
+- The file modes are the commit's: Windows git (`core.filemode` false) would add every file as 100644, so the script
+  sets the executable bit of each path that is 100755 in the commit (`build.sh`, `tools/gpu.sh`, the Linux
+  installer's scripts) and clears it where the commit has none, with `git update-index --chmod`.
 - The commit gets the author of the public repository's last commit (the owner's name with the GitHub noreply
   address); the script stops if that address is not a noreply address.
 
@@ -69,7 +72,10 @@ development folders, give `-ModelDir <models>\qwen4-nvfp4` (an installed Nibbler
   - Push the commit of step 3: `git -C <folder>\public push origin main` (the folder the script printed). The public
     history is fresh, one commit per release (and small fixes between); the author is the owner's name with the
     GitHub noreply address, never a work address.
-  - Make a release with the zip and `SHA256SUMS`.
+  - Make a release with the zip and the tar.gz, and each package's `SHA256SUMS` (the tar.gz's as
+    `SHA256SUMS-linux`). Those lists name the files inside the packages (`sha256sum -c SHA256SUMS` after unpacking),
+    not the packages themselves: for the zip and the tar.gz, GitHub shows a sha256 digest beside each release asset
+    (`gh release view <tag> --json assets` prints it too).
   - Delete the script's folder.
 - **Hugging Face:**
   - The owner creates a write token.

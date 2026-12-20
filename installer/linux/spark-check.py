@@ -35,9 +35,12 @@ def check(name, ok, detail):
 
 
 def chat(content, max_tokens, think=False):
-    # Streams like a client, so the server's own timings arrive (the figures the README's speeds are made of)
+    # Streams like a client, so the server's own timings arrive (the figures the README's speeds are made of). The
+    # server keeps every prompt in its cache whatever cache_prompt says, so a second run of this check would only time
+    # cache hits: a fresh cache_salt per request makes every read (the picture's too) a cold one.
     body = {"messages": [{"role": "user", "content": content}], "max_tokens": max_tokens, "seed": 42,
-            "temperature": 0, "cache_prompt": False, "stream": True, "timings_per_token": True,
+            "temperature": 0, "cache_prompt": False, "cache_salt": "spark-check-%016x" % random.getrandbits(64),
+            "stream": True, "timings_per_token": True,
             "stream_options": {"include_usage": True}, "chat_template_kwargs": {"enable_thinking": think}}
     req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
@@ -75,8 +78,11 @@ def png_shapes():
 
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+    # The server keeps the vision tower's rows by a hash of the file's bytes, apart from cache_salt: a random text chunk
+    # (the pixels unchanged) makes the tower run again on every run of this check
+    nonce = b"Comment\0spark-check %016x" % random.getrandbits(64)
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
-            chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + chunk(b"IEND", b""))
+            chunk(b"tEXt", nonce) + chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + chunk(b"IEND", b""))
 
 
 def code_text(tokens):

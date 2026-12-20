@@ -666,6 +666,11 @@ model id `qwen4-35b-a3b-nibbler`.
 | Models and metrics | `/v1/models`, `/metrics` (JSON) | |
 | Nibbler's own | `/api/routes`, `/api/agents`, `/api/monitor` | each token's routed experts per layer (the model view), the agents and the requests as they stream (the dashboard) |
 
+**The prompt cache** is always on: `cache_prompt: false` is accepted and ignored, so a repeated prompt is read from the
+cache. Send `"cache_salt": "<string>"` (vLLM's name) in a chat, completions, Messages or Responses body to keep
+requests apart: only requests with the same salt share cached prompts. A fresh random salt per request makes every read
+a cold one (the honest way to time reading); a user's id as the salt keeps users apart.
+
 **Not supported:** JSON mode and structured output (`response_format`), `logit_bias`, embeddings, audio and image
 generation. Requests for them get a clear error, not a wrong answer.
 
@@ -757,9 +762,9 @@ installation reads `modelDir` and `w4File` from its settings.json, as the Nibble
 **On Linux** (DGX OS or Ubuntu 24.04 on aarch64, g++-14, CUDA 13.0; also in WSL 2 on the laptop):
 
 ```bash
-./build.sh main all                          # GCC 14 + CUDA 13.0 + CMake/Ninja; binaries in build/main/bin
+bash build.sh main all                       # GCC 14 + CUDA 13.0 + CMake/Ninja; binaries in build/main/bin
 build/main/bin/nibbler --models ~/.local/share/nibbler/models --port 8085
-tools/gpu.sh <program>                       # one GPU program at a time, like gpu.ps1
+bash tools/gpu.sh <program>                  # one GPU program at a time, like gpu.ps1
 ```
 
 The release package is made by `tools/release/build-release.sh`, then `tools/release/package.sh`

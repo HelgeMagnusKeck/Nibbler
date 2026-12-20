@@ -57,7 +57,23 @@ const DeviceInfo& device() { return g_device; }
 
 namespace {
 
+#ifdef _WIN32
 constexpr const char* kNotN1X = "this build runs only on the NVIDIA N1X (compute capability 12.1)";
+
+std::unexpected<Error> no_gpu() { return fail("no NVIDIA GPU was found: {}", kNotN1X); }
+#else
+constexpr const char* kNotN1X =
+    "this build runs only on the DGX Spark's NVIDIA GB10 or the NVIDIA N1X (compute capability 12.1)";
+
+// After a GPU fault (Xid 62, then 154 "recovery action PF FLR", issue #7) the driver hides the GB10 from CUDA until it
+// is reset: CUDA then sees no device, which is not the same as a machine without one.
+std::unexpected<Error> no_gpu() {
+    return fail("no NVIDIA GPU was found: {}. If this machine has one, the GPU may need a reset after a fault: "
+                "nvidia-smi then says \"GPU requires reset\" (the kernel log, sudo dmesg, shows an Xid); a reboot "
+                "clears it",
+                kNotN1X);
+}
+#endif
 
 // Plain words for the two ways a start fails on another laptop before anything is checked (docs/spec/15 2.1:
 // the device needs driver 616.41 or later; the driver must support the CUDA runtime this build talks to).
@@ -106,7 +122,7 @@ Result<DeviceInfo> start(const StartOptions& options) {
     auto early = [&](cudaError_t status, std::string_view what) -> Result<void> {
         if (status == cudaErrorInsufficientDriver || status == cudaErrorCallRequiresNewerDriver)
             return too_old(driver, std::max(runtime, CUDART_VERSION));
-        if (status == cudaErrorNoDevice) return fail("no NVIDIA GPU was found: {}", kNotN1X);
+        if (status == cudaErrorNoDevice) return no_gpu();
         return check(status, what);
     };
     // The waiting policy is fixed when the context is created, so it must be set before any other call.
@@ -114,7 +130,7 @@ Result<DeviceInfo> start(const StartOptions& options) {
     FP4_TRY(early(cudaSetDeviceFlags(flags), "cudaSetDeviceFlags"));
     int count = 0;
     FP4_TRY(early(cudaGetDeviceCount(&count), "cudaGetDeviceCount"));
-    if (count < 1) return fail("no NVIDIA GPU was found: {}", kNotN1X);
+    if (count < 1) return no_gpu();
     FP4_TRY(early(cudaSetDevice(0), "cudaSetDevice"));
     FP4_TRY(early(cudaFree(nullptr), "cudaFree(nullptr)"));   // creates the context now, not inside the first timed call
 

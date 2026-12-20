@@ -17,6 +17,29 @@ param(
 
 function Say([string]$Text, [string]$Color = 'Gray') { Write-Host $Text -ForegroundColor $Color }
 
+# The executable bits of the source commit, set in the clone's index. Windows git (core.filemode false) adds new files
+# as 100644 and keeps the modes the clone had, and the export's tar was unpacked on Windows: without this, build.sh and
+# the Linux scripts lose their bit on GitHub. Paths the export left out are skipped. Returns the paths it changed.
+function Set-SourceModes([string]$Repo, [string]$Commit, [string]$Clone) {
+    $want = New-Object 'System.Collections.Generic.Dictionary[string,string]'   # paths compared with their case
+    foreach ($e in ((& git -C $Repo ls-tree -r -z $Commit | Out-String) -split "`0")) {
+        if ($e -match '^(\d{6}) blob \S+\t(.+)$') { $want[$Matches[2]] = $Matches[1] }
+    }
+    $plus = New-Object System.Collections.Generic.List[string]
+    $minus = New-Object System.Collections.Generic.List[string]
+    foreach ($e in ((& git -C $Clone ls-files -s -z | Out-String) -split "`0")) {
+        if ($e -notmatch '^(\d{6}) \S+ \d\t(.+)$') { continue }
+        $mode = $Matches[1]; $path = $Matches[2]; $w = ''
+        if (-not $want.TryGetValue($path, [ref]$w)) { continue }
+        if ($w -eq '100755' -and $mode -eq '100644') { $plus.Add($path) }
+        elseif ($w -eq '100644' -and $mode -eq '100755') { $minus.Add($path) }
+    }
+    if ($plus.Count) { & git -C $Clone update-index --chmod=+x -- @($plus); if ($LASTEXITCODE -ne 0) { return $null } }
+    if ($minus.Count) { & git -C $Clone update-index --chmod=-x -- @($minus); if ($LASTEXITCODE -ne 0) { return $null } }
+    # (the comma keeps an empty list a list: $null is the failure)
+    return , [string[]](@($plus | ForEach-Object { "+x $_" }) + @($minus | ForEach-Object { "-x $_" }))
+}
+
 if (-not $Work) { $Work = Join-Path $env:TEMP ('nibbler-public-' + [guid]::NewGuid().ToString('N').Substring(0, 8)) }
 if (Test-Path -LiteralPath $Work) { Say "$Work exists; give a new folder." Red; exit 1 }
 New-Item -ItemType Directory -Path $Work | Out-Null
@@ -39,8 +62,12 @@ if ($LASTEXITCODE -ne 0) { Say "git clone $Remote failed. Folder: $Work" Red; ex
 & robocopy $tree $clone /MIR /XD .git /NFL /NDL /NJH /NJS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { Say "robocopy failed (exit $LASTEXITCODE). Folder: $Work" Red; exit 1 }
 
-# 4. The commit, with the author of the public history's last commit (a GitHub noreply address only)
+# 4. The commit, with the source commit's file modes and the author of the public history's last commit (a GitHub
+# noreply address only)
 & git -C $clone add -A
+$modes = Set-SourceModes (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) $Commit $clone
+if ($null -eq $modes) { Say "Setting the file modes failed. Folder: $Work" Red; exit 1 }
+foreach ($m in $modes) { Say "  mode $m" }
 if (-not (& git -C $clone status --porcelain)) { Say 'The public repository already has this tree: nothing to commit.' Yellow; exit 0 }
 $name = (& git -C $clone log -1 --format=%an | Out-String).Trim()
 $mail = (& git -C $clone log -1 --format=%ae | Out-String).Trim()

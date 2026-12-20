@@ -131,9 +131,11 @@ PYEOF
 )
 
 # The program that listens on a TCP port, as "pid name"; "0 ?" when it is another user's (ss names no process
-# then); nothing when the port is free
+# then); nothing when the port is free. Without ss (a container without iproute2) it says so and fails: an empty
+# answer would pass a running server for a free port.
 listener() {
     local line
+    command -v ss > /dev/null 2>&1 || die "start-nibbler.sh needs ss to see whether Nibbler already runs on port $1 (sudo apt install iproute2)."
     line=$(ss -ltnpH "sport = :$1" 2> /dev/null | head -n 1) || true
     if [ -z "$line" ]; then return 0; fi
     if [[ $line =~ users:\(\(\"([^\"]*)\",pid=([0-9]+) ]]; then echo "${BASH_REMATCH[2]} ${BASH_REMATCH[1]}"; else echo '0 ?'; fi
@@ -236,7 +238,7 @@ main() {
 
     # ---- Already running? ----------------------------------------------------------------------------------------
     local owner pid name
-    owner=$(listener "$PORT")
+    owner=$(listener "$PORT") || exit 1
     if [ -n "$owner" ]; then
         pid=${owner%% *} name=${owner#* }
         if [ "$name" = nibbler ]; then

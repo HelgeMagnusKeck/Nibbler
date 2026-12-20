@@ -122,6 +122,12 @@ exec /bin/hostname "$@"
 EOF
 chmod +x "$WORK/fakebin"/*
 export PATH=$WORK/fakebin:$PATH
+# The system's programs without ss, as in a container without iproute2: PATH=$NOSS for the cases that need it
+mkdir -p "$WORK/noss"
+for f in /usr/bin/* /usr/sbin/*; do
+    if [ "${f##*/}" != ss ] && [ ! -e "$WORK/noss/${f##*/}" ]; then ln -s "$f" "$WORK/noss/${f##*/}"; fi
+done
+NOSS=$WORK/fakebin:$WORK/noss
 
 # ---- Model files of a few KB, as the hub has them ----------------------------------------------------------------------
 HUB=$WORK/hub
@@ -219,6 +225,8 @@ expect 'too little memory stops it; the line says where the GPU'"'"'s memory com
 expect 'DGX OS 7'"'"'s stock driver 580 (CUDA 13.0) passes the driver check of a CUDA 13.0 build' 'has "$OUT" "[ok]   NVIDIA driver: 580.95.05, CUDA 13.0 (Nibbler is built with CUDA 13.0)"'
 run bash "$PKG/install.sh" --target "$A" --unattended --min-ram-gb 1 --min-disk-gb 100000000
 expect 'too little disk space stops it' '[ "$CODE" = 1 ] && has "$OUT" "[FAIL] Free disk space:" && has "$OUT" "--target <folder>"'
+PATH=$NOSS run bash "$PKG/install.sh" --target "$A" --unattended --min-disk-gb 0.001 --min-ram-gb 1
+expect 'without ss the install stops and names its package, iproute2' '[ ! -e "$WORK/noss/ss" ] && [ "$CODE" = 1 ] && has "$OUT" "The installer needs ss; nothing was changed" && has "$OUT" "sudo apt install iproute2" && [ ! -e "$A" ]'
 run bash "$PKG/install.sh" --help
 expect '--help prints the options' '[ "$CODE" = 0 ] && has "$OUT" "--model-dir" && has "$OUT" "NIBBLER_HF_BASE"'
 
@@ -433,6 +441,10 @@ expect 'the script became the server (one process: a signal reaches the server i
 expect 'the server got the settings and the environment' 'has "$OUT" "--port $PORT --ctx 196608 --slots 8 --host 127.0.0.1 --models $A/models" && has "$OUT" "NIBBLER_PROMPT_K8=0"'
 run bash "$A/start-nibbler.sh"
 expect 'a second start says it is running already' '[ "$CODE" = 0 ] && has "$OUT" "Nibbler is already running on port $PORT (PID $SERVER)"'
+PATH=$NOSS run bash "$A/start-nibbler.sh"
+expect 'without ss, a start says it needs ss (iproute2) and does not guess' '[ "$CODE" = 1 ] && has "$OUT" "start-nibbler.sh needs ss to see whether Nibbler already runs on port $PORT (sudo apt install iproute2)." && ! has "$OUT" "already running"'
+PATH=$NOSS run bash "$A/stop-nibbler.sh"
+expect 'without ss, stop-nibbler.sh says it needs ss, not "not running", and the server runs on' '[ "$CODE" = 1 ] && has "$OUT" "stop-nibbler.sh needs ss to find the server on port $PORT (sudo apt install iproute2)." && ! has "$OUT" "not running" && kill -0 "$SERVER"'
 touch "$A/busy"
 run bash "$A/stop-nibbler.sh"
 expect 'stop-nibbler.sh leaves a server that is working on a request' '[ "$CODE" = 1 ] && has "$OUT" "working on 1 request(s)" && has "$OUT" "slot 0: decode, 12 tokens written" && kill -0 "$SERVER"'
@@ -499,6 +511,8 @@ touch "$A/busy"
 bash "$A/start-nibbler.sh" > "$WORK/server.out" 2>&1 &
 SERVER=$!
 wait_health "$PORT" 127.0.0.2 || true
+PATH=$NOSS run bash "$A/uninstall.sh" --unattended
+expect 'without ss, uninstall.sh cannot see the requests: it says it needs ss and removes nothing' '[ "$CODE" = 1 ] && has "$OUT" "uninstall.sh needs ss to see whether Nibbler (PID $SERVER) is working on requests (sudo apt install iproute2)" && has "$OUT" "Nothing was removed" && [ -x "$A/bin/nibbler" ] && kill -0 "$SERVER"'
 run bash "$A/uninstall.sh" --unattended
 expect 'unattended, a busy server (on 127.0.0.2, with an API key) is left and nothing is removed' '[ "$CODE" = 1 ] && has "$OUT" "Nothing was removed" && [ -x "$A/bin/nibbler" ] && kill -0 "$SERVER"'
 : > "$FAKE_LOG"

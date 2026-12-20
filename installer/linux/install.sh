@@ -420,12 +420,16 @@ main() {
     # ---- The package ---------------------------------------------------------------------------------------------
     say ''
     title 'Nibbler setup'
-    local t missing=()
-    for t in python3 curl sha256sum; do
-        if ! command -v "$t" > /dev/null 2>&1; then missing+=("$t"); fi
+    # ss: start-nibbler.sh and stop-nibbler.sh find the running server with it (minimal containers lack iproute2)
+    local t missing=() pkgs=()
+    for t in python3 curl sha256sum ss; do
+        if ! command -v "$t" > /dev/null 2>&1; then
+            missing+=("$t")
+            case $t in sha256sum) pkgs+=(coreutils) ;; ss) pkgs+=(iproute2) ;; *) pkgs+=("$t") ;; esac
+        fi
     done
     if [ ${#missing[@]} -gt 0 ]; then
-        die "The installer needs ${missing[*]}; nothing was changed. On DGX OS and Ubuntu: sudo apt install ${missing[*]/sha256sum/coreutils}"
+        die "The installer needs ${missing[*]}; nothing was changed. On DGX OS and Ubuntu: sudo apt install ${pkgs[*]}"
     fi
     missing=()
     for t in "${REQUIRED[@]}"; do

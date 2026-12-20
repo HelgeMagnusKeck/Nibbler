@@ -10,7 +10,8 @@ What it needs
   - Its 128 GB of memory. Linux and the GPU share them, so there is no GPU memory share to set; the memory has to
     be free when the server starts (other model servers hold a lot of it)
   - 50 GB of free disk space, and the internet for the 45 GB model download from Hugging Face
-  - bash, curl, sha256sum and python3, which DGX OS has. Nothing is installed system-wide; no sudo, no Docker
+  - bash, curl, sha256sum, python3 and ss, which DGX OS has (a minimal container may need "sudo apt install
+    iproute2" for ss). Nothing is installed system-wide; no sudo, no Docker
   - For video: FFmpeg (ffmpeg and ffprobe) on the PATH, for example "sudo apt install ffmpeg". Optional, and not
     included: Nibbler runs it as a separate program when it finds it.
 

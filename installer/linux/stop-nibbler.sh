@@ -21,9 +21,14 @@ note() { printf '%s%s%s\n' "$C_YELLOW" "$*" "$C_OFF"; }
 bad() { printf '%s%s%s\n' "$C_RED" "$*" "$C_OFF" >&2; }
 
 # The program that listens on a TCP port, as "pid name"; "0 ?" when it is another user's (ss names no process
-# then); nothing when the port is free
+# then); nothing when the port is free. Without ss (a container without iproute2) it says so and fails: an empty
+# answer would report a running server as not running.
 listener() {
     local line
+    if ! command -v ss > /dev/null 2>&1; then
+        bad "stop-nibbler.sh needs ss to find the server on port $1 (sudo apt install iproute2)."
+        return 1
+    fi
     line=$(ss -ltnpH "sport = :$1" 2> /dev/null | head -n 1) || true
     if [ -z "$line" ]; then return 0; fi
     if [[ $line =~ users:\(\(\"([^\"]*)\",pid=([0-9]+) ]]; then echo "${BASH_REMATCH[2]} ${BASH_REMATCH[1]}"; else echo '0 ?'; fi
@@ -83,7 +88,7 @@ main() {
     case $PORT in *[!0-9]*) bad "--port: $PORT is not a port number"; exit 2 ;; esac
 
     local owner pid name
-    owner=$(listener "$PORT")
+    owner=$(listener "$PORT") || exit 1
     pid=${owner%% *} name=${owner#* }
     if [ -z "$owner" ]; then note "Nibbler is not running on port $PORT."; exit 0; fi
     if [ "$name" != nibbler ]; then
