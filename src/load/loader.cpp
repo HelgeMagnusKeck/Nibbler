@@ -60,12 +60,13 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
     st.mapped_alloc_s = seconds(t0, Clock::now());
     mark("mapped regions");
 #else
-    // Linux: the pages are faulted in by threads and then registered (Arena::mapped), and with NIBBLER_PIN_OVERLAP=1
-    // a helper thread does that while the loop below reads the blocks that only fill device regions; the blocks with
-    // a piece in a mapped region wait for it. Off by default: in WSL the reads take minutes, so whether the overlap
-    // pays where they take 3 s (a DGX Spark) is not measured.
+    // Linux: the pages are faulted in by threads and then registered (Arena::mapped), by default on a helper thread
+    // while the loop below reads the blocks that only fill device regions; the blocks with a piece in a mapped region
+    // wait for it. At worst that is pinning first (fast reads wait for it; cudaHostRegister holds the loader's CUDA
+    // calls only while it runs). On a GB10 with a ~1 GB/s disk (issue #6, two starts each) it hid the 4.3-5.8 s of
+    // pinning: start 49.7-49.8 s against 52.6-53.7 s, reads waited 0 s. NIBBLER_PIN_OVERLAP=0: pinning first.
     st.pin_how = arena.pin_how();
-    bool overlap = false;
+    bool overlap = true;
     if (const char* e = std::getenv("NIBBLER_PIN_OVERLAP"); e && *e) {
         if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_PIN_OVERLAP: {} (0 or 1)", e);
         overlap = std::string_view(e) == "1";
@@ -90,7 +91,7 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
         st.mapped_alloc_s = seconds(t0, Clock::now());
         mark("mapped regions");
     } else {
-        st.pin_how += ", beside the reads (NIBBLER_PIN_OVERLAP=1)";
+        st.pin_how += ", beside the reads";
         helper = std::jthread([&] {
             const auto a = Clock::now();
             pin_result = pin_all();

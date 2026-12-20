@@ -165,12 +165,22 @@ void ConvCache::evict(int c) {
     ++st_.evictions;
 }
 
+// The oldest idle conversation a later request branched off, else the oldest idle one. A branched conversation is an
+// older version of one that went on (agents whose template renders the last answer anew fork on every turn: issue #6,
+// 56 of 56 hits): its child shares the snapshots below the branch point, and only a request going back to the older
+// version needs the rest. The fork also made it the newest (open), so by age alone it outlived the current
+// conversations of agents that wait while others write.
 int ConvCache::lru(int except) const {
     int best = -1;
     for (size_t i = 0; i < convs_.size(); ++i) {
         const Conv& v = convs_[i];
         if (!v.used || v.live || static_cast<int>(i) == except) continue;
-        if (best < 0 || v.stamp < convs_[static_cast<size_t>(best)].stamp) best = static_cast<int>(i);
+        if (best < 0) {
+            best = static_cast<int>(i);
+            continue;
+        }
+        const Conv& b = convs_[static_cast<size_t>(best)];
+        if (v.branched != b.branched ? v.branched : v.stamp < b.stamp) best = static_cast<int>(i);
     }
     return best;
 }

@@ -414,6 +414,32 @@ int run_identity() {
         if (!ok) return 1;
         same("branch 1", g[0], h[0]);
         same("branch 2 (system prompt from the host)", g[1], h[1]);
+        // eviction order (issue #6): an older, unrelated conversation stays; branch 1, which branch 2 branched off (and
+        // which the fork made the newer of the two), goes first
+        {
+            auto cache = std::make_unique<engine::ConvCache>(*core);
+            cache->set_host(false);
+            Golden x;
+            if (!load_golden("raw/01_prose_story", x)) return std::printf("ERROR: golden raw/01_prose_story\n"), 1;
+            run_one(*core, cache.get(), x.prompt, 8, &ok);
+            for (int k = 0; k < 2 && ok; ++k) {
+                std::vector<int32_t> p = sys, tail;
+                tok.encode_with_special(std::string("\n<|im_start|>user\n") + kUserTurns[k] +
+                                            "<|im_end|>\n<|im_start|>assistant\n<think></think>",
+                                        tail);
+                p.insert(p.end(), tail.begin(), tail.end());
+                run_one(*core, cache.get(), p, 24, &ok);
+            }
+            if (!ok) return 1;
+            const engine::ConvCache::Stats s0 = cache->stats();
+            cache->make_room(core->kv_free_pages() + 1);   // one eviction
+            const engine::ConvCache::Stats s1 = cache->stats();
+            ck.expect(s0.forks == 1 && s1.evictions - s0.evictions == 1 && s1.evictions_branched - s0.evictions_branched == 1,
+                      "eviction order: %lld forks; the first eviction was %s (%lld evictions)", static_cast<long long>(s0.forks),
+                      s1.evictions_branched > s0.evictions_branched ? "the branched conversation" : "not the branched conversation",
+                      static_cast<long long>(s1.evictions - s0.evictions));
+            cache->make_room(1 << 30);
+        }
         ck.expect(h[1].done.cached > 0, "branch 2 took nothing from the cache");
     }
     // a writer decodes while a conversation comes back from the host tier
