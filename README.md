@@ -825,6 +825,12 @@ Linux calls are in `src/sys/linux.h`.
 - every test about a minute at most;
 - every claim measured.
 
+## Contributing
+
+Pull requests are welcome, against the `development` branch. Speed claims need numbers measured on an RTX Spark or
+a DGX Spark, and the output has to stay the same: the rules, the checklist and the sign-off are in
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## License
 
 Nibbler's code and documentation are under the [MIT License](LICENSE). The model is not part of this repository:

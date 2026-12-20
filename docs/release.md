@@ -71,13 +71,32 @@ There is no permanent copy of the public tree on the build machine. The script w
 - The file modes are the commit's: Windows git (`core.filemode` false) would add every file as 100644, so the script
   sets the executable bit of each path that is 100755 in the commit (`build.sh`, `tools/gpu.sh`, the Linux
   installer's scripts) and clears it where the commit has none, with `git update-index --chmod`.
-- The commit gets the author of the public repository's last commit (the owner's name with the GitHub noreply
-  address); the script stops if that address is not a noreply address.
+- The commit gets the author of the script's newest public commit (author and committer the same GitHub noreply
+  address: the owner's name with it); a contributor's squash-merged pull request never becomes the author. The script
+  stops if there is no such commit.
+- It stops when the public branch holds a commit the source commit's history lacks (an outside pull request, an edit
+  on GitHub's website): the new tree would undo it. Bring it over first (Outside contributions, below).
 
 It prints the commit and the folder. `golden.bin` needs the checkpoint's tokenizer: without the models in their
 development folders, give `-ModelDir <models>\qwen4-nvfp4` (an installed Nibbler has them in
 `%LOCALAPPDATA%\Nibbler\models`). `export.ps1 -Out <empty folder>` alone writes only the cleaned tree.
 
+## Outside contributions
+
+Contributors open pull requests against `development` (CONTRIBUTING.md); the owner reviews and squash-merges them
+on GitHub, so each is one commit with the contributor as author. Before the next public commit, bring each one into
+the Forgejo history:
+
+```powershell
+git fetch https://github.com/HelgeMagnusKeck/Nibbler.git development
+git switch -c pr-gh-<number> master
+git cherry-pick -x <the squash commit>     # keeps the contributor as author, adds "cherry picked from commit <sha>"
+```
+
+Build and test it like any branch, merge it into `master` and push to Forgejo. `public-commit.ps1` finds the
+`cherry picked from commit <sha>` line and goes on; without it, it names the commit and stops. If the
+contribution touches text that `export.ps1` rewrites (this machine's paths), resolve the pick by hand; the public
+side keeps the public text.
 ## 4. Publish (only on the owner's decision)
 
 - **GitHub:**
