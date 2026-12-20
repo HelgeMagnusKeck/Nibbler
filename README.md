@@ -36,6 +36,13 @@ RTX Spark N1X laptops) and on **Linux** (the NVIDIA DGX Spark, whose GB10 is the
 > Qwen's official Qwen4-35B-A3B. It is the default for new installations, and on Nibbler's quality set it scores the
 > same as the RadixArk checkpoint Nibbler was built on ([The model files](#the-model-files)).
 
+> **New in 0.4.8: many agents keep their conversations, Linux starts a few seconds sooner** (from a DGX Spark owner's
+> runs, [issue #6](https://github.com/HelgeMagnusKeck/Nibbler/issues/6)).
+> - When the conversation cache is full, older versions of a conversation (an agent's turn branches off the one
+>   before) are dropped before other agents' current conversations. `/metrics` `engine.cache` says why it drops one.
+> - On Linux the memory for the weights is pinned while the model is read (3-4 s faster per start on a GB10);
+>   `NIBBLER_PIN_OVERLAP=0` pins first, as in 0.4.7.
+>
 > **New in 0.4.7: 64 GB machines, many agents, faster Linux starts.**
 > - **64 GB:** the CUDA graphs no longer take an extra 0.87 GiB of thread stack, and `--plan` now counts the graphs
 >   and the driver's headroom, so it says "does not fit" before a start instead of failing during it. The share advice
