@@ -5,8 +5,8 @@ body:
   - type: markdown
     attributes:
       value: >
-        Many ideas have already been measured; the reasons some were dropped are in docs/design/, BENCHMARKS.md and
-        the READMEs of the components in src/. A quick look there first saves time.
+        Many ideas have already been measured; the reasons some were dropped are in BENCHMARKS.md and the READMEs
+        of the components in src/. A quick look there first saves time.
   - type: textarea
     id: what
     attributes:
