@@ -282,7 +282,7 @@ private:
     void run(std::promise<std::string>& ready) {
         engine::Core::pin_launch_thread();
         engine::CoreOptions o = core_options(settings_);
-        std::string err;
+        std::string err, first_err;
         for (int attempt = 0;; ++attempt) {
             engine::OpenInfo info;
             core_ = engine::Core::open(o, &err, &info);
@@ -293,9 +293,19 @@ private:
             const int snap_next = std::max(engine::kSnapAutoMin, info.snapshots / 2);
             const bool shrinks = (info.kv_auto && kv_next < info.kv_gib) || (info.snapshots_auto && snap_next < info.snapshots);
             if (attempt >= kMemoryRetries || !info.planned || !engine::memory_failure(err) || !shrinks) {
+                // A retry that failed otherwise (seen 2026-12-20, issue #4: after a 19 GiB cudaHostAlloc failed for
+                // want of RAM, the same call in the retry said "resource already mapped (208)"; a clean
+                // out-of-memory from the driver leaves no such trace, so the half-pinned first try is the suspect):
+                // the first failure is the cause, the second one only follows from it.
+                if (!first_err.empty() && !engine::memory_failure(err))
+                    err = std::format("{}; the start with a smaller conversation cache then failed too ({}). Free some "
+                                      "memory (close other programs) and start again, or start with less: a smaller "
+                                      "kvGib, snapshots or ctx (--plan shows what a start needs)",
+                                      first_err, err);
                 ready.set_value(err.empty() ? std::string("the engine did not start") : err);
                 return;
             }
+            if (first_err.empty()) first_err = err;
             if (info.kv_auto) o.kv_auto_max = kv_next;
             if (info.snapshots_auto) o.snapshots_auto_max = snap_next;
             std::fprintf(stderr, "engine: the start ran out of memory (%s); starting again with a smaller conversation "
@@ -567,6 +577,9 @@ std::string Engine::plan(const Settings& s, double device_before, int port) {
         w.key("device").number(p.device_bytes + r.device_before).key("deviceWeights").number(r.device_weights);
         w.key("deviceTables").number(r.device_tables);   // of deviceWeights: the tables with --tables-gpu, else 0
         w.key("deviceEngine").number(r.device_engine).key("deviceVision").number(r.device_before);
+        // not in "device": the share must have these free above it too (the CUDA graphs, the driver's headroom; the
+        // plan's ok and advice count them, memplan.h)
+        w.key("deviceGraphs").number(r.device_graphs).key("deviceHeadroom").number(engine::kKvAutoHeadroomGiB * 1073741824.0);
         // deviceEngine by what sizes it (core.h EnginePart; docs/memory.md "Which field belongs to which option")
         w.key("engineRows").number(r.engine_parts[engine::kPartRows]);
         w.key("enginePrompt").number(r.engine_parts[engine::kPartPrompt]);

@@ -105,8 +105,12 @@ __device__ __forceinline__ void mbar_wait(uint64_t* bar, uint32_t parity) {
         "r"(parity)
         : "memory");
 }
+// The destination is this CTA's shared memory (.shared::cta, PTX 8.6). With .shared::cluster ptxas cannot tell a
+// local address from another CTA's, and adds a branch per copy to a driver routine for the remote case
+// (__cuda_syscall_cp_async_bulk_unicast): that routine's stack made the driver grow every thread's local memory to
+// 13,408 bytes the first time a window kernel ran, 870 MiB of the share for the 16-row round (issue #4, 2026-12-20).
 __device__ __forceinline__ void tma_load(void* smem, const void* gmem, uint32_t bytes, uint64_t* bar) {
-    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(
+    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(
                      smem_addr(smem)),
                  "l"(gmem), "r"(bytes), "r"(smem_addr(bar))
                  : "memory");

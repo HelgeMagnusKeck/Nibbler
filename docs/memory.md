@@ -6,7 +6,8 @@ Every number here was measured on one machine, the Surface Laptop Ultra (RTX Spa
 with `nibbler.exe --plan` (server 0.4.4 with `--tables-gpu` and `--snapshots`, 2026-12-19, NVIDIA's checkpoint and the
 DFlash 2 drafter). `--plan` reads only the model files' headers and does no GPU work: the numbers are what the start
 would take. Where a running server was checked, the text says so. Numbers for 64 GB machines are **computed** from
-these: no such machine has been tested. For the DGX Spark there is one user's report (below).
+these and from one user's report; since 2026-12-20 the 64 GB settings also ran on this laptop with the share made to
+look like that machine's 48 GB share (below). For the DGX Spark there is one user's report (below).
 
 GiB = 2^30 bytes, as `--plan` and the server's log count. The NVIDIA app and Task Manager say "GB" for the same unit.
 
@@ -20,7 +21,9 @@ The GPU has no memory of its own. At boot a part of the main memory becomes the 
 - **The device block, in the GPU share.** One allocation made at start: the weights (21.7 GiB), the engine's buffers
   (row buffers, prompt chunk buffers, per-slot state, the drafter's buffers, 2.3-2.7 GiB) and the **KV pool**, the
   conversation cache's memory. The vision tower and its picture cache (1.6 GiB) are allocated before it, also in the
-  share. The display and the driver keep about 1.2-2.3 GiB of the share, and the plan leaves room for the CUDA graphs.
+  share. The display and the driver keep about 1.2-2.3 GiB of the share. After the block the start builds its **CUDA
+  graphs** in the share (0.12-0.38 GiB, by the options), and the driver needs some room beyond what Windows' counters
+  show: the plan keeps both free above the block (`deviceGraphs`, `deviceHeadroom`, below).
 - **Pinned Windows memory, mapped for the GPU.** Memory the GPU reads over the bus: the **gather tables** (the token
   embedding, the n-gram table of the PLE layer, the drafter's two codebooks: 20.26 GiB; each token reads only a few
   rows of them), the **snapshot pool** (74.4 MiB per entry, below), the conversation cache's **host tier**
@@ -123,10 +126,14 @@ what each setting costs:
 | `pinnedSnapshots` | the snapshot pool | `--snapshots`, the auto rule, `--copy-wide` (entry size) |
 | `pinnedHostTier` | the host tier | `--host-cache-gib` |
 | `pinnedBuffers` | read ring, token history, small buffers | `--ctx` x `--slots` |
+| `deviceGraphs` | not in `device`: the CUDA graphs the start builds after the block, an upper bound (0.17 GiB for the 64 GB start, 0.31 GiB for the defaults, 0.46 GiB for 16 slots with `--copy-wide 128` and `--prompt-chunk 16384`; measured 0.12, 0.23 and 0.38 GiB) | `--slots`, `--prompt-chunk`, `--copy-wide`, `--prompt-k8-min` |
+| `deviceHeadroom` | not in `device`: what the driver keeps of the share beyond Windows' counters, 1 GiB (measured 0.5-0.76 GiB on this laptop) | - |
 
 `plan.kvGib` / `plan.kvTokens`: the pool's size and its tokens (`--kv8`, `--qsa-key16`); `plan.snapshots` /
-`plan.snapshotsAuto`: the snapshot pool. `deviceTables` and the `engine*` fields are new (2026-12-19); every other
-field keeps its meaning.
+`plan.snapshotsAuto`: the snapshot pool. `deviceTables` and the `engine*` fields are new (2026-12-19), `deviceGraphs`
+and `deviceHeadroom` (2026-12-20); every other field keeps its meaning. `ok` and the advice count `device`,
+`deviceGraphs` and `deviceHeadroom` together against the free share (since 2026-12-20; before, a set `--kv-gib` was
+tested with `device` alone).
 
 **`--plan` while a server runs.** The plan works from what Windows says is free now. Up to 0.4.5 a running Nibbler
 server's memory therefore counted as another program's: with the defaults' server running on this laptop, `--plan` for
@@ -167,54 +174,129 @@ used: there `ok`, the auto choices and the advice need the server stopped. Windo
 - **The KV pool (`--kv-gib 0`, the default): auto.** It starts at 4 GiB and takes what is free in the share above the
   block and a 6 GiB reserve, up to 16 GiB: a 32 GiB share keeps about 4 GiB, a 64 GiB share 16 GiB (789,504 tokens
   with the 16-bit cache). When even 4 GiB do not fit it gives way down to 1 GiB. A set `--kv-gib` is kept or refused.
+  Either way the share must also hold the CUDA graphs and 1 GiB of headroom above the block (`deviceGraphs`,
+  `deviceHeadroom`).
 - **The snapshot pool (`--snapshots auto`, the default): auto.** 32 entries; 64 when the auto pool grew above 4 GiB
   and the pinned total still leaves 4 GiB of both the free RAM and the free shared GPU memory; fewer, down to 8, when
   the pinned room is short. A set number is kept or refused.
 - **The retry.** A start with automatic pools that runs out of memory in a CUDA allocation is tried again, at most
-  twice, with smaller pools. A refusal by the plan itself is final.
+  twice, with smaller pools. A refusal by the plan itself is final. A CUDA graph that finds no memory (which the plan
+  should prevent) stops the start with which graph, what the share had free and what to do; with automatic pools the
+  retry tries again smaller.
 - **The refusal** is one sentence with the numbers and what to do: close programs, change the GPU share in the NVIDIA
   app (with the range that fits), lower `kvGib` or `hostCacheGib`, or, when the pinned memory is what is short and the
   tables would fit in the share, start with `--tables-gpu` (experimental).
 
 ## 64 GB machines (experimental)
 
-Not tested on a 64 GB machine: this section is computed from this laptop's `--plan` numbers and one user's report
-(server 0.4.4, a 64 GB RTX Spark laptop). `--tables-gpu` is off by default.
+**It runs on a 64 GB machine**: one user's Surface Laptop Ultra with 64 GB runs server 0.4.5 with the settings below
+([issue #4](https://github.com/HelgeMagnusKeck/Nibbler/issues/4), report of 2026-12-20). The rest of this section
+comes from that user's reports (0.4.4 and 0.4.5), this laptop's `--plan` numbers and, since 2026-12-20, starts on this
+laptop with the GPU share made to look like that machine's 48 GB share (below). The fixes of 2026-12-20 (the CUDA
+graphs, below) have not yet run on a 64 GB machine. `--tables-gpu` is off by default.
 
 **What fails today.** With a 32 GiB share Windows has 30.7 GiB and lets the GPU map 15.4 GiB of it. The smallest
 start (`--ctx 32768 --slots 1 --kv8 --kv-gib 0.45 --no-vision --snapshots 0`) needs 23.97 GiB in the share, which
 fits, but 20.41 GiB pinned, 20.26 GiB of it the tables: more than the GPU can map. A larger share leaves Windows less
 RAM and the GPU even less to map; a smaller one does not hold the block. No split of 64 GB holds both.
 
-**With `--tables-gpu`** the tables go into the share. That needs a **48 GB share** (the plan's range on that machine:
-48 to about 53 GB):
+**With `--tables-gpu`** the tables go into the share. That needs a **48 GB share**, which is also the most the NVIDIA
+app sets on a 64 GB machine: it caps the share at 3/4 of the installed memory (the user entered 50 GB, and it went back
+to 48). The plan's advice keeps to that cap since 2026-12-20:
 
 | 64 GB machine | Windows RAM (mappable) | Tables pinned | `--tables-gpu` |
 | --- | --- | --- | --- |
 | 32 GiB share (as reported) | 30.7 GiB (15.4) | refused: 20.4 GiB pinned > 15.4 | refused: 44.2 GiB > 30.8 free in the share |
 | 48 GiB share | ~14.7 GiB (~7.4) | refused: 20.4 GiB pinned > 7.4 | **fits** (smallest start: 44.2 of ~46.8 GiB free, 0.2 GiB pinned) |
 
-**Suggested start for 64 GB** (computed): set the NVIDIA app's GPU memory to 48 GB, restart, then
+**What went wrong with 0.4.5 and 0.4.6 (issue #4).** With a 48 GB share and the start below, `--plan` said `ok`
+(44.85 GiB of 47.41 GiB free), and the start then failed while it built its CUDA graphs ("capturing the 64-row
+prompt chunk" or, with `NIBBLER_PROMPT_K8=0`, "the 16-row round": `cudaGraphInstantiateWithParams: out of memory`).
+Two causes, both fixed (2026-12-20):
+
+- **The graphs needed 0.99 GiB, 0.87 of it for nothing.** Measured per graph (`NIBBLER_GRAPH_MEM=1`): the 36 graphs of
+  this start take 0.12 GiB, but the first 16-row round also made the driver reserve 0.87 GiB of local memory. One
+  kernel's bulk copies (the hyper-connection read of rounds of 9 to 32 rows) carried a branch to a driver routine for
+  copies into another thread block's memory; that routine's stack made the driver size every thread's local memory at
+  13,408 bytes instead of 1,024, for all 73,728 threads the GPU can hold at once. The copies now name this block's own
+  memory (src/kern/hc/device.cuh): the branch and the routine are gone, the local memory stays at 1,024 bytes, and the
+  graphs of this start take 0.12 GiB (the server's defaults: see `deviceGraphs`). Same bits (hc kernel tests), same
+  speed (below).
+- **The plan did not count the graphs for a set `--kv-gib`.** It does now, as an upper bound from the graphs the
+  options build (0.17 GiB here), together with 1 GiB of headroom for the driver; `--plan` reports both
+  (`deviceGraphs`, `deviceHeadroom`) and says `ok: false` when the block, the graphs and the headroom do not fit.
+
+What remains unknown: 0.99 GiB of graphs should have fit the 2.56 GiB the counters showed free above the block, and
+the user's later working start (below, 0.4.5, so with the same 0.87 GiB) holds more of the share: the tower, a block
+0.5 GiB smaller and graphs, 47.6 of 48 GB in Task Manager. So the share alone does not explain the failure. A
+candidate is Windows' commit limit, which the user saw nearly full (59 of 60.7 GB) before raising the pagefile: what
+the driver allocates for a graph may need commit. Not checked; a large pagefile (below) is cheap either way. With
+0.12 GiB of graphs the 64K start has about 2.4 GiB of room by the counters.
+
+**Tested with a simulated 48 GB share** (2026-12-20, this laptop, `NIBBLER_DEV_SHARE_FREE_GIB=47.41`: a ballast
+allocated at start leaves exactly the 47.41 GiB free that the user's `--plan` reported; what this cannot copy is the
+smaller machine's RAM: Windows here has ~60 GiB): the start below runs, the share's use grew by the block and 0.11
+GiB of graphs and nothing spilled; a greedy coding request wrote 1,536 tokens at 260 tok/s, a 16K-token prompt read at
+5,505 tok/s. With the old kernel the same start ran here too, but 0.5 GiB of its graphs landed outside the share in
+Windows RAM (dedicated usage grew 0.46 GiB for 0.97 GiB of graphs at 0.62 GiB free): this laptop has the RAM to take
+that, a 64 GB machine with ~5 GiB free may not.
+
+**The start for 64 GB, measured on one** (the user's, server 0.4.5, 2026-12-20): set the NVIDIA app's GPU memory to
+48 GB, restart, then
 
 ```
-nibbler.exe --tables-gpu --ctx 65536 --slots 1 --kv8 --kv-gib 1 --no-vision --snapshots 8
+nibbler.exe --tables-gpu --ctx 81920 --slots 1 --kv8 --kv-gib 1 --prompt-chunk 4096 --snapshots 8 --image-cache-mib 32 --image-max-pixels 4194304
 ```
 
 or in settings.json (`%LOCALAPPDATA%\Nibbler\settings.json`; on Linux the installation's settings.json):
 
 ```json
-{ "tablesGpu": true, "ctx": 65536, "slots": 1, "kv8": true, "kvGib": 1, "images": false, "snapshots": 8 }
+{ "tablesGpu": true, "ctx": 81920, "slots": 1, "kv8": true, "kvGib": 1, "promptChunk": 4096, "snapshots": 8, "imageCacheMib": 32 }
 ```
 
-`--plan` for it on this laptop: **44.85 GiB in the share** (weights with tables 41.95, engine 2.90 with the 1 GiB pool
-= 91,904 tokens) and **0.74 GiB pinned** (8 snapshots 0.58, buffers 0.16). On the 64 GB machine with a 48 GiB share
-(1.2 GiB held by the display): 1.9 GiB of the share to spare; 32 snapshots (2.48 GiB pinned) would fit too. The
-smallest start with `--tables-gpu` ran on this laptop: the share's use grew by 44.3 GiB in all (block, CUDA context,
-graphs). Windows keeps ~14.7 GiB for itself and its programs.
+With pictures (the vision tower, 0.83 GiB, and its workspace in the share). The picture cache of 512 MiB did not fit
+there with 0.4.5; 32 MiB did, at the full picture size (4,194,304 pixels, the default). What the user measured:
+writing 140-200 tok/s (over 500 on edits), reading over 5,800 tok/s, conversations past 76,000 tokens, Task Manager's
+dedicated GPU memory at 47.6 of 48 GB, 20-minute agent sessions without trouble. `--prompt-chunk 4096` (half the
+default chunk) makes the engine's prompt buffers 0.5 GiB smaller.
 
-What one gives up against a 128 GB machine: 64K tokens of context instead of 512K, one request at a time instead of 8,
-no pictures, a conversation cache of 92K tokens and 8 resume points instead of 790K and 64. Speed is the same: the
-tables are read from the share as fast as from pinned RAM (measured below).
+The leaner choice, **without pictures**: the same with `--no-vision` (settings.json `"images": false`) in place of the
+two picture options. That leaves 1.1 GiB more of the share free.
+
+`--plan` for both (this laptop with 47.41 GiB of the share free, as on the user's machine at start): **44.35 GiB in
+the share** for the block (weights with tables 41.95, engine 2.40 with the 1 GiB pool = 91,904 tokens), **0.14 GiB for
+the CUDA graphs and 1 GiB of headroom** above it, **0.74 GiB pinned** (8 snapshots 0.58, buffers 0.16). With pictures
+the tower takes 1.13 GiB first: 45.49 of 46.28 GiB, `ok`, 0.8 GiB to spare; without, 45.49 of 47.41, 1.9 GiB to spare.
+With the 512 MiB picture cache the plan now says `ok` with 0.3 GiB to spare (45.81 GiB free after the tower): it did
+not fit with 0.4.5, whose graphs took 0.87 GiB more (below); untried since. Tested with the simulated 48 GB share
+(2026-12-20, server with the fixes, pictures on): it started, nothing spilled (the block grew dedicated memory by
+44.35 GiB, the graphs by 0.08 GiB), a greedy coding request wrote 1,536 tokens at 273 tok/s, 17K and 70K-token prompts
+read at 5,859 and 5,705 tok/s. Windows keeps ~14.7 GiB for itself and its programs.
+
+**The pagefile.** The user's machine crashed once early on, with Windows' committed memory at 59 of its 60.7 GB
+commit limit; after the pagefile was set to 64 GB initial, 96 GB at most (Settings > System > About > Advanced system
+settings > Performance > Advanced > Virtual memory), there was no crash again, and the committed memory reached
+63.2 GB. On a 64 GB machine with a 48 GB share Windows has only ~15 GB of RAM: give it a large pagefile.
+
+**The earlier 64K start** (`--tables-gpu --ctx 65536 --slots 1 --kv8 --kv-gib 1 --no-vision --snapshots 8`, the
+Nibbler App's choice for 64 GB) works too: 44.85 GiB in the share (its 8,192-row chunks), 0.17 GiB of graphs, 46.02 of
+47.41 GiB with the headroom, `ok`, `minShareGb` 48; tested with the simulated share: 1,536 tokens at 260 tok/s, a 16K
+read at 5,505 tok/s.
+
+**More context** (simulated share only): `--ctx 131072 --kv-gib 1.5` (the 1.5 GiB pool holds 137,728 tokens) without
+pictures. With 8,192-row chunks it needs 45.37 GiB in the share, 46.54 GiB with the graphs and the headroom; tested
+the same way: it ran, wrote the same 1,536 tokens at 260 tok/s, read 16K tokens at 5,614 tok/s and a 108K-token
+prompt at 5,441 tok/s. With `--prompt-chunk 4096` the block is 44.86 GiB, 1.4 GiB to spare; with pictures and the
+32 MiB cache that would leave about 0.3 GiB.
+
+```
+nibbler.exe --tables-gpu --ctx 131072 --slots 1 --kv8 --kv-gib 1.5 --prompt-chunk 4096 --no-vision --snapshots 8
+```
+
+What one gives up against a 128 GB machine: 80K (or 128K) tokens of context instead of 512K, one request at a time
+instead of 8, a small picture cache or none, a conversation cache of 92K (138K) tokens and 8 resume points instead of
+790K and 64.
+Speed is the same: the tables are read from the share as fast as from pinned RAM (measured below).
 
 `nibbler.exe --plan` with the same options says before a start whether it fits and, if not, what to change; the start
 refuses with the same sentence.
@@ -228,7 +310,7 @@ tokens in all four runs, and in the smallest start with and without the option.
 
 | Machine | GPU share | Settings | In the share / pinned |
 | --- | --- | --- | --- |
-| 64 GB RTX Spark laptop (experimental, computed) | 48 GB | `--tables-gpu --ctx 65536 --slots 1 --kv8 --kv-gib 1 --no-vision --snapshots 8` | 44.9 / 0.7 GiB |
+| 64 GB RTX Spark laptop (experimental; one user runs it) | 48 GB (the NVIDIA app's most there) | `--tables-gpu --ctx 81920 --slots 1 --kv8 --kv-gib 1 --prompt-chunk 4096 --snapshots 8 --image-cache-mib 32` (or `--no-vision` in place of the picture cache); a large pagefile | 44.4 + 1.1 pictures + 1.1 graphs and headroom / 0.7 GiB |
 | 128 GB RTX Spark laptop | 64 GB (32-80 GB fit) | the defaults (auto: 16 GiB cache, 64 snapshots) | 41.9 / 25.1 GiB |
 | 128 GB with a 96 GB share | lower it to at most 80 GB; or keep it and add `--tables-gpu` (experimental) | the defaults | at 96 GB with `--tables-gpu`: 61 / 5 GiB |
 | DGX Spark (Linux; one user's report) | none: one pool | the defaults (`--tables-gpu` changes nothing) | 40.24 / 25.07 GiB of the pool (8 slots, 196,608 context; 116 GiB free) |

@@ -65,6 +65,16 @@ Result<DeviceInfo> start(const StartOptions& options = {});
 // The device found by start(); zeros before it.
 const DeviceInfo& device();
 
+// Development only (issue #4: a 64 GB machine with a 48 GB share): NIBBLER_DEV_SHARE_FREE_GIB=<GiB> makes this
+// machine's GPU share look like one with only that much free, so a smaller machine's start can be tried here without
+// changing the NVIDIA app's setting. start() then allocates and touches a ballast block of the free share less <GiB>
+// right after the context (and says so on stderr), and every share figure (DeviceInfo, adapter_dedicated_used,
+// system_memory) leaves the ballast out: the share looks that much smaller, its use unchanged. Without a context
+// (--plan) system_memory() reports the share as its use now plus <GiB>, the same figures. Windows only; unset: off.
+// dev_share_free(): the asked free bytes, 0 when unset; ballast_bytes(): the ballast this process holds.
+uint64_t dev_share_free();
+uint64_t ballast_bytes();
+
 // One line per fact of start(), for logs.
 std::string describe(const DeviceInfo& info);
 

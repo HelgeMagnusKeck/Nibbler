@@ -312,6 +312,8 @@ pinned Windows RAM (engine `tables_gpu`, src/engine README "Tables in the GPU sh
 part of its RAM (half on a 64 GB laptop: 15.4 of 30.7 GiB), too little for the tables; the share has room for them
 when it is set to 48 GB. The block grows by 20.26 GiB, the pinned memory shrinks by as much; the same tokens, the same
 speed (A B B A on this laptop). A start refused for want of pinned room says when it would fit with it.
+The first start on a 64 GB laptop (0.4.5, issue #4) failed at the CUDA graphs; fixed 2026-12-20 (src/engine README
+"The CUDA graphs", docs/memory.md) and tested here with the share held at 48 GB (`NIBBLER_DEV_SHARE_FREE_GIB`).
 `tools\start-nibbler.ps1 -TablesGpu`, settings.json `"tablesGpu": true`; without the flag `NIBBLER_TABLES_GPU=1`.
 
 `--snapshots N|auto` (2026-12-19): the snapshot pool's entries, the conversation cache's resume points (74.4 MiB of

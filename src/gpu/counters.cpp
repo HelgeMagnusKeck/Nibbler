@@ -168,7 +168,9 @@ std::optional<ServerProcess> server_on_port(int port) {
 
 Result<uint64_t> adapter_dedicated_used() {
     const DeviceInfo& dev = device();
-    return sum_counter(L"\\GPU Adapter Memory(*)\\Dedicated Usage", L"luid_", dev.luid_low, dev.luid_high);
+    auto used = sum_counter(L"\\GPU Adapter Memory(*)\\Dedicated Usage", L"luid_", dev.luid_low, dev.luid_high);
+    if (!used) return used;
+    return *used > ballast_bytes() ? *used - ballast_bytes() : 0;   // NIBBLER_DEV_SHARE_FREE_GIB: not counted
 }
 
 Result<SystemMemory> system_memory() {
@@ -184,6 +186,14 @@ Result<SystemMemory> system_memory() {
     auto sh = sum_counter(L"\\GPU Adapter Memory(*)\\Shared Usage", L"luid_", luid_low, luid_high);
     if (!sh) return std::unexpected(sh.error());
     m.share_used = *ded, m.shared_used = *sh;
+    // NIBBLER_DEV_SHARE_FREE_GIB (gpu.h): the share less the ballast this process holds; without one (--plan) the share
+    // as start() would make it, its use now plus the asked free bytes
+    if (const uint64_t b = ballast_bytes(); b > 0) {
+        m.share = m.share > b ? m.share - b : 0;
+        m.share_used = m.share_used > b ? m.share_used - b : 0;
+    } else if (const uint64_t want = dev_share_free(); want > 0 && m.share > m.share_used + want) {
+        m.share = m.share_used + want;
+    }
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
     if (GlobalMemoryStatusEx(&ms)) m.ram_total = ms.ullTotalPhys, m.ram_free = ms.ullAvailPhys;

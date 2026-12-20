@@ -10,6 +10,8 @@
 #endif
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <vector>
@@ -21,6 +23,7 @@ namespace fp4::gpu {
 namespace {
 
 DeviceInfo g_device;
+uint64_t g_ballast = 0;   // dev_share_free's ballast (gpu.h), held until the process ends
 #ifdef _WIN32
 HANDLE g_power_request = nullptr;   // lives until the process ends
 
@@ -54,6 +57,19 @@ Result<void> check(cudaError_t status, std::string_view what) {
 }
 
 const DeviceInfo& device() { return g_device; }
+
+uint64_t ballast_bytes() { return g_ballast; }
+
+uint64_t dev_share_free() {
+#ifdef _WIN32
+    const char* e = std::getenv("NIBBLER_DEV_SHARE_FREE_GIB");
+    if (!e || !*e) return 0;
+    const double g = std::strtod(e, nullptr);
+    return g > 0 ? static_cast<uint64_t>(g * 1024.0 * 1024.0 * 1024.0) : 0;
+#else
+    return 0;
+#endif
+}
 
 namespace {
 std::atomic<int64_t> g_held_device{0}, g_held_pinned{0};
@@ -177,6 +193,27 @@ Result<DeviceInfo> start(const StartOptions& options) {
     auto used = adapter_dedicated_used();
     if (!used) return std::unexpected(used.error());
     d.share_used = *used;
+    // NIBBLER_DEV_SHARE_FREE_GIB (gpu.h): the ballast, before anything else takes device memory; a second start in
+    // the process (the server's retry) keeps the one it has
+    if (g_ballast > 0) d.share_bytes -= g_ballast;
+    if (const uint64_t want = dev_share_free(); want > 0 && g_ballast == 0) {
+        const uint64_t free_now = d.share_bytes > d.share_used ? d.share_bytes - d.share_used : 0;
+        if (free_now > want) {
+            const uint64_t ballast = free_now - want;
+            void* p = nullptr;
+            FP4_CUDA(cudaMalloc(&p, ballast));
+            FP4_CUDA(cudaMemset(p, 0, ballast));   // commit every page, so the counters see it
+            FP4_CUDA(cudaDeviceSynchronize());
+            g_ballast = ballast;
+            d.share_bytes -= ballast;
+            constexpr double gib = 1024.0 * 1024.0 * 1024.0;
+            std::fprintf(stderr,
+                         "DEVELOPMENT: NIBBLER_DEV_SHARE_FREE_GIB=%s: a %.2f GiB ballast holds the share, which now looks "
+                         "like %.2f GiB with %.2f GiB free (%.2f GiB used by all processes)\n",
+                         std::getenv("NIBBLER_DEV_SHARE_FREE_GIB"), ballast / gib, d.share_bytes / gib, want / gib,
+                         d.share_used / gib);
+        }
+    }
     g_device = d;
 
     if (options.keep_awake && !g_power_request) {

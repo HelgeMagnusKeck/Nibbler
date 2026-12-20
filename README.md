@@ -503,7 +503,7 @@ been tried yet.
 
 | Machine | 128 GB | 64 GB |
 | --- | --- | --- |
-| Surface Laptop Ultra (NVIDIA RTX Spark N1X) | **tested** | not tested, could work |
+| Surface Laptop Ultra (NVIDIA RTX Spark N1X) | **tested** | **run by one user** (0.4.5, small settings: below) |
 | Other RTX Spark (N1X) laptops | not tested | not tested, could work |
 | NVIDIA DGX Spark (GB10) | **run by three users** (0.4.5, the Linux version, [docs/linux.md](docs/linux.md)); one of them on the stock driver 580 with their own CUDA 13.0 build; the 0.4.6 package not yet: [please test it](docs/linux-spark-tests.md) | - |
 
@@ -528,12 +528,18 @@ been tried yet.
   would take without starting, and the installer and the Nibbler app's setup check it. The NVIDIA app's slider and
   the share Windows applies can differ: Task Manager → Performance → GPU shows the dedicated GPU memory Windows
   applied.
-- **64 GB: experimental** (not tested on such a machine). Windows lets the GPU map only about half of its RAM there,
-  too little for the 20 GB of tables the server pins, so the default start does not fit. `--tables-gpu`
-  (settings.json `"tablesGpu": true`) puts the tables into the GPU share instead; with a 48 GB share and a small start
-  (64K context, one request, no pictures) it fits on paper. The installer checks for 128 GB; `Install Nibbler.cmd
-  -MinRamGB 60` lets a 64 GB machine through. What every option costs, and the 64 GB settings:
-  [docs/memory.md](docs/memory.md).
+- **64 GB: experimental, run by one user** (a Surface Laptop Ultra with 64 GB, server 0.4.5). Windows lets the GPU
+  map only about half of its RAM there, too little for the 20 GB of tables the server pins, so the default start does
+  not fit. `--tables-gpu` (settings.json `"tablesGpu": true`) puts the tables into the GPU share instead, which then
+  has to be 48 GB, the most the NVIDIA app sets on a 64 GB machine. The user's start: `--tables-gpu --ctx 81920
+  --slots 1 --kv8 --kv-gib 1 --prompt-chunk 4096 --snapshots 8 --image-cache-mib 32` (pictures with a small cache;
+  `--no-vision` instead leaves more room), writing 140-200 tok/s, reading over 5,800 tok/s; and a large pagefile
+  (64 GB and more), since Windows keeps only ~15 GB of RAM. An earlier try ran out of memory building the CUDA graphs:
+  one kernel made the driver set aside 0.87 GB more than planned, and the plan did not count the graphs. Both are fixed
+  since 2026-12-20 (the graphs take 0.1 GB at such a start instead of 1 GB, and `--plan` counts them and 1 GB of
+  headroom for the driver), tested on the 128 GB laptop with its share held down to look like a 48 GB one, not yet on
+  a 64 GB machine. The installer checks for 128 GB; `Install Nibbler.cmd -MinRamGB 60` lets a 64 GB machine through.
+  What every option costs, and the 64 GB settings: [docs/memory.md](docs/memory.md).
 - **NVIDIA driver 616.41** or newer (on the DGX Spark: 580 or newer, for CUDA 13.0; DGX OS 7 ships it).
 - **50 GB of free disk space**, and the internet for the 45 GB model download.
 

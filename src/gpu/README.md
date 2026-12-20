@@ -22,6 +22,7 @@ Build: `build.cmd <name> src/gpu` (with `src/json+src/model+src/load+tests/load`
 | `server_on_port(port)` | The nibbler.exe listening on a TCP port (the TCP table, another process than this one) and the same two counters for it on the NVIDIA adapter, without CUDA: `--plan` counts the memory of the server a start would replace as free. |
 | `adapter_dedicated_used()` | All processes' dedicated usage of the adapter. |
 | `system_memory()` | The machine's memory for the start's plan (src/engine memplan.h), without a CUDA context: DXGI's dedicated video memory (the share) and shared system memory (the GPU's shared segment, a fixed fraction of Windows' RAM that mapped memory has to fit) of the NVIDIA adapter (CUDA's after `start()`, else the one with the largest share), the adapter's Dedicated and Shared Usage, Windows' RAM and its free part (`GlobalMemoryStatusEx`), the modules (`GetPhysicallyInstalledSystemMemory`). |
+| `dev_share_free()`, `ballast_bytes()` | Development only (issue #4, 2026-12-20): `NIBBLER_DEV_SHARE_FREE_GIB=<GiB>` makes the share look like one with that much free. `start()` cudaMallocs and touches a ballast of the free share less `<GiB>` right after the context and says so on stderr (`DEVELOPMENT: ... ballast ...`); `DeviceInfo::share_bytes`, `adapter_dedicated_used()` and `system_memory()` then leave it out (a smaller share, the same use). Without a context (`--plan`) `system_memory()` reports the share as its use plus `<GiB>`. Windows only. It reproduces the share's free bytes, not a smaller machine's RAM: Windows here still has ~60 GiB and spills what does not fit the share into it, where a 64 GB machine may have no room. |
 | `pin_launch_thread(preferred = 19)` | Calling thread onto one X925 core by CPU set (`SetThreadSelectedCpuSets`, highest `EfficiencyClass`), `THREAD_PRIORITY_HIGHEST` (base 10). Returns the logical processor. |
 | `PowerGate::open()` | Display-state and suspend/resume callbacks (`PowerSettingRegisterNotification(GUID_CONSOLE_DISPLAY_STATE)`, `PowerRegisterSuspendResumeNotification`). `gpu_allowed()` is false from display-off or suspend until display-on or resume: start no new GPU work then (S15 checklist 2; the 0x19C crashes). |
 
@@ -41,6 +42,12 @@ Build: `build.cmd <name> src/gpu` (with `src/json+src/model+src/load+tests/load`
 `DoneWord::create(arena)` (64 mapped bytes; `device_ptr()`, `load()`, `reset()`, `wait(seq, stream, timeout_ms)`:
 spins with `YieldProcessor`, asks `cudaStreamQuery` every 2^16 spins for a failed kernel or an idle stream that never
 wrote the word, never sleeps), `EventTimer`, `read_gbps(ptr, bytes, stream, reps)` (streaming read probe, best of reps).
+`NIBBLER_GRAPH_MEM=1` (development): one stderr line per captured graph with its nodes, the device memory its capture
+and its instantiation took (cudaMemGetInfo, and this process's dedicated counter) and the driver's per-thread local
+memory (`cudaLimitStackSize`). An instantiated graph takes ~2.6 KiB per node and ~0.4 MiB of its own; the driver
+grows the local memory of all 48 x 1,536 threads to the largest stack a launched kernel needs (72 KiB per byte; 72 MiB
+for the 1,024 bytes every context starts with). Until 2026-12-20 the hc window kernel's bulk copies called a driver
+routine whose stack grew it to 13,408 bytes, 870 MiB, at the first 16-row round (src/kern/hc/device.cuh `tma_load`).
 
 `src/gpu/kernels.cuh` (device side, `.cu` files only): `pdl_trigger()` (`griddepcontrol.launch_dependents`),
 `pdl_wait()` (`griddepcontrol.wait`), `globaltimer_ns()`, `signal_done(word, seq)` (`__threadfence_system` + volatile

@@ -9,6 +9,8 @@
 // And --plan while a server runs on the same port: its memory given back (without_server).
 // And the many-agents sizing (2026-12-20, GitHub issue 6): the auto snapshot pool by slots and snap_stride, a set
 // kv_gib that grows it too, and on unified memory the auto KV pool past 16 GiB up to every slot's context.
+// And issue #4: the 64 GB machine with a 48 GiB share as its --plan reported it, where the plan now keeps the CUDA
+// graphs and the driver's headroom free above the block, also for a pool of a set size.
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -387,10 +389,11 @@ void test_unified() {
            "50 GiB free: the pool gives way below 4 GiB");
     expect(has(p.why, "the free memory is") && p.snapshots == kSnapAuto, "50 GiB free: the line says the memory is short");
 
-    // the borderline: the block with the pool at its 1 GiB floor (25.9 GiB) beside the pinned 22.89 GiB = 48.79 GiB
-    const double least = (a.device_fixed + pinned32) / kGiB + kKvAutoFloorGiB;
+    // the borderline: the block with the pool at its 1 GiB floor (25.9 GiB) and the 1 GiB headroom above it (since
+    // 2026-12-20, issue #4) beside the pinned 22.89 GiB = 49.79 GiB
+    const double least = (a.device_fixed + pinned32) / kGiB + kKvAutoFloorGiB + kKvAutoHeadroomGiB;
     p = plan_pool(unified128(least + 0.05), a);
-    expect(p.ok && p.kv_gib < kKvAutoFloorGiB + 0.01 && p.snapshots == kSnapAuto && fits_free(p, least + 0.05),
+    expect(p.ok && p.kv_gib < kKvAutoFloorGiB + 0.06 && p.snapshots == kSnapAuto && fits_free(p, least + 0.05),
            "just above the least: starts with the pool at its floor");
     p = plan_pool(unified128(least - 0.05), a);
     expect(!p.ok && has(p.error, "not enough free memory for the model"), "just below the least: refused");
@@ -402,7 +405,7 @@ void test_unified() {
         edge = edge && (q.ok == (f >= least));
     }
     expect(sound, "any free memory: a plan that passes keeps block + pinned within it");
-    expect(edge, "any free memory: refused below the least (48.79 GiB), a start from there on");
+    expect(edge, "any free memory: refused below the least (49.79 GiB), a start from there on");
 
     // set values are kept or refused, never shrunk; the refusal says which setting helps
     PoolAsk set = a;
@@ -573,6 +576,100 @@ void test_many_agents() {
     expect(p.ok && std::abs(p.kv_gib - 14) < 1e-9, "unified, a retry's cap of 14 GiB: 14");
 }
 
+// Issue #4 (2026-12-19): a 64 GB machine with a 48 GiB share, server 0.4.5, --tables-gpu --ctx 65536 --slots 1 --kv8
+// --kv-gib 1 --no-vision --snapshots 8. Its --plan, byte for byte: the share, its use, the shared segment, the RAM, the
+// block (48,159,664,896 B with the 1 GiB pool of 359 pages), 8 snapshots of 78,036,992 B, 168,034,304 B of buffers.
+// The start then ran out of memory instantiating the graphs, 2.56 GiB above the block by the counters. graph_bytes:
+// Core's estimate for this start (0.17 GiB; 0.12 measured on this laptop).
+SystemMemory issue4_machine() {
+    SystemMemory m;
+    m.share = 51524927488ull;
+    m.share_used = 614842368ull;
+    m.shared_segment = 7907182592ull;
+    m.shared_used = 103530496ull;
+    m.ram_total = 15814365184ull;
+    m.ram_free = 5230870528ull;
+    m.ram_installed = 68719476736ull;
+    return m;
+}
+
+PoolAsk issue4_start(double kv_gib) {
+    PoolAsk a;
+    a.page_cost = 1073438720.0 / 359;
+    a.device_fixed = 48159664896.0 - 359 * a.page_cost;
+    a.graph_bytes = 0.1706 * kGiB;
+    a.pinned_buffers = 168034304.0;
+    a.snapshot_bytes = 78036992.0;
+    a.kv_gib = kv_gib;
+    a.snapshots = 8;
+    return a;
+}
+
+void test_issue4() {
+    std::printf("issue #4: 64 GB machine, 48 GiB share, the CUDA graphs above the block\n");
+    const SystemMemory m = issue4_machine();
+    PoolPlan p = plan_pool(m, issue4_start(1.0));
+    std::printf("  kv 1 GiB: %s\n", p.why.c_str());
+    expect(p.ok, "the reported start (1 GiB pool) fits with its graphs and the headroom");
+    expect(std::abs(p.free_share / kGiB - 47.41) < 0.01 && std::abs(p.device_bytes / kGiB - 44.85) < 0.01,
+           "the plan's figures are the report's: 44.85 GiB of 47.41 GiB free");
+    expect(std::abs(p.device_need - p.device_bytes - 0.1706 * kGiB - kKvAutoHeadroomGiB * kGiB) < 1.0,
+           "device_need: the block, the graphs and the headroom");
+    expect(has(p.why, "0.17 GiB for the CUDA graphs") && has(p.why, "1 GiB of headroom"), "the log line names both");
+    expect(p.advice.min_gb == 48 && p.advice_text.empty(), "the share fits: at least 48 GB, no advice");
+    // the NVIDIA app sets at most 3/4 of the installed memory: 48 GB of 64 (the user tried 50); a machine whose RAM
+    // would allow more is still told at most 48
+    SystemMemory roomy = m;
+    roomy.ram_free = roomy.ram_total - gib(1);
+    roomy.shared_segment = gib(12);
+    ShareAdvice cap = share_advice(roomy, 30 * kGiB, 0.5 * kGiB);
+    std::printf("  64 GB machine, little held: share %d..%d GB\n", cap.min_gb, cap.max_gb);
+    expect(cap.max_gb == 48, "64 GB machine: at most 48 GB, the NVIDIA app's cap (3/4), even with RAM to spare");
+    expect(share_advice(laptop64(48), 30 * kGiB, 0.5 * kGiB).max_gb <= 48, "laptop64: never more than 48 GB");
+    // the user's working start with pictures (2026-12-20: 81,920 context, 4,096-row chunks, a 32 MiB picture cache;
+    // dedicated 47.6 of 48 GB in use): block, tower and graphs 45.62 GiB. The 8 GB step would say 56 GB, which the
+    // NVIDIA app cannot set there; 48 it is
+    ShareAdvice vis = share_advice(m, 45.62 * kGiB, 0.74 * kGiB);
+    std::printf("  64 GB machine, the user's start with pictures: share %d..%d GB\n", vis.min_gb, vis.max_gb);
+    expect(vis.min_gb == 48 && vis.max_gb == 48, "the user's start with pictures: 48 GB, not 56");
+    expect(share_advice(m, 47.5 * kGiB, 0.74 * kGiB).min_gb == 56, "a block the cap cannot hold still asks for more");
+
+    // a set pool that fills the share: before, only the block was tested (it fits); now the graphs and the headroom
+    // count too, and the refusal names them and the setting to lower
+    p = plan_pool(m, issue4_start(2.5));
+    std::printf("  kv 2.5 GiB: %s\n", p.error.c_str());
+    expect(p.device_bytes <= p.free_share, "kv 2.5 GiB: the block alone would fit (the old test)");
+    expect(!p.ok && has(p.error, "for the CUDA graphs") && has(p.error, "headroom") && has(p.error, "--kv-gib"),
+           "kv 2.5 GiB: refused, the graphs and the headroom named, and --kv-gib");
+    // the edge: a set pool fits exactly when the block, the graphs and the headroom fit the free share
+    bool edge = true;
+    for (double kv = 0.5; kv <= 3.0; kv += 0.05) {
+        const PoolPlan q = plan_pool(m, issue4_start(kv));
+        edge = edge && (q.ok == (q.device_bytes + 0.1706 * kGiB + kKvAutoHeadroomGiB * kGiB <= q.free_share));
+    }
+    expect(edge, "kv 0.5..3 GiB: ok exactly when block + graphs + headroom <= the free share");
+    // the graphs of a large start (0.38 GiB measured) push the same pool over the edge
+    PoolAsk big = issue4_start(2.0);
+    expect(plan_pool(m, big).ok, "kv 2 GiB, 0.17 GiB of graphs: fits");
+    big.graph_bytes = 0.7 * kGiB;
+    expect(!plan_pool(m, big).ok, "kv 2 GiB, 0.7 GiB of graphs: refused");
+
+    // an auto pool gives way by the graphs' bytes when the share is short (32 GiB share with the vision tower)
+    SystemMemory s32 = surface64();
+    s32.share = gib(31.99);
+    s32.share_used = gib(3.0);
+    s32.ram_total = gib(94.47), s32.ram_free = gib(80), s32.shared_segment = gib(75.58);
+    PoolAsk d = server_defaults();
+    const PoolPlan without = plan_pool(s32, d);
+    d.graph_bytes = 0.3 * kGiB;
+    const PoolPlan with = plan_pool(s32, d);
+    expect(with.ok && std::abs((without.kv_gib - with.kv_gib) - 0.3) < 0.01,
+           "32 GiB share: the auto pool is 0.3 GiB smaller with 0.3 GiB of graphs");
+    // a share with room: the auto pool's reserve already holds the graphs, nothing changes
+    expect(plan_pool(surface64(), d).kv_gib == plan_pool(surface64(), server_defaults()).kv_gib,
+           "64 GiB share: the auto pool is the same with the graphs");
+}
+
 }  // namespace
 
 int main() {
@@ -590,6 +687,7 @@ int main() {
     test_many_agents();
     test_memory_failure();
     test_running_server();
+    test_issue4();
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("engine_memplan_tests: %lld checks, %lld failed (%.2f s)\n", g_checks, g_fails, s);
     return g_fails == 0 ? 0 : 1;

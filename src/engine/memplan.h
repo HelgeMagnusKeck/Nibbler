@@ -31,7 +31,17 @@ namespace fp4::engine {
 // When even the minimum does not fit, the pool gives way down to the floor: the vision tower and its picture cache
 // (1.7 GiB, loaded before the engine) leave a 32 GiB share too little for a 4 GiB pool. The headroom is what the
 // driver keeps beyond what the adapter counter shows: 2026-12-11, 32 GiB share with images, a 28.69 GiB block with
-// 0.43 GiB of the free share left over spilled 0.33 GiB, so ~0.76 GiB; 1 GiB keeps a margin.
+// 0.43 GiB of the free share left over spilled 0.33 GiB, so ~0.76 GiB; 1 GiB keeps a margin. 2026-12-20, a 64 GiB
+// share made to look like 46.6 GiB (NIBBLER_DEV_SHARE_FREE_GIB): a 44.85 GiB block with 0.20 GiB left spilled 0.31 GiB,
+// ~0.5 GiB; with 0.75 GiB left it and 0.12 GiB of graphs stayed in the share.
+// Since 2026-12-20 (issue #4) every plan, also one with a set pool, keeps PoolAsk::graph_bytes (the CUDA graphs, built
+// in the share after the block) and the headroom free above the block: a 64 GB machine with a 48 GiB share and a set
+// 1 GiB pool passed the plan with 2.56 GiB free above its block and then ran out of memory instantiating the graphs.
+// They needed 0.99 GiB then, 0.87 of it the local memory a bulk-copy routine made the driver reserve (fixed in
+// src/kern/hc/device.cuh), 0.12 GiB now. The share alone does not explain why 0.99 GiB did not fit 2.56: the same
+// user's later start (0.4.5, pictures on, 4,096-row chunks) held more of the share, 47.6 of 48 GB, and ran. Windows'
+// commit limit, then nearly full (59 of 60.7 GB), is a candidate (docs/memory.md, 64 GB); the headroom stays at the
+// measured 1 GiB.
 inline constexpr double kKvAutoMinGiB = 4.0;
 inline constexpr double kKvAutoMaxGiB = 16.0;
 inline constexpr double kKvAutoReserveGiB = 6.0;
@@ -82,6 +92,9 @@ struct PoolAsk {
     double device_fixed = 0;     // bytes of the device block without the KV pool: weights, engine buffers, margin
     double device_before = 0;    // device bytes the server takes before the engine that the counters do not show
                                  // yet (Core::plan: the vision tower; a real start has allocated it already)
+    double graph_bytes = 0;      // device bytes the start takes in the share after the block: the CUDA graphs
+                                 // (Core's estimate from the graphs the options build; 0.12 GiB measured for the 64 GB
+                                 // start, 0.38 GiB for 16 slots with wide rounds and 16,384-row chunks)
     double page_cost = 0;        // bytes of the pool per KV page (the page, and with Key16 its copy's block)
     double pinned_tables = 0;    // pinned Windows RAM of the weights (n-gram table, embedding)
     double tables_movable = 0;   // the bytes of pinned_tables that --tables-gpu would move into the device block (0
@@ -110,6 +123,7 @@ struct PoolPlan {
     double free_share = 0;       // the share's free bytes the block may take (less device_before); unified memory:
                                  // the free memory less device_before and the pinned memory at its usual size
     double device_bytes = 0;     // the block with the pool
+    double device_need = 0;      // what the share must have free for it: the block, the graphs and the headroom
     double pinned_bytes = 0;     // pinned RAM with the snapshot pool
     double pinned_room = 0;      // what pinning may take: the free RAM, and the free part of the shared segment;
                                  // unified memory: the free memory less device_before and the block

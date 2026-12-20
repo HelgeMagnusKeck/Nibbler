@@ -407,6 +407,7 @@ struct MemoryReport {
     double device_tables = 0;       // of it, the gather tables (CoreOptions::tables_gpu; else 0: they are pinned)
     double device_engine = 0;       // the engine's buffers with the KV pool (the rest of the block)
     double device_before = 0;       // as given: what the server takes before the engine (the vision tower)
+    double device_graphs = 0;       // the CUDA graphs the start builds after the block (an estimate; memplan.h)
     double pinned_tables = 0, pinned_snapshots = 0, pinned_buffers = 0, pinned_host = 0;
     int kv_tokens = 0;              // the KV pool's tokens (all slots together)
     int max_context = 0, slots = 0;

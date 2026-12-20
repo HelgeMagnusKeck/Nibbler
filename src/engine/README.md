@@ -218,6 +218,27 @@ needs (the block without the pool, bytes per KV page, the pinned tables, buffers
   pinned memory and 2 GiB; the segment's fraction for the pinned memory and 1 GiB), its percentage of the modules
   for a slider that shows one, and the caveat that the slider's value and the applied share can differ (Task Manager
   > Performance > GPU shows the applied one). On the report's machine: at most 80 GB (62 %).
+- The CUDA graphs (2026-12-20, issue #4). `init()` builds them after the block, in the share: an instantiated graph
+  takes ~2.6 KiB per node and ~0.4 MiB of its own (`NIBBLER_GRAPH_MEM=1`, src/gpu README), 0.12 GiB for the 64 GB
+  start (1 slot, 8,192-row chunks, 36 graphs), 0.23 GiB for the defaults (108 graphs, 77,430 nodes), 0.38 GiB for 16
+  slots with wide rounds and 16,384-row chunks in parts (155 graphs). `graph_estimate()` gives the plan an upper bound
+  from the graphs the options build (0.17, 0.31 and 0.46 GiB for those three), `PoolAsk::graph_bytes`, and every plan,
+  a set pool's too, keeps it and the 1 GiB headroom (`kKvAutoHeadroomGiB`) free above the block
+  (`PoolPlan::device_need`); before, a set pool was tested with the block alone. `--plan` reports both
+  (`need.deviceGraphs`, `need.deviceHeadroom`). Before the fix in src/kern/hc/device.cuh the graphs took 0.99 GiB: the
+  hc window kernel's bulk copies (`.shared::cluster` destination) carried a branch to a driver routine
+  (`__cuda_syscall_cp_async_bulk_unicast`) for a copy into another CTA's shared memory, and its stack made the driver
+  grow every thread's local memory to 13,408 bytes at the first 16-row round, 870 MiB. A graph that still finds no
+  memory stops the start with what failed, the share's free bytes and what to do (`graph_fail`); the message keeps
+  CUDA's "out of memory", so a start with auto pools is retried smaller as before.
+- The share advice keeps to the NVIDIA app's cap (2026-12-20, issue #4): it sets at most 3/4 of the installed memory,
+  48 GB on a 64 GB machine (50 entered went back to 48). `max_gb` is capped there, and a `min_gb` whose 8 GB step
+  passes the cap is the cap when the need and 1 GiB for the display fit it (the 64 GB user's start with pictures
+  needs 45.6 GiB: 48, not 56).
+- A start retry that fails with something other than out-of-memory (seen: "resource already mapped (208)" from the
+  same 19 GiB `cudaHostAlloc` after the first try had failed for want of RAM) reports the first failure as the cause
+  and what to do. The 208 itself is not understood: a clean out-of-memory from the driver (a 95 GiB request, lab
+  hostretry, and the server with that forced on its first try) leaves no trace, and the retry then starts.
 - The start's report has a line "memory plan: ..." (what was chosen and why, the machine's numbers).
 - `Core::plan()` runs the same without starting (`plan_only`: no hash of the side file, no CUDA), for `nibbler.exe
   --plan` (src/server/README.md), on the machine's numbers Engine::plan gives it: with a nibbler server on the plan's
@@ -230,7 +251,8 @@ needs (the block without the pool, bytes per KV page, the pinned tables, buffers
     leaves. The pinned memory comes off first at its usual size (tables, buffers, host tier, the snapshot pool as set
     or 32), the block with the KV pool is planned against the rest (same reserve, floor and headroom), and 64
     snapshots need 4 GiB left after the block. A short machine loses KV pool first and is refused below block (pool
-    at 1 GiB) + pinned, about 48.8 GiB free with the server's defaults, with one sentence that names both needs.
+    at 1 GiB) + the graphs + the 1 GiB headroom + pinned, about 50 GiB free with the server's defaults, with one
+    sentence that names both needs.
     No share advice. Counted apart, as on Windows, 45 GiB free would pass both tests and fail at the start.
   - not unified (WSL: the GPU's memory is the Windows host's, only pinned memory comes out of the VM's RAM): the
     Windows arithmetic as it is, the "share" being what CUDA reports.
