@@ -299,6 +299,15 @@ prompt at 5,441 tok/s. With `--prompt-chunk 4096` the block is 44.86 GiB, 1.4 Gi
 nibbler.exe --tables-gpu --ctx 131072 --slots 1 --kv8 --kv-gib 1.5 --prompt-chunk 4096 --no-vision --snapshots 8
 ```
 
+**With the n-gram table on the SSD** (`--ngram-ssd`, off by default; src/engine/README "N-gram table on the SSD";
+simulated share only so far): the table's 19.07 GiB leave the block, and a page cache of 1 GiB of plain Windows RAM
+reads its rows from the checkpoint files. The 81,920-token start above needs a 25.27 GiB block instead of 44.35
+(`--plan`: `minShareGb` 32 instead of 48), so it fits a 32 GB share, which leaves Windows about 16 GB more RAM; or a
+48 GB share holds 512K tokens of context. Tested with the simulated 48 GB share: `--tables-gpu --ngram-ssd --ctx
+524288 --slots 1 --kv8 --kv-gib 6 --snapshots 32 --image-cache-mib 512` started with pictures (30.93 GiB block,
+nothing spilled), read a 143,079-token prompt at 3,388 tok/s and wrote 201.3 tok/s. The price: in an A B B A on a 128 GB
+laptop, writing about 13 % and reads 34-48 % slower than with the table in memory.
+
 What one gives up against a 128 GB machine: 80K (or 128K) tokens of context instead of 512K, one request at a time
 instead of 8, a small picture cache or none, a conversation cache of 92K (138K) tokens and 8 resume points instead of
 790K and 64.

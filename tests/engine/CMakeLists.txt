@@ -54,3 +54,8 @@ target_link_libraries(engine_salt_tests PRIVATE fp4_engine fp4_text)
 add_executable(engine_hostcache_tests hostcache_tests.cpp ../forward/common.h)
 target_link_libraries(engine_hostcache_tests PRIVATE fp4_engine fp4_json fp4_text CUDA::cudart)
 target_compile_definitions(engine_hostcache_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
+# engine_ngram_ssd_tests: --ngram-ssd (src/engine/README "N-gram table on the SSD"). `cpu`: the staged rows equal the file's rows (no GPU);
+# `gpu --ssd 0|1 --out F` then `compare A B`: the table pinned and on the SSD give the same logits bits and tokens.
+add_executable(engine_ngram_ssd_tests ngram_ssd_tests.cpp)
+target_link_libraries(engine_ngram_ssd_tests PRIVATE fp4_engine fp4_text CUDA::cudart)
+target_compile_definitions(engine_ngram_ssd_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")

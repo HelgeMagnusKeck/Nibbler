@@ -208,6 +208,10 @@ void usage() {
         "                         in ~60 ms instead of reading the whole conversation again (47K tokens: 6.3 s). auto\n"
         "                         (default): 32, or 64 when the GPU share and the RAM have room, fewer when short; 0:\n"
         "                         none, every turn reads its whole prompt again. Wins over NIBBLER_SNAPSHOTS\n"
+        "  --ngram-ssd            keep the 19 GiB n-gram table on the SSD instead of pinned " FP4_HOST_RAM " or, with\n"
+        "                         --tables-gpu, the GPU share: a page cache holds the rows in use (the same tokens;\n"
+        "                         default off)\n"
+        "  --ngram-cache-mib N    with --ngram-ssd: the page cache in MiB (default 1024)\n"
         "  --build-info TEXT      /props build_info (\"basalt-compatible nibbler <version>\": llmtop reads /metrics then)\n"
         "  --late-system-as-user  system messages after the first become user turns (Basalt's choice)\n"
         "  --answer-room N        tokens of a thinking request's cap kept for the answer (-1 Basalt's rule, 0 off)\n"
@@ -261,6 +265,8 @@ int main(int argc, char** argv) {
     int prompt_k8_min = -1;     // --prompt-k8-min: -1 = the engine's default (4,096 or NIBBLER_PROMPT_K8_MIN)
     int snap_stride = -1;       // --snap-stride: -1 = the engine's default (off or NIBBLER_SNAP_STRIDE)
     double prompt_slice_ms = -1;   // --prompt-slice-ms: -1 = the engine's default (0 or NIBBLER_PROMPT_SLICE_MS)
+    bool ngram_ssd = false;
+    int ngram_cache_mib = 1024;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const bool has = i + 1 < argc;
@@ -297,6 +303,8 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-k8-min" && has) prompt_k8_min = std::max(0, std::atoi(next().c_str()));
         else if (a == "--snap-stride" && has) snap_stride = std::max(0, std::atoi(next().c_str()));
         else if (a == "--prompt-slice-ms" && has) prompt_slice_ms = std::clamp(std::atof(next().c_str()), 0.0, 60000.0);
+        else if (a == "--ngram-ssd") ngram_ssd = true;
+        else if (a == "--ngram-cache-mib" && has) ngram_cache_mib = std::atoi(next().c_str());
         else if (a == "--build-info" && has) cfg.build_info = next();
         else if (a == "--late-system-as-user") cfg.late_system_as_user = true;
         else if (a == "--answer-room" && has) cfg.answer_room = std::atoi(next().c_str());
@@ -364,6 +372,8 @@ int main(int argc, char** argv) {
         es.qsa_key16 = qsa_key16;
         es.tables_gpu = tables_gpu;
         es.snapshots = snapshots;
+        es.ngram_ssd = ngram_ssd;
+        es.ngram_cache_mib = ngram_cache_mib;
         return es;
     };
 #endif

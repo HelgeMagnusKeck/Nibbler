@@ -67,6 +67,8 @@ engine::CoreOptions core_options(const Settings& s) {
     if (s.host_cache_gib >= 0) o.host_cache_gib = s.host_cache_gib;   // else NIBBLER_HOST_CACHE_GIB (off)
     if (s.qsa_key16) o.qsa_key16 = 1;     // else -1: NIBBLER_QSA_KEY16 decides (off by default)
     if (s.tables_gpu) o.tables_gpu = 1;   // else -1: NIBBLER_TABLES_GPU decides (off by default)
+    o.ngram_ssd = s.ngram_ssd;            // the n-gram table on the SSD (off by default)
+    o.ngram_cache_mib = s.ngram_cache_mib;
     if (s.prompt_k8_min >= 0) o.prompt_k8_min = s.prompt_k8_min;   // else NIBBLER_PROMPT_K8_MIN / 4,096
     // stage-2 groups: the gated set (core.h kStageServe; NIBBLER_KV8 adds or drops kv8) unless NIBBLER_STAGE2 /
     // NIBBLER_STAGE choose
@@ -458,6 +460,10 @@ private:
         s.round = round_;
         s.n_ctx = n_ctx_;
         s.total_slots = batch_ ? batch_->slots() : 0;
+        if (core_ && core_->ngram_on()) {
+            s.ngram_ssd = true;
+            core_->ngram_totals(&s.ngram_pages, &s.ngram_hits, &s.ngram_reads, &s.ngram_us);
+        }
         {
             std::lock_guard lock(mu_);
             s.queued = static_cast<int32_t>(incoming_.size()) + (batch_ ? batch_->queued() : 0);
