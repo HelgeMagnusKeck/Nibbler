@@ -1731,6 +1731,22 @@ again (401), beta (0), unsalted again (401), a new prompt under two salts (0 and
 tokens cold and cached. On 104K tokens (`tests/server/doc_cache_real.py`): a salted repeat of a cached request reads
 all 104,635 tokens (16.5 s), the same salt again 5 tokens (17 ms), another salt all again; same reply each time.
 
+## cache_prompt (2026-12-20)
+
+`BatchRequest::cache` (from `RequestSpec::cache_prompt`, src/server/README.md) false: `Batch::open_read` takes the
+path of a disabled cache for this request alone. The slot is reset, `ConvCache::find` and `open` are not called, so
+`Running::conv` stays -2: no snapshot points are planned (their loop needs `conv >= 0`), no snapshot or staged
+snapshot is taken, and `complete` has nothing to close or drop. With the host tier `start_read` skips `prepare_read`
+for it (no copies back). The read is the one a fresh salt gives: the slot starts at 0 and the chunk/window choice
+sees the whole prompt. Why bypass rather than open-and-drop: an open conversation would be matchable by the other
+slots while it runs (`find` looks at live conversations), and `close` would take a snapshot at its end; bypassing
+needs no change in `ConvCache` and keeps the snapshot pool and its page references out of it. What it still does:
+when the KV pool lacks pages for its read, `make_room` evicts idle conversations as for any request (the pages have
+to come from somewhere; llama.cpp's slot does the same). `engine_salt_tests` covers it (15 checks, 2026-12-20, 58 s
+through gpu.ps1 with the load): the cached 419-token prompt with cache_prompt false reads all of it (cached 0) and
+the unsalted repeat after it still resumes at 401; a new prompt twice with cache_prompt false (0, 0), then ordinarily
+(0: nothing was kept) and again (405 of 423); the greedy replies are the same tokens either way.
+
 ## Snapshots along long reads (2026-12-17, option off by default: `NIBBLER_SNAP_STRIDE=N`, `--snap-stride N`)
 
 The case (ALDRISE PR #17: a new question on a 128K document took 9.4 s instead of 0.15 s), measured on ours with

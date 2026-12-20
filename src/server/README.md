@@ -102,6 +102,17 @@ Beyond the route table (S14 2.2, 2.8):
   conversations opened with the same salt (the exact string is compared, no hash, so no collisions); a salted and an
   unsalted read of the same prompt give the same tokens (`engine_salt_tests`). Every pass of a request (the thinking's
   second pass) keeps the salt. Cost: one string compare per cached conversation per lookup.
+- **`cache_prompt`** (2026-12-20, llama.cpp's field; servers after 0.4.6, which took it and ignored it): missing,
+  `null` or `true` changes nothing. `false` reads the whole prompt cold and leaves nothing behind, as llama.cpp does:
+  `RequestSpec::cache_prompt` -> `BatchRequest::cache` -> `Batch::open_read` treats the request as if the cache were
+  off (the slot is reset, no `ConvCache::find`/`open`, so no match, no snapshot points, no conversation to close; with
+  the host tier no copies back are prepared for it), and `Vision::rows` neither looks up nor stores its pictures'
+  tower rows. Only room is still made: when the KV pool has no free pages for the read, `make_room` evicts idle
+  conversations (to the host tier when there is one) as for any request. Not a boolean: 400. Accepted in the
+  Messages and Responses bodies too. Every pass of a request keeps it (a later pass then re-reads the whole kept
+  conversation too: rare, the engine ends the thinking itself). Tests: server_tests `nocache` and `vision` (2b),
+  `engine_salt_tests`. Benchmarks that send it (the App's speed test, tools/appbench.py, prosebench.py) now read
+  every prompt cold, also the parallel streams' identical prompts.
 
 Refusals as Basalt: JSON errors with line/column, unknown model 404 `model_not_found`, prompt + max_tokens + 8 over
 the context 400 `context_length_exceeded` (the widened prompt, every image row counted), `logit_bias` and non-text
@@ -433,9 +444,10 @@ whose turn holds an unclosed `<tool_call>` (a forced opening) gets the rest of t
 `script(prompt, reply, info)` replays exact ids and logprobs (the golden tests). It checks `RequestSpec::media` by
 the rules above (an invalid spec is refused like a bad prompt), hashes every span's rows, keeps the owners until the
 request is done, and `seen()` gives the last 64 submissions (prompt length, pads, spans with keys and row hashes,
-`cache_salt`). Its prefix cache honours `cache_salt` as the real one does (only conversations with the same salt).
+`cache_salt`, `cache_prompt`). Its prefix cache honours `cache_salt` as the real one does (only conversations with the
+same salt), and `cache_prompt` false (no match, nothing kept).
 
-## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard|vision|fetch|modelview|salt]`, 12 s)
+## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard|vision|fetch|modelview|salt|nocache]`, 12 s)
 
 - modelview (`routes_view_tests.cpp`): `/api/routes` with the FakeEngine: the form (40 x 8 distinct ids < 256 per
   record), one request's records against its written text (the prompt's last token first, then every written token

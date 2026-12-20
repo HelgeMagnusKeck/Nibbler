@@ -184,6 +184,7 @@ struct Request {
     int32_t top_logprobs = -1;
     engine::ThinkConfig think;
     std::string salt;                        // RequestSpec::cache_salt
+    bool cache = true;                       // RequestSpec::cache_prompt
     Sink* sink = nullptr;
     std::atomic<bool> cancel{false};
     Clock::time_point submitted;
@@ -231,6 +232,7 @@ public:
         r->stop_ids.assign(spec.stop_ids.begin(), spec.stop_ids.end());
         r->top_logprobs = std::min(spec.top_logprobs, kMaxTopLogprobs);
         r->salt.assign(spec.cache_salt);
+        r->cache = spec.cache_prompt;
         if (think_control_ && spec.think.thinking) {
             engine::ThinkConfig& t = r->think;
             t.thinking = true;
@@ -364,6 +366,7 @@ private:
         b.want_info = r->top_logprobs >= 0;
         b.route_tag = r->id;
         b.salt = r->salt;
+        b.cache = r->cache;
         r->fin.prompt_tokens = static_cast<int32_t>(r->ids.size());
         const auto t0 = Clock::now();
         b.cancelled = [r] { return r->cancel.load(std::memory_order_relaxed); };

@@ -1,7 +1,9 @@
 // salt_tests.cpp - RequestSpec::cache_salt on the real engine (2026-12-17): through fp4::Engine, identical prompts with
 // different salts get no cached tokens (Finish::cached_tokens 0), identical salts and unsalted repeats do, and an
 // unsalted request never takes a salted conversation's cells. Greedy replies are the same tokens either way (a cached
-// read holds the bits of a fresh one, F4). Loads the model: run through tools\gpu.ps1 (NIBBLER_MODELS set).
+// read holds the bits of a fresh one, F4). RequestSpec::cache_prompt false (2026-12-20): a cached prompt is read cold,
+// and nothing of the request is kept (the next ordinary request with its prompt finds nothing), while the cached
+// conversation it ran beside is untouched. Loads the model: run through tools\gpu.ps1 (NIBBLER_MODELS set).
 #include <condition_variable>
 #include <cstdio>
 #include <format>
@@ -60,12 +62,13 @@ struct Got {
     std::vector<int32_t> ids;
 };
 
-Got run(fp4::Engine& e, const std::vector<int32_t>& prompt, std::string_view salt) {
+Got run(fp4::Engine& e, const std::vector<int32_t>& prompt, std::string_view salt, bool cache = true) {
     fp4::RequestSpec spec;
     spec.ids = prompt;
     spec.sampling.temperature = 0;
     spec.max_tokens = 24;
     spec.cache_salt = salt;
+    spec.cache_prompt = cache;
     Wait w;
     Got g;
     auto id = e.submit(spec, &w);
@@ -130,8 +133,28 @@ int main() {
     expect(g1.ok && g1.cached == 0, std::format("salt gamma, a new prompt: cached {} (0)", g1.cached));
     const Got g2 = run(en, longer, "gamma2");
     expect(g2.ok && g2.cached == 0, std::format("salt gamma2, the same prompt: cached {} (0)", g2.cached));
+    // cache_prompt false: the cached prompt read cold, the cached conversation still there afterwards
+    const Got n1 = run(en, prompt, {}, false);
+    expect(n1.ok && n1.cached == 0, std::format("cache_prompt false, a cached prompt: cached {} (0)", n1.cached));
+    const Got a3 = run(en, prompt, {});
+    expect(a3.ok && a3.cached == a1.cached, std::format("unsalted after it: cached {} ({}: untouched)", a3.cached, a1.cached));
+    // a new prompt (another system turn) sent twice with cache_prompt false: both cold, and nothing of them is kept
+    std::vector<int32_t> fresh;
+    tok.encode_with_special("<|im_start|>system\nAnother rule set. " + sys + "<|im_end|>\n<|im_start|>user\nName three "
+                            "prime numbers.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                            fresh);
+    const Got f1 = run(en, fresh, {}, false);
+    const Got f2 = run(en, fresh, {}, false);
+    expect(f1.ok && f1.cached == 0 && f2.ok && f2.cached == 0,
+           std::format("cache_prompt false twice, a new prompt: cached {}, {} (0, 0)", f1.cached, f2.cached));
+    const Got f3 = run(en, fresh, {});
+    expect(f3.ok && f3.cached == 0, std::format("an ordinary request after them: cached {} (0: nothing was kept)", f3.cached));
+    const Got f4 = run(en, fresh, {});
+    expect(f4.ok && f4.cached > 256, std::format("its repeat: cached {} of {}", f4.cached, f4.prompt));
+    expect(f1.ids == f2.ids && f1.ids == f3.ids && f1.ids == f4.ids && !f1.ids.empty(),
+           std::format("greedy: the same {} tokens with and without cache_prompt", f1.ids.size()));
     // greedy replies: the same tokens cold (salted) and cached (unsalted)
-    expect(a0.ids == a1.ids && a0.ids == s1.ids && a0.ids == s1b.ids && a0.ids == s2.ids && !a0.ids.empty(),
+    expect(a0.ids == a1.ids && a0.ids == s1.ids && a0.ids == s1b.ids && a0.ids == s2.ids && a0.ids == n1.ids && !a0.ids.empty(),
            std::format("greedy: the same {} tokens cold and cached", a0.ids.size()));
     std::printf("salt_tests: %lld checks, %lld failed\n", g_checks, g_fails);
     return g_fails == 0 ? 0 : 1;

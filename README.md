@@ -666,10 +666,12 @@ model id `qwen4-35b-a3b-nibbler`.
 | Models and metrics | `/v1/models`, `/metrics` (JSON) | |
 | Nibbler's own | `/api/routes`, `/api/agents`, `/api/monitor` | each token's routed experts per layer (the model view), the agents and the requests as they stream (the dashboard) |
 
-**The prompt cache** is always on: `cache_prompt: false` is accepted and ignored, so a repeated prompt is read from the
-cache. Send `"cache_salt": "<string>"` (vLLM's name) in a chat, completions, Messages or Responses body to keep
-requests apart: only requests with the same salt share cached prompts. A fresh random salt per request makes every read
-a cold one (the honest way to time reading); a user's id as the salt keeps users apart.
+**The prompt cache** is on unless a request says otherwise. `"cache_prompt": false` (llama.cpp's field) reads that
+request's whole prompt cold, pictures included, and keeps nothing of it, so timing runs do not push real conversations
+out of the cache (servers up to 0.4.6 accepted it and ignored it). Send `"cache_salt": "<string>"` (vLLM's name) in a
+chat, completions, Messages or Responses body to keep requests apart: only requests with the same salt share cached
+prompts. A user's id as the salt keeps users apart; a fresh random salt per request also gives cold reads on servers
+that ignore `cache_prompt`.
 
 **Not supported:** JSON mode and structured output (`response_format`), `logit_bias`, embeddings, audio and image
 generation. Requests for them get a clear error, not a wrong answer.

@@ -644,7 +644,7 @@ bool Vision::prepare(chat::Prompt& prompt, const text::Tokenizer& tok, MediaBatc
     return true;
 }
 
-bool Vision::rows(MediaBatch& batch, std::vector<MediaRows>& out, VisionError& err) {
+bool Vision::rows(MediaBatch& batch, std::vector<MediaRows>& out, VisionError& err, bool cache) {
     Impl& m = *impl_;
     out.clear();
     if (batch.spans.empty()) return true;
@@ -667,7 +667,7 @@ bool Vision::rows(MediaBatch& batch, std::vector<MediaRows>& out, VisionError& e
     uint64_t hits = 0, misses = 0, calls = 0, made = 0;
     double tower_ms = 0, prep_ms = 0;
     for (size_t s = 0; s < n; ++s) {
-        blocks[s] = m.cache->find(batch.keys[s]);
+        if (cache) blocks[s] = m.cache->find(batch.keys[s]);
         if (blocks[s]) ++hits;
         else ++misses;
     }
@@ -773,7 +773,8 @@ bool Vision::rows(MediaBatch& batch, std::vector<MediaRows>& out, VisionError& e
             made += static_cast<uint64_t>(j - i) * static_cast<uint64_t>(per_group / 4);
             i = j;
         }
-        for (size_t s : missing) blocks[s] = m.cache->insert(batch.keys[s], std::move(blocks[s]));
+        if (cache)
+            for (size_t s : missing) blocks[s] = m.cache->insert(batch.keys[s], std::move(blocks[s]));
     }
     account();
     out.reserve(n);

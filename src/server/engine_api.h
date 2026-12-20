@@ -98,6 +98,10 @@ struct RequestSpec {
     // The request's cache_salt (2026-12-17): the conversation cache only shares cells between requests with the same
     // salt. Empty: no salt (requests without one share with each other, never with salted ones).
     std::string_view cache_salt;
+    // llama.cpp's cache_prompt (2026-12-20): false reads the whole prompt cold and leaves nothing in the conversation
+    // cache (no match, no snapshots, the conversation is not kept), so a benchmark's cold reads do not push real
+    // conversations out. True: the cache as always.
+    bool cache_prompt = true;
 };
 
 enum class FinishReason : uint8_t {

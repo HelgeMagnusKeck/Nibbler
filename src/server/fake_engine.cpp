@@ -44,6 +44,7 @@ struct Job {
     std::vector<int32_t> stop_ids;
     int32_t top_logprobs = -1;
     std::string salt;   // RequestSpec::cache_salt: the cache matches only conversations with the same one
+    bool cache = true;  // RequestSpec::cache_prompt: false matches nothing and is not kept, as the real engine
 
     // RequestSpec::think, copied when the engine honours it.
     bool in_think = false;
@@ -373,7 +374,8 @@ struct FakeEngine::Impl {
         f.draft_n = static_cast<int32_t>(j.rounds * 7);
         f.draft_accepted = static_cast<int32_t>(std::max<int64_t>(0, j.emitted - j.rounds));
         f.error = error;
-        if (j.decoding && why != FinishReason::error) {   // the conversation stays cached, as the real engine keeps it
+        // the conversation stays cached, as the real engine keeps it (not with cache_prompt false)
+        if (j.decoding && why != FinishReason::error && j.cache) {
             std::vector<int32_t> conv = j.prompt;
             for (int32_t id : j.written)
                 if (id != kImEnd && id != kEndOfText) conv.push_back(id);
@@ -627,7 +629,7 @@ struct FakeEngine::Impl {
                 queue.pop_front();
                 Job& j = *rows[r];
                 j.slot = static_cast<int32_t>(r);
-                j.cached = cached_prefix(j.prompt, j.salt);
+                j.cached = j.cache ? cached_prefix(j.prompt, j.salt) : 0;
                 j.processed = j.cached;
                 j.t_prefill = mono_ms();
             }
@@ -773,6 +775,8 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
     j->top_logprobs = std::min(spec.top_logprobs, kMaxTopLogprobs);
     j->salt.assign(spec.cache_salt);
     seen.cache_salt.assign(spec.cache_salt);
+    j->cache = spec.cache_prompt;
+    seen.cache_prompt = spec.cache_prompt;
     if (impl_->opt.think_control) {
         const ThinkControl& t = spec.think;
         j->in_think = t.thinking;

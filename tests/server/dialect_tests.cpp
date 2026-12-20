@@ -735,6 +735,92 @@ void test_cache_salt(const text::Tokenizer& tok) {
     clock.report("chat, messages, responses, completions; same salt hits, other salts and unsalted never share");
 }
 
+// cache_prompt (llama.cpp's field, 2026-12-20): false reads the prompt cold and leaves nothing in the cache, so a
+// following ordinary request does not match it; true or missing caches as always; every family hands it over; a value
+// that is not a boolean is a 400.
+void test_cache_prompt(const text::Tokenizer& tok) {
+    SectionClock clock("cache_prompt");
+    FakeOptions fo;
+    fo.decode_tok_s = 100000;
+    fo.prompt_tok_s = 1e7;
+    Rig rig(tok, fo);
+    struct Got {
+        int status = 0;
+        int64_t input = -1, cached = -1;
+        bool cache = true;   // what the engine was handed
+    };
+    auto chat = [&](std::string_view user, std::string_view extra) {
+        std::string x = R"("reasoning_effort": "off")";
+        if (!extra.empty()) x += ", " + std::string(extra);
+        const HttpResult r = rig.post("/v1/chat/completions", chat_body(user, x));
+        J b(r.body);
+        Got g{r.status, b["usage"]["prompt_tokens"].as_int64(), b["usage"]["prompt_tokens_details"]["cached_tokens"].as_int64(), true};
+        const auto seen = rig.engine->seen();
+        if (!seen.empty()) g.cache = seen.back().cache_prompt;
+        return g;
+    };
+    const auto ll = [](int64_t v) { return static_cast<long long>(v); };
+    // a conversation in the cache, then the same prompt with cache_prompt false: read cold
+    const std::string u1 = "tell me about cold reads fake:nocall fake:tokens=3";
+    const Got a0 = chat(u1, {});
+    const Got a1 = chat(u1, R"("cache_prompt": true)");
+    expect(a0.status == 200 && a1.status == 200 && a1.cached == a1.input - 1 && a1.cache,
+           "cache_prompt true: a repeat hits the cache (cached %lld of %lld)", ll(a1.cached), ll(a1.input));
+    const Got n1 = chat(u1, R"("cache_prompt": false)");
+    expect(n1.status == 200 && n1.cached == 0 && !n1.cache, "cache_prompt false: the cached prompt is read cold (cached %lld)",
+           ll(n1.cached));
+    const Got a2 = chat(u1, R"("cache_prompt": null)");
+    expect(a2.status == 200 && a2.cached == a2.input - 1 && a2.cache,
+           "cache_prompt null (missing): the cached conversation is still there (cached %lld)", ll(a2.cached));
+    // a new prompt sent first with cache_prompt false: nothing of it is kept (under a salt of its own, so the chat
+    // template's opening it shares with the requests above cannot match)
+    const std::string u2 = "a prompt the cache has never seen fake:nocall fake:tokens=3";
+    const Got n2 = chat(u2, R"("cache_salt": "u2", "cache_prompt": false)");
+    const Got n3 = chat(u2, R"("cache_salt": "u2", "cache_prompt": false)");
+    expect(n2.status == 200 && n2.cached == 0 && n3.status == 200 && n3.cached == 0,
+           "cache_prompt false twice on a new prompt: both cold (cached %lld, %lld)", ll(n2.cached), ll(n3.cached));
+    const Got b1 = chat(u2, R"("cache_salt": "u2")");
+    expect(b1.status == 200 && b1.cached == 0, "an ordinary request after them: nothing was kept (cached %lld)", ll(b1.cached));
+    const Got b2 = chat(u2, R"("cache_salt": "u2")");
+    expect(b2.status == 200 && b2.cached == b2.input - 1, "and its repeat hits (cached %lld of %lld)", ll(b2.cached), ll(b2.input));
+    // with a salt that has a cached conversation: still cold
+    const Got s1 = chat(u2, R"("cache_salt": "u2", "cache_prompt": false)");
+    const Got s2 = chat(u2, R"("cache_salt": "x", "cache_prompt": false)");
+    const Got s3 = chat(u2, R"("cache_salt": "x")");
+    expect(s1.status == 200 && s1.cached == 0 && s2.status == 200 && s2.cached == 0 && s3.status == 200 && s3.cached == 0,
+           "cache_prompt false with a salt: cold beside the salt's cached conversation, and another salt's next request "
+           "finds nothing (cached %lld, %lld, %lld)", ll(s1.cached), ll(s2.cached), ll(s3.cached));
+    // the other families hand it over
+    const std::string user = "families and cold reads fake:nocall fake:tokens=3";
+    const std::string mbody = "{\"max_tokens\": 16, \"thinking\": {\"type\": \"disabled\"}, \"cache_prompt\": false, "
+                              "\"messages\": [{\"role\": \"user\", \"content\": " + q(user) + "}]}";
+    HttpResult r = rig.post("/v1/messages", mbody);
+    r = rig.post("/v1/messages", mbody);
+    J b(r.body);
+    expect(r.status == 200 && b["usage"]["cache_read_input_tokens"].as_int64() == 0 && !rig.engine->seen().back().cache_prompt,
+           "messages: cache_prompt false, sent twice, the second is cold too (%d %s)", r.status, dump(b["usage"]).c_str());
+    const std::string rbody = "{\"input\": " + q(user) + ", \"reasoning\": {\"effort\": \"none\"}, \"cache_prompt\": false}";
+    r = rig.post("/v1/responses", rbody);
+    r = rig.post("/v1/responses", rbody);
+    b.parse(r.body);
+    expect(r.status == 200 && b["usage"]["input_tokens_details"]["cached_tokens"].as_int64() == 0 &&
+               !rig.engine->seen().back().cache_prompt,
+           "responses: cache_prompt false, sent twice, the second is cold too (%d %s)", r.status, dump(b["usage"]).c_str());
+    r = rig.post("/v1/completions", R"({"prompt": "cold raw text", "max_tokens": 4, "cache_prompt": false})");
+    expect(r.status == 200 && !rig.engine->seen().back().cache_prompt, "completions hands it over (%d)", r.status);
+    // only booleans
+    for (const char* bad : {R"("cache_prompt": 0)", R"("cache_prompt": "false")", R"("cache_prompt": [])"}) {
+        r = rig.post("/v1/chat/completions", chat_body(u1, bad));
+        b.parse(r.body);
+        expect(r.status == 400 && b["error"]["message"].as_string().starts_with("cache_prompt"), "%s is refused (%d %s)", bad, r.status,
+               r.body.c_str());
+    }
+    r = rig.post("/v1/messages", "{\"max_tokens\": 8, \"cache_prompt\": 1, \"messages\": [{\"role\": \"user\", \"content\": "
+                                     "\"hi\"}]}");
+    expect(r.status == 400, "messages: cache_prompt 1 is refused (%d %s)", r.status, r.body.substr(0, 200).c_str());
+    clock.report("false reads cold and keeps nothing, true/missing cache, all families, non-booleans refused");
+}
+
 // The ends of the thinking (S14 2.8), by the server's passes and by the engine's ThinkControl.
 void test_think(const text::Tokenizer& tok) {
     SectionClock clock("think");

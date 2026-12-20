@@ -87,6 +87,9 @@ struct BatchRequest {
     std::function<void(int slot)> prompt_read;   // tests: the prompt is read (slot holds prompt[0 .. P-2])
     uint64_t route_tag = 0;                   // the model view: RouteRecord::request of this request's routes
     std::string salt;                         // cache_salt: the cache matches only conversations with the same salt
+    // cache_prompt: false bypasses the conversation cache as if it were off (a cold read, no snapshots, nothing kept
+    // at the end); only make_room may still evict idle conversations when the KV pool has no pages for the read
+    bool cache = true;
 };
 
 class Batch {
