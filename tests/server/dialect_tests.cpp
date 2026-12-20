@@ -714,7 +714,9 @@ void test_cache_salt(const text::Tokenizer& tok) {
         const json::Value& c = m["engine"]["cache"];
         expect(c["lookups"].as_int64() == 10 && c["hits"].as_int64() == 4 && c["tokens_reused"].as_int64() == reused &&
                    c["conversations"].as_int64() >= 1 && c["conversations"].as_int64() <= 16 && c["evictions"].as_int64() == 0 &&
-                   c.find("snapshots_used") && c.find("snapshots") && c.find("host_restores"),
+                   c.find("snapshots_used") && c.find("snapshots") && c.find("host_restores") && c.find("forks") &&
+                   c.find("takeovers") && c.find("evictions_snapshots") && c.find("evictions_pages") &&
+                   c.find("evictions_branched") && c.find("snapshots_thinned"),
                "cache stats in /metrics: %s (reused %lld)", dump(c).c_str(), static_cast<long long>(reused));
     }
     // Anthropic and Responses carry it to the engine as well

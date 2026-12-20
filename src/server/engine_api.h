@@ -183,6 +183,10 @@ struct CacheStatus {
     int64_t tokens_reused = 0;                    // prompt tokens not read again (the resume points' positions)
     int64_t evictions = 0;                        // conversations dropped (or moved to the host tier) for room
     int64_t snapshots_taken = 0;
+    // why (ConvCache::Stats): hits in place / branched; evictions for a snapshot entry / KV pages, and of those the
+    // conversations a later request had branched off; older snapshots let go inside a conversation
+    int64_t takeovers = 0, forks = 0, evictions_snapshots = 0, evictions_pages = 0, evictions_branched = 0;
+    int64_t snapshots_thinned = 0;
     int32_t host_conversations = 0;               // host tier (--host-cache-gib): conversations kept there now
     int64_t host_saves = 0, host_restores = 0;    // copies out and back
 };

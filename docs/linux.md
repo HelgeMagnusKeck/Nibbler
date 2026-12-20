@@ -8,7 +8,9 @@ the APIs and the settings are the same; only the calls into the system differ.
 Windows laptop, whose GPU CUDA sees from Linux. One DGX Spark has run it so far, in a user's report
 ([issue #6](https://github.com/HelgeMagnusKeck/Nibbler/issues/6)): server 0.4.5 with the installer's defaults started,
 passed every check of `spark-check.py` and wrote C++ at 176 tok/s, one run (see
-[The first run on a DGX Spark](#the-first-run-on-a-dgx-spark)). The other numbers in the README are the laptop's,
+[The first run on a DGX Spark](#the-first-run-on-a-dgx-spark)). The 0.4.7 package, as downloaded, ran on a GB10 with
+the stock driver 580.142: every check passed, C++ at 196 tok/s, reads of 32K tokens at 6,364 tok/s, 8 coding agents to
+240K tokens with only `promptSliceMs` 600 set as fast as with a hand-sized cache (same issue). The other numbers in the README are the laptop's,
 under Windows. If you have a DGX Spark:
 [Testing Nibbler on a DGX Spark](linux-spark-tests.md) takes you through a first run and says what to send back.
 
@@ -199,10 +201,10 @@ for the service, in a drop-in, see [Use](#use)):
 
 | Variable | Default | What it does |
 | --- | --- | --- |
-| `NIBBLER_PIN_MODE` | `register` | `alloc`: one `cudaHostAlloc` per piece, as in 0.4.6 and older |
+| `NIBBLER_PIN_MODE` | `register` | `alloc`: one `cudaHostAlloc` per piece, as in 0.4.6 and older. On a GB10 (issue #6, one start each) the two were alike: register 4.96 s, alloc 4.31 s |
 | `NIBBLER_PIN_THREADS` | 16 (fewer with fewer CPUs) | the threads that fault the pages in, 1 to 256 |
-| `NIBBLER_PIN_HUGE` | `0` | `1`: asks for transparent huge pages (`MADV_HUGEPAGE`). Under WSL 1.0-1.2 s for 20 GiB instead of 1.7-2.5 s. Off by default: with memory full of the page cache (after copying the model files, say) the kernel may compact memory to make huge pages, which nobody has timed |
-| `NIBBLER_PIN_OVERLAP` | `0` | `1`: pins on a helper thread while the loader reads the weights that go to the GPU's block; the blocks of the n-gram table and the embedding wait for it. Only the faulting-in overlaps: the `cudaHostRegister` call stops the process's other CUDA calls while it runs (lab/pin). Under WSL the reads take minutes, so whether it pays where they take 3 s is not known |
+| `NIBBLER_PIN_HUGE` | `0` | `1`: asks for transparent huge pages (`MADV_HUGEPAGE`). Under WSL 1.0-1.2 s for 20 GiB instead of 1.7-2.5 s. Off by default: with memory full of the page cache (after copying the model files, say) the kernel may compact memory to make huge pages, which nobody has timed. On a GB10 (issue #6, one start each): 53 s instead of 5.0 s. Leave it off |
+| `NIBBLER_PIN_OVERLAP` | `0` | `1`: pins on a helper thread while the loader reads the weights that go to the GPU's block; the blocks of the n-gram table and the embedding wait for it. Only the faulting-in overlaps: the `cudaHostRegister` call stops the process's other CUDA calls while it runs (lab/pin). Under WSL the reads take minutes. On a GB10 with the model on a SATA disk (~1 GB/s; issue #6, one start each) the pinning (5.6 s) hid behind the reads: start 49.8 s against 53.9 s by default. Where the reads take 3 s it is not known |
 
 `NIBBLER_TABLES_GPU=1` (`--tables-gpu`) puts the n-gram table and the embedding into the GPU's block instead
 (`cudaMalloc`), so they need no pinning at all. On a DGX Spark both come out of the same memory; whether that starts

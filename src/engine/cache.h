@@ -80,6 +80,12 @@ public:
     struct Stats {
         int conversations = 0, idle = 0, snapshots_used = 0, snapshots = 0;
         int64_t lookups = 0, hits = 0, tokens_reused = 0, evictions = 0, snapshots_taken = 0;
+        // why (issue #6, 2026-12-20): hits that continued an idle conversation in place / that branched off one (the
+        // source stays as it was); evictions for a snapshot entry / for KV pages, and of those, conversations a later
+        // request had branched off (older versions of a conversation that went on); older snapshots a conversation let
+        // go (its limit, or a full pool with nothing idle to evict)
+        int64_t takeovers = 0, forks = 0, evictions_snapshots = 0, evictions_pages = 0, evictions_branched = 0;
+        int64_t snapshots_thinned = 0;
         double save_ms = 0, restore_ms = 0;   // totals
         // host tier: conversations kept there now and the blocks they use; copies out (evictions that kept the
         // conversation), copies back, conversations dropped from it (its LRU) or too large for it; bytes and the
@@ -99,14 +105,16 @@ private:
         std::vector<std::pair<int, int>> snaps;     // (position, pool entry), ascending
         uint64_t stamp = 0;
         std::string salt;                           // cache_salt of its requests (empty: none)
+        bool branched = false;                      // a request branched off it (Stats::evictions_branched)
     };
     int new_conv();
     bool save(int conv, int pos, bool staged, std::string* error);
     int alloc_snap(int keep_conv);
     void release_snap(int e);
     void evict(int c);
-    // wait: with the host tier, 1 waits until the evicted conversation's snapshot entries are free, 2 its pages too
-    bool evict_lru(int except, int wait = 2);
+    // wait: with the host tier, 1 waits until the evicted conversation's snapshot entries are free, 2 its pages too.
+    // for_snap: the room is for a snapshot entry, not KV pages (Stats)
+    bool evict_lru(int except, int wait = 2, bool for_snap = false);
     int lru(int except) const;
     Match find_gpu(std::span<const int32_t> ids, int limit, std::string_view salt) const;   // find() without the stats
 

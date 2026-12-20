@@ -484,8 +484,15 @@ private:
         }
         if (cache_) {   // a walk over the cache's conversations and snapshot entries (a few hundred), no allocation
             const engine::ConvCache::Stats c = cache_->stats();
-            s.cache = {c.conversations, c.idle, c.snapshots_used, c.snapshots, c.lookups, c.hits, c.tokens_reused,
-                       c.evictions, c.snapshots_taken, c.host_conversations, c.host_saves, c.host_restores};
+            s.cache.conversations = c.conversations, s.cache.idle = c.idle;
+            s.cache.snapshots_used = c.snapshots_used, s.cache.snapshots = c.snapshots;
+            s.cache.lookups = c.lookups, s.cache.hits = c.hits, s.cache.tokens_reused = c.tokens_reused;
+            s.cache.evictions = c.evictions, s.cache.snapshots_taken = c.snapshots_taken;
+            s.cache.takeovers = c.takeovers, s.cache.forks = c.forks, s.cache.evictions_snapshots = c.evictions_snapshots;
+            s.cache.evictions_pages = c.evictions_pages, s.cache.evictions_branched = c.evictions_branched;
+            s.cache.snapshots_thinned = c.snapshots_thinned;
+            s.cache.host_conversations = c.host_conversations, s.cache.host_saves = c.host_saves;
+            s.cache.host_restores = c.host_restores;
         }
         std::lock_guard lock(snap_mu_);
         snap_ = s;

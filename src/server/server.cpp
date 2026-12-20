@@ -427,7 +427,10 @@ void ApiServer::Impl::metrics_route(net::Response& res) {
     j.kv_int("lookups", c.lookups).kv_int("hits", c.hits).kv_int("tokens_reused", c.tokens_reused);
     j.kv_int("evictions", c.evictions).kv_int("snapshots_used", c.snapshots_used).kv_int("snapshots", c.snapshots);
     j.kv_int("snapshots_taken", c.snapshots_taken).kv_int("host_conversations", c.host_conversations);
-    j.kv_int("host_saves", c.host_saves).kv_int("host_restores", c.host_restores).end_obj();
+    j.kv_int("host_saves", c.host_saves).kv_int("host_restores", c.host_restores);
+    j.kv_int("takeovers", c.takeovers).kv_int("forks", c.forks).kv_int("evictions_snapshots", c.evictions_snapshots);
+    j.kv_int("evictions_pages", c.evictions_pages).kv_int("evictions_branched", c.evictions_branched);
+    j.kv_int("snapshots_thinned", c.snapshots_thinned).end_obj();
     j.key("vision").raw(vision.stats_json()).end_obj();
     send_json(res, 200, metrics.json(engine_json));
 }
