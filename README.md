@@ -8,7 +8,7 @@ thing: run this one model on this one chip as fast as the memory can deliver its
 RTX Spark N1X laptops) and on **Linux** (the NVIDIA DGX Spark, whose GB10 is the same chip).
 
 <p align="center">
-  <img src="docs/readme/stats.svg" alt="1,249 tok/s rewriting a C++ file, 575 tok/s editing a file, 264 tok/s writing new code, 572 tok/s with 8 requests at once, 8,382 tok/s prefill at its fastest, 411 tok/s mean speed of 15 writing tests" width="100%">
+  <img src="docs/readme/stats.svg" alt="Qwen4 NVFP4 on the RTX Spark (Windows) and DGX Spark (Linux), 64 or 128 GB; 1,249 tok/s rewriting a C++ file, 575 tok/s editing a file, 264 tok/s writing new code, 572 tok/s with 8 requests at once, 8,382 tok/s prefill at its fastest, 411 tok/s mean speed of 15 writing tests; nvidia/Qwen4-35B-A3B-NVFP4, NVIDIA&#39;s NVFP4 checkpoint, now Nibbler&#39;s default: GPQA Diamond 86.7 (BF16 86.5), mean NLL 3.7262 (RadixArk 3.7257)" width="100%">
 </p>
 
 - **Fast.** 220-260 tokens a second on new code and up to 1,250 rewriting a file. It writes code faster than every
@@ -26,10 +26,6 @@ RTX Spark N1X laptops) and on **Linux** (the NVIDIA DGX Spark, whose GB10 is the
   unless you open it to your network.
 - **Windows and Linux.** The same server, the same APIs and settings on both: a zip with an installer for Windows 11
   on Arm, a tar.gz with an installer and a systemd service for DGX OS ([Install](#install)).
-
-<p align="center">
-  <a href="https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4"><img src="docs/readme/nvidia.svg" alt="nvidia/Qwen4-35B-A3B-NVFP4: NVIDIA's NVFP4 checkpoint, now Nibbler's default; GPQA Diamond 86.7 (BF16 86.5), mean NLL 3.7262 (RadixArk 3.7257)" width="100%"></a>
-</p>
 
 > **New: NVIDIA's own checkpoint.** Nibbler now runs
 > **[nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4)**, which NVIDIA quantized from
@@ -841,5 +837,5 @@ external program that Nibbler runs when it is on the PATH, never linked or shipp
 
 ---
 
-<sub>The pictures are made by code: `docs/readme/stats.py` writes the scoreboard `stats.svg`, `docs/readme/mark.py`
+<sub>The pictures are made by code: `docs/readme/stats.py` writes the scoreboard `stats.svg` (with the NVIDIA checkpoint card), `docs/readme/mark.py`
 the title's mark `mark.svg` (the app's icon, the nibble grid), and `tools/release/make_icon.py` writes the shortcuts' icon `installer/nibbler.ico`.</sub>
