@@ -2,14 +2,20 @@
 // memory on the DGX Spark, the host's GPU memory under WSL), the machine's memory for the start's plan, the launch
 // thread's core, and the Windows facilities that have no Linux counterpart, each with the reason.
 // Everything here runs once at start; nothing is on a hot path.
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sched.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <charconv>
+#include <chrono>
+#include <cstring>
 #include <format>
 #include <string>
 #include <string_view>
@@ -37,7 +43,8 @@ std::string read_small(const char* path) {
     return text;
 }
 
-// One line of /proc/meminfo ("MemAvailable:   31018716 kB") in bytes; false when the line is not there.
+// One line of /proc/meminfo ("MemAvailable:   31018716 kB") or /proc/<pid>/status ("RssAnon:\t  1220 kB") in bytes;
+// false when the line is not there.
 bool meminfo_bytes(std::string_view text, std::string_view key, uint64_t& bytes) {
     for (size_t pos = 0; pos < text.size();) {
         size_t end = text.find('\n', pos);
@@ -46,7 +53,7 @@ bool meminfo_bytes(std::string_view text, std::string_view key, uint64_t& bytes)
         pos = end + 1;
         if (!line.starts_with(key)) continue;
         line.remove_prefix(key.size());
-        while (!line.empty() && line.front() == ' ') line.remove_prefix(1);
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
         uint64_t kib = 0;
         if (std::from_chars(line.data(), line.data() + line.size(), kib).ec != std::errc()) return false;
         bytes = kib * 1024;
@@ -65,8 +72,8 @@ long cpu_capacity(int cpu) {
 }
 
 // The socket inodes of /proc/net/tcp or tcp6 that listen on `port`: lines "sl local rem st ... inode", the local
-// address as hex "ADDR:PORT", state 0A for LISTEN.
-void listening_inodes(const char* path, int port, std::vector<std::string>& inodes) {
+// address as hex "ADDR:PORT", state 0A for LISTEN. `addresses` gets each one's ADDR (hex, as the kernel writes it).
+void listening_inodes(const char* path, int port, std::vector<std::string>& inodes, std::vector<std::string>& addresses) {
     const std::string text = read_small(path);
     size_t pos = text.find('\n');   // the header
     while (pos != std::string::npos && pos + 1 < text.size()) {
@@ -89,6 +96,7 @@ void listening_inodes(const char* path, int port, std::vector<std::string>& inod
             p != port)
             continue;
         inodes.emplace_back(field[9]);
+        addresses.emplace_back(field[1].substr(0, colon));
     }
 }
 
@@ -122,6 +130,86 @@ uint32_t socket_owner(const std::vector<std::string>& inodes) {
     }
     ::closedir(proc);
     return owner;
+}
+
+// GET /health of the server listening on `hex_addr` (a local address of /proc/net/tcp or tcp6; any address: the
+// loopback one) and `port`: the whole answer, empty when there is none within `timeout_ms` in all. Connection: close,
+// so the answer ends where the server closes.
+std::string health_answer(std::string_view hex_addr, int port, int timeout_ms) {
+    sockaddr_storage sa{};
+    socklen_t sa_len = 0;
+    std::string host;
+    if (hex_addr.size() == 8) {
+        uint32_t v = 0;   // the kernel writes the address as the u32 it keeps (network order) in host order
+        if (std::from_chars(hex_addr.data(), hex_addr.data() + 8, v, 16).ec != std::errc()) return {};
+        auto* in = reinterpret_cast<sockaddr_in*>(&sa);
+        in->sin_family = AF_INET;
+        in->sin_port = htons(static_cast<uint16_t>(port));
+        in->sin_addr.s_addr = v != 0 ? v : htonl(INADDR_LOOPBACK);
+        sa_len = sizeof(sockaddr_in);
+        char text[INET_ADDRSTRLEN] = {};
+        ::inet_ntop(AF_INET, &in->sin_addr, text, sizeof text);
+        host = text;
+    } else if (hex_addr.size() == 32) {
+        auto* in6 = reinterpret_cast<sockaddr_in6*>(&sa);
+        in6->sin6_family = AF_INET6;
+        in6->sin6_port = htons(static_cast<uint16_t>(port));
+        bool any = true;
+        for (int w = 0; w < 4; ++w) {   // four u32 words, each written as above
+            uint32_t v = 0;
+            if (std::from_chars(hex_addr.data() + 8 * w, hex_addr.data() + 8 * w + 8, v, 16).ec != std::errc()) return {};
+            std::memcpy(in6->sin6_addr.s6_addr + 4 * w, &v, 4);
+            any = any && v == 0;
+        }
+        if (any) in6->sin6_addr = in6addr_loopback;
+        sa_len = sizeof(sockaddr_in6);
+        char text[INET6_ADDRSTRLEN] = {};
+        ::inet_ntop(AF_INET6, &in6->sin6_addr, text, sizeof text);
+        host = std::format("[{}]", text);
+    } else {
+        return {};
+    }
+    const int fd = ::socket(sa.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return {};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    // Waits for `events` until the deadline; false on time-out or error.
+    const auto wait = [&](short events) {
+        for (;;) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+            if (left.count() <= 0) return false;
+            pollfd p{fd, events, 0};
+            const int r = ::poll(&p, 1, static_cast<int>(left.count()));
+            if (r < 0 && errno == EINTR) continue;
+            return r > 0 && (p.revents & (events | POLLHUP)) != 0;
+        }
+    };
+    std::string answer;
+    const bool at_once = ::connect(fd, reinterpret_cast<const sockaddr*>(&sa), sa_len) == 0;
+    bool ok = at_once || errno == EINPROGRESS;
+    if (ok && !at_once) {
+        int err = 0;
+        socklen_t len = sizeof err;
+        ok = wait(POLLOUT) && ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0;
+    }
+    if (ok) {
+        const std::string req = std::format("GET /health HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n", host, port);
+        for (size_t sent = 0; ok && sent < req.size();) {
+            const ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
+            if (n > 0) sent += static_cast<size_t>(n);
+            else if (n < 0 && (errno == EAGAIN || errno == EINTR)) ok = wait(POLLOUT);
+            else ok = false;
+        }
+    }
+    while (ok && answer.size() < 65536) {
+        char buf[4096];
+        const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+        if (n > 0) answer.append(buf, static_cast<size_t>(n));
+        else if (n == 0) break;   // the server closed: the answer is complete
+        else if (errno == EAGAIN || errno == EINTR) ok = wait(POLLIN);
+        else ok = false;
+    }
+    ::close(fd);
+    return answer;
 }
 
 }  // namespace
@@ -179,18 +267,40 @@ Result<MemoryCounters> process_memory() {
     return fail("this process's GPU memory cannot be read on Linux (only NVML counts it, and NVML is not linked)");
 }
 
-// The server is found; its memory is not (see process_memory), so counted stays false and --plan counts it as used.
+// The server is found in /proc; its GPU memory is not there (see process_memory), so the server is asked for its own
+// count (GET /health "memory", gpu::held). One pool on the DGX Spark: the device block, the pinned memory and the rest
+// of its RAM all come out of MemAvailable, and all three come back when it ends (engine::without_server).
 std::optional<ServerProcess> server_on_port(int port) {
     if (port <= 0 || port > 65535) return std::nullopt;
-    std::vector<std::string> inodes;
-    listening_inodes("/proc/net/tcp", port, inodes);
-    listening_inodes("/proc/net/tcp6", port, inodes);
+    std::vector<std::string> inodes, addresses;
+    listening_inodes("/proc/net/tcp", port, inodes, addresses);
+    listening_inodes("/proc/net/tcp6", port, inodes, addresses);
     if (inodes.empty()) return std::nullopt;
     const uint32_t pid = socket_owner(inodes);
     if (pid == 0 || pid == static_cast<uint32_t>(::getpid())) return std::nullopt;
     if (read_small(std::format("/proc/{}/comm", pid).c_str()) != "nibbler\n") return std::nullopt;
     ServerProcess sp;
     sp.pid = pid;
+    // 1 s per address: a loaded server answers /health at once (no engine call), a hung one must not hold
+    // --plan up. An older server's answer has no "memory": counted stays false.
+    std::optional<Held> h;
+    for (size_t i = 0; i < addresses.size() && !h; ++i) {
+        if (i > 0 && addresses[i] == addresses[i - 1]) continue;
+        h = held_from_health(health_answer(addresses[i], port, 1000));
+    }
+    if (!h) return sp;
+    sp.counted = true;
+    sp.memory.dedicated = h->device, sp.memory.shared = h->pinned;
+    // The rest of its RAM: its anonymous resident pages, which end with it (the files it read stay in the page cache,
+    // which MemAvailable counts as free already). Whether the driver's pinned pages, or on the Spark its device
+    // pages, show among them is the driver's business; neither is counted twice: each is taken off when RssAnon
+    // holds it (the server's own heap is about 1 GB, the device block tens of GB, the pinned memory GBs).
+    uint64_t anon = 0;
+    if (meminfo_bytes(read_small(std::format("/proc/{}/status", pid).c_str()), "RssAnon:", anon)) {
+        if (anon >= h->pinned) anon -= h->pinned;
+        if (anon >= h->device) anon -= h->device;
+        sp.ram = anon;
+    }
     return sp;
 }
 

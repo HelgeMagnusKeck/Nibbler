@@ -317,7 +317,13 @@ void ApiServer::Impl::health(net::Response& res) {
     j.obj().kv("status", "ok").kv_int("max_context", n_ctx).kv("model", cfg.model_id).kv_bool("images", vision.images());
     j.kv_bool("image_fetch", vision.image_fetch());
     j.kv_bool("api_key", !cfg.api_key.empty()).kv_bool("loaded", true).kv_bool("loading", false).kv("service", "nibbler");
-    j.kv_null("percent").kv_null("swap").end_obj();
+    j.kv_null("percent").kv_null("swap");
+    if (cfg.held_memory) {
+        const gpu::Held m = cfg.held_memory();
+        j.key("memory").obj().kv_int("device", static_cast<int64_t>(m.device));
+        j.kv_int("pinned", static_cast<int64_t>(m.pinned)).end_obj();
+    }
+    j.end_obj();
     send_json(res, 200, s);
 }
 
@@ -415,6 +421,16 @@ void ApiServer::Impl::metrics_route(net::Response& res) {
     JsonOut j(engine_json);
     j.obj().key("eos_ids").arr().integer(248046).integer(248044).end_arr().kv_int("slots", st.total_slots);
     j.kv_int("queued", st.queued).kv_int("rounds", static_cast<int64_t>(st.round)).kv_int("text_prompt", 0);
+    // the conversation cache (engine_api.h CacheStatus): hit rate, tokens not read again, evictions, snapshot pool
+    const CacheStatus& c = st.cache;
+    j.key("cache").obj().kv_int("conversations", c.conversations).kv_int("idle", c.idle);
+    j.kv_int("lookups", c.lookups).kv_int("hits", c.hits).kv_int("tokens_reused", c.tokens_reused);
+    j.kv_int("evictions", c.evictions).kv_int("snapshots_used", c.snapshots_used).kv_int("snapshots", c.snapshots);
+    j.kv_int("snapshots_taken", c.snapshots_taken).kv_int("host_conversations", c.host_conversations);
+    j.kv_int("host_saves", c.host_saves).kv_int("host_restores", c.host_restores);
+    j.kv_int("takeovers", c.takeovers).kv_int("forks", c.forks).kv_int("evictions_snapshots", c.evictions_snapshots);
+    j.kv_int("evictions_pages", c.evictions_pages).kv_int("evictions_branched", c.evictions_branched);
+    j.kv_int("snapshots_thinned", c.snapshots_thinned).end_obj();
     j.key("vision").raw(vision.stats_json()).end_obj();
     send_json(res, 200, metrics.json(engine_json));
 }

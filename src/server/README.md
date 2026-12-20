@@ -53,10 +53,10 @@ FakeEngine checks it again.
 | Route | What |
 |---|---|
 | `GET /`, `/dashboard` | The dashboard page (below), text/html; no API key needed. |
-| `GET /health`, `/api/health` | `{"status": "ok", "max_context", "model", "images": bool, "image_fetch": bool}`; no API key needed. |
+| `GET /health`, `/api/health` | `{"status": "ok", "max_context", "model", "images": bool, "image_fetch": bool}`, and with the engine `"memory": {"device", "pinned"}` (bytes the server holds by its own count, `gpu::held`; a `--plan` beside it on Linux counts them as free); no API key needed. |
 | `GET /props`, `/v1/models`, `/models`, `/v1/models/<id>` | Model id `qwen4-35b-a3b-nibbler` (`--alias`), n_ctx, slots, `build_info`. `/props`: `modalities: {"vision", "video"}` and `nibbler.capabilities` with `"vision"` / `"video"` when served; `/v1/models`: `architecture.input_modalities` `["text", "image", "video"]` as served. |
 | `GET /slots` | Basalt's field names, one row per slot, from the snapshot. |
-| `GET /metrics` | Basalt's JSON: the 12 newest finished requests and the totals (llmtop reads it because `build_info` starts with "basalt"); `engine.vision` holds the image counters (below). |
+| `GET /metrics` | Basalt's JSON: the 12 newest finished requests and the totals (llmtop reads it because `build_info` starts with "basalt"); `engine.vision` holds the image counters (below), `engine.cache` the conversation cache's (hits, tokens reused, evictions, snapshots; below). |
 | `GET /api/monitor`, `?id=`; `POST /api/monitor/clear` | Last 100 requests; detail with input (indented as Basalt, so llmtop splits the messages), reasoning, answer, tool calls, usage, as they stream. |
 | `GET /api/agents?window=S` | The monitor's requests as agents (agents.h, for the dashboard page), conversations active in the last S seconds (default 10800): `{"now", "agents": [{key, title, state, kind, requests, tools, ctx_tokens, slot, started_at, last_at, active}]}`, working ones first. 400 for a window that is not a number >= 0. |
 | `GET /api/agents/detail?key=K` | One agent's task, latest instruction, error, and its latest request's thinking, answer and tool calls (main argument), unwrapped: `{"key", "lines": [{"kind": "text\|thinking\|answer\|call\|info", "s"}]}`; `info` lines head the sections. 404 for an unknown key, 400 without one. |
@@ -102,6 +102,17 @@ Beyond the route table (S14 2.2, 2.8):
   conversations opened with the same salt (the exact string is compared, no hash, so no collisions); a salted and an
   unsalted read of the same prompt give the same tokens (`engine_salt_tests`). Every pass of a request (the thinking's
   second pass) keeps the salt. Cost: one string compare per cached conversation per lookup.
+- **`cache_prompt`** (2026-12-20, llama.cpp's field; servers after 0.4.6, which took it and ignored it): missing,
+  `null` or `true` changes nothing. `false` reads the whole prompt cold and leaves nothing behind, as llama.cpp does:
+  `RequestSpec::cache_prompt` -> `BatchRequest::cache` -> `Batch::open_read` treats the request as if the cache were
+  off (the slot is reset, no `ConvCache::find`/`open`, so no match, no snapshot points, no conversation to close; with
+  the host tier no copies back are prepared for it), and `Vision::rows` neither looks up nor stores its pictures'
+  tower rows. Only room is still made: when the KV pool has no free pages for the read, `make_room` evicts idle
+  conversations (to the host tier when there is one) as for any request. Not a boolean: 400. Accepted in the
+  Messages and Responses bodies too. Every pass of a request keeps it (a later pass then re-reads the whole kept
+  conversation too: rare, the engine ends the thinking itself). Tests: server_tests `nocache` and `vision` (2b),
+  `engine_salt_tests`. Benchmarks that send it (the App's speed test, tools/appbench.py, prosebench.py) now read
+  every prompt cold, also the parallel streams' identical prompts.
 
 Refusals as Basalt: JSON errors with line/column, unknown model 404 `model_not_found`, prompt + max_tokens + 8 over
 the context 400 `context_length_exceeded` (the widened prompt, every image row counted), `logit_bias` and non-text
@@ -266,6 +277,27 @@ read on the 4-bit path; with `--prompt-gdnc` the fork cut changes the chunking),
 existing pool; a conversation keeps at most 4). `tools\start-nibbler.ps1 -SnapStride 8192`, installed settings.json
 `"snapStride": 8192`; without the flag `NIBBLER_SNAP_STRIDE` still sets it.
 
+`--prompt-slice-ms N` (2026-12-20, default 0): while other slots decode, a prompt read goes on with further chunk
+parts until N ms have passed before the next decode round (engine `BatchConfig::prompt_slice_ms`, src/engine README
+"Many readers behind writers"); 0 is one chunk part (2 layers of an 8,192-row chunk) per round. Larger values bring
+the first token of long prompts queued behind writers sooner and give the writers fewer rounds meanwhile; the same
+tokens either way. For many agents with long contexts (docs/linux.md "Many agents, long contexts").
+`tools\start-nibbler.ps1 -PromptSliceMs 600`, installed settings.json `"promptSliceMs": 600`; without the flag
+`NIBBLER_PROMPT_SLICE_MS` still sets it. The start log says `engine: prompt_slice_ms N` when it is on.
+
+`/metrics` `engine.cache` (2026-12-20): the conversation cache's counters (engine_api.h `CacheStatus`, from
+`ConvCache::stats()`): `conversations`, `idle`, `lookups` (requests matched), `hits` (those that resumed),
+`tokens_reused` (prompt tokens not read again), `evictions` (conversations dropped or moved to the host tier for
+room), `snapshots_used` / `snapshots` (the pool), `snapshots_taken`, `host_conversations`, `host_saves`,
+`host_restores`, and why (issue #6): `takeovers` / `forks` (hits that continued an idle conversation in place / that
+branched off one, which stays as it was), `evictions_snapshots` / `evictions_pages` (for a snapshot entry / for KV
+pages) and `evictions_branched` (of those, conversations a later request had branched off: older versions of a
+conversation that went on, wanted again only by a request that goes back to the older version), `snapshots_thinned`
+(older snapshots a conversation let go). A pool that stays full while `evictions` climb, and not mostly
+`evictions_branched`, wants more snapshots or a larger KV pool. The FakeEngine fills the ones its small cache has
+(lookups, hits, tokens_reused, evictions, conversations). `/slots` stays llama.cpp's array of slots: the counters belong
+to no slot.
+
 `--host-cache-gib N` (2026-12-17, default 0 = off): the conversation cache's host tier (engine `host_cache_gib`,
 src/engine README "Host tier"): conversations the GPU pool evicts keep their KV pages and snapshots in N GiB of pinned
 Windows RAM (taken at start) and are copied back when a later request continues them, instead of the whole prompt
@@ -285,6 +317,8 @@ pinned Windows RAM (engine `tables_gpu`, src/engine README "Tables in the GPU sh
 part of its RAM (half on a 64 GB laptop: 15.4 of 30.7 GiB), too little for the tables; the share has room for them
 when it is set to 48 GB. The block grows by 20.26 GiB, the pinned memory shrinks by as much; the same tokens, the same
 speed (A B B A on this laptop). A start refused for want of pinned room says when it would fit with it.
+The first start on a 64 GB laptop (0.4.5, issue #4) failed at the CUDA graphs; fixed 2026-12-20 (src/engine README
+"The CUDA graphs", docs/memory.md) and tested here with the share held at 48 GB (`NIBBLER_DEV_SHARE_FREE_GIB`).
 `tools\start-nibbler.ps1 -TablesGpu`, settings.json `"tablesGpu": true`; without the flag `NIBBLER_TABLES_GPU=1`.
 
 `--snapshots N|auto` (2026-12-19): the snapshot pool's entries, the conversation cache's resume points (74.4 MiB of
@@ -337,8 +371,9 @@ PowerShell, tested by `tests\installer\install_memory_tests.ps1`). Fields: `form
 driver sentence of the start, `system` and nothing else), `system` (`gpuShare`, `gpuShareUsed`, `sharedGpuMemory`, `sharedGpuMemoryUsed`,
 `ramTotal`, `ramFree`, `ramInstalled`: bytes; `runningServer` only when a nibbler listens on `--port`: `pid`, `port`,
 `counted`, and when counted `device`, `pinned` and `ram`, its bytes in the share, of Windows RAM mapped for the GPU
-and of its other resident RAM, which the figures before it and the plan then count as free; Linux finds the server but cannot count its memory, `counted`
-false; docs/memory.md "--plan while a server runs"), `need` (`device` = `deviceWeights` + `deviceEngine` (buffers and KV
+and of its other resident RAM, which the figures before it and the plan then count as free; on Linux from the
+server's own `GET /health` "memory" and its `RssAnon`, and `counted` false for a server older than that field;
+docs/memory.md "--plan while a server runs"), `need` (`device` = `deviceWeights` + `deviceEngine` (buffers and KV
 pool) + `deviceVision`; `pinned` = `pinnedTables` + `pinnedSnapshots` + `pinnedHostTier` + `pinnedBuffers`;
 `freeShare`, `pinnedRoom` (-1: no limit known)), `plan` (`kvGib`, `kvAuto`, `kvTokens`, `snapshots`, `snapshotsAuto`,
 `context`, `slots`, `why`), `advice` (`minShareGb`, `maxShareGb`, `installedGib`, `text`: empty when the share fits).
@@ -433,9 +468,10 @@ whose turn holds an unclosed `<tool_call>` (a forced opening) gets the rest of t
 `script(prompt, reply, info)` replays exact ids and logprobs (the golden tests). It checks `RequestSpec::media` by
 the rules above (an invalid spec is refused like a bad prompt), hashes every span's rows, keeps the owners until the
 request is done, and `seen()` gives the last 64 submissions (prompt length, pads, spans with keys and row hashes,
-`cache_salt`). Its prefix cache honours `cache_salt` as the real one does (only conversations with the same salt).
+`cache_salt`, `cache_prompt`). Its prefix cache honours `cache_salt` as the real one does (only conversations with the
+same salt), and `cache_prompt` false (no match, nothing kept).
 
-## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard|vision|fetch|modelview|salt]`, 12 s)
+## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard|vision|fetch|modelview|salt|nocache]`, 12 s)
 
 - modelview (`routes_view_tests.cpp`): `/api/routes` with the FakeEngine: the form (40 x 8 distinct ids < 256 per
   record), one request's records against its written text (the prompt's last token first, then every written token

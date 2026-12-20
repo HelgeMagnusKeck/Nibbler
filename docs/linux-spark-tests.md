@@ -99,6 +99,10 @@ that takes about 10 s; from a DGX Spark's NVMe it should be seconds too.
 | `memory:` | `unified memory: the RAM of /proc/meminfo` (and **not** `not unified`: that would be a wrong guess of Nibbler's; under WSL it is right) |
 | `load ` | the load time and GB/s |
 | `load read path:` | `O_DIRECT`; anything else names what stood in for it and why |
+| `load pinning:` | how the ~20 GiB of pinned memory was made and how long it took (since 0.4.7; issue #7: 6.5 s with `cudaHostAlloc`) |
+| `start steps (s):` | where the engine's start went, step by step (since 0.4.7) |
+| `nibbler: start` | the whole start in parts: model files, tokenizer and GPU, vision tower, engine (since 0.4.7) |
+| `load steps` | the load by step |
 | `memory plan:` | how much it took and from where |
 
 If the server does not start, the last 30 lines of the output are the report.
@@ -151,6 +155,33 @@ A DGX Spark that nobody is logged in to may suspend after about 20 minutes (repo
 service, leave the machine alone for half an hour, then run `python3 -I spark-check.py --quick` from another machine
 through an SSH session, or locally. Did it still answer?
 
+## 7b. Optional: time the start's pinning
+
+Since 0.4.7 the Linux version pins its host memory differently: threads fault the pages in, then one
+`cudaHostRegister` pins them, where 0.4.6 and older take one `cudaHostAlloc` (6.5 s of a 9.9 s load in
+[issue #7](https://github.com/HelgeMagnusKeck/Nibbler/issues/7)). Under WSL the new way is 4-5 times faster; on a
+DGX Spark nobody has timed it yet. Four starts compare the ways; stop each with Ctrl+C once the line
+`nibbler: engine` appears:
+
+```bash
+s=~/.local/share/nibbler/start-nibbler.sh
+$s 2>&1 | tee pin-default.log
+NIBBLER_PIN_MODE=alloc $s 2>&1 | tee pin-alloc.log      # the old way
+NIBBLER_PIN_HUGE=1 $s 2>&1 | tee pin-huge.log           # transparent huge pages
+NIBBLER_PIN_OVERLAP=1 $s 2>&1 | tee pin-overlap.log     # pinning beside the reads
+grep -E '^load|^start steps|^nibbler: start' pin-*.log
+```
+
+The `grep` lines go into the report. If one way is clearly faster, a `python3 -I spark-check.py --quick` against a
+server started that way shows whether it writes as fast (the pinned memory holds the n-gram table, which every
+token reads from). With the source of [section 8](#8-optional-build-from-source-and-run-the-test-programs), the lab
+program `lab_pin` times the pinning alone and how fast the GPU reads the memory afterwards:
+
+```bash
+./build.sh pin lab/pin
+for a in "alloc 20" "reg 20 16 0" "reg 20 16 1" "reg 20 16 0" "alloc 20"; do tools/gpu.sh build/pin/bin/lab_pin $a; done
+```
+
 ## 8. Optional: build from source and run the test programs
 
 For those who want to dig deeper. It needs `sudo` for the compilers:
@@ -160,27 +191,40 @@ sudo apt install g++-14 cmake ninja-build libcurl4-openssl-dev
 # CUDA 13.0's compiler and headers, from NVIDIA's repository for ubuntu2404/sbsa:
 sudo apt install cuda-minimal-build-13-0 cuda-cccl-13-0
 git clone https://github.com/HelgeMagnusKeck/Nibbler.git && cd Nibbler
-./build.sh main all                       # about 15-30 minutes; binaries in build/main/bin
+bash build.sh main all                    # a few minutes on a DGX Spark; binaries in build/main/bin
 ```
+
+(`bash build.sh` and `bash tools/gpu.sh` always work; `./build.sh` needs the file's executable bit, which older
+copies of the public repository lack.)
 
 Then, with the model files of the installation:
 
 ```bash
 export NIBBLER_MODELS=~/.local/share/nibbler/models
-export NIBBLER_MODEL_DIR=<RadixArk checkpoint folder>   # only if you have it: kern_head and kern_ple compare with its shards
 b=build/main/bin
 for t in json_tests net_tests media_tests text_tests chat_tests server_tests; do $b/$t > $t.log 2>&1; echo "$t: exit $?"; done
-tools/gpu.sh $b/probe 2048 | tee probe.log          # memory and launch speeds of this machine
-tools/gpu.sh $b/gpu_basics; tools/gpu.sh $b/load_placement
-tools/gpu.sh -t 300 $b/load_tensors > load_tensors.log 2>&1; echo "load_tensors: exit $?"; grep -E 'read path|load ' load_tensors.log
-for t in kern_prod_tests kern_moe_tests kern_gdn_tests kern_qsa_tests kern_hc_tests kern_head_tests kern_draft_tests kern_ple_tests vision_kernels; do
-  tools/gpu.sh -t 300 $b/$t > $t.log 2>&1; echo "$t: exit $?"; done
+bash tools/gpu.sh $b/probe 2048 | tee probe.log          # memory and launch speeds of this machine
+bash tools/gpu.sh $b/gpu_basics; bash tools/gpu.sh $b/load_placement
+for t in kern_gdn_tests kern_qsa_tests vision_kernels; do
+  bash tools/gpu.sh -t 300 $b/$t > $t.log 2>&1; echo "$t: exit $?"; done
 ```
 
-Every program prints what it checked and ends with exit code 0 (passed) or 1. Some tests compare with stored
-references made from the other checkpoint (RadixArk's, `install.sh --checkpoint radixark`) and say so when it is
-missing: those can be skipped. `probe.log` is the most interesting one: the laptop reads its GPU memory at about
-282 GB/s, and a kernel launch plus wait takes 18 us.
+Seven programs need RadixArk's checkpoint (`install.sh --checkpoint radixark`, 11 shards): they find each tensor by
+the shard and offset that `docs/spec/tensors-main.tsv` lists for it, and NVIDIA's checkpoint (4 shards, the default)
+holds the same tensors in other files. With NVIDIA's they end with exit code 1 ("FAIL reading
+.../model-00006-of-00011.safetensors", "cannot read lm_head.weight"), which says nothing about Nibbler. They are
+`load_tensors` (compares the loaded index with that table), `kern_prod_tests`, `kern_moe_tests`, `kern_head_tests`,
+`kern_hc_tests`, `kern_ple_tests` and `kern_draft_tests`. Run them only with RadixArk's checkpoint, else skip them:
+
+```bash
+export NIBBLER_MODEL_DIR=<RadixArk checkpoint folder>   # not needed if the installation itself has RadixArk's
+bash tools/gpu.sh -t 300 $b/load_tensors > load_tensors.log 2>&1; echo "load_tensors: exit $?"; grep -E 'read path|load ' load_tensors.log
+for t in kern_prod_tests kern_moe_tests kern_hc_tests kern_head_tests kern_draft_tests kern_ple_tests; do
+  bash tools/gpu.sh -t 300 $b/$t > $t.log 2>&1; echo "$t: exit $?"; done
+```
+
+Every program prints what it checked and ends with exit code 0 (passed) or 1. `probe.log` is the most interesting
+one: the laptop reads its GPU memory at about 282 GB/s, and a kernel launch plus wait takes 18 us.
 
 ## What to send back
 
@@ -193,7 +237,7 @@ the title "DGX Spark test report" and paste:
    server did not start.
 4. The output of `spark-check.py` (its lines are enough; `spark-check.json` if you like).
 5. The exit code after Ctrl+C, and whether the service started and stopped.
-6. If you did them: section 7's result, and section 8's exit codes and `probe.log`.
+6. If you did them: section 7's result, section 7b's lines, and section 8's exit codes and `probe.log`.
 
 Before you post, look for your user name, host name and network addresses in what you paste, and remove them.
 

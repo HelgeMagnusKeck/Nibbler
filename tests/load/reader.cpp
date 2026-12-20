@@ -6,7 +6,8 @@
 //
 // usage: load_reader [--gib N] [--buffers N] [--in-flight N] [--block MiB] [--dir folder] [--speed] [--pinned]
 //                    [--buffered]
-//   --pinned: the ring is pinned mapped CUDA memory, as in a load (opens a CUDA context: run it through the GPU lock)
+//   --pinned: the ring is pinned mapped CUDA memory from the arena, as in a load (opens a CUDA context: run it through
+//             the GPU lock; on Linux NIBBLER_PIN_MODE chooses how it is pinned)
 //   --buffered (Linux): without O_DIRECT, the way of a file system that refuses it
 // Exit 0 = pass.
 #include <algorithm>
@@ -170,13 +171,19 @@ int main(int argc, char** argv) {
 
     const size_t ring_bytes = static_cast<size_t>(buffers) * size;
     uint8_t* ring = nullptr;
+    std::unique_ptr<gpu::Arena> arena;   // --pinned: the ring comes from Arena::mapped, as the loader's does
     if (pinned) {
         auto d = gpu::start();
         if (!d) return test::die(d.error());
-        void* p = nullptr;
-        if (cudaHostAlloc(&p, ring_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
-            return test::die({"cudaHostAlloc of the ring failed"});
-        ring = static_cast<uint8_t*>(p);
+        auto a = gpu::Arena::create(0);
+        if (!a) return test::die(a.error());
+        arena = std::move(*a);
+        auto span = arena->mapped(ring_bytes, "test: read ring");
+        if (!span) return test::die(span.error());
+        ring = static_cast<uint8_t*>(span->host);
+#ifndef _WIN32
+        std::printf("ring pinned with %s\n", arena->pin_how().c_str());
+#endif
     } else {
         ring = alloc_pages(ring_bytes);
     }

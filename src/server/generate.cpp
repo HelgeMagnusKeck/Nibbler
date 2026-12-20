@@ -62,6 +62,7 @@ struct Params {
     int64_t budget = 0;            // the request's own thinking budget (> 0), 0 none
     bool budget_explicit = false;  // a budget field was sent (a value <= 0 opts out of the answer room)
     std::string cache_salt;        // the conversation cache shares cells only between requests with the same salt
+    bool cache_prompt = true;      // llama.cpp's cache_prompt: false reads the whole prompt cold and keeps nothing
 };
 
 bool fail(Fail& f, std::string message, std::string param = {}) {
@@ -205,6 +206,12 @@ bool read_params(const json::Value& r, Params& p, Fail& f, Api api) {
         if (!cs->is_string()) return fail(f, "cache_salt: expected a string, not " + show(*cs), "cache_salt");
         p.cache_salt = cs->as_string();
     }
+    // llama.cpp's cache_prompt: false reads the prompt cold (no match, the vision tower runs) and leaves nothing in
+    // the caches, so a benchmark's reads cannot push real conversations out. Missing or null: true.
+    if (const json::Value* cp = r.find("cache_prompt"); cp && !cp->is_null()) {
+        if (!cp->is_bool()) return fail(f, "cache_prompt: expected a boolean, not " + show(*cp), "cache_prompt");
+        p.cache_prompt = cp->as_bool();
+    }
     return true;
 }
 
@@ -309,6 +316,7 @@ struct PassBase {
     Sampling sampling;
     int32_t top_logprobs = -1;
     std::string cache_salt;                    // Params::cache_salt, for every pass
+    bool cache_prompt = true;                  // Params::cache_prompt, for every pass
     std::vector<MediaRows> media;              // the tower's rows of the images and video groups; their owners keep
                                                // the rows alive while the request runs (every pass reads them)
 };
@@ -353,6 +361,7 @@ public:
         spec.top_logprobs = base_.top_logprobs;
         spec.media = base_.media;
         spec.cache_salt = base_.cache_salt;
+        spec.cache_prompt = base_.cache_prompt;
         if (engine_ctl_ && think_.thinking) {
             spec.think.thinking = true;
             spec.think.budget = static_cast<int32_t>(think_.budget);
@@ -413,6 +422,7 @@ public:
             spec.top_logprobs = base_.top_logprobs;
             spec.media = base_.media;   // the spans lie in the old prompt: their cells stay
             spec.cache_salt = base_.cache_salt;
+            spec.cache_prompt = base_.cache_prompt;
             if (think_live_ && !think_.after.empty()) spec.stop_ids = stop_think_;
             ++passes_;
             job = std::make_unique<Job>();
@@ -1338,7 +1348,7 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
             return;
         }
         VisionError ve;
-        if (!vision.rows(media, media_rows, ve)) {
+        if (!vision.rows(media, media_rows, ve, p.cache_prompt)) {
             refuse(ve.status, ve.status >= 500 ? "server_error" : "invalid_request_error", ve.message, ve.code);
             return;
         }
@@ -1384,6 +1394,7 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     base.top_logprobs = api == Api::chat && p.logprobs ? p.top_logprobs : -1;
     base.media = std::move(media_rows);
     base.cache_salt = std::move(p.cache_salt);
+    base.cache_prompt = p.cache_prompt;
     const int64_t prompt_n = static_cast<int64_t>(base.ids.size());
     std::unique_ptr<Writer> writer;
     if (api == Api::messages) writer = make_anthropic_writer(cfg.model_id, prompt_n);

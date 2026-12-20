@@ -18,6 +18,7 @@ namespace {
 
 class GpuTower final : public TowerBackend {
 public:
+    ~GpuTower() override { gpu::note_held(-tower_bytes_, 0); }
     std::shared_ptr<uint16_t> arena() const override { return arena_; }
     int64_t arena_rows() const override { return rows_; }
     int64_t max_patch_rows() const override { return tower_->max_rows(); }
@@ -56,12 +57,20 @@ public:
         auto tower = vision::Tower::load(to, t->stream_.get());
         if (!tower) return fail_with("loading the vision tower", tower.error());
         t->tower_ = std::move(*tower);
+        const vision::MemoryUse mem = t->tower_->memory();
+        // The tower's device memory and the cache's in the process's own count (gpu::held, GET /health); the cache
+        // may outlive this backend (shared), so its deleter takes its bytes off.
+        t->tower_bytes_ = static_cast<int64_t>(mem.weights + mem.workspace);
+        gpu::note_held(t->tower_bytes_, 0);
         void* p = nullptr;
         const size_t bytes = static_cast<size_t>(o.cache_rows) * kVisionWidth * sizeof(uint16_t);
         FP4_CUDA(cudaMalloc(&p, bytes));
-        t->arena_ = std::shared_ptr<uint16_t>(static_cast<uint16_t*>(p), [](uint16_t* q) { cudaFree(q); });
+        gpu::note_held(static_cast<int64_t>(bytes), 0);
+        t->arena_ = std::shared_ptr<uint16_t>(static_cast<uint16_t*>(p), [bytes](uint16_t* q) {
+            cudaFree(q);
+            gpu::note_held(-static_cast<int64_t>(bytes), 0);
+        });
         t->rows_ = o.cache_rows;
-        const vision::MemoryUse mem = t->tower_->memory();
         constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
         t->text_ = std::format("src/vision on the GPU: weights {:.2f} GiB, workspace {:.2f} GiB for {} patch rows, "
                                "embedding cache {} MiB, loaded in {:.1f} s",
@@ -76,6 +85,7 @@ private:
     std::unique_ptr<vision::Tower> tower_;
     std::shared_ptr<uint16_t> arena_;
     int64_t rows_ = 0;
+    int64_t tower_bytes_ = 0;   // noted in gpu::held
     std::string text_;
     std::vector<vision::Grid> grids_;
 };

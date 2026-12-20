@@ -200,6 +200,30 @@ void test_vision(const text::Tokenizer& tok, const std::string& repo) {
            "messages image block: the same span, rows from the cache (HTTP %d)", r.status);
     expect(vstats(m2)["cache_hits"].as_int64() == 1 && vstats(m2)["tower_calls"].as_int64() == 1,
            "messages image block: a cache hit, no tower run: %s", dump(vstats(m2)).c_str());
+    // ---- 2b. cache_prompt false (llama.cpp's field, 2026-12-20): the tower runs again and its rows are not kept; the
+    //          next ordinary request still hits the cached rows.
+    {
+        r = rig.post("/v1/chat/completions", chat_image(url("image/bmp", a), "\"max_tokens\": 8, \"cache_prompt\": false"));
+        const FakeEngine::Seen sc = rig.engine->seen().back();
+        J mc(rig.get("/metrics").body);
+        const json::Value& v2 = vstats(m2);
+        const json::Value& vc = vstats(mc);
+        expect(r.status == 200 && !sc.cache_prompt && sc.media.size() == 1 && sc.media[0].rows_hash == ea.rows_hash &&
+                   !s1.media.empty() && sc.media[0].rows != s1.media[0].rows,
+               "cache_prompt false: the same rows from a fresh tower run, not the cached block (HTTP %d)", r.status);
+        expect(vc["cache_hits"].as_int64() == v2["cache_hits"].as_int64() &&
+                   vc["cache_misses"].as_int64() == v2["cache_misses"].as_int64() + 1 &&
+                   vc["tower_calls"].as_int64() == v2["tower_calls"].as_int64() + 1 &&
+                   vc["cache_entries"].as_int64() == v2["cache_entries"].as_int64() &&
+                   vc["cache_rows"].as_int64() == v2["cache_rows"].as_int64(),
+               "cache_prompt false: no lookup, one tower call, nothing stored: %s", dump(vc).c_str());
+        r = rig.post("/v1/chat/completions", chat_image(url("image/bmp", a)));
+        J mn(rig.get("/metrics").body);
+        expect(r.status == 200 && vstats(mn)["cache_hits"].as_int64() == vc["cache_hits"].as_int64() + 1 &&
+                   vstats(mn)["tower_calls"].as_int64() == vc["tower_calls"].as_int64() &&
+                   rig.engine->seen().back().cache_prompt,
+               "cache_prompt missing afterwards: a cache hit again: %s", dump(vstats(mn)).c_str());
+    }
     // count_tokens reads the widened prompt too
     J ct(rig.post("/v1/messages/count_tokens", anthropic).body);
     expect(ct["input_tokens"].as_int64() == static_cast<int64_t>(s2.prompt_tokens), "count_tokens with an image: %lld (want %zu)",

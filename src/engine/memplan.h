@@ -31,20 +31,46 @@ namespace fp4::engine {
 // When even the minimum does not fit, the pool gives way down to the floor: the vision tower and its picture cache
 // (1.7 GiB, loaded before the engine) leave a 32 GiB share too little for a 4 GiB pool. The headroom is what the
 // driver keeps beyond what the adapter counter shows: 2026-12-11, 32 GiB share with images, a 28.69 GiB block with
-// 0.43 GiB of the free share left over spilled 0.33 GiB, so ~0.76 GiB; 1 GiB keeps a margin.
+// 0.43 GiB of the free share left over spilled 0.33 GiB, so ~0.76 GiB; 1 GiB keeps a margin. 2026-12-20, a 64 GiB
+// share made to look like 46.6 GiB (NIBBLER_DEV_SHARE_FREE_GIB): a 44.85 GiB block with 0.20 GiB left spilled 0.31 GiB,
+// ~0.5 GiB; with 0.75 GiB left it and 0.12 GiB of graphs stayed in the share.
+// Since 2026-12-20 (issue #4) every plan, also one with a set pool, keeps PoolAsk::graph_bytes (the CUDA graphs, built
+// in the share after the block) and the headroom free above the block: a 64 GB machine with a 48 GiB share and a set
+// 1 GiB pool passed the plan with 2.56 GiB free above its block and then ran out of memory instantiating the graphs.
+// They needed 0.99 GiB then, 0.87 of it the local memory a bulk-copy routine made the driver reserve (fixed in
+// src/kern/hc/device.cuh), 0.12 GiB now. The share alone does not explain why 0.99 GiB did not fit 2.56: the same
+// user's later start (0.4.5, pictures on, 4,096-row chunks) held more of the share, 47.6 of 48 GB, and ran. Windows'
+// commit limit, then nearly full (59 of 60.7 GB), is a candidate (docs/memory.md, 64 GB); the headroom stays at the
+// measured 1 GiB.
 inline constexpr double kKvAutoMinGiB = 4.0;
 inline constexpr double kKvAutoMaxGiB = 16.0;
 inline constexpr double kKvAutoReserveGiB = 6.0;
 inline constexpr double kKvAutoFloorGiB = 1.0;
 inline constexpr double kKvAutoHeadroomGiB = 1.0;
-// Auto snapshot pool (CoreOptions::snapshots -1): 32 entries (~2.4 GiB pinned), 64 when the auto KV pool grew (more
-// conversations stay, so more snapshots pay) and the pinned total still leaves kPinnedGrowRoomGiB of both the free RAM
-// and the free shared segment. A machine short of pinned room gets fewer, down to kSnapAutoMin, before it is refused.
+// Unified memory (2026-12-20, the DGX Spark's many-agents report, GitHub issue 6): 16 GiB holds 0.79M tokens (1.47M
+// with kv8), too few for 8 agents whose conversations reach 240K tokens each; they were evicted and read again cold.
+// There the auto pool may grow past kKvAutoMaxGiB up to what every slot's whole context needs plus a quarter for idle
+// conversations (PoolAsk::slots x context), at most kKvAutoMaxUnifiedGiB, and the part above kKvAutoMaxGiB leaves
+// kUnifiedKeepGiB more of the free memory to the machine's other programs (the agents, their tools). Windows keeps 16
+// (unchanged): there the pool comes out of the GPU share the user set, and --kv-gib asks for more when wanted.
+inline constexpr double kKvAutoMaxUnifiedGiB = 64.0;
+inline constexpr double kKvAutoAllSlotsShare = 1.25;
+inline constexpr double kUnifiedKeepGiB = 10.0;
+// Auto snapshot pool (CoreOptions::snapshots -1): 32 entries (~2.4 GiB pinned); when the KV pool is larger than
+// kKvAutoMinGiB (auto or as set: more conversations stay, so more snapshots pay) 8 per slot (a conversation keeps up to
+// 4, cache.h, and the newer turn of an agent often opens a second one beside its older idle one before that goes), at
+// least 64, half as many again with snap_stride (its long reads cut more of them), at most kSnapAutoMax, as far as the
+// pinned total still leaves kPinnedGrowRoomGiB of both the free RAM and the free shared segment (else in steps of 16
+// down to 32). A full pool evicts whole idle conversations (ConvCache::alloc_snap), so too few cost cold reads.
+// (Before 2026-12-20: 64 only when the auto KV pool grew; a fixed kv_gib kept 32.) A machine short of pinned room gets
+// fewer, down to kSnapAutoMin, before it is refused.
 // 2026-12-18: a 128 GB machine with an 80 GiB share (46.5 GiB for Windows) failed with "out of memory" at the first
 // kernel after the pinned allocations with 64 entries and started with 32 (a fixed kv_gib keeps 32): the larger pool
 // had passed the free-RAM test with no margin, and most likely did not fit the GPU's shared segment.
 inline constexpr int kSnapAuto = 32;
 inline constexpr int kSnapAutoLarge = 64;
+inline constexpr int kSnapAutoPerSlot = 8;
+inline constexpr int kSnapAutoMax = 128;
 inline constexpr int kSnapAutoMin = 8;
 inline constexpr double kPinnedGrowRoomGiB = 4.0;
 
@@ -66,6 +92,9 @@ struct PoolAsk {
     double device_fixed = 0;     // bytes of the device block without the KV pool: weights, engine buffers, margin
     double device_before = 0;    // device bytes the server takes before the engine that the counters do not show
                                  // yet (Core::plan: the vision tower; a real start has allocated it already)
+    double graph_bytes = 0;      // device bytes the start takes in the share after the block: the CUDA graphs
+                                 // (Core's estimate from the graphs the options build; 0.12 GiB measured for the 64 GB
+                                 // start, 0.38 GiB for 16 slots with wide rounds and 16,384-row chunks)
     double page_cost = 0;        // bytes of the pool per KV page (the page, and with Key16 its copy's block)
     double pinned_tables = 0;    // pinned Windows RAM of the weights (n-gram table, embedding)
     double tables_movable = 0;   // the bytes of pinned_tables that --tables-gpu would move into the device block (0
@@ -76,8 +105,12 @@ struct PoolAsk {
     double snapshot_bytes = 0;   // one entry of the snapshot pool (pinned)
     double kv_gib = 0;           // asked: 0 = auto
     int snapshots = -1;          // asked: -1 = auto
-    double kv_auto_max = kKvAutoMaxGiB;    // the most an auto pool takes (a retry after an out-of-memory lowers it)
-    int snapshots_auto_max = kSnapAutoLarge;
+    double kv_auto_max = kKvAutoMaxUnifiedGiB;   // the most an auto pool takes (a retry after an out-of-memory lowers
+                                                 // it); beside the platform's own cap (kKvAutoMaxGiB off unified memory)
+    int snapshots_auto_max = kSnapAutoMax;
+    int slots = 0;               // the server's slots and context per slot: the auto snapshot pool (8 per slot) and on
+    int context = 0;             // unified memory the auto KV pool's cap; 0: not known (64 snapshots, a 16 GiB cap)
+    bool snap_stride = false;    // snapshots along long reads are on: the auto snapshot pool half as large again
 };
 
 struct PoolPlan {
@@ -90,6 +123,7 @@ struct PoolPlan {
     double free_share = 0;       // the share's free bytes the block may take (less device_before); unified memory:
                                  // the free memory less device_before and the pinned memory at its usual size
     double device_bytes = 0;     // the block with the pool
+    double device_need = 0;      // what the share must have free for it: the block, the graphs and the headroom
     double pinned_bytes = 0;     // pinned RAM with the snapshot pool
     double pinned_room = 0;      // what pinning may take: the free RAM, and the free part of the shared segment;
                                  // unified memory: the free memory less device_before and the block

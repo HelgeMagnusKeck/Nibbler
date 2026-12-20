@@ -43,8 +43,8 @@ target_link_libraries(engine_wide_tests PRIVATE fp4_engine fp4_json fp4_text)
 target_compile_definitions(engine_wide_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
 
 # engine_salt_tests: RequestSpec::cache_salt through fp4::Engine - different salts never share cached cells
-# (Finish::cached_tokens 0), the same salt and unsalted repeats do, greedy replies equal cold and cached. Loads the
-# model: run through tools\gpu.ps1.
+# (Finish::cached_tokens 0), the same salt and unsalted repeats do, greedy replies equal cold and cached; and
+# RequestSpec::cache_prompt false reads cold and keeps nothing. Loads the model: run through tools\gpu.ps1.
 add_executable(engine_salt_tests salt_tests.cpp)
 target_link_libraries(engine_salt_tests PRIVATE fp4_engine fp4_text)
 

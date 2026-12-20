@@ -66,6 +66,22 @@ void test_routes(const text::Tokenizer& tok, const std::string& repo) {
                h["model"].as_string() == cfg.model_id && !h["api_key"].as_bool(),
            "health: %d %s", r.status, r.body.c_str());
     expect(rig.get("/api/health").status == 200, "/api/health");
+    expect(!h.root().find("memory") && !gpu::held_from_health(r.body), "health: no memory count without held_memory");
+    {
+        // A nibbler with the engine reports what it holds (gpu::held); --plan beside it on Linux reads it back
+        // (gpu::held_from_health in server_on_port) and counts it as free.
+        ServerConfig mc = cfg;
+        mc.held_memory = [] { return gpu::Held{45'000'000'000ull, 25'100'000'123ull}; };
+        Rig held(tok, fo, mc);
+        const HttpResult hr = held.get("/health");
+        const auto m = gpu::held_from_health(hr.body);
+        expect(hr.status == 200 && m && m->device == 45'000'000'000ull && m->pinned == 25'100'000'123ull,
+               "health: memory {device, pinned} as held_memory says, read back by held_from_health: %s", hr.body.c_str());
+        const auto spaced = gpu::held_from_health("{\"memory\" : { \"pinned\" :\t7, \"device\": 9 }}");
+        expect(spaced && spaced->device == 9 && spaced->pinned == 7, "held_from_health: spaces, keys in any order");
+        expect(!gpu::held_from_health("{\"memory\": {\"device\": 9}}") && !gpu::held_from_health(""),
+               "held_from_health: a field missing, or no answer: nothing");
+    }
 
     r = rig.get("/props");
     J p(r.body);

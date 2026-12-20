@@ -7,6 +7,10 @@
 // too little, and the borderline, where the block and the pinned memory are planned out of one free figure.
 // And a 64 GB machine (a user's report, 2026-12-19) with the gather tables pinned and in the share (--tables-gpu).
 // And --plan while a server runs on the same port: its memory given back (without_server).
+// And the many-agents sizing (2026-12-20, GitHub issue 6): the auto snapshot pool by slots and snap_stride, a set
+// kv_gib that grows it too, and on unified memory the auto KV pool past 16 GiB up to every slot's context.
+// And issue #4: the 64 GB machine with a 48 GiB share as its --plan reported it, where the plan now keeps the CUDA
+// graphs and the driver's headroom free above the block, also for a pool of a set size.
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -148,7 +152,8 @@ void test_share80() {
     PoolAsk set = server_defaults();
     set.kv_gib = 12;
     p = plan_pool(share80(0.5), set);
-    expect(p.ok && !p.kv_auto && std::abs(p.kv_gib - 12) < 1e-9 && p.snapshots == kSnapAuto, "kv_gib 12: as set, 32 snapshots");
+    expect(p.ok && !p.kv_auto && std::abs(p.kv_gib - 12) < 1e-9 && p.snapshots == kSnapAuto,
+           "kv_gib 12: as set, 32 snapshots (more would not leave the pinned room here)");
     // a segment of three quarters (as this machine has): 64 fit
     p = plan_pool(share80(0.744), server_defaults());
     expect(p.ok && p.snapshots == kSnapAutoLarge, "80 GiB share, three quarters: 64 snapshots");
@@ -371,7 +376,9 @@ void test_unified() {
     p = plan_pool(unified128(60), a);   // 60 - 22.89 pinned = 37.11 for the block: 2.21 above a 4 GiB pool + reserve
     std::printf("  60 GiB free: %s\n", p.why.c_str());
     expect(p.ok && p.kv_gib > 6.1 && p.kv_gib < 6.3, "60 GiB free: the pool grows by what is free above the reserve (6.2 GiB)");
-    expect(p.snapshots == kSnapAuto && has(p.why, "64 would leave less than"), "60 GiB free: 32 snapshots, 64 would leave too little");
+    // 64 snapshots would leave less than 4 GiB of the free memory, 48 do not (before 2026-12-20: 64 or 32, so 32)
+    expect(p.snapshots == 48 && has(p.why, "space for 48 of 64") && p.pinned_bytes + kPinnedGrowRoomGiB * kGiB <= p.pinned_room,
+           "60 GiB free: 48 snapshots, the 4 GiB margin kept");
     expect(fits_free(p, 60), "60 GiB free: block + pinned within the free memory");
     p = plan_pool(unified128(53), a);
     expect(p.ok && std::abs(p.kv_gib - kKvAutoMinGiB) < 1e-9 && p.snapshots == kSnapAuto && fits_free(p, 53),
@@ -382,10 +389,11 @@ void test_unified() {
            "50 GiB free: the pool gives way below 4 GiB");
     expect(has(p.why, "the free memory is") && p.snapshots == kSnapAuto, "50 GiB free: the line says the memory is short");
 
-    // the borderline: the block with the pool at its 1 GiB floor (25.9 GiB) beside the pinned 22.89 GiB = 48.79 GiB
-    const double least = (a.device_fixed + pinned32) / kGiB + kKvAutoFloorGiB;
+    // the borderline: the block with the pool at its 1 GiB floor (25.9 GiB) and the 1 GiB headroom above it (since
+    // 2026-12-20, issue #4) beside the pinned 22.89 GiB = 49.79 GiB
+    const double least = (a.device_fixed + pinned32) / kGiB + kKvAutoFloorGiB + kKvAutoHeadroomGiB;
     p = plan_pool(unified128(least + 0.05), a);
-    expect(p.ok && p.kv_gib < kKvAutoFloorGiB + 0.01 && p.snapshots == kSnapAuto && fits_free(p, least + 0.05),
+    expect(p.ok && p.kv_gib < kKvAutoFloorGiB + 0.06 && p.snapshots == kSnapAuto && fits_free(p, least + 0.05),
            "just above the least: starts with the pool at its floor");
     p = plan_pool(unified128(least - 0.05), a);
     expect(!p.ok && has(p.error, "not enough free memory for the model"), "just below the least: refused");
@@ -397,7 +405,7 @@ void test_unified() {
         edge = edge && (q.ok == (f >= least));
     }
     expect(sound, "any free memory: a plan that passes keeps block + pinned within it");
-    expect(edge, "any free memory: refused below the least (48.79 GiB), a start from there on");
+    expect(edge, "any free memory: refused below the least (49.79 GiB), a start from there on");
 
     // set values are kept or refused, never shrunk; the refusal says which setting helps
     PoolAsk set = a;
@@ -490,6 +498,178 @@ void test_running_server() {
            "unified: refused with the server counted, fits without it");
 }
 
+// The many-agents sizing (memplan.h kSnapAutoPerSlot, kKvAutoMaxUnifiedGiB): GitHub issue 6, 8 coding agents to 240K
+// tokens each on a DGX Spark, whose conversations were evicted (16 GiB of pool, 32 snapshots with a set kv_gib).
+PoolAsk agents_ask(int slots, int context, bool kv8, bool stride) {
+    PoolAsk a = server_defaults();
+    a.slots = slots, a.context = context, a.snap_stride = stride;
+    a.page_cost = (kv8 ? 11680.0 : 21760.0) * 256;
+    a.pinned_buffers = 96 * kMiB + 8.0 * context * 4 + 64 * kMiB;
+    return a;
+}
+
+void test_many_agents() {
+    std::printf("many agents: snapshots by slots and snap_stride, the unified KV cap\n");
+    // this machine (64 GiB share): 8 slots 64 as before, 96 with snap_stride, 16 slots 128; the KV pool stays 16 GiB
+    PoolPlan p = plan_pool(surface64(), agents_ask(8, 524288, false, false));
+    expect(p.ok && std::abs(p.kv_gib - kKvAutoMaxGiB) < 1e-9 && p.snapshots == 64, "64 GiB share, 8 slots: 16 GiB, 64 snapshots");
+    p = plan_pool(surface64(), agents_ask(8, 524288, false, true));
+    std::printf("  %s\n", p.why.c_str());
+    expect(p.ok && p.snapshots == 96, "64 GiB share, 8 slots, snap_stride: 96 snapshots");
+    p = plan_pool(surface64(), agents_ask(16, 262144, false, false));
+    expect(p.ok && p.snapshots == kSnapAutoMax, "64 GiB share, 16 slots: 128 snapshots");
+    p = plan_pool(surface64(), agents_ask(32, 131072, true, true));
+    expect(p.ok && p.snapshots == kSnapAutoMax, "32 slots with snap_stride: at most 128");
+    p = plan_pool(surface64(), agents_ask(4, 524288, false, false));
+    expect(p.ok && p.snapshots == 64, "4 slots: still 64 when the pool grew");
+    p = plan_pool(surface64(), agents_ask(8, 524288, true, false));
+    expect(p.ok && std::abs(p.kv_gib - kKvAutoMaxGiB) < 1e-9, "Windows, kv8: the 16 GiB cap stays");
+    // a set kv_gib larger than the minimum grows the snapshot pool too (before: 32); one at the minimum does not
+    PoolAsk set = agents_ask(8, 262144, true, true);
+    set.kv_gib = 12;
+    p = plan_pool(surface64(), set);
+    expect(p.ok && !p.kv_auto && p.snapshots == 96, "kv_gib 12 with snap_stride: 96 snapshots");
+    set.kv_gib = 4;
+    p = plan_pool(surface64(), set);
+    expect(p.ok && p.snapshots == kSnapAuto, "kv_gib 4: 32 snapshots");
+    // pinned room for 64 but not for 96: steps of 16 down
+    SystemMemory tight = surface64();
+    tight.ram_free = gib(30.0);   // 20.3 tables + 64 x 0.075 + 4 GiB margin fits, 96 does not
+    p = plan_pool(tight, agents_ask(8, 524288, false, true));
+    std::printf("  tight: %s\n", p.why.c_str());
+    expect(p.ok && p.snapshots > kSnapAuto && p.snapshots < 96 && p.pinned_bytes + kPinnedGrowRoomGiB * kGiB <= p.pinned_room,
+           "tight pinned room: between 32 and 96, the margin kept");
+    // a retry's cap wins
+    PoolAsk capped = agents_ask(8, 524288, false, true);
+    capped.snapshots_auto_max = 48;
+    p = plan_pool(surface64(), capped);
+    expect(p.ok && p.snapshots == 48, "a retry's cap of 48: 48");
+
+    // unified memory, ~118 GiB free (the Spark's report): 8 slots, 256K, kv8, snap_stride -> every slot's context and
+    // a quarter (8 x 262,144 x 11,680 B = 22.8 GiB, x 1.25 -> 29 GiB), 96 snapshots
+    p = plan_pool(unified128(118), agents_ask(8, 262144, true, true));
+    std::printf("  spark, 8 x 256K, kv8: %s\n", p.why.c_str());
+    expect(p.ok && std::abs(p.kv_gib - 29) < 1e-9 && p.snapshots == 96, "unified, 8 x 256K kv8: 29 GiB pool, 96 snapshots");
+    expect(p.kv_pages * 256.0 >= 8 * 262144.0, "unified, 8 x 256K kv8: every slot's whole context fits");
+    // the installer's defaults (192K, BF16): 8 x 196,608 x 21,760 B = 31.9 GiB, x 1.25 -> 40 GiB
+    p = plan_pool(unified128(118), agents_ask(8, 196608, false, false));
+    std::printf("  spark, installer defaults: %s\n", p.why.c_str());
+    expect(p.ok && std::abs(p.kv_gib - 40) < 1e-9 && p.snapshots == 64, "unified, 8 x 192K BF16: 40 GiB pool, 64 snapshots");
+    // the server's defaults (512K, BF16) want 106 GiB: at most 64, and kUnifiedKeepGiB stays free
+    p = plan_pool(unified128(118), agents_ask(8, 524288, false, false));
+    expect(p.ok && p.kv_gib <= kKvAutoMaxUnifiedGiB && p.kv_gib > kKvAutoMaxGiB, "unified, 8 x 512K: more than 16, at most 64");
+    const PoolAsk big = agents_ask(8, 524288, false, false);
+    const double pinned32 = big.pinned_tables + big.pinned_buffers + 32 * big.snapshot_bytes;
+    expect(p.device_bytes + pinned32 + (kKvAutoReserveGiB + kUnifiedKeepGiB) * kGiB <= 118 * kGiB + 1e6 &&
+               p.device_bytes + p.pinned_bytes + kPinnedGrowRoomGiB * kGiB <= 118 * kGiB,
+           "unified, 8 x 512K: the reserve and the kept memory stay free (the snapshots' growth keeps its own margin)");
+    // less free memory: back to 16, never below what the old rule gave
+    p = plan_pool(unified128(70), agents_ask(8, 262144, true, true));
+    std::printf("  spark, 70 GiB free: %s\n", p.why.c_str());
+    expect(p.ok && std::abs(p.kv_gib - kKvAutoMaxGiB) < 1e-9, "unified, 70 GiB free: 16 GiB (the growth keeps 10 GiB free)");
+    p = plan_pool(unified128(118), agents_ask(1, 32768, true, false));
+    expect(p.ok && std::abs(p.kv_gib - kKvAutoMaxGiB) < 1e-9, "unified, one 32K slot: the 16 GiB floor of the cap");
+    // a retry halves it as before
+    PoolAsk retry = agents_ask(8, 262144, true, true);
+    retry.kv_auto_max = 14;
+    p = plan_pool(unified128(118), retry);
+    expect(p.ok && std::abs(p.kv_gib - 14) < 1e-9, "unified, a retry's cap of 14 GiB: 14");
+}
+
+// Issue #4 (2026-12-19): a 64 GB machine with a 48 GiB share, server 0.4.5, --tables-gpu --ctx 65536 --slots 1 --kv8
+// --kv-gib 1 --no-vision --snapshots 8. Its --plan, byte for byte: the share, its use, the shared segment, the RAM, the
+// block (48,159,664,896 B with the 1 GiB pool of 359 pages), 8 snapshots of 78,036,992 B, 168,034,304 B of buffers.
+// The start then ran out of memory instantiating the graphs, 2.56 GiB above the block by the counters. graph_bytes:
+// Core's estimate for this start (0.17 GiB; 0.12 measured on this laptop).
+SystemMemory issue4_machine() {
+    SystemMemory m;
+    m.share = 51524927488ull;
+    m.share_used = 614842368ull;
+    m.shared_segment = 7907182592ull;
+    m.shared_used = 103530496ull;
+    m.ram_total = 15814365184ull;
+    m.ram_free = 5230870528ull;
+    m.ram_installed = 68719476736ull;
+    return m;
+}
+
+PoolAsk issue4_start(double kv_gib) {
+    PoolAsk a;
+    a.page_cost = 1073438720.0 / 359;
+    a.device_fixed = 48159664896.0 - 359 * a.page_cost;
+    a.graph_bytes = 0.1706 * kGiB;
+    a.pinned_buffers = 168034304.0;
+    a.snapshot_bytes = 78036992.0;
+    a.kv_gib = kv_gib;
+    a.snapshots = 8;
+    return a;
+}
+
+void test_issue4() {
+    std::printf("issue #4: 64 GB machine, 48 GiB share, the CUDA graphs above the block\n");
+    const SystemMemory m = issue4_machine();
+    PoolPlan p = plan_pool(m, issue4_start(1.0));
+    std::printf("  kv 1 GiB: %s\n", p.why.c_str());
+    expect(p.ok, "the reported start (1 GiB pool) fits with its graphs and the headroom");
+    expect(std::abs(p.free_share / kGiB - 47.41) < 0.01 && std::abs(p.device_bytes / kGiB - 44.85) < 0.01,
+           "the plan's figures are the report's: 44.85 GiB of 47.41 GiB free");
+    expect(std::abs(p.device_need - p.device_bytes - 0.1706 * kGiB - kKvAutoHeadroomGiB * kGiB) < 1.0,
+           "device_need: the block, the graphs and the headroom");
+    expect(has(p.why, "0.17 GiB for the CUDA graphs") && has(p.why, "1 GiB of headroom"), "the log line names both");
+    expect(p.advice.min_gb == 48 && p.advice_text.empty(), "the share fits: at least 48 GB, no advice");
+    // the NVIDIA app sets at most 3/4 of the installed memory: 48 GB of 64 (the user tried 50); a machine whose RAM
+    // would allow more is still told at most 48
+    SystemMemory roomy = m;
+    roomy.ram_free = roomy.ram_total - gib(1);
+    roomy.shared_segment = gib(12);
+    ShareAdvice cap = share_advice(roomy, 30 * kGiB, 0.5 * kGiB);
+    std::printf("  64 GB machine, little held: share %d..%d GB\n", cap.min_gb, cap.max_gb);
+    expect(cap.max_gb == 48, "64 GB machine: at most 48 GB, the NVIDIA app's cap (3/4), even with RAM to spare");
+    expect(share_advice(laptop64(48), 30 * kGiB, 0.5 * kGiB).max_gb <= 48, "laptop64: never more than 48 GB");
+    // the user's working start with pictures (2026-12-20: 81,920 context, 4,096-row chunks, a 32 MiB picture cache;
+    // dedicated 47.6 of 48 GB in use): block, tower and graphs 45.62 GiB. The 8 GB step would say 56 GB, which the
+    // NVIDIA app cannot set there; 48 it is
+    ShareAdvice vis = share_advice(m, 45.62 * kGiB, 0.74 * kGiB);
+    std::printf("  64 GB machine, the user's start with pictures: share %d..%d GB\n", vis.min_gb, vis.max_gb);
+    expect(vis.min_gb == 48 && vis.max_gb == 48, "the user's start with pictures: 48 GB, not 56");
+    expect(share_advice(m, 47.5 * kGiB, 0.74 * kGiB).min_gb == 56, "a block the cap cannot hold still asks for more");
+
+    // a set pool that fills the share: before, only the block was tested (it fits); now the graphs and the headroom
+    // count too, and the refusal names them and the setting to lower
+    p = plan_pool(m, issue4_start(2.5));
+    std::printf("  kv 2.5 GiB: %s\n", p.error.c_str());
+    expect(p.device_bytes <= p.free_share, "kv 2.5 GiB: the block alone would fit (the old test)");
+    expect(!p.ok && has(p.error, "for the CUDA graphs") && has(p.error, "headroom") && has(p.error, "--kv-gib"),
+           "kv 2.5 GiB: refused, the graphs and the headroom named, and --kv-gib");
+    // the edge: a set pool fits exactly when the block, the graphs and the headroom fit the free share
+    bool edge = true;
+    for (double kv = 0.5; kv <= 3.0; kv += 0.05) {
+        const PoolPlan q = plan_pool(m, issue4_start(kv));
+        edge = edge && (q.ok == (q.device_bytes + 0.1706 * kGiB + kKvAutoHeadroomGiB * kGiB <= q.free_share));
+    }
+    expect(edge, "kv 0.5..3 GiB: ok exactly when block + graphs + headroom <= the free share");
+    // the graphs of a large start (0.38 GiB measured) push the same pool over the edge
+    PoolAsk big = issue4_start(2.0);
+    expect(plan_pool(m, big).ok, "kv 2 GiB, 0.17 GiB of graphs: fits");
+    big.graph_bytes = 0.7 * kGiB;
+    expect(!plan_pool(m, big).ok, "kv 2 GiB, 0.7 GiB of graphs: refused");
+
+    // an auto pool gives way by the graphs' bytes when the share is short (32 GiB share with the vision tower)
+    SystemMemory s32 = surface64();
+    s32.share = gib(31.99);
+    s32.share_used = gib(3.0);
+    s32.ram_total = gib(94.47), s32.ram_free = gib(80), s32.shared_segment = gib(75.58);
+    PoolAsk d = server_defaults();
+    const PoolPlan without = plan_pool(s32, d);
+    d.graph_bytes = 0.3 * kGiB;
+    const PoolPlan with = plan_pool(s32, d);
+    expect(with.ok && std::abs((without.kv_gib - with.kv_gib) - 0.3) < 0.01,
+           "32 GiB share: the auto pool is 0.3 GiB smaller with 0.3 GiB of graphs");
+    // a share with room: the auto pool's reserve already holds the graphs, nothing changes
+    expect(plan_pool(surface64(), d).kv_gib == plan_pool(surface64(), server_defaults()).kv_gib,
+           "64 GiB share: the auto pool is the same with the graphs");
+}
+
 }  // namespace
 
 int main() {
@@ -504,8 +684,10 @@ int main() {
     test_advice();
     test_tables_gpu();
     test_unified();
+    test_many_agents();
     test_memory_failure();
     test_running_server();
+    test_issue4();
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("engine_memplan_tests: %lld checks, %lld failed (%.2f s)\n", g_checks, g_fails, s);
     return g_fails == 0 ? 0 : 1;

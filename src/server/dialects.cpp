@@ -25,7 +25,8 @@ constexpr std::string_view kPassKeys[] = {"model",
                                           "chat_template_kwargs",
                                           "enable_thinking",
                                           "reasoning_budget",
-                                          "cache_salt"};
+                                          "cache_salt",
+                                          "cache_prompt"};
 
 bool fail(DialectError& e, std::string message, std::string param = {}, std::string code = {}) {
     e.message = std::move(message);

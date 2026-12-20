@@ -6,10 +6,12 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "src/gpu/held.h"
 #include "src/server/engine_api.h"
 #include "src/server/vision.h"
 #include "src/text/tokenizer.h"
@@ -18,7 +20,7 @@ namespace fp4::server {
 
 // The product version, as released: /props (build_info and nibbler.version) and the first line of nibbler --help.
 // tools/release/package.ps1 -Version writes the same number into package.json; keep the two equal.
-inline constexpr const char* kVersion = "0.4.6";
+inline constexpr const char* kVersion = "0.4.7";
 
 struct ServerConfig {
     std::string address = "127.0.0.1";              // "0.0.0.0" for the LAN
@@ -41,6 +43,9 @@ struct ServerConfig {
     std::vector<std::string> trusted_origins;
     // Images and video (docs/design/vision.md 5): on when the server is given a tower and this is enabled.
     VisionConfig vision;
+    // GET /health's "memory" (nibbler with the engine: gpu::held): a --plan beside this server on Linux counts it
+    // as free (gpu.h server_on_port). Empty: no "memory" (the FakeEngine).
+    std::function<gpu::Held()> held_memory;
 };
 
 class ApiServer {

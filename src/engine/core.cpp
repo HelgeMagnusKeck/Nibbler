@@ -456,6 +456,7 @@ struct Core::Impl {
     double device_before = 0;
     double pinned_tables = 0, pinned_buffers = 0, weights_device = 0, engine_device = 0;
     double device_tables = 0;   // the gather tables in the block (CoreOptions::tables_gpu), else 0
+    double graph_bytes = 0;     // graph_estimate(): the device bytes init()'s CUDA graphs will take (the plan keeps them)
     std::array<double, kEngineParts> dry_parts{};   // the last dry layout's bytes by EnginePart (Core::plan)
     bool kv8 = false;                        // stage-2 group kv8: int8 KV pages (qsa.h), fixed at start
     int kvq = 0;                              // gate emulation of kv8 in BF16 pages (NIBBLER_KV8_EMU=<group>), 0 = off
@@ -681,6 +682,7 @@ struct Core::Impl {
 
     Result<void> init();
     Result<load::LoadPlan> configure();
+    double graph_estimate() const;
     void snap_layout();
     Result<void> layout(bool dry, size_t* total);
     Result<void> relayout();
@@ -971,8 +973,10 @@ Result<load::LoadPlan> Core::Impl::configure() {
     device_tables = plan->options.tables_device ? static_cast<double>(plan->table_bytes()) : 0.0;
     pinned_buffers = static_cast<double>(plan->options.slots) * plan->options.block_bytes +
                      static_cast<double>(opt.slots) * opt.max_context * 4 + 64.0 * 1024 * 1024;
+    graph_bytes = graph_estimate();
     PoolAsk ask;
     ask.device_fixed = weights_device + static_cast<double>(mine0) + static_cast<double>(16ull << 20);
+    ask.graph_bytes = graph_bytes;
     ask.device_before = device_before;
     ask.page_cost = kv_page_cost;
     ask.pinned_tables = pinned_tables;
@@ -984,6 +988,9 @@ Result<load::LoadPlan> Core::Impl::configure() {
     ask.snapshots = snap_auto ? -1 : opt.snapshots;
     if (opt.kv_auto_max > 0) ask.kv_auto_max = opt.kv_auto_max;
     if (opt.snapshots_auto_max > 0) ask.snapshots_auto_max = opt.snapshots_auto_max;
+    ask.slots = opt.slots;
+    ask.context = opt.max_context;
+    ask.snap_stride = opt.snap_stride > 0;
     pool = plan_pool(sys, ask);
     kv_auto = pool.kv_auto;
     opt.kv_gib = pool.kv_gib;
@@ -998,8 +1005,52 @@ Result<load::LoadPlan> Core::Impl::configure() {
     return plan;
 }
 
+// The device memory init()'s graphs take in the share, from the graphs these options build (the same loops as init()).
+// Measured 2026-12-20 with NIBBLER_GRAPH_MEM=1 (src/gpu/stream.cpp): an instantiated graph takes ~2.6 KiB per node and
+// ~0.4 MiB of its own (2 MiB steps); the 64 GB start (1 slot, 8,192-row chunks, 36 graphs, 40,400 nodes) 120 MiB, the
+// defaults (108 graphs, 77,430 nodes) 234 MiB, 16 slots with wide rounds and 16,384-row chunks in parts (155 graphs,
+// 125,300 nodes) 390 MiB. The node counts below are upper bounds of what those starts captured: a round 510-661 nodes,
+// a prompt chunk of R rows 900-1,100 up to 256 rows and about 650 + 1.32 R above (1,914 at 1,024, 11,280 at 8,192,
+// 21,984 at 16,384), its parts together ~5 % more, the ring commits ~1,100, the flush ~520. With margin: 2.75 KiB,
+// 0.5 MiB and 32 MiB for the rest.
+double Core::Impl::graph_estimate() const {
+    constexpr double kNode = 2.75 * 1024, kGraph = 0.5 * 1024 * 1024, kBase = 32.0 * 1024 * 1024;
+    constexpr double kRound = 700;
+    auto chunk_nodes = [](int rows) { return std::max(1100.0, 650.0 + 1.33 * rows); };
+    double graphs = 0, nodes = 0;
+    auto add = [&](double n, double g = 1) { nodes += n, graphs += g; };
+    for (int b = 0; b < kBucketCount; ++b) {
+        add(2 * kRound, 2);   // the round and its prompt form
+        if (!drafter) continue;
+        add(kRound);
+        for (int t = 1; t < draft_tiers && kBuckets[b] > kDraftTier[t - 1]; ++t) add(kRound);
+    }
+    for (int b = 0; wide && b < kWideBucketCount && kWideBuckets[b] <= wide; ++b) add(kRound * (drafter ? 2 : 1), drafter ? 2 : 1);
+    auto add_chunk = [&](int b) {
+        add(chunk_nodes(kChunkBuckets[b]));
+        if (part_n[b] > 0) add(1.05 * chunk_nodes(kChunkBuckets[b]), part_n[b]);
+    };
+    for (int b = 0; b < chunk_graphs; ++b) {
+        add_chunk(b);
+        if (opt.score) add(chunk_nodes(kChunkBuckets[b]));
+    }
+    for (int b = 0; prompt_k8 && k8_min > 0 && b < chunk_graphs && (b == 0 || kChunkBuckets[b - 1] < k8_min); ++b) add_chunk(b);
+    if (drafter && chunk_graphs) add(1100, kRingGraphs);
+    add(550);   // the GDN flush
+    if (opt.debug) add(kRound);
+    return kBase + graphs * kGraph + nodes * kNode;
+}
+
 Result<void> Core::Impl::init() {
     const auto t0 = Clock::now();
+    // Where the start's time goes, step by step (issues #6/#7 asked where a DGX Spark's 14 s went beyond the load).
+    std::string steps;
+    double step_at = 0;
+    auto step = [&](const char* what) {
+        const double now = seconds_since(t0);
+        steps += std::format(" {} {:.2f};", what, now - step_at);
+        step_at = now;
+    };
     auto d = gpu::start();
     if (!d) return std::unexpected(d.error());
     dev = *d;
@@ -1014,14 +1065,17 @@ Result<void> Core::Impl::init() {
     auto sm = gpu::system_memory();
     if (!sm) return std::unexpected(sm.error());
     sys = *sm;
+    step("gpu");
     auto plan = configure();
     if (!plan) return std::unexpected(plan.error());
     if (!pool.ok) return std::unexpected(Error{pool.error});   // a sentence for people: no prefix
+    step("plan");
     const size_t weights = plan->device_bytes();
     const size_t mine = block_mine;
     auto a = gpu::Arena::create(weights + mine + (16ull << 20));
     if (!a) return std::unexpected(a.error());   // its messages are for people (the share too small): no prefix
     arena = std::move(*a);
+    step("arena");
     auto st = gpu::Stream::create(dev.priority_greatest);
     if (!st) return std::unexpected(st.error());
     stream = std::move(*st);
@@ -1029,14 +1083,18 @@ Result<void> Core::Impl::init() {
     if (!lw) return fail_with("load", lw.error());
     w = std::move(*lw);
     load_s = w->stats().total_s;
+    step("load");
     FP4_TRY(layout(false, nullptr));
     auto dw = gpu::DoneWord::create(*arena);
     if (!dw) return std::unexpected(dw.error());
     done = *dw;
     FP4_TRY(describe_layers());
+    step("buffers");
     FP4_TRY(relayout());
+    step("re-layout");
     FP4_TRY(convert_stage2());
     if (drafter) FP4_CUDA(kern::draft_rings_clear(rings, -1, stream.get()));
+    step("stage 2");
     auto pl = arena->verify();
     if (!pl) return std::unexpected(pl.error());
     if (!pl->ok) return fail("placement check failed:\n{}", pl->report);
@@ -1068,27 +1126,59 @@ Result<void> Core::Impl::init() {
         FP4_CUDA(cudaEventCreateWithFlags(&ple_ev.join, cudaEventDisableTiming));
     }
 
+    step("slots");
+    // A graph that finds no device memory (issue #4): which one, what the share had free, what to do. The message keeps
+    // CUDA's "out of memory", so the server's retry with smaller automatic pools still sees it (memplan.h
+    // memory_failure). No start without graphs: the engine has no such mode.
+    auto graph_fail = [&](std::string_view what, const Error& e) -> std::unexpected<Error> {
+        if (!memory_failure(e.message)) return fail_with(what, e);
+        const double share = static_cast<double>(gpu::device().share_bytes);
+        auto used = gpu::adapter_dedicated_used();
+        const double free_now = used ? std::max(0.0, share - static_cast<double>(*used)) : -1.0;
+        const std::string free_text =
+            free_now < 0 ? std::string() : std::format(", and {:.2f} GiB of the {:.2f} GiB {} were free when this one failed",
+                                                       free_now / kGiB, share / kGiB,
+#ifdef _WIN32
+                                                       "share"
+#else
+                                                       "the GPU allocates from"
+#endif
+                                                       );
+        return fail("{}: {}. The CUDA graphs are built after the model's block, in the GPU's memory: about {:.2f} GiB were "
+                    "planned for them{}. {}",
+                    what, e.message, graph_bytes / kGiB, free_text,
+#ifdef _WIN32
+                    "Give the GPU a larger memory share (NVIDIA app > System > Advanced > GPU memory, then restart the "
+                    "computer), close other programs that use the GPU, or start with less: a smaller --kv-gib, --ctx, "
+                    "--slots or --prompt-chunk (nibbler.exe --plan shows what a start needs)"
+#else
+                    "Close other programs that use the memory, or start with less: a smaller --kv-gib, --ctx, --slots or "
+                    "--prompt-chunk (nibbler --plan shows what a start needs)"
+#endif
+        );
+    };
+
     // graphs (design F3): one per bucket and form, built and uploaded once
     const auto tg = Clock::now();
     size_t nodes_body = 0, nodes_full = 0, nodes_draft = 0, nodes_chunk = 0;
     for (int b = 0; b < kBucketCount; ++b) {
         auto g = gpu::Graph::capture(stream.get(), [&] { return record(kBuckets[b], true, false, kAll); });
-        if (!g) return fail_with(std::format("capturing the {}-row round", kBuckets[b]), g.error());
+        if (!g) return graph_fail(std::format("capturing the {}-row round", kBuckets[b]), g.error());
         g_full[b] = std::move(*g);
         auto gb = gpu::Graph::capture(stream.get(), [&] { return record(kBuckets[b], false, false, kAll); });
-        if (!gb) return fail_with(std::format("capturing the {}-row prompt round", kBuckets[b]), gb.error());
+        if (!gb) return graph_fail(std::format("capturing the {}-row prompt round", kBuckets[b]), gb.error());
         g_body[b] = std::move(*gb);
         nodes_full += g_full[b].nodes(), nodes_body += g_body[b].nodes();
         if (drafter) {
             auto gd = gpu::Graph::capture(stream.get(), [&] { return record(kBuckets[b], true, false, kAll, 1); });
-            if (!gd) return fail_with(std::format("capturing the {}-row round with the drafter", kBuckets[b]), gd.error());
+            if (!gd) return graph_fail(std::format("capturing the {}-row round with the drafter", kBuckets[b]), gd.error());
             g_draft[b] = std::move(*gd);
             nodes_draft += g_draft[b].nodes();
             // the drafter block for 2..4, 5..8 and 9..16 slots, one draft_round call each (A18, I9); a tier needs a
             // bucket that holds one row of each of its slots
             for (int t = 1; t < draft_tiers && kBuckets[b] > kDraftTier[t - 1]; ++t) {
                 auto gt = gpu::Graph::capture(stream.get(), [&] { return record(kBuckets[b], true, false, kAll, kDraftTier[t]); });
-                if (!gt) return fail_with(std::format("capturing a round with the {}-slot drafter", kDraftTier[t]), gt.error());
+                if (!gt) return graph_fail(std::format("capturing a round with the {}-slot drafter", kDraftTier[t]), gt.error());
                 g_dtier[t][b] = std::move(*gt);
                 nodes_draft += g_dtier[t][b].nodes();
             }
@@ -1096,30 +1186,30 @@ Result<void> Core::Impl::init() {
     }
     for (int b = 0; wide && b < kWideBucketCount && kWideBuckets[b] <= wide; ++b) {   // wide copy rounds
         auto g = gpu::Graph::capture(stream.get(), [&] { return record(kWideBuckets[b], true, false, kAll); });
-        if (!g) return fail_with(std::format("capturing the {}-row wide round", kWideBuckets[b]), g.error());
+        if (!g) return graph_fail(std::format("capturing the {}-row wide round", kWideBuckets[b]), g.error());
         g_wide[b] = std::move(*g);
         nodes_full += g_wide[b].nodes();
         if (drafter) {
             auto gd = gpu::Graph::capture(stream.get(), [&] { return record(kWideBuckets[b], true, false, kAll, 1); });
-            if (!gd) return fail_with(std::format("capturing the {}-row wide round with the drafter", kWideBuckets[b]), gd.error());
+            if (!gd) return graph_fail(std::format("capturing the {}-row wide round with the drafter", kWideBuckets[b]), gd.error());
             g_wided[b] = std::move(*gd);
             nodes_draft += g_wided[b].nodes();
         }
     }
     for (int b = 0; b < chunk_graphs; ++b) {
         auto g = gpu::Graph::capture(stream.get(), [&] { return record_chunk(kChunkBuckets[b]); });
-        if (!g) return fail_with(std::format("capturing the {}-row prompt chunk", kChunkBuckets[b]), g.error());
+        if (!g) return graph_fail(std::format("capturing the {}-row prompt chunk", kChunkBuckets[b]), g.error());
         g_chunk[b] = std::move(*g);
         nodes_chunk += g_chunk[b].nodes();
         if (opt.score) {   // the same chunk with the head on every row (design A7)
             auto gs = gpu::Graph::capture(stream.get(), [&] { return record_chunk(kChunkBuckets[b], 0, kLayers, true); });
-            if (!gs) return fail_with("capturing a score chunk", gs.error());
+            if (!gs) return graph_fail("capturing a score chunk", gs.error());
             g_score[b] = std::move(*gs);
         }
         for (int part = 0; part < part_n[b]; ++part) {   // the same chunk as part_n[b] sub-graphs (D8)
             const int l0 = part * part_l[b], l1 = std::min(kLayers, l0 + part_l[b]);
             auto gp = gpu::Graph::capture(stream.get(), [&] { return record_chunk(kChunkBuckets[b], l0, l1); });
-            if (!gp) return fail_with("capturing a prompt chunk part", gp.error());
+            if (!gp) return graph_fail("capturing a prompt chunk part", gp.error());
             g_part[b][part] = std::move(*gp);
             nodes_chunk += g_part[b][part].nodes();
         }
@@ -1128,13 +1218,13 @@ Result<void> Core::Impl::init() {
     chunk4_graphs = 0;
     for (int b = 0; prompt_k8 && k8_min > 0 && b < chunk_graphs && (b == 0 || kChunkBuckets[b - 1] < k8_min); ++b) {
         auto g = gpu::Graph::capture(stream.get(), [&] { return record_chunk(kChunkBuckets[b], 0, kLayers, false, true); });
-        if (!g) return fail_with(std::format("capturing the {}-row NVFP4 prompt chunk", kChunkBuckets[b]), g.error());
+        if (!g) return graph_fail(std::format("capturing the {}-row NVFP4 prompt chunk", kChunkBuckets[b]), g.error());
         g_chunk4[b] = std::move(*g);
         nodes_chunk += g_chunk4[b].nodes();
         for (int part = 0; part < part_n[b]; ++part) {
             const int l0 = part * part_l[b], l1 = std::min(kLayers, l0 + part_l[b]);
             auto gp = gpu::Graph::capture(stream.get(), [&] { return record_chunk(kChunkBuckets[b], l0, l1, false, true); });
-            if (!gp) return fail_with("capturing an NVFP4 prompt chunk part", gp.error());
+            if (!gp) return graph_fail("capturing an NVFP4 prompt chunk part", gp.error());
             g_part4[b][part] = std::move(*gp);
             nodes_chunk += g_part4[b][part].nodes();
         }
@@ -1144,22 +1234,23 @@ Result<void> Core::Impl::init() {
         for (int j = 0; j < kRingGraphs; ++j) {
             if (ring_calls(j) * kern::kDraftMaxCommit > kDraftReach + 1 && !stage_snap) break;   // only a snapshot read
             auto g = gpu::Graph::capture(stream.get(), [&] { return record_ring(ring_calls(j)); });
-            if (!g) return fail_with("capturing the ring commit", g.error());
+            if (!g) return graph_fail("capturing the ring commit", g.error());
             g_ring[j] = std::move(*g);
         }
     {
         auto g = gpu::Graph::capture(stream.get(), [&] { return record_flush(); });
-        if (!g) return fail_with("capturing the GDN flush", g.error());
+        if (!g) return graph_fail("capturing the GDN flush", g.error());
         g_flush = std::move(*g);
     }
     kernels_full = g_full[0].nodes();
     if (opt.debug) {
         auto g = gpu::Graph::capture(stream.get(), [&] { return record(1, true, true, kAll); });
-        if (!g) return fail_with("capturing the debug pass", g.error());
+        if (!g) return graph_fail("capturing the debug pass", g.error());
         g_debug = std::move(*g);
     }
     FP4_TRY(stream.sync());
     const double graph_s = seconds_since(tg);
+    step("graphs");
 
     report = gpu::describe(dev);
     report += std::format("load {:.2f} s ({:.2f} GB/s), expert re-layout {:.2f} s, start-up total {:.2f} s, graphs {:.2f} s: "
@@ -1168,10 +1259,18 @@ Result<void> Core::Impl::init() {
                           load_s, w->stats().gbps(), relayout_s, seconds_since(t0), graph_s, kBucketCount,
                           g_full[0].nodes(), g_full[kBucketCount - 1].nodes(), nodes_full, nodes_body,
                           nodes_draft, nodes_chunk, opt.debug ? std::format(", debug {} nodes", g_debug.nodes()) : std::string());
+    report += "start steps (s):" + steps + "\n";
+    report += "load steps (s since the load began):" + w->stats().steps() + "\n";
 #ifndef _WIN32
     // Which way the weights came off the disk (O_DIRECT, or what stood in for it): the first thing to look at when a
     // load on a DGX Spark is slow or fills the page cache
     if (!w->stats().read_path.empty()) report += "load read path: " + w->stats().read_path + "\n";
+    // How the ~20 GiB of pinned memory came to be and how long it took (issues #6/#7: 6.5 s of a DGX Spark's load)
+    if (!w->stats().pin_how.empty())
+        report += std::format("load pinning: {}: {:.2f} s{}\n", w->stats().pin_how, w->stats().mapped_alloc_s,
+                              w->stats().pin_how.find("beside") != std::string::npos
+                                  ? std::format(", the reads waited {:.3f} s for it", w->stats().pin_wait_s)
+                                  : std::string());
 #endif
     report += std::format("precision: {}{}{}\n", stage_name(stage2g),
                           null_weight ? " with one weight changed by one ulp (NIBBLER_GATE_NULL)" : "",
@@ -4329,6 +4428,7 @@ bool Core::plan(const CoreOptions& options, double device_before, const SystemMe
     // without the pool's final layout (a plan that failed): the block less the weights
     r.device_engine = m.pool.ok ? m.engine_device : m.pool.device_bytes - m.weights_device;
     r.device_before = device_before;
+    r.device_graphs = m.graph_bytes;
     r.pinned_tables = m.pinned_tables, r.pinned_buffers = m.pinned_buffers, r.pinned_host = m.host_gib * kGiB;
     r.pinned_snapshots = static_cast<double>(m.pool.snapshots) * static_cast<double>(m.snap_bytes);
     r.kv_tokens = m.pool.kv_pages * 256;

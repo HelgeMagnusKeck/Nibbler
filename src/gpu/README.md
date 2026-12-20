@@ -22,6 +22,7 @@ Build: `build.cmd <name> src/gpu` (with `src/json+src/model+src/load+tests/load`
 | `server_on_port(port)` | The nibbler.exe listening on a TCP port (the TCP table, another process than this one) and the same two counters for it on the NVIDIA adapter, without CUDA: `--plan` counts the memory of the server a start would replace as free. |
 | `adapter_dedicated_used()` | All processes' dedicated usage of the adapter. |
 | `system_memory()` | The machine's memory for the start's plan (src/engine memplan.h), without a CUDA context: DXGI's dedicated video memory (the share) and shared system memory (the GPU's shared segment, a fixed fraction of Windows' RAM that mapped memory has to fit) of the NVIDIA adapter (CUDA's after `start()`, else the one with the largest share), the adapter's Dedicated and Shared Usage, Windows' RAM and its free part (`GlobalMemoryStatusEx`), the modules (`GetPhysicallyInstalledSystemMemory`). |
+| `dev_share_free()`, `ballast_bytes()` | Development only (issue #4, 2026-12-20): `NIBBLER_DEV_SHARE_FREE_GIB=<GiB>` makes the share look like one with that much free. `start()` cudaMallocs and touches a ballast of the free share less `<GiB>` right after the context and says so on stderr (`DEVELOPMENT: ... ballast ...`); `DeviceInfo::share_bytes`, `adapter_dedicated_used()` and `system_memory()` then leave it out (a smaller share, the same use). Without a context (`--plan`) `system_memory()` reports the share as its use plus `<GiB>`. Windows only. It reproduces the share's free bytes, not a smaller machine's RAM: Windows here still has ~60 GiB and spills what does not fit the share into it, where a 64 GB machine may have no room. |
 | `pin_launch_thread(preferred = 19)` | Calling thread onto one X925 core by CPU set (`SetThreadSelectedCpuSets`, highest `EfficiencyClass`), `THREAD_PRIORITY_HIGHEST` (base 10). Returns the logical processor. |
 | `PowerGate::open()` | Display-state and suspend/resume callbacks (`PowerSettingRegisterNotification(GUID_CONSOLE_DISPLAY_STATE)`, `PowerRegisterSuspendResumeNotification`). `gpu_allowed()` is false from display-off or suspend until display-on or resume: start no new GPU work then (S15 checklist 2; the 0x19C crashes). |
 
@@ -31,7 +32,7 @@ Build: `build.cmd <name> src/gpu` (with `src/json+src/model+src/load+tests/load`
 |---|---|
 | `Arena::create(device_capacity)` | Checks that the share has room (adapter counter; if not, a message for people: GiB needed and free, and "NVIDIA app > System > Advanced > GPU memory (set at least N GB), then restart", N = block + 2.5 GiB in steps of 8, at least 32), then ONE `cudaMalloc` of the whole capacity, written once with `cudaMemset` so Windows commits every page now (21.69 GiB: 0.57 s). Call it before any other device allocation. |
 | `device(bytes, align, tag)` | A bump-allocated piece of that block. Start-up only. |
-| `mapped(bytes, tag)` | A new `cudaHostAlloc(Mapped \| Portable)` allocation: `HostSpan{host, dev, bytes}`. Thread-safe. Never `cudaHostRegister`, never managed memory (lab/memory 2). |
+| `mapped(bytes, tag)` | A new `cudaHostAlloc(Mapped \| Portable)` allocation: `HostSpan{host, dev, bytes}`. Thread-safe. On Windows never `cudaHostRegister`, never managed memory (lab/memory 2); Linux registers (below). |
 | `verify(tolerance = 64 MiB)` | `Placement`: dedicated growth since `create` must equal the block (+- tolerance) and shared growth must not exceed the mapped allocations (+ tolerance). `ok`, the numbers and a report. |
 | `budget()` | One line per allocation tag, device and mapped totals. |
 | `device_base()`, `device_used()`, `device_capacity()`, `mapped_total()`, `allocations()` | |
@@ -41,6 +42,12 @@ Build: `build.cmd <name> src/gpu` (with `src/json+src/model+src/load+tests/load`
 `DoneWord::create(arena)` (64 mapped bytes; `device_ptr()`, `load()`, `reset()`, `wait(seq, stream, timeout_ms)`:
 spins with `YieldProcessor`, asks `cudaStreamQuery` every 2^16 spins for a failed kernel or an idle stream that never
 wrote the word, never sleeps), `EventTimer`, `read_gbps(ptr, bytes, stream, reps)` (streaming read probe, best of reps).
+`NIBBLER_GRAPH_MEM=1` (development): one stderr line per captured graph with its nodes, the device memory its capture
+and its instantiation took (cudaMemGetInfo, and this process's dedicated counter) and the driver's per-thread local
+memory (`cudaLimitStackSize`). An instantiated graph takes ~2.6 KiB per node and ~0.4 MiB of its own; the driver
+grows the local memory of all 48 x 1,536 threads to the largest stack a launched kernel needs (72 KiB per byte; 72 MiB
+for the 1,024 bytes every context starts with). Until 2026-12-20 the hc window kernel's bulk copies called a driver
+routine whose stack grew it to 13,408 bytes, 870 MiB, at the first 16-row round (src/kern/hc/device.cuh `tma_load`).
 
 `src/gpu/kernels.cuh` (device side, `.cu` files only): `pdl_trigger()` (`griddepcontrol.launch_dependents`),
 `pdl_wait()` (`griddepcontrol.wait`), `globaltimer_ns()`, `signal_done(word, seq)` (`__threadfence_system` + volatile
@@ -90,10 +97,24 @@ Header rule: `.cu` files are C++20 (nvcc), host code is C++23; headers that `.cu
   `shared_segment`, `shared_used` are 0; `ram_installed` is `MemTotal` when unified, else 0.
 - **`process_memory()`** is always an error: only NVML counts a process's GPU memory, and it is not linked.
   **`server_on_port()`** finds the server (`/proc/net/tcp` and `tcp6`, the socket among `/proc/<pid>/fd`, `comm`
-  `nibbler`) with `counted` false: its memory stays counted as used by `--plan`.
+  `nibbler`) and asks it for its memory: `GET /health` on the address it listens on (1 s at most) has its `held()`
+  count (`held.h`, `held_from_health`); `ram` is its `RssAnon` less what of the pinned and device bytes it holds. A
+  server without that field (0.4.6 and before) or without an answer leaves `counted` false: its memory then stays
+  counted as used by `--plan` (docs/memory.md "--plan while a server runs").
+- **`note_held()` / `held()`** (both platforms): the process's own count of its device and pinned allocations (the
+  arena notes its block and mapped allocations, the server's GPU tower its weights, workspace and cache); not what
+  CUDA keeps for itself. The server reports it in `GET /health` "memory".
   `adapter_dedicated_used()` is what is in use of the memory above.
-- **`Arena`**: the same block and mapped allocations. `create()` checks the block against the free part of that memory;
-  `verify()` returns `checked = false`, `ok = true` and says why in the report.
+- **`Arena`**: the same block. `create()` checks the block against the free part of that memory; `verify()` returns
+  `checked = false`, `ok = true` and says why in the report. **Mapped allocations are registered**, not
+  `cudaHostAlloc`'ed (issues #6/#7, lab/pin): `mmap` (private, anonymous, `MADV_DONTFORK`), the pages faulted in by up
+  to `NIBBLER_PIN_THREADS` threads (default 16; one thread below 512 MiB), then `cudaHostRegister(Mapped | Portable)`
+  and `cudaHostGetDevicePointer`; freed with `cudaHostUnregister` and `munmap`. 20 GiB under WSL in 1.7-1.9 s against
+  7.0-10.0 s for one `cudaHostAlloc` (A B B A), the GPU's reads of it as fast. Under WSL the device pointer of
+  registered memory is not its host pointer (`CanUseHostPointerForRegisteredMem` 0), so `HostSpan::dev` and `host`
+  differ there. `NIBBLER_PIN_MODE=alloc` brings back `cudaHostAlloc`; `NIBBLER_PIN_HUGE=1` adds `MADV_HUGEPAGE`
+  (WSL: 1.0-1.2 s for 20 GiB; off by default, see docs/linux.md). The mode is read in `create()`, so a wrong value
+  stops the start before the load; `pin_how()` names it for the load report.
 - **`keep_awake`, `high_qos`, `PowerGate`** do nothing (the reasons are in `device_linux.cpp`); the gate is always open.
 - **`pin_launch_thread()`**: hard affinity to a core with the highest `cpu_capacity`, nice -5 if the process may.
 - Measured under WSL (2026-12-19): `gpu_basics` launch to done word median 58 us, p99 137 us (Windows the same day:

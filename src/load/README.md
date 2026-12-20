@@ -67,7 +67,8 @@ scales at `e * 196,608` (down at +131,072).
 - 24 buffers, 16 reads in flight: the 8 others wait for their kernel, so the disk never waits for the GPU
   (waited 0.000-0.008 s per load).
 - Mapped regions are allocated before the reads, not on a helper thread: `cudaHostAlloc` of 19 GiB blocks other CUDA
-  calls of the process for 0.6 s (measured: the helper version overlapped nothing).
+  calls of the process for 0.6 s (measured: the helper version overlapped nothing). Linux pins them another way
+  (below).
 - Unbuffered reads bypass the Windows file cache, so there is no warm load: every load reads the SSD. Two loads in a
   row (and loads right after `load_tensors` filled the cache with 6.4 GB) were within the same spread.
 
@@ -113,3 +114,17 @@ model and drafter: **179 s and 194 s** (reads 165 and 183 s, `cudaHostAlloc` of 
 Windows the same day 5.2-5.7 s. The 30.5 GiB of the WSL VM are just enough beside the 20.4 GiB of pinned memory: the
 first of three loads, before the wait above was written, ended in an `ENOMEM` (9p could not get 64 KiB in one
 piece); the two after it did not meet one. Nothing here ran on a DGX Spark.
+
+**Pinning on Linux** (issues #6/#7: on a DGX Spark one `cudaHostAlloc` of the 20.3 GiB mapped regions took 6.5 s of a
+9.9 s load, the reads 3.5 s). `Arena::mapped` maps anonymous memory there, faults its pages in on up to 16 threads
+and pins it with one `cudaHostRegister` (src/gpu/arena.h; `NIBBLER_PIN_MODE=alloc` brings back `cudaHostAlloc`).
+lab/pin, 20 GiB under WSL, A B B A: 1.7-1.9 s against 7.0-10.0 s, and the GPU reads the memory as fast. With
+`NIBBLER_PIN_OVERLAP=1` (off by default) a helper thread pins while the loop reads the chunks that fill only device
+regions; the chunks with a piece in a mapped region come after them and wait for it (`LoadStats::pin_wait_s`). Only
+the faulting-in overlaps: `cudaHostRegister` holds the process's other CUDA calls while it runs (lab/pin `overlap`).
+The load report has a line `pinning:` (`LoadStats::pin_how`). Measured under WSL (2026-12-20, other jobs holding much
+of Windows' RAM at times): pinning the 20.26 GiB took 7.24 s (`load_tensors`, right after a build), 2.30 s
+(`load_placement`), 3.66 s beside the reads (`load_tensors` with `NIBBLER_PIN_OVERLAP=1`, the reads waited 0 s for it)
+and 11.77 s (a server start); the VM gets every fresh page from Windows, so the figure moves with Windows' memory.
+Every check of `load_tensors` passed in both orders of the chunks, and `load_placement` found every mapped region to
+be pinned host memory.

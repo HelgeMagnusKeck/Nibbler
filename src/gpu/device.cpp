@@ -10,6 +10,8 @@
 #endif
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <vector>
@@ -21,6 +23,7 @@ namespace fp4::gpu {
 namespace {
 
 DeviceInfo g_device;
+uint64_t g_ballast = 0;   // dev_share_free's ballast (gpu.h), held until the process ends
 #ifdef _WIN32
 HANDLE g_power_request = nullptr;   // lives until the process ends
 
@@ -55,9 +58,52 @@ Result<void> check(cudaError_t status, std::string_view what) {
 
 const DeviceInfo& device() { return g_device; }
 
+uint64_t ballast_bytes() { return g_ballast; }
+
+uint64_t dev_share_free() {
+#ifdef _WIN32
+    const char* e = std::getenv("NIBBLER_DEV_SHARE_FREE_GIB");
+    if (!e || !*e) return 0;
+    const double g = std::strtod(e, nullptr);
+    return g > 0 ? static_cast<uint64_t>(g * 1024.0 * 1024.0 * 1024.0) : 0;
+#else
+    return 0;
+#endif
+}
+
+namespace {
+std::atomic<int64_t> g_held_device{0}, g_held_pinned{0};
+}  // namespace
+
+void note_held(int64_t device_bytes, int64_t pinned_bytes) {
+    g_held_device.fetch_add(device_bytes, std::memory_order_relaxed);
+    g_held_pinned.fetch_add(pinned_bytes, std::memory_order_relaxed);
+}
+
+Held held() {
+    const int64_t d = g_held_device.load(std::memory_order_relaxed), p = g_held_pinned.load(std::memory_order_relaxed);
+    return Held{static_cast<uint64_t>(d > 0 ? d : 0), static_cast<uint64_t>(p > 0 ? p : 0)};
+}
+
 namespace {
 
+#ifdef _WIN32
 constexpr const char* kNotN1X = "this build runs only on the NVIDIA N1X (compute capability 12.1)";
+
+std::unexpected<Error> no_gpu() { return fail("no NVIDIA GPU was found: {}", kNotN1X); }
+#else
+constexpr const char* kNotN1X =
+    "this build runs only on the DGX Spark's NVIDIA GB10 or the NVIDIA N1X (compute capability 12.1)";
+
+// After a GPU fault (Xid 62, then 154 "recovery action PF FLR", issue #7) the driver hides the GB10 from CUDA until it
+// is reset: CUDA then sees no device, which is not the same as a machine without one.
+std::unexpected<Error> no_gpu() {
+    return fail("no NVIDIA GPU was found: {}. If this machine has one, the GPU may need a reset after a fault: "
+                "nvidia-smi then says \"GPU requires reset\" (the kernel log, sudo dmesg, shows an Xid); a reboot "
+                "clears it",
+                kNotN1X);
+}
+#endif
 
 // Plain words for the two ways a start fails on another laptop before anything is checked (docs/spec/15 2.1:
 // the device needs driver 616.41 or later; the driver must support the CUDA runtime this build talks to).
@@ -106,7 +152,7 @@ Result<DeviceInfo> start(const StartOptions& options) {
     auto early = [&](cudaError_t status, std::string_view what) -> Result<void> {
         if (status == cudaErrorInsufficientDriver || status == cudaErrorCallRequiresNewerDriver)
             return too_old(driver, std::max(runtime, CUDART_VERSION));
-        if (status == cudaErrorNoDevice) return fail("no NVIDIA GPU was found: {}", kNotN1X);
+        if (status == cudaErrorNoDevice) return no_gpu();
         return check(status, what);
     };
     // The waiting policy is fixed when the context is created, so it must be set before any other call.
@@ -114,7 +160,7 @@ Result<DeviceInfo> start(const StartOptions& options) {
     FP4_TRY(early(cudaSetDeviceFlags(flags), "cudaSetDeviceFlags"));
     int count = 0;
     FP4_TRY(early(cudaGetDeviceCount(&count), "cudaGetDeviceCount"));
-    if (count < 1) return fail("no NVIDIA GPU was found: {}", kNotN1X);
+    if (count < 1) return no_gpu();
     FP4_TRY(early(cudaSetDevice(0), "cudaSetDevice"));
     FP4_TRY(early(cudaFree(nullptr), "cudaFree(nullptr)"));   // creates the context now, not inside the first timed call
 
@@ -147,6 +193,27 @@ Result<DeviceInfo> start(const StartOptions& options) {
     auto used = adapter_dedicated_used();
     if (!used) return std::unexpected(used.error());
     d.share_used = *used;
+    // NIBBLER_DEV_SHARE_FREE_GIB (gpu.h): the ballast, before anything else takes device memory; a second start in
+    // the process (the server's retry) keeps the one it has
+    if (g_ballast > 0) d.share_bytes -= g_ballast;
+    if (const uint64_t want = dev_share_free(); want > 0 && g_ballast == 0) {
+        const uint64_t free_now = d.share_bytes > d.share_used ? d.share_bytes - d.share_used : 0;
+        if (free_now > want) {
+            const uint64_t ballast = free_now - want;
+            void* p = nullptr;
+            FP4_CUDA(cudaMalloc(&p, ballast));
+            FP4_CUDA(cudaMemset(p, 0, ballast));   // commit every page, so the counters see it
+            FP4_CUDA(cudaDeviceSynchronize());
+            g_ballast = ballast;
+            d.share_bytes -= ballast;
+            constexpr double gib = 1024.0 * 1024.0 * 1024.0;
+            std::fprintf(stderr,
+                         "DEVELOPMENT: NIBBLER_DEV_SHARE_FREE_GIB=%s: a %.2f GiB ballast holds the share, which now looks "
+                         "like %.2f GiB with %.2f GiB free (%.2f GiB used by all processes)\n",
+                         std::getenv("NIBBLER_DEV_SHARE_FREE_GIB"), ballast / gib, d.share_bytes / gib, want / gib,
+                         d.share_used / gib);
+        }
+    }
     g_device = d;
 
     if (options.keep_awake && !g_power_request) {

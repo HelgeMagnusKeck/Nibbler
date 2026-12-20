@@ -131,8 +131,9 @@ public:
     // header) or video's plan, and the prompt widened. False with a status and a sentence for the client.
     bool prepare(chat::Prompt& prompt, const text::Tokenizer& tok, MediaBatch& batch, VisionError& err);
     // Steps 6 and 7: the rows of every span, from the cache or from the tower (decoding the pictures that missed).
-    // `out` is in span order; its owners keep the rows alive.
-    bool rows(MediaBatch& batch, std::vector<MediaRows>& out, VisionError& err);
+    // `out` is in span order; its owners keep the rows alive. cache false (the request's cache_prompt): the tower runs
+    // for every span and its rows are not kept in the cache (their block is freed when the request lets go of it).
+    bool rows(MediaBatch& batch, std::vector<MediaRows>& out, VisionError& err, bool cache = true);
 
     VisionStats stats() const;
     std::string stats_json() const;   // for /metrics

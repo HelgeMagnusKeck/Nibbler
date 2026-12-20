@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 #include "src/gpu/kernels.h"
 
@@ -26,7 +28,42 @@ Stream::~Stream() {
 
 Result<void> Stream::sync() const { return check(cudaStreamSynchronize(s_), "cudaStreamSynchronize"); }
 
+namespace {
+
+// NIBBLER_GRAPH_MEM=1 (development, issue #4): one stderr line per graph with the device memory its capture and its
+// instantiation took, from cudaMemGetInfo and from Windows' dedicated counter of this process, and the driver's
+// per-thread local memory (cudaLimitStackSize: the driver grows it for the largest stack a launched kernel needs,
+// for all 48 x 1,536 threads at once: 72 KiB per byte)
+struct GraphProbe {
+    bool on = std::getenv("NIBBLER_GRAPH_MEM") != nullptr;
+    int n = 0;
+    size_t free0 = 0, free_begin = 0;   // cudaMemGetInfo's free bytes before the first capture and before this one
+    uint64_t ded0 = 0, ded_begin = 0;
+};
+thread_local GraphProbe g_probe;
+
+size_t cuda_free() {
+    size_t f = 0, t = 0;
+    return cudaMemGetInfo(&f, &t) == cudaSuccess ? f : 0;
+}
+
+uint64_t dedicated_now() {
+#ifdef _WIN32
+    auto m = process_memory();
+    return m ? m->dedicated : 0;
+#else
+    return 0;
+#endif
+}
+
+}  // namespace
+
 Result<void> Graph::begin(cudaStream_t stream) {
+    if (g_probe.on) {
+        g_probe.free_begin = cuda_free();
+        g_probe.ded_begin = dedicated_now();
+        if (g_probe.n == 0) g_probe.free0 = g_probe.free_begin, g_probe.ded0 = g_probe.ded_begin;
+    }
     return check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
 }
 
@@ -37,8 +74,27 @@ Result<Graph> Graph::finish(cudaGraph_t graph, cudaStream_t stream) {
     cudaGraphInstantiateParams params{};
     params.flags = cudaGraphInstantiateFlagUpload;
     params.uploadStream = stream;
+    const size_t free_captured = g_probe.on ? cuda_free() : 0;
     if (e == cudaSuccess) e = cudaGraphInstantiateWithParams(&out.exec_, graph, &params);
     cudaGraphDestroy(graph);
+    if (g_probe.on) {
+        if (e == cudaSuccess) (void)cudaStreamSynchronize(stream);   // the upload done
+        const size_t free_after = cuda_free();
+        const uint64_t ded = dedicated_now();
+        constexpr double mib = 1024.0 * 1024.0;
+        size_t stack = 0;
+        (void)cudaDeviceGetLimit(&stack, cudaLimitStackSize);
+        std::fprintf(stderr,
+                     "graph mem #%d: stack limit %zu B, %zu nodes, capture %+.2f MiB, instantiate+upload %+.2f MiB%s; "
+                     "dedicated %+.2f MiB; since the first graph %.2f MiB (dedicated %.2f MiB)\n",
+                     g_probe.n, stack, n, (static_cast<double>(g_probe.free_begin) - static_cast<double>(free_captured)) / mib,
+                     (static_cast<double>(free_captured) - static_cast<double>(free_after)) / mib,
+                     e == cudaSuccess ? "" : " FAILED",
+                     (static_cast<double>(ded) - static_cast<double>(g_probe.ded_begin)) / mib,
+                     (static_cast<double>(g_probe.free0) - static_cast<double>(free_after)) / mib,
+                     (static_cast<double>(ded) - static_cast<double>(g_probe.ded0)) / mib);
+        ++g_probe.n;
+    }
     FP4_TRY(check(e, "cudaGraphInstantiateWithParams"));
     if (params.result_out != cudaGraphInstantiateSuccess)
         return fail("graph instantiation failed (result {})", static_cast<int>(params.result_out));

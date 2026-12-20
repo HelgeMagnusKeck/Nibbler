@@ -356,6 +356,11 @@ int run_identity() {
                 o[t] = run_one(*core, cache.get(), prompt, 32, &ok);
             }
             if (host) print_stats(*cache);
+            {
+                const engine::ConvCache::Stats st = cache->stats();
+                ck.expect(st.hits == 2 && st.takeovers + st.forks == st.hits, "%s: %lld hits = %lld takeovers + %lld forks", cv.name,
+                          static_cast<long long>(st.hits), static_cast<long long>(st.takeovers), static_cast<long long>(st.forks));
+            }
             if (host) {
                 const engine::ConvCache::Stats st = cache->stats();
                 ck.expect(st.host_restores == 2, "%s: %lld restores from the host tier, expected 2", cv.name,
@@ -393,7 +398,18 @@ int run_identity() {
                 (host ? h : g)[k] = run_one(*core, cache.get(), p, 24, &ok);
             }
             if (host) print_stats(*cache);
+            const engine::ConvCache::Stats s0 = cache->stats();
             cache->make_room(1 << 30);
+            if (!host) {   // the counters of issue #6: branch 2 branched off branch 1, which then went for KV pages
+                const engine::ConvCache::Stats s1 = cache->stats();
+                ck.expect(s0.hits == 1 && s0.forks == 1 && s0.takeovers == 0 && s0.evictions == 0,
+                          "fork counters: %lld hits, %lld forks, %lld takeovers, %lld evictions", static_cast<long long>(s0.hits),
+                          static_cast<long long>(s0.forks), static_cast<long long>(s0.takeovers), static_cast<long long>(s0.evictions));
+                ck.expect(s1.evictions == 2 && s1.evictions_pages == 2 && s1.evictions_snapshots == 0 && s1.evictions_branched == 1,
+                          "eviction counters after make_room: %lld evictions, %lld for pages, %lld for snapshots, %lld branched",
+                          static_cast<long long>(s1.evictions), static_cast<long long>(s1.evictions_pages),
+                          static_cast<long long>(s1.evictions_snapshots), static_cast<long long>(s1.evictions_branched));
+            }
         }
         if (!ok) return 1;
         same("branch 1", g[0], h[0]);

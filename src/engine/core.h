@@ -168,7 +168,8 @@ struct CoreOptions {
                                     // (kKvAuto* in memplan.h; the server's default)
     double kv_auto_max = 0;         // with kv_gib 0: the most the auto pool takes; 0: kKvAutoMaxGiB. The server's
                                     // retry after an out-of-memory start lowers it (src/engine/engine.cpp)
-    int snapshots_auto_max = 0;     // with snapshots -1: the most the auto snapshot pool takes; 0: kSnapAutoLarge
+    int snapshots_auto_max = 0;     // with snapshots -1: the most the auto snapshot pool takes; 0: kSnapAutoMax
+    int snap_stride = 0;            // the batch's snap_stride (BatchConfig): only sizes the auto snapshot pool here
     bool debug = false;             // also build the debug graph (per-layer taps, forced routing) for ref_match
     bool test_hooks = false;        // save/restore of one slot's state and fingerprints (window identity tests)
     bool head_exact = false;        // stage-2 head: every row runs the full two-plane pass, so whole logits rows are
@@ -406,6 +407,7 @@ struct MemoryReport {
     double device_tables = 0;       // of it, the gather tables (CoreOptions::tables_gpu; else 0: they are pinned)
     double device_engine = 0;       // the engine's buffers with the KV pool (the rest of the block)
     double device_before = 0;       // as given: what the server takes before the engine (the vision tower)
+    double device_graphs = 0;       // the CUDA graphs the start builds after the block (an estimate; memplan.h)
     double pinned_tables = 0, pinned_snapshots = 0, pinned_buffers = 0, pinned_host = 0;
     int kv_tokens = 0;              // the KV pool's tokens (all slots together)
     int max_context = 0, slots = 0;

@@ -172,7 +172,9 @@ bool Batch::start_read(int s, std::string* error) {
                 r.match[static_cast<size_t>(m.span.cell + j)] = media_key(video, m.key, j);
         }
     }
-    if (cache_ && cache_->host_enabled()) {   // host tier: copies back or out first, beside the rounds (prepare_read)
+    // host tier: copies back or out first, beside the rounds (prepare_read); none for cache_prompt false (open_read
+    // bypasses the cache; make_room may still copy idle conversations out)
+    if (cache_ && cache_->host_enabled() && r.req.cache) {
         r.preparing = true;
         r.state = State::reading;
         reading_ = s;
@@ -226,7 +228,9 @@ bool Batch::open_read(int s, std::string* error) {
     std::string err;
     const std::span<const int32_t> mids = r.match.empty() ? ids : std::span<const int32_t>(r.match);
     int common = 0;   // where the prompt leaves the longest prefix the cache has seen (snap_stride's fork point)
-    if (cache_) {
+    // cache_prompt false (BatchRequest::cache): as without a cache, a reset slot and no conversation (conv -2), so no
+    // match, no snapshot points (below) and nothing to close at the end; the other slots' conversations are untouched
+    if (cache_ && r.req.cache) {
         const ConvCache::Match m = cache_->find(mids, P - 1, r.req.salt);
         common = m.common;
         r.conv = cache_->open(s, mids, m, &err, r.req.salt);

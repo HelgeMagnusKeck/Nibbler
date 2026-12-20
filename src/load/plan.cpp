@@ -271,14 +271,24 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
     return p;
 }
 
+std::string LoadStats::steps() const {
+    std::string out;
+    for (const auto& [what, s] : marks) out += std::format(" {} {:.3f};", what, s);
+    return out;
+}
+
 std::string LoadStats::text() const {
     constexpr double gib = 1024.0 * 1024.0 * 1024.0;
-    std::string steps = "  steps (s since load began):";
-    for (const auto& [what, s] : marks) steps += std::format(" {} {:.3f};", what, s);
+    std::string steps = "  steps (s since load began):" + this->steps();
     if (!read_path.empty()) steps += "\n  read path: " + read_path;   // Linux only
+    if (!pin_how.empty())   // Linux only
+        steps += std::format("\n  pinning: {}: {:.2f} s{}", pin_how, mapped_alloc_s,
+                             pin_how.find("beside") != std::string::npos
+                                 ? std::format(", the reads waited {:.3f} s for it", pin_wait_s)
+                                 : std::string());
     return steps + "\n" + std::format(
         "  read {:.2f} GB ({:.2f} GiB) in {} blocks; load {:.2f} s = {:.2f} GB/s end to end\n"
-        "  reads {:.2f} s ({:.2f} GB/s while reading); mapped cudaHostAlloc {:.2f} s before them; waited {:.3f} s for "
+        "  reads {:.2f} s ({:.2f} GB/s while reading); pinning the mapped regions {:.2f} s; waited {:.3f} s for "
         "conversion kernels; tail {:.3f} s\n"
         "  placed: device {:.3f} GiB, mapped {:.3f} GiB\n",
         read_bytes / 1e9, read_bytes / gib, chunks, total_s, gbps(), io_s, io_s > 0 ? read_bytes / io_s / 1e9 : 0.0,

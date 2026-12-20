@@ -128,6 +128,19 @@ $s = Start-Arguments $A
 Expect ($s.Code -eq 0 -and (Has $s.Text ("--model-dir '{0}'" -f $Mine)) -and (Has $s.Text ("--models '{0}'" -f (Join-Path $A 'models')))) 'start-nibbler.ps1 starts the server with --model-dir and --models'
 $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-Fake')
 Expect ($s.Code -eq 0 -and (Has $s.Text '--fake') -and (Has $s.Text ("--model-dir '{0}'" -f $Mine))) 'the fake engine (tests) reads its tokenizer from the model folder too'
+# the many-agents keys (docs/linux.md "Many agents, long contexts") become their options; then settings.json as it was
+$sf = Join-Path $A 'settings.json'
+$before = [IO.File]::ReadAllText($sf)
+$j = $before | ConvertFrom-Json
+$j | Add-Member -NotePropertyName snapStride -NotePropertyValue 32768 -Force
+$j | Add-Member -NotePropertyName snapshots -NotePropertyValue 96 -Force
+$j | Add-Member -NotePropertyName promptSliceMs -NotePropertyValue 600 -Force
+[IO.File]::WriteAllText($sf, ($j | ConvertTo-Json -Depth 5))
+$s = Start-Arguments $A
+Expect ($s.Code -eq 0 -and (Has $s.Text '--snap-stride 32768 --prompt-slice-ms 600') -and (Has $s.Text '--snapshots 96')) "snapStride, promptSliceMs and snapshots from settings.json: $($s.Text)"
+$s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-PromptSliceMs', '150')
+Expect ($s.Code -eq 0 -and (Has $s.Text '--prompt-slice-ms 150') -and -not (Has $s.Text '--prompt-slice-ms 600')) '-PromptSliceMs wins over settings.json'
+[IO.File]::WriteAllText($sf, $before)
 
 # ---- B: a rerun keeps it ---------------------------------------------------------------------------------------------
 Write-Host 'B: a rerun without options'

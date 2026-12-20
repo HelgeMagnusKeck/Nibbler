@@ -2,10 +2,15 @@
 // GPU share, taken first and handed out by a bump pointer, and pinned mapped Windows RAM (cudaHostAlloc Mapped) for
 // what the GPU gathers rows from (n-gram table, embedding, codebooks) and for mailboxes. verify() reads Windows'
 // counters to prove that the block landed in the share: past the share cudaMalloc silently spills (lab/memory 1).
-// Never cudaHostRegister, never managed memory (lab/memory 2).
-// Linux has no share and no counters that say where a block lies: the block and the mapped memory are allocated
-// the same way, create() checks the room in the memory the GPU allocates from (gpu.h, DeviceInfo), and verify()
-// says that the placement was not checked (Placement::checked).
+// On Windows never cudaHostRegister, never managed memory (lab/memory 2: a Windows measurement).
+// Linux has no share and no counters that say where a block lies: the block is allocated the same way, create()
+// checks the room in the memory the GPU allocates from (gpu.h, DeviceInfo), and verify() says that the placement was
+// not checked (Placement::checked). The mapped memory is pinned differently there (lab/pin, issues #6/#7): one
+// cudaHostAlloc pins at 0.75-2.9 GiB/s under WSL and ~3 GiB/s on a DGX Spark, one thread zeroing and pinning page by
+// page; anonymous memory whose pages several threads fault in, then cudaHostRegister'ed, pins 20 GiB in 1.7-1.9 s
+// under WSL against 7.0-10.0 s (A B B A), and the GPU reads it as fast. NIBBLER_PIN_MODE = register (the default) |
+// alloc (cudaHostAlloc, as on Windows); NIBBLER_PIN_THREADS the threads that fault the pages in (default 16);
+// NIBBLER_PIN_HUGE=1 asks for transparent huge pages.
 #pragma once
 
 #include <cstddef>
@@ -26,7 +31,8 @@ struct DevSpan {
     size_t bytes = 0;
 };
 
-// Mapped host memory: `host` for the CPU, `dev` for kernels (the same address here: unified addressing).
+// Mapped host memory: `host` for the CPU, `dev` for kernels (the same address for cudaHostAlloc's memory: unified
+// addressing; not for registered memory under WSL, so each side keeps to its own).
 struct HostSpan {
     void* host = nullptr;
     void* dev = nullptr;
@@ -71,9 +77,14 @@ public:
 
     // A piece of the device block; `align` a power of two (>= 256 recommended). Start-up only.
     Result<DevSpan> device(size_t bytes, size_t align, std::string_view tag);
-    // A new pinned mapped allocation (cudaHostAlloc Mapped | Portable). Thread-safe: the loader allocates the
-    // 19 GiB n-gram table on a helper thread while it reads.
+    // A new pinned mapped allocation (cudaHostAlloc Mapped | Portable; on Linux by default anonymous memory faulted
+    // in by several threads, then cudaHostRegister Mapped | Portable). Thread-safe. `host` and `dev` may differ
+    // (registered memory under WSL): the CPU uses one, kernels the other.
     Result<HostSpan> mapped(size_t bytes, std::string_view tag);
+#ifndef _WIN32
+    // How mapped() pins, for the load report: "register, 16 threads" or "cudaHostAlloc".
+    std::string pin_how() const;
+#endif
 
     // Compares Windows' counters with what was allocated: dedicated must have grown by the device block
     // (+- tolerance), shared by no more than the mapped allocations (+ tolerance).
@@ -96,6 +107,15 @@ private:
     MemoryCounters before_;
 #ifndef _WIN32
     uint64_t pool_used_before_ = 0;   // of the memory the GPU allocates from, all programs, before the block
+    bool pin_register_ = true;        // NIBBLER_PIN_MODE: register (true) or alloc
+    bool pin_huge_ = false;           // NIBBLER_PIN_HUGE
+    int pin_threads_ = 16;            // NIBBLER_PIN_THREADS
+    struct Registered {
+        void* ptr;
+        size_t length;   // of the mapping (whole pages)
+    };
+    std::vector<Registered> registered_;   // under mutex_: the mapped allocations to unregister and unmap
+    Result<HostSpan> mapped_registered(size_t bytes, std::string_view tag);
 #endif
     mutable std::mutex mutex_;
     std::vector<Allocation> allocations_;

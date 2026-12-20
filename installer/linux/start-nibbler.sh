@@ -17,7 +17,7 @@
 # NIBBLER_PROMPT_K8), alias, images (false: --no-vision), imageMaxPixels, imageCacheMib, imageFetch (false:
 # --no-image-fetch), thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists), buildInfo,
 # promptChunk, kv8, promptR16, promptHc2, promptGdnc, promptK4x2 (false: --no-prompt-k4x2), promptA16, promptK8Min,
-# copyWide, snapStride, hostCacheGib, qsaKey16, tablesGpu (experimental, for 64 GB machines), snapshots
+# copyWide, snapStride, promptSliceMs, hostCacheGib, qsaKey16, tablesGpu (experimental, for 64 GB machines), snapshots
 # (entries; absent: auto). A key that is absent leaves the server's default.
 set -euo pipefail
 
@@ -90,6 +90,8 @@ wide = number(s.get('copyWide'), int)
 if wide and wide > 0: a += ['--copy-wide', wide]
 stride = number(s.get('snapStride'), int)
 if stride and stride > 0: a += ['--snap-stride', stride]
+slice_ms = number(s.get('promptSliceMs'), float)
+if slice_ms and slice_ms > 0: a += ['--prompt-slice-ms', text(slice_ms)]
 if s.get('qsaKey16') is True: a += ['--qsa-key16']
 if s.get('tablesGpu') is True: a += ['--tables-gpu']
 snaps = number(s.get('snapshots'), int)
@@ -131,9 +133,11 @@ PYEOF
 )
 
 # The program that listens on a TCP port, as "pid name"; "0 ?" when it is another user's (ss names no process
-# then); nothing when the port is free
+# then); nothing when the port is free. Without ss (a container without iproute2) it says so and fails: an empty
+# answer would pass a running server for a free port.
 listener() {
     local line
+    command -v ss > /dev/null 2>&1 || die "start-nibbler.sh needs ss to see whether Nibbler already runs on port $1 (sudo apt install iproute2)."
     line=$(ss -ltnpH "sport = :$1" 2> /dev/null | head -n 1) || true
     if [ -z "$line" ]; then return 0; fi
     if [[ $line =~ users:\(\(\"([^\"]*)\",pid=([0-9]+) ]]; then echo "${BASH_REMATCH[2]} ${BASH_REMATCH[1]}"; else echo '0 ?'; fi
@@ -236,7 +240,7 @@ main() {
 
     # ---- Already running? ----------------------------------------------------------------------------------------
     local owner pid name
-    owner=$(listener "$PORT")
+    owner=$(listener "$PORT") || exit 1
     if [ -n "$owner" ]; then
         pid=${owner%% *} name=${owner#* }
         if [ "$name" = nibbler ]; then

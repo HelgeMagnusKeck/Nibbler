@@ -36,16 +36,22 @@ RTX Spark N1X laptops) and on **Linux** (the NVIDIA DGX Spark, whose GB10 is the
 > Qwen's official Qwen4-35B-A3B. It is the default for new installations, and on Nibbler's quality set it scores the
 > same as the RadixArk checkpoint Nibbler was built on ([The model files](#the-model-files)).
 
-> **New in 0.4.6: the stock DGX OS driver is enough.** The Linux build now uses CUDA 13.0, so a DGX Spark runs
-> Nibbler on DGX OS's own driver 580: no manual driver upgrade, no Secure Boot change. The installer checks the driver
-> and says plainly what is missing; the start scripts show the address other machines can use when Nibbler listens
-> on the network. Nibbler for Linux on the DGX Spark came in 0.4.4 (`Nibbler-<version>-linux-arm64.tar.gz`,
-> [Linux (DGX Spark)](#linux-dgx-spark), [docs/linux.md](docs/linux.md)); two DGX Spark owners have run 0.4.5: all
-> checks passed, writing 176 tok/s, reading 32K 5,846 tok/s, four requests at once 375 tok/s
-> ([docs/linux.md](docs/linux.md#the-first-run-on-a-dgx-spark)). A third owner built 0.4.5 with CUDA 13.0 and the
-> compiler fix 0.4.6 carries and ran it on the stock driver 580: all checks passed, writing 195 tok/s, reading 32K
-> 6,282 tok/s. The 0.4.6 package itself has not been run on a Spark yet: a report is welcome
-> ([test page](docs/linux-spark-tests.md): about an hour, and a report to paste into an issue).
+> **New in 0.4.7: 64 GB machines, many agents, faster Linux starts.**
+> - **64 GB:** the CUDA graphs no longer take an extra 0.87 GiB of thread stack, and `--plan` now counts the graphs
+>   and the driver's headroom, so it says "does not fit" before a start instead of failing during it. The share advice
+>   stays within the NVIDIA app's cap (3/4 of installed memory: 48 GB on 64). A 64 GB Surface Laptop Ultra runs
+>   pictures, 80K tokens of context and 140-200 tok/s ([docs/memory.md](docs/memory.md)).
+> - **Many agents:** more resume points by default (8 per slot), on Linux a conversation cache that holds every
+>   slot's context (up to 64 GiB), `--prompt-slice-ms` for agents' first tokens, cache counts in `/metrics`
+>   ([docs/linux.md](docs/linux.md#many-agents-long-contexts)).
+> - **Linux starts:** the ~20 GiB of pinned memory is made by several threads (4-5x faster under WSL), and the start
+>   log says where the time goes ([docs/linux.md](docs/linux.md#start-time-and-pinned-memory)).
+> - `cache_prompt: false` now reads cold and keeps nothing, as in llama.cpp.
+>
+> Since 0.4.6 the Linux build uses CUDA 13.0, so a DGX Spark runs Nibbler on DGX OS's own driver 580
+> ([Linux (DGX Spark)](#linux-dgx-spark)). Three DGX Spark owners have run Nibbler; one ran the 0.4.7 package as
+> downloaded on the stock driver 580 and every check passed ([issue #6](https://github.com/HelgeMagnusKeck/Nibbler/issues/6)).
+> More reports are welcome ([test page](docs/linux-spark-tests.md)).
 
 Nibbler serves **Qwen4-35B-A3B** (the 4-bit NVFP4 checkpoint) with the **DFlash 2** drafter, and nothing else. It
 is built for **one chip**: the NVIDIA N1X of the Surface Laptop Ultra (Blackwell GPU, sm_121a, 48 SMs, 128 GB
@@ -503,9 +509,9 @@ been tried yet.
 
 | Machine | 128 GB | 64 GB |
 | --- | --- | --- |
-| Surface Laptop Ultra (NVIDIA RTX Spark N1X) | **tested** | not tested, could work |
+| Surface Laptop Ultra (NVIDIA RTX Spark N1X) | **tested** | **run by one user** (0.4.5, small settings: below) |
 | Other RTX Spark (N1X) laptops | not tested | not tested, could work |
-| NVIDIA DGX Spark (GB10) | **run by three users** (0.4.5, the Linux version, [docs/linux.md](docs/linux.md)); one of them on the stock driver 580 with their own CUDA 13.0 build; the 0.4.6 package not yet: [please test it](docs/linux-spark-tests.md) | - |
+| NVIDIA DGX Spark (GB10) | **run by three users** (the Linux version, [docs/linux.md](docs/linux.md)); the 0.4.7 package as downloaded on the stock driver 580: every check passed (one GB10, [issue #6](https://github.com/HelgeMagnusKeck/Nibbler/issues/6)); more reports welcome: [test page](docs/linux-spark-tests.md) | - |
 
 **What every machine needs:**
 - **Windows 11 on Arm, or DGX OS on the DGX Spark.** Nibbler is a Windows program (Win32 API, MSVC Arm64) with a Linux
@@ -528,12 +534,18 @@ been tried yet.
   would take without starting, and the installer and the Nibbler app's setup check it. The NVIDIA app's slider and
   the share Windows applies can differ: Task Manager → Performance → GPU shows the dedicated GPU memory Windows
   applied.
-- **64 GB: experimental** (not tested on such a machine). Windows lets the GPU map only about half of its RAM there,
-  too little for the 20 GB of tables the server pins, so the default start does not fit. `--tables-gpu`
-  (settings.json `"tablesGpu": true`) puts the tables into the GPU share instead; with a 48 GB share and a small start
-  (64K context, one request, no pictures) it fits on paper. The installer checks for 128 GB; `Install Nibbler.cmd
-  -MinRamGB 60` lets a 64 GB machine through. What every option costs, and the 64 GB settings:
-  [docs/memory.md](docs/memory.md).
+- **64 GB: experimental, run by one user** (a Surface Laptop Ultra with 64 GB, server 0.4.5). Windows lets the GPU
+  map only about half of its RAM there, too little for the 20 GB of tables the server pins, so the default start does
+  not fit. `--tables-gpu` (settings.json `"tablesGpu": true`) puts the tables into the GPU share instead, which then
+  has to be 48 GB, the most the NVIDIA app sets on a 64 GB machine. The user's start: `--tables-gpu --ctx 81920
+  --slots 1 --kv8 --kv-gib 1 --prompt-chunk 4096 --snapshots 8 --image-cache-mib 32` (pictures with a small cache;
+  `--no-vision` instead leaves more room), writing 140-200 tok/s, reading over 5,800 tok/s; and a large pagefile
+  (64 GB and more), since Windows keeps only ~15 GB of RAM. An earlier try ran out of memory building the CUDA graphs:
+  one kernel made the driver set aside 0.87 GB more than planned, and the plan did not count the graphs. Both are fixed
+  since 2026-12-20 (the graphs take 0.1 GB at such a start instead of 1 GB, and `--plan` counts them and 1 GB of
+  headroom for the driver), tested on the 128 GB laptop with its share held down to look like a 48 GB one, not yet on
+  a 64 GB machine. The installer checks for 128 GB; `Install Nibbler.cmd -MinRamGB 60` lets a 64 GB machine through.
+  What every option costs, and the 64 GB settings: [docs/memory.md](docs/memory.md).
 - **NVIDIA driver 616.41** or newer (on the DGX Spark: 580 or newer, for CUDA 13.0; DGX OS 7 ships it).
 - **50 GB of free disk space**, and the internet for the 45 GB model download.
 
@@ -573,8 +585,9 @@ driver 580 runs; a newer driver runs it too. No driver upgrade by hand, no chang
 the driver and its CUDA version, and the installer checks it. 0.4.5 was built with CUDA 13.5 and refused to start on
 driver 580; one owner updated the driver to R620 by hand (Secure Boot off) and it ran
 ([docs/linux.md](docs/linux.md#the-first-run-on-a-dgx-spark)). Another owner built 0.4.5 with CUDA 13.0 and the
-compiler fix 0.4.6 carries and ran it on the stock driver 580.142: all checks passed. The 0.4.6 package itself has not
-been run on a DGX Spark yet: a report is welcome.
+compiler fix 0.4.6 carries and ran it on the stock driver 580.142: all checks passed. An owner ran the 0.4.7
+package as downloaded on driver 580.142: every check of `spark-check.py` passed, C++ at 196 tok/s, reads of 4K and 32K
+tokens at 6,345 and 6,364 tok/s ([issue #6](https://github.com/HelgeMagnusKeck/Nibbler/issues/6)).
 
 Download `Nibbler-<version>-linux-arm64.tar.gz` from the [releases](https://github.com/HelgeMagnusKeck/Nibbler/releases),
 then:
@@ -608,7 +621,9 @@ The server listens on `http://127.0.0.1:8085`, with the same APIs, dashboard and
 Linux and the GPU share the DGX Spark's 128 GB, so there is no GPU memory share to set. Video needs FFmpeg on the
 PATH (`sudo apt install ffmpeg`). `uninstall.sh` removes it again and asks whether to keep the model files. The
 Nibbler App (0.3.3 or newer) runs on Linux arm64 too and can install the server there. Everything else, and the
-differences from Windows: [docs/linux.md](docs/linux.md).
+differences from Windows: [docs/linux.md](docs/linux.md). Several coding agents with long conversations at once:
+[docs/linux.md, "Many agents, long contexts"](docs/linux.md#many-agents-long-contexts) (`snapStride`, `snapshots`,
+`kv8`, `kvGib`, `promptSliceMs`).
 
 ### After the install (Windows)
 
@@ -665,6 +680,13 @@ model id `qwen4-35b-a3b-nibbler`.
 | llama.cpp server style | `/tokenize`, `/detokenize`, `/apply-template`, `/props`, `/slots`, `/health` | as llama-server and Basalt answer them |
 | Models and metrics | `/v1/models`, `/metrics` (JSON) | |
 | Nibbler's own | `/api/routes`, `/api/agents`, `/api/monitor` | each token's routed experts per layer (the model view), the agents and the requests as they stream (the dashboard) |
+
+**The prompt cache** is on unless a request says otherwise. `"cache_prompt": false` (llama.cpp's field) reads that
+request's whole prompt cold, pictures included, and keeps nothing of it, so timing runs do not push real conversations
+out of the cache (servers up to 0.4.6 accepted it and ignored it). Send `"cache_salt": "<string>"` (vLLM's name) in a
+chat, completions, Messages or Responses body to keep requests apart: only requests with the same salt share cached
+prompts. A user's id as the salt keeps users apart; a fresh random salt per request also gives cold reads on servers
+that ignore `cache_prompt`.
 
 **Not supported:** JSON mode and structured output (`response_format`), `logit_bias`, embeddings, audio and image
 generation. Requests for them get a clear error, not a wrong answer.
@@ -741,6 +763,9 @@ folder, when it is not `qwen4-nvfp4` in the models folder) and `-W4File <file>` 
 installation reads `modelDir` and `w4File` from its settings.json, as the Nibbler app does). The model loads in about
 10-15 s. `nibbler.exe` itself also takes `--no-vision`, `--image-max-pixels` (default 4,194,304),
 `--image-cache-mib` (default 512) and `--no-image-fetch` (no downloads: picture URLs are refused).
+`-SnapStride`, `-Snapshots` and `-PromptSliceMs` (`--prompt-slice-ms`: how long a prompt read goes on between two
+rounds of the requests that are writing) are for many agents at once
+([docs/linux.md](docs/linux.md#many-agents-long-contexts)); `tools\agentsbench.py` measures that case.
 
 **Switches** (environment, read at start):
 
@@ -757,9 +782,9 @@ installation reads `modelDir` and `w4File` from its settings.json, as the Nibble
 **On Linux** (DGX OS or Ubuntu 24.04 on aarch64, g++-14, CUDA 13.0; also in WSL 2 on the laptop):
 
 ```bash
-./build.sh main all                          # GCC 14 + CUDA 13.0 + CMake/Ninja; binaries in build/main/bin
+bash build.sh main all                       # GCC 14 + CUDA 13.0 + CMake/Ninja; binaries in build/main/bin
 build/main/bin/nibbler --models ~/.local/share/nibbler/models --port 8085
-tools/gpu.sh <program>                       # one GPU program at a time, like gpu.ps1
+bash tools/gpu.sh <program>                  # one GPU program at a time, like gpu.ps1
 ```
 
 The release package is made by `tools/release/build-release.sh`, then `tools/release/package.sh`

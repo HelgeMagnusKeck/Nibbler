@@ -76,6 +76,13 @@ engine::CoreOptions core_options(const Settings& s) {
     o.snapshots = kDefaultSnapshots;
     if (const char* e = std::getenv("NIBBLER_SNAPSHOTS")) o.snapshots = std::clamp(std::atoi(e), 0, 4096);
     if (s.snapshots >= 0) o.snapshots = std::min(s.snapshots, 4096);   // --snapshots wins over NIBBLER_SNAPSHOTS
+    // snapshots along long reads (README "Snapshots along long reads"): the setting, else NIBBLER_SNAP_STRIDE, else
+    // off; the core sizes the auto snapshot pool by it, the batch takes it from here
+    o.snap_stride = s.snap_stride;
+    if (o.snap_stride < 0) {
+        const char* e = std::getenv("NIBBLER_SNAP_STRIDE");
+        o.snap_stride = e && *e ? std::max(0, std::atoi(e)) : 0;
+    }
     o.chunk_parts = o.slots > 1;
     o.multi_draft = o.slots > 1;
     return o;
@@ -184,6 +191,7 @@ struct Request {
     int32_t top_logprobs = -1;
     engine::ThinkConfig think;
     std::string salt;                        // RequestSpec::cache_salt
+    bool cache = true;                       // RequestSpec::cache_prompt
     Sink* sink = nullptr;
     std::atomic<bool> cancel{false};
     Clock::time_point submitted;
@@ -231,6 +239,7 @@ public:
         r->stop_ids.assign(spec.stop_ids.begin(), spec.stop_ids.end());
         r->top_logprobs = std::min(spec.top_logprobs, kMaxTopLogprobs);
         r->salt.assign(spec.cache_salt);
+        r->cache = spec.cache_prompt;
         if (think_control_ && spec.think.thinking) {
             engine::ThinkConfig& t = r->think;
             t.thinking = true;
@@ -273,7 +282,7 @@ private:
     void run(std::promise<std::string>& ready) {
         engine::Core::pin_launch_thread();
         engine::CoreOptions o = core_options(settings_);
-        std::string err;
+        std::string err, first_err;
         for (int attempt = 0;; ++attempt) {
             engine::OpenInfo info;
             core_ = engine::Core::open(o, &err, &info);
@@ -284,9 +293,19 @@ private:
             const int snap_next = std::max(engine::kSnapAutoMin, info.snapshots / 2);
             const bool shrinks = (info.kv_auto && kv_next < info.kv_gib) || (info.snapshots_auto && snap_next < info.snapshots);
             if (attempt >= kMemoryRetries || !info.planned || !engine::memory_failure(err) || !shrinks) {
+                // A retry that failed otherwise (seen 2026-12-20, issue #4: after a 19 GiB cudaHostAlloc failed for
+                // want of RAM, the same call in the retry said "resource already mapped (208)"; a clean
+                // out-of-memory from the driver leaves no such trace, so the half-pinned first try is the suspect):
+                // the first failure is the cause, the second one only follows from it.
+                if (!first_err.empty() && !engine::memory_failure(err))
+                    err = std::format("{}; the start with a smaller conversation cache then failed too ({}). Free some "
+                                      "memory (close other programs) and start again, or start with less: a smaller "
+                                      "kvGib, snapshots or ctx (--plan shows what a start needs)",
+                                      first_err, err);
                 ready.set_value(err.empty() ? std::string("the engine did not start") : err);
                 return;
             }
+            if (first_err.empty()) first_err = err;
             if (info.kv_auto) o.kv_auto_max = kv_next;
             if (info.snapshots_auto) o.snapshots_auto_max = snap_next;
             std::fprintf(stderr, "engine: the start ran out of memory (%s); starting again with a smaller conversation "
@@ -298,15 +317,22 @@ private:
         n_ctx_ = std::min(core_->max_context(), core_->kv_tokens());
         cache_ = std::make_unique<engine::ConvCache>(*core_);
         engine::BatchConfig bc;
-        // snapshots along long reads (README "Snapshots along long reads"): the setting, else NIBBLER_SNAP_STRIDE, else off
-        bc.snap_stride = settings_.snap_stride;
-        if (bc.snap_stride < 0) {
-            const char* e = std::getenv("NIBBLER_SNAP_STRIDE");
-            bc.snap_stride = e && *e ? std::max(0, std::atoi(e)) : 0;
-        }
+        bc.snap_stride = o.snap_stride;   // core_options: the setting, else NIBBLER_SNAP_STRIDE, else off
         if (bc.snap_stride > 0 && core_->prompt_chunk() > 0)
             std::printf("engine: snap_stride %d (snapshots every %d tokens of a long read, and at the cached prefix's end)\n",
                         bc.snap_stride, (bc.snap_stride + core_->prompt_chunk() - 1) / core_->prompt_chunk() * core_->prompt_chunk());
+        // prompt work between two decode rounds (README "Many readers behind writers"): the setting, else
+        // NIBBLER_PROMPT_SLICE_MS, else 0 (one chunk part per round)
+        bc.prompt_slice_ms = settings_.prompt_slice_ms;
+        if (bc.prompt_slice_ms < 0) {
+            const char* e = std::getenv("NIBBLER_PROMPT_SLICE_MS");
+            bc.prompt_slice_ms = e && *e ? std::atof(e) : 0.0;
+        }
+        bc.prompt_slice_ms = std::clamp(bc.prompt_slice_ms, 0.0, 60000.0);
+        if (bc.prompt_slice_ms > 0)
+            std::printf("engine: prompt_slice_ms %.0f (while others write, a prompt read goes on for up to %.0f ms "
+                        "between two decode rounds)\n",
+                        bc.prompt_slice_ms, bc.prompt_slice_ms);
         batch_ = std::make_unique<engine::Batch>(*core_, cache_.get(), bc);
         batch_->set_routes(&routes_);
         trace_.open();
@@ -364,6 +390,7 @@ private:
         b.want_info = r->top_logprobs >= 0;
         b.route_tag = r->id;
         b.salt = r->salt;
+        b.cache = r->cache;
         r->fin.prompt_tokens = static_cast<int32_t>(r->ids.size());
         const auto t0 = Clock::now();
         b.cancelled = [r] { return r->cancel.load(std::memory_order_relaxed); };
@@ -455,6 +482,18 @@ private:
             st.prompt_ms = v.prompt_ms;
             st.read_ms = v.read_ms;
         }
+        if (cache_) {   // a walk over the cache's conversations and snapshot entries (a few hundred), no allocation
+            const engine::ConvCache::Stats c = cache_->stats();
+            s.cache.conversations = c.conversations, s.cache.idle = c.idle;
+            s.cache.snapshots_used = c.snapshots_used, s.cache.snapshots = c.snapshots;
+            s.cache.lookups = c.lookups, s.cache.hits = c.hits, s.cache.tokens_reused = c.tokens_reused;
+            s.cache.evictions = c.evictions, s.cache.snapshots_taken = c.snapshots_taken;
+            s.cache.takeovers = c.takeovers, s.cache.forks = c.forks, s.cache.evictions_snapshots = c.evictions_snapshots;
+            s.cache.evictions_pages = c.evictions_pages, s.cache.evictions_branched = c.evictions_branched;
+            s.cache.snapshots_thinned = c.snapshots_thinned;
+            s.cache.host_conversations = c.host_conversations, s.cache.host_saves = c.host_saves;
+            s.cache.host_restores = c.host_restores;
+        }
         std::lock_guard lock(snap_mu_);
         snap_ = s;
     }
@@ -496,7 +535,8 @@ std::string Engine::plan(const Settings& s, double device_before, int port) {
     auto machine = gpu::system_memory();
     // A nibbler server on the port: the start would replace it, so the plan is made as if it had stopped (its memory
     // free again). Otherwise its memory would count as used, and the plan would refuse options that fit once it is
-    // gone, or advise a larger share. Linux cannot count its memory (gpu.h server_on_port): it stays used there.
+    // gone, or advise a larger share. Linux counts it by the server's own report (gpu.h server_on_port); an older
+    // server does not report it, and its memory stays used there.
     const std::optional<gpu::ServerProcess> running = gpu::server_on_port(port);
     if (machine && running && running->counted)
         *machine = engine::without_server(*machine, running->memory.dedicated, running->memory.shared, running->ram);
@@ -518,7 +558,8 @@ std::string Engine::plan(const Settings& s, double device_before, int port) {
         w.key("unified").boolean(m.unified);
 #endif
         // Only when a server listens on the port: the figures above are then as if it had stopped (counted), its
-        // device bytes and Windows RAM given back; not counted (Linux), they still hold its memory.
+        // device bytes and Windows RAM given back; not counted (Linux, a server older than its /health "memory"),
+        // they still hold its memory.
         if (running) {
             w.key("runningServer").begin_object();
             w.key("pid").unsigned_integer(running->pid).key("port").integer(port);
@@ -543,6 +584,9 @@ std::string Engine::plan(const Settings& s, double device_before, int port) {
         w.key("device").number(p.device_bytes + r.device_before).key("deviceWeights").number(r.device_weights);
         w.key("deviceTables").number(r.device_tables);   // of deviceWeights: the tables with --tables-gpu, else 0
         w.key("deviceEngine").number(r.device_engine).key("deviceVision").number(r.device_before);
+        // not in "device": the share must have these free above it too (the CUDA graphs, the driver's headroom; the
+        // plan's ok and advice count them, memplan.h)
+        w.key("deviceGraphs").number(r.device_graphs).key("deviceHeadroom").number(engine::kKvAutoHeadroomGiB * 1073741824.0);
         // deviceEngine by what sizes it (core.h EnginePart; docs/memory.md "Which field belongs to which option")
         w.key("engineRows").number(r.engine_parts[engine::kPartRows]);
         w.key("enginePrompt").number(r.engine_parts[engine::kPartPrompt]);

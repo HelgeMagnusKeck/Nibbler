@@ -16,6 +16,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -184,6 +185,11 @@ void usage() {
         "                         resumes near its end (104K-token document, new question: 15.5 s -> 0.9 s, a third\n"
         "                         question 0.03 s); 0 off (default); reads give the same tokens on and off (a\n"
         "                         resumed read rounds like any cache hit); no extra GPU memory\n"
+        "  --prompt-slice-ms N    while other requests write, a prompt read goes on for up to N ms between two of\n"
+        "                         their rounds (0, the default: one part of a prompt chunk, ~0.06 s, per round). For\n"
+        "                         many agents with long prompts: 600 brings their first tokens sooner, the writers\n"
+        "                         write less meanwhile (docs/linux.md \"Many agents, long contexts\"); the same\n"
+        "                         tokens. Wins over NIBBLER_PROMPT_SLICE_MS\n"
         "  --host-cache-gib N     keep conversations the GPU cache evicts in N GiB of " FP4_HOST_RAM " (pinned, taken at\n"
         "                         start; 0 off, the default): a later turn copies them back instead of reading the\n"
         "                         whole prompt again (47K tokens: 72 ms to the first token instead of 6.3 s, 120K:\n"
@@ -224,6 +230,11 @@ void usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // The start's parts in seconds, for the line before "nibbler: engine" (issues #6/#7 asked where a start's time goes)
+    const auto t_main = std::chrono::steady_clock::now();
+    auto since = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+    };
 #ifndef _WIN32
     // A client that hangs up while it is written to, or an ffmpeg that ends before it has read its input, must give
     // the writer an error (EPIPE), not end the server. Set before any thread starts.
@@ -249,6 +260,7 @@ int main(int argc, char** argv) {
     int snapshots = -1;         // --snapshots: -1 = auto (or NIBBLER_SNAPSHOTS)
     int prompt_k8_min = -1;     // --prompt-k8-min: -1 = the engine's default (4,096 or NIBBLER_PROMPT_K8_MIN)
     int snap_stride = -1;       // --snap-stride: -1 = the engine's default (off or NIBBLER_SNAP_STRIDE)
+    double prompt_slice_ms = -1;   // --prompt-slice-ms: -1 = the engine's default (0 or NIBBLER_PROMPT_SLICE_MS)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const bool has = i + 1 < argc;
@@ -284,6 +296,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--prompt-k8-min" && has) prompt_k8_min = std::max(0, std::atoi(next().c_str()));
         else if (a == "--snap-stride" && has) snap_stride = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--prompt-slice-ms" && has) prompt_slice_ms = std::clamp(std::atof(next().c_str()), 0.0, 60000.0);
         else if (a == "--build-info" && has) cfg.build_info = next();
         else if (a == "--late-system-as-user") cfg.late_system_as_user = true;
         else if (a == "--answer-room" && has) cfg.answer_room = std::atoi(next().c_str());
@@ -312,7 +325,7 @@ int main(int argc, char** argv) {
     // The engine's options are read above and have no user in this build (GCC warns about each otherwise).
     (void)kv_gib, (void)prompt_chunk, (void)kv8, (void)prompt_r16, (void)prompt_hc2, (void)prompt_gdnc, (void)prompt_k4x2;
     (void)prompt_a16, (void)copy_wide, (void)host_cache_gib, (void)qsa_key16, (void)prompt_k8_min, (void)snap_stride;
-    (void)tables_gpu, (void)snapshots;
+    (void)tables_gpu, (void)snapshots, (void)prompt_slice_ms;
 #endif
 
     // 4,194,304 pixels = 16,384 patch rows, the largest call the tower's workspace is sized and measured for.
@@ -346,6 +359,7 @@ int main(int argc, char** argv) {
         es.prompt_k8_min = prompt_k8_min;
         es.copy_wide = copy_wide;
         es.snap_stride = snap_stride;
+        es.prompt_slice_ms = prompt_slice_ms;
         es.host_cache_gib = host_cache_gib;
         es.qsa_key16 = qsa_key16;
         es.tables_gpu = tables_gpu;
@@ -382,6 +396,7 @@ int main(int argc, char** argv) {
     }
     const std::string& model_dir = mp.model_dir;
 
+    const double t_files = since(t_main);
     fp4::text::Tokenizer tok;
     std::string err;
     if (!tok.load(model_dir, &err)) {
@@ -398,6 +413,7 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    const double t_gpu = since(t_main);
     // The tower first: it must outlive the engine (a running request holds rows of its cache), and on the GPU it is
     // allocated before Engine::open so the automatic KV pool is sized from what is left (design 5 step 7).
     std::unique_ptr<fp4::server::TowerBackend> tower;
@@ -423,6 +439,7 @@ int main(int argc, char** argv) {
     } else {
         std::printf("nibbler: vision off (--no-vision)\n");
     }
+    const double t_tower = since(t_main);
     std::unique_ptr<fp4::Engine> engine;
     if (fake) {
         cfg.model_path = model_dir + " (fake engine)";
@@ -436,13 +453,18 @@ int main(int argc, char** argv) {
         }
         engine = std::move(*e);
         cfg.model_path = model_dir;
+        cfg.held_memory = [] { return fp4::gpu::held(); };
 #endif
     }
+    const double t_engine = since(t_main);
     fp4::server::ApiServer server(cfg, *engine, tok, tower.get());
     if (!server.start()) {
         std::fprintf(stderr, "nibbler: %s\n", server.error());
         return 1;
     }
+    std::printf("nibbler: start %.2f s: model files %.2f, tokenizer and GPU %.2f, vision tower %.2f, engine %.2f, "
+                "listening %.2f\n",
+                since(t_main), t_files, t_gpu - t_files, t_tower - t_gpu, t_engine - t_tower, since(t_main) - t_engine);
     if (fake)
         std::printf("nibbler: fake engine, %s on http://%s:%u, %d slots, context %d, %.0f tok/s, read %.0f tok/s\n",
                     cfg.model_id.c_str(), cfg.address.c_str(), server.port(), fo.slots, fo.n_ctx, fo.decode_tok_s,

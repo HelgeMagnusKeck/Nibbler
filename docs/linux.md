@@ -8,7 +8,9 @@ the APIs and the settings are the same; only the calls into the system differ.
 Windows laptop, whose GPU CUDA sees from Linux. One DGX Spark has run it so far, in a user's report
 ([issue #6](https://github.com/HelgeMagnusKeck/Nibbler/issues/6)): server 0.4.5 with the installer's defaults started,
 passed every check of `spark-check.py` and wrote C++ at 176 tok/s, one run (see
-[The first run on a DGX Spark](#the-first-run-on-a-dgx-spark)). The other numbers in the README are the laptop's,
+[The first run on a DGX Spark](#the-first-run-on-a-dgx-spark)). The 0.4.7 package, as downloaded, ran on a GB10 with
+the stock driver 580.142: every check passed, C++ at 196 tok/s, reads of 32K tokens at 6,364 tok/s, 8 coding agents to
+240K tokens with only `promptSliceMs` 600 set as fast as with a hand-sized cache (same issue). The other numbers in the README are the laptop's,
 under Windows. If you have a DGX Spark:
 [Testing Nibbler on a DGX Spark](linux-spark-tests.md) takes you through a first run and says what to send back.
 
@@ -29,8 +31,9 @@ Text and pictures work as on Windows (the same answers, bit for bit, in WSL); vi
   set, as there is on Windows. The memory must be free when the server starts: `start-nibbler.sh --plan` prints
   what a start would take and whether it fits now.
 - **50 GB of free disk space**, and the internet for the 45 GB model download.
-- **bash, curl, sha256sum, python3** (standard library only) and **systemd**: all part of DGX OS. Nothing is
-  installed system-wide, the install needs no `sudo`, and there is no Docker image.
+- **bash, curl, sha256sum, python3** (standard library only), **ss** and **systemd**: all part of DGX OS. Nothing is
+  installed system-wide, the install needs no `sudo`, and there is no Docker image. A minimal container may lack `ss`
+  (`sudo apt install iproute2`): the start and stop scripts find the running server with it.
 - The program needs glibc and the system's `libcurl.so.4` (package `libcurl4t64`, which `curl` brings), and the
   driver's `libcuda.so.1`. The C++ runtime and CUDA's own runtime are linked in.
 
@@ -127,6 +130,86 @@ that is working on requests unless `--force` is given, sends SIGTERM, and kills 
 whether to keep the model files (kept by default; `--remove-models`, `--keep-models`). A model folder of your own is
 never touched.
 
+## Many agents, long contexts
+
+Several coding agents at once whose conversations grow long (a DGX Spark owner runs 8 agents to ~240K tokens each,
+[issue #6](https://github.com/HelgeMagnusKeck/Nibbler/issues/6)) need three things: room for every conversation in the
+conversation cache, resume points for every conversation, and reads that do not wait too long behind the writers.
+The settings.json keys (all optional; `start-nibbler.sh` and `start-nibbler.ps1` turn them into the options):
+
+| Key | Option | What it does | For 8 agents to 256K |
+| --- | --- | --- | --- |
+| `kv8` | `--kv8` | the cache as 8-bit codes: twice the tokens in the same memory, reads a little faster | `true` |
+| `kvGib` | `--kv-gib G` | the cache's size; absent: auto. On Linux, since 0.4.7, auto takes every slot's whole context and a quarter more (at most 64 GiB, keeping 10 GiB free for other programs): 8 x 256K with kv8 29 GiB, 2.67M tokens (before: 16 GiB, 1.47M) | absent, or 32 |
+| `snapshots` | `--snapshots N` | resume points (74.4 MiB of memory each, up to 4 per conversation); a full pool drops whole idle conversations, whose next turn reads everything again. Absent: auto; since 0.4.7 8 per slot when the cache is larger than 4 GiB (at least 64, at most 128), half as many again with `snapStride` (8 slots: 96) | absent, or 96 |
+| `snapStride` | `--snap-stride N` | long reads also keep a snapshot every N tokens and where a prompt leaves the cached part | 32768 |
+| `promptSliceMs` | `--prompt-slice-ms N` | while others write, a prompt read goes on for up to N ms between two of their rounds (0, the default: a 20th of a prompt chunk per round) | 600 |
+| `ctx`, `slots` | `--ctx`, `--slots` | context per conversation, requests at once | 262144, 8 |
+
+```json
+{ "ctx": 262144, "slots": 8, "kv8": true, "snapStride": 32768, "promptSliceMs": 600 }
+```
+
+`start-nibbler.sh --plan` shows what the cache and the snapshot pool come to. `/metrics` (`engine.cache`) counts the
+cache's hits, the tokens it saved, evictions and the snapshots in use: evictions that climb mean the cache or the
+snapshot pool is too small. `tools/agentsbench.py` (in the repository) runs N synthetic agents against a server and
+reports the whole run, the time to the first token (mean, p50, p90), the turn time, tokens per second and the cache's
+share of the prompts.
+
+**What `promptSliceMs` does.** Prompt reads run one at a time. While others write, the reading request gets one
+part of its prompt chunk per decode round, a little more than half of the GPU, so the reads of the other agents queue
+behind it. With 600 ms it reads for up to 0.6 s between two rounds: reads finish sooner, the writers write more slowly
+meanwhile. The owner's runs (8 agents to 240K, 32 GiB kv8 cache): the first token 36.4 s -> 11.0 s (150) -> 6.8 s
+(600), a turn 62 -> 47 s, the whole run 8.7 -> 8.0 min; short prompts 503 -> 483 tok/s with 8 at once. On the laptop
+(8 agents to 96K, ~12K tokens per turn, 2026-12-20, src/engine/README.md "Many readers behind writers"): the first
+token 18.5 s -> 9.2 s (150) -> 4.0 s (600), a turn 25 -> 21 s, the whole run 195-224 s -> 171-189 s; 8 short
+prompts at once 550-559 -> 535-580 tok/s, within the runs' spread. It stays off by default because a single writer beside a
+long read suffers: beside a 64K-token read its stream slowed from 28-51 to 4-7 chunks a second, with 0.7 s pauses. Use
+it for agents, which wait for whole answers, not for a chat that streams while long documents are read.
+
+**Snapshots and the cache.** In the owner's runs the defaults (a set `--kv-gib 32`, so 32 snapshots, no
+`--snap-stride`) took 34 min with a median first token of 119 s; `--snap-stride 32768` with 96 snapshots 8.7 min. On
+the laptop's smaller run nothing was evicted with 32 snapshots or with 96 (8 agents on 8 slots keep 32-35). With 12
+agents on 8 slots (to 64K, ~12K tokens per turn) 32 snapshots evicted whole conversations 29 times: 386-407 s, first
+token 61-64 s on average, 33 % of the prompt tokens cached; 64 snapshots evicted none: 194 s, 29 s, 71 %. The new
+auto sizes give 64 snapshots for 8 slots, 96 with `snapStride`, and, on Linux, a cache that holds every slot's
+whole context, without setting `kvGib` or `snapshots`.
+
+## Start time and pinned memory
+
+A start pins about 25 GiB of host memory that the GPU reads: the n-gram table and the embedding (20.3 GiB), the
+snapshot pool and the loader's buffers. In 0.4.6 and older each piece is one `cudaHostAlloc`, which pins at about
+3 GiB/s on a DGX Spark ([issue #7](https://github.com/HelgeMagnusKeck/Nibbler/issues/7): 6.5 s of a 9.9 s load)
+and at 0.75-2.9 GiB/s under WSL, one thread zeroing and pinning page by page. Since 0.4.7 the Linux version maps the
+memory, lets up to 16 threads fault its pages in, and pins it with one `cudaHostRegister`. Under WSL that pins
+20 GiB in 1.7-1.9 s instead of 7.0-10.0 s (A B B A, [lab/pin](../lab/pin/README.md)), and the GPU reads the memory
+as fast as before. Windows keeps `cudaHostAlloc`.
+
+The start log says how it went:
+
+- `load pinning:` how the memory was pinned and how long it took;
+- `start steps (s):` the engine's start by step, in seconds each: `gpu` (CUDA and the kernels' own set-up), `plan`
+  (the file headers, the `dense_w4` side file's hash, the memory plan), `arena` (the device block), `load`,
+  `buffers`, `re-layout` (the experts), `stage 2` (conversions after the load), `slots`, `graphs` (CUDA graphs);
+- `load steps (s since the load began):` the load by step, `mapped regions` being the pinning;
+- `nibbler: start`, just before `nibbler: engine`: the whole start from the process's first instruction, in parts
+  (finding the model files, the tokenizer and the GPU, the vision tower, the engine, opening the port).
+
+Four environment variables change the pinning, for timing it on a DGX Spark. They are read at the start, so with
+`start-nibbler.sh` in a terminal they go before it (`NIBBLER_PIN_MODE=alloc ~/.local/share/nibbler/start-nibbler.sh`;
+for the service, in a drop-in, see [Use](#use)):
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `NIBBLER_PIN_MODE` | `register` | `alloc`: one `cudaHostAlloc` per piece, as in 0.4.6 and older. On a GB10 (issue #6, one start each) the two were alike: register 4.96 s, alloc 4.31 s |
+| `NIBBLER_PIN_THREADS` | 16 (fewer with fewer CPUs) | the threads that fault the pages in, 1 to 256 |
+| `NIBBLER_PIN_HUGE` | `0` | `1`: asks for transparent huge pages (`MADV_HUGEPAGE`). Under WSL 1.0-1.2 s for 20 GiB instead of 1.7-2.5 s. Off by default: with memory full of the page cache (after copying the model files, say) the kernel may compact memory to make huge pages, which nobody has timed. On a GB10 (issue #6, one start each): 53 s instead of 5.0 s. Leave it off |
+| `NIBBLER_PIN_OVERLAP` | `0` | `1`: pins on a helper thread while the loader reads the weights that go to the GPU's block; the blocks of the n-gram table and the embedding wait for it. Only the faulting-in overlaps: the `cudaHostRegister` call stops the process's other CUDA calls while it runs (lab/pin). Under WSL the reads take minutes. On a GB10 with the model on a SATA disk (~1 GB/s; issue #6, one start each) the pinning (5.6 s) hid behind the reads: start 49.8 s against 53.9 s by default. Where the reads take 3 s it is not known |
+
+`NIBBLER_TABLES_GPU=1` (`--tables-gpu`) puts the n-gram table and the embedding into the GPU's block instead
+(`cudaMalloc`), so they need no pinning at all. On a DGX Spark both come out of the same memory; whether that starts
+faster, and how it changes the speed, has not been measured there.
+
 ## Video
 
 Video, and pictures in other formats than JPEG, PNG, BMP and GIF, need FFmpeg (`ffmpeg` and `ffprobe`) on the
@@ -152,8 +235,8 @@ sudo apt install g++-14 cmake ninja-build libcurl4-openssl-dev
 #   https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa
 sudo apt install cuda-minimal-build-13-0 cuda-cccl-13-0
 
-./build.sh main all                                  # everything; binaries in build/main/bin
-./build.sh text src/text+tests/text                  # some components: binaries in build/text/bin
+bash build.sh main all                               # everything; binaries in build/main/bin
+bash build.sh text src/text+tests/text               # some components: binaries in build/text/bin
 ```
 
 `build.sh <build name> [components] [targets]` is the twin of `build.cmd`: a build name of your own, component
@@ -295,7 +378,11 @@ What to look at:
   line says `not unified`. If a Spark says `not unified`, the detection is wrong. First report: `unified memory`.
 - **Loading.** The start's `load read path:` line should say `O_DIRECT` (the weights then leave nothing in the page
   cache). The NVMe can read about 11 GiB/s; a load should take seconds, not the minutes it takes under WSL. First
-  report: load 14.3 s, start-up 17.8 s. Second report: 46 s at 0.97 GB/s from a slower disk.
+  report: load 14.3 s, start-up 17.8 s. Second report: 46 s at 0.97 GB/s from a slower disk. Third report
+  ([issue #7](https://github.com/HelgeMagnusKeck/Nibbler/issues/7), 0.4.5): load 9.91 s, of which 6.5 s went into
+  pinning the mapped memory with `cudaHostAlloc` before the first read, and the reads ran at about 13 GB/s. Pinning
+  is done differently since (see [Start time and pinned memory](#start-time-and-pinned-memory)), and the start log
+  now splits the rest of the start into steps.
 - **Pinned memory.** Whether the kernel reserves a large CMA area (`CmaTotal` in `/proc/meminfo`), which pinned
   memory cannot use, and whether `O_DIRECT` reads go straight into CUDA's pinned memory (if not, the load report names
   the stand-in it took). First report: CmaTotal 0, and straight into pinned memory.
@@ -306,7 +393,7 @@ What to look at:
 - **Staying awake.** A DGX Spark without a monitor, at the login screen, may suspend after about 20 minutes
   (reported by users): switch that off in the system's power settings if the server should stay reachable.
 - **Building there.** DGX OS's own GCC is 13; `build.sh` uses `g++-14` (`sudo apt install g++-14`), which is what
-  the project builds and tests with. One user built it with GCC 13.3 too (`NIBBLER_CXX=g++ ./build.sh ...`). A program built
+  the project builds and tests with. One user built it with GCC 13.3 too (`NIBBLER_CXX=g++ bash build.sh ...`). A program built
   on the laptop runs on the Spark: the laptop's CPU features are a subset of the Spark's (same chip).
 
 ## Differences from Windows

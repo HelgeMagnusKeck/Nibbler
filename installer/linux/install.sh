@@ -206,9 +206,19 @@ py() { python3 -I -c "$PY" "$@"; }
 # ---- This installation's server processes -------------------------------------------------------------------------
 # Every running nibbler whose program is <target>/bin/nibbler (a replaced file shows as "(deleted)"); a stand-in that
 # is a script (the tests') has the program as its interpreter's first argument.
+# Every process named nibbler (its comm), as pgrep -x nibbler lists them, from /proc alone: pgrep (procps) is not on
+# every machine, and without it the old "pgrep ... || true" found no server, so the checks went on under a running one.
+nibbler_pids() {
+    local d c
+    for d in /proc/[0-9]*; do
+        c=''
+        { IFS= read -r c < "$d/comm"; } 2> /dev/null || continue   # a process that ended in between
+        if [ "$c" = nibbler ]; then echo "${d#/proc/}"; fi
+    done
+}
 pids_of_install() {
     local exe=$1 p link a0 a1
-    for p in $(pgrep -x nibbler 2>/dev/null || true); do
+    for p in $(nibbler_pids); do
         link=$(readlink "/proc/$p/exe" 2>/dev/null || true)
         if [ "${link% (deleted)}" = "$exe" ]; then echo "$p"; continue; fi
         a0='' a1=''
@@ -420,12 +430,16 @@ main() {
     # ---- The package ---------------------------------------------------------------------------------------------
     say ''
     title 'Nibbler setup'
-    local t missing=()
-    for t in python3 curl sha256sum; do
-        if ! command -v "$t" > /dev/null 2>&1; then missing+=("$t"); fi
+    # ss: start-nibbler.sh and stop-nibbler.sh find the running server with it (minimal containers lack iproute2)
+    local t missing=() pkgs=()
+    for t in python3 curl sha256sum ss; do
+        if ! command -v "$t" > /dev/null 2>&1; then
+            missing+=("$t")
+            case $t in sha256sum) pkgs+=(coreutils) ;; ss) pkgs+=(iproute2) ;; *) pkgs+=("$t") ;; esac
+        fi
     done
     if [ ${#missing[@]} -gt 0 ]; then
-        die "The installer needs ${missing[*]}; nothing was changed. On DGX OS and Ubuntu: sudo apt install ${missing[*]/sha256sum/coreutils}"
+        die "The installer needs ${missing[*]}; nothing was changed. On DGX OS and Ubuntu: sudo apt install ${pkgs[*]}"
     fi
     missing=()
     for t in "${REQUIRED[@]}"; do
@@ -633,7 +647,7 @@ main() {
     fi
     # What is free now: a warning, since programs can be stopped after the install. A running Nibbler holds that
     # memory itself, so the number would be wrong; the server checks again at every start.
-    running=$(pgrep -x nibbler 2> /dev/null | head -n 1 || true)
+    running=$(nibbler_pids | head -n 1 || true)
     if [ -n "$running" ]; then
         check ok 'Memory free now' "not checked while Nibbler runs (PID $running): it holds part of that memory; the server checks it at every start"
     elif [ "$mem_avail" -ge $((NEED_NOW_GIB * GIB)) ]; then
@@ -933,7 +947,7 @@ UNIT
     if [ ${#BAD[@]} -eq 0 ]; then
         say ''
         title 'Memory'
-        running=$(pgrep -x nibbler 2> /dev/null | head -n 1 || true)
+        running=$(nibbler_pids | head -n 1 || true)
         if [ -n "$running" ]; then
             good "  [ok]   not checked while Nibbler runs (PID $running); the server checks it at every start"
         else

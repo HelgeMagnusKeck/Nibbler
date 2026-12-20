@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 
+#include "src/gpu/held.h"
 #include "src/gpu/result.h"
 #include "src/gpu/system_memory.h"
 
@@ -64,6 +65,16 @@ Result<DeviceInfo> start(const StartOptions& options = {});
 // The device found by start(); zeros before it.
 const DeviceInfo& device();
 
+// Development only (issue #4: a 64 GB machine with a 48 GB share): NIBBLER_DEV_SHARE_FREE_GIB=<GiB> makes this
+// machine's GPU share look like one with only that much free, so a smaller machine's start can be tried here without
+// changing the NVIDIA app's setting. start() then allocates and touches a ballast block of the free share less <GiB>
+// right after the context (and says so on stderr), and every share figure (DeviceInfo, adapter_dedicated_used,
+// system_memory) leaves the ballast out: the share looks that much smaller, its use unchanged. Without a context
+// (--plan) system_memory() reports the share as its use now plus <GiB>, the same figures. Windows only; unset: off.
+// dev_share_free(): the asked free bytes, 0 when unset; ballast_bytes(): the ballast this process holds.
+uint64_t dev_share_free();
+uint64_t ballast_bytes();
+
 // One line per fact of start(), for logs.
 std::string describe(const DeviceInfo& info);
 
@@ -83,8 +94,11 @@ Result<MemoryCounters> process_memory();
 // that is not nibbler (or one this user cannot look into). No CUDA call.
 // `ram`: the rest of its RAM, its working set less the shared usage (that is in the working set: pinned pages are
 // resident), which Windows has free again when it ends too (2026-12-20: 1.2 GB of the defaults' server).
-// Linux: the process is found (/proc/net/tcp and tcp6, /proc/<pid>/fd, its comm), its GPU memory is not: only NVML
-// counts it per process, and NVML is not linked. counted is false there.
+// Linux: the process is found (/proc/net/tcp and tcp6, /proc/<pid>/fd, its comm); its GPU memory is counted only by
+// NVML, which is not linked, so the server is asked: GET /health on the address it listens on (1 s at most) gives
+// its own count (held() below, "memory": device and pinned bytes). `ram` is its RssAnon (/proc/<pid>/status) less
+// the pinned bytes when that holds them. A server that does not answer, or an older one (0.4.6 and before: no
+// "memory"), leaves counted false: its memory then stays counted as used.
 struct ServerProcess {
     uint32_t pid = 0;
     bool counted = false;
@@ -92,6 +106,13 @@ struct ServerProcess {
     uint64_t ram = 0;
 };
 std::optional<ServerProcess> server_on_port(int port);
+
+// What this process holds of the memory the GPU uses, as its own allocations count it (held.h): the arena's device
+// block and mapped allocations (arena.cpp), and what other components note for theirs (the vision tower). Not
+// counted: what CUDA keeps for itself (the context, the modules, graphs), which a process-wide counter (Windows)
+// sees. GET /health reports it, for a --plan beside the server on Linux (server_on_port). Thread-safe.
+void note_held(int64_t device_bytes, int64_t pinned_bytes);   // negative when freed
+Held held();
 
 // All processes' dedicated usage of the CUDA adapter (\GPU Adapter Memory(luid_*)\Dedicated Usage).
 // Linux: what is in use of the memory cudaMalloc takes from (DeviceInfo::share_bytes), read now. After start() only.
