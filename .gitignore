@@ -1,3 +1,11 @@
 build/
 __pycache__/
 *.pyc
+
+# Kept on the private server, not published (tools/release/not-public.txt)
+/AGENTS.md
+/docs/LEVERS.md
+/docs/design/
+/docs/research/
+/docs/spec/*.md
+/lab/**/README.md

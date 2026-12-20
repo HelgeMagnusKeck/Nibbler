@@ -193,7 +193,7 @@ used: there `ok`, the auto choices and the advice need the server stopped. Windo
 ([issue #4](https://github.com/HelgeMagnusKeck/Nibbler/issues/4), report of 2026-12-20). The rest of this section
 comes from that user's reports (0.4.4 and 0.4.5), this laptop's `--plan` numbers and, since 2026-12-20, starts on this
 laptop with the GPU share made to look like that machine's 48 GB share (below). The fixes of 2026-12-20 (the CUDA
-graphs, below) have not yet run on a 64 GB machine. `--tables-gpu` is off by default.
+graphs, below) ran on the user's machine with server 0.4.8 (2026-12-20, below). `--tables-gpu` is off by default.
 
 **What fails today.** With a 32 GiB share Windows has 30.7 GiB and lets the GPU map 15.4 GiB of it. The smallest
 start (`--ctx 32768 --slots 1 --kv8 --kv-gib 0.45 --no-vision --snapshots 0`) needs 23.97 GiB in the share, which
@@ -272,6 +272,12 @@ not fit with 0.4.5, whose graphs took 0.87 GiB more (below); untried since. Test
 (2026-12-20, server with the fixes, pictures on): it started, nothing spilled (the block grew dedicated memory by
 44.35 GiB, the graphs by 0.08 GiB), a greedy coding request wrote 1,536 tokens at 273 tok/s, 17K and 70K-token prompts
 read at 5,859 and 5,705 tok/s. Windows keeps ~14.7 GiB for itself and its programs.
+
+**On the 64 GB machine with 0.4.8** (the user's report, 2026-12-20, this command with pictures): `--plan` `ok`,
+minimum and largest share both 48 GB; at start the share was 47.99 GiB with 1.83 GiB used (the desktop and the
+vision tower), the block 44.35 GiB of the 46.16 GiB free, 0.14 GiB of graphs and the 1 GiB of headroom above it:
+0.67 GiB to spare (computed here: 0.8 with 47.41 GiB free before the tower). Pinned 0.74 GiB, Windows RAM 14.73 GiB
+with 5.26 GiB free. The start took 7.66 s (load 4.00 s, graphs 0.42 s).
 
 **The pagefile.** The user's machine crashed once early on, with Windows' committed memory at 59 of its 60.7 GB
 commit limit; after the pagefile was set to 64 GB initial, 96 GB at most (Settings > System > About > Advanced system

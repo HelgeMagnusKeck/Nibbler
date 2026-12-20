@@ -432,8 +432,8 @@ So the speed comes down to three things:
   copy is confirmed, a pass checks up to 128 drafted tokens instead of 32).
 
 The engine is designed by this byte budget (4.84 GiB per token, read at a measured 272-297 GB/s): every decision
-either removes bytes or hides the time that is not spent reading them. `docs/design/00-architecture.md` holds the
-model and every decision with its measurement.
+either removes bytes or hides the time that is not spent reading them. The READMEs of the components in `src/` hold
+every decision with its measurement.
 
 ### The techniques
 
@@ -541,7 +541,7 @@ been tried yet.
   would take without starting, and the installer and the Nibbler app's setup check it. The NVIDIA app's slider and
   the share Windows applies can differ: Task Manager → Performance → GPU shows the dedicated GPU memory Windows
   applied.
-- **64 GB: experimental, run by one user** (a Surface Laptop Ultra with 64 GB, server 0.4.5). Windows lets the GPU
+- **64 GB: experimental, run by one user** (a Surface Laptop Ultra with 64 GB, server 0.4.5 and 0.4.8). Windows lets the GPU
   map only about half of its RAM there, too little for the 20 GB of tables the server pins, so the default start does
   not fit. `--tables-gpu` (settings.json `"tablesGpu": true`) puts the tables into the GPU share instead, which then
   has to be 48 GB, the most the NVIDIA app sets on a 64 GB machine. The user's start: `--tables-gpu --ctx 81920
@@ -550,8 +550,8 @@ been tried yet.
   (64 GB and more), since Windows keeps only ~15 GB of RAM. An earlier try ran out of memory building the CUDA graphs:
   one kernel made the driver set aside 0.87 GB more than planned, and the plan did not count the graphs. Both are fixed
   since 2026-12-20 (the graphs take 0.1 GB at such a start instead of 1 GB, and `--plan` counts them and 1 GB of
-  headroom for the driver), tested on the 128 GB laptop with its share held down to look like a 48 GB one, not yet on
-  a 64 GB machine. The installer checks for 128 GB; `Install Nibbler.cmd -MinRamGB 60` lets a 64 GB machine through.
+  headroom for the driver), tested on the 128 GB laptop with its share held down to look like a 48 GB one and, with
+  server 0.4.8, on the user's 64 GB machine (plan `ok`, 0.67 GB to spare, start in 7.7 s). The installer checks for 128 GB; `Install Nibbler.cmd -MinRamGB 60` lets a 64 GB machine through.
   What every option costs, and the 64 GB settings: [docs/memory.md](docs/memory.md).
 - **NVIDIA driver 616.41** or newer (on the DGX Spark: 580 or newer, for CUDA 13.0; DGX OS 7 ships it).
 - **50 GB of free disk space**, and the internet for the 45 GB model download.
@@ -806,9 +806,7 @@ src/<part>/     the server, one folder per component: load, model, kern/{moe,gdn
 tests/<part>/   test programs: each prints what it checked and exits 0 or 1, in about a minute
 third_party/    the one library by others in the build: stb_image (picture decoding)
 tests/gate/     the quality gate and its reference
-docs/spec/      how the model works, one file per part, with formulas, tensor names and shapes
-docs/design/    the architecture and the measurement behind every decision
-docs/research/  decode and kernel techniques from other engines and papers
+docs/           the Linux version, memory use, releases; docs/spec/ the checkpoint's tensor tables
 lab/            GPU micro-benchmarks: one question, one program, one number
 probe/          the hardware probe
 installer/      the Windows installer; installer/linux/ the Linux one
@@ -820,7 +818,7 @@ build.cmd, build.sh   the Windows and the Linux build
 Platform code is a pair, `#ifdef _WIN32` and `#else`, or a `<name>_linux.cpp` beside the Windows file; small shared
 Linux calls are in `src/sys/linux.h`.
 
-`AGENTS.md` holds the house rules:
+The house rules:
 - this chip only (the N1X laptop under Windows, the DGX Spark's GB10 under Linux);
 - our own code, and code by others only under a license that keeps Nibbler MIT and where it pays (today stb_image
   and FFmpeg, both for the image support, see below);

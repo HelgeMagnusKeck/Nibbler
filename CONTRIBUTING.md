@@ -9,7 +9,7 @@ Windows 11 on Arm and in the DGX Spark under DGX OS. Most of these rules follow 
 - **Bug fixes:** open a pull request straight away, or an issue first if you are not sure it is a bug.
 - **Anything bigger** (a speedup, a feature, a new option): open an issue first and say what you want to change and
   how you will measure it. Many ideas have already been measured, and some were dropped: the reasons are in
-  [docs/design/](docs/design/), [BENCHMARKS.md](BENCHMARKS.md) and the READMEs of the components in `src/`. Agreeing
+  [BENCHMARKS.md](BENCHMARKS.md) and the READMEs of the components in `src/`. Agreeing
   on the approach first saves you work.
 - **Questions:** open an issue.
 
