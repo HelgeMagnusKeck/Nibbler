@@ -262,6 +262,96 @@ Expect ((Same (Join-Path $Empty 'model-00001-of-00001.safetensors') $data.nvShar
 $r = Invoke-Script (Join-Path $A 'uninstall.ps1') @('-Target', $A, '-Unattended', '-RemoveModels')
 Expect ($r.Code -eq 0 -and (OwnFiles $A).Count -eq 0) 'with the checkpoint in the install folder, every checkpoint file goes (NVIDIA''s too, which "files" does not list)'
 
+# ---- K: where start-nibbler.ps1 waits for the server, and the address it names for other machines ------------------
+# Its two pieces taken from the script itself (starting a server window is more than this test does)
+Write-Host 'K: start-nibbler.ps1, the listen address'
+$ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $Repo 'tools\start-nibbler.ps1'), [ref]$null, [ref]$null)
+$pollAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and "$($n.Left)" -eq '$pollHost' }, $true)
+$lanAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-LanAddress' }, $true)
+Expect ($null -ne $pollAst -and $null -ne $lanAst) 'the script has both ($pollHost, Get-LanAddress)'
+function Get-PollHost([string]$Listen) { & ([scriptblock]::Create("param(`$Listen) $($pollAst.Extent.Text); `$pollHost")) $Listen }
+Expect ((Get-PollHost '0.0.0.0') -eq '127.0.0.1' -and (Get-PollHost '::') -eq '127.0.0.1' -and (Get-PollHost 'localhost') -eq '127.0.0.1' -and (Get-PollHost '127.0.0.1') -eq '127.0.0.1') 'it waits on 127.0.0.1 for 0.0.0.0, ::, localhost and 127.0.0.1'
+Expect ((Get-PollHost '192.0.2.7') -eq '192.0.2.7' -and (Get-PollHost '2001:db8::7') -eq '[2001:db8::7]') 'and on the address itself for any other (IPv6 in brackets)'
+. ([scriptblock]::Create($lanAst.Extent.Text))
+$lan = Get-LanAddress
+$parsed = $null
+Expect ($lan -eq '' -or ([Net.IPAddress]::TryParse($lan, [ref]$parsed) -and $parsed.AddressFamily -eq 'InterNetwork' -and -not $lan.StartsWith('127.'))) "the address for other machines is an IPv4 address and not the loopback ('$lan')"
+
+# ---- L: the listen address in the other scripts --------------------------------------------------------------------
+# install.ps1 (its last lines and the Dashboard shortcut), stop-nibbler.ps1 and uninstall.ps1 (the busy check) name the
+# server as start-nibbler.ps1 waits for it: the listen address when it is a specific one, else 127.0.0.1
+Write-Host 'L: the listen address in install.ps1, stop-nibbler.ps1 and uninstall.ps1'
+$cases = @('', '0.0.0.0', '::', 'localhost', '127.0.0.1', '127.0.0.2', '192.0.2.7', '2001:db8::7', '::1')
+foreach ($f in 'installer\install.ps1', 'tools\stop-nibbler.ps1', 'installer\uninstall.ps1') {
+    $fAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $Repo $f), [ref]$null, [ref]$null)
+    $urlAst = $fAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-UrlHost' }, $true)
+    $same = $null -ne $urlAst
+    if ($same) {
+        . ([scriptblock]::Create($urlAst.Extent.Text))
+        foreach ($c in $cases) { if ((Get-UrlHost $c) -ne (Get-PollHost $c)) { $same = $false } }
+    }
+    Expect $same "$f has Get-UrlHost, with start-nibbler.ps1's rule for every case"
+}
+function Set-Setting([string]$Target, [hashtable]$Values) {
+    $j = Settings $Target
+    foreach ($k in $Values.Keys) { $j | Add-Member -NotePropertyName $k -NotePropertyValue $Values[$k] -Force }
+    [IO.File]::WriteAllText((Join-Path $Target 'settings.json'), ($j | ConvertTo-Json))
+}
+Set-Setting $G @{ listen = '192.0.2.7'; apiKey = '' }
+$r = Install $G
+Expect ($r.Code -eq 0 -and (Has $r.Text 'Dashboard: http://192.0.2.7:8085/') -and (Has $r.Text 'No API key is set')) 'install.ps1 names the listen address 192.0.2.7 and reminds of the API key'
+Set-Setting $G @{ listen = '0.0.0.0'; apiKey = 'k' }
+$r = Install $G
+Expect ($r.Code -eq 0 -and (Has $r.Text 'Dashboard: http://127.0.0.1:8085/') -and -not (Has $r.Text 'No API key is set')) '0.0.0.0 with a key: 127.0.0.1, no reminder'
+
+# A server on 127.0.0.2 (for a LAN address) with an API key: Windows PowerShell as bin\nibbler.exe runs a stand-in that
+# answers /health, and /slots only with the key; busy while the file "busy" is there
+$srv = Join-Path $Work 'stand-in.ps1'
+[IO.File]::WriteAllText($srv, @'
+param([string]$Address, [int]$Port, [string]$Busy, [string]$Key)
+$l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Parse($Address), $Port)
+$l.Start()
+while ($true) {
+    $c = $l.AcceptTcpClient()
+    try {
+        $st = $c.GetStream(); $rd = New-Object IO.StreamReader($st)
+        $path = ($rd.ReadLine() -split ' ')[1]; $auth = ''
+        while ($h = $rd.ReadLine()) { if ($h -like 'Authorization:*') { $auth = $h.Substring(14).Trim() } }
+        $code = '200 OK'; $body = '{"status":"ok"}'
+        if ($path -eq '/slots') {
+            if ($auth -ne "Bearer $Key") { $code = '401 Unauthorized'; $body = '{}' }
+            else { $body = '[{"id":0,"is_processing":' + $(if (Test-Path $Busy) { 'true' } else { 'false' }) + ',"state":"decode","generated":12},{"id":1,"is_processing":false,"state":"idle","generated":0}]' }
+        }
+        $b = [Text.Encoding]::ASCII.GetBytes($body)
+        $hd = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $code`r`nContent-Type: application/json`r`nContent-Length: $($b.Length)`r`nConnection: close`r`n`r`n")
+        $st.Write($hd, 0, $hd.Length); $st.Write($b, 0, $b.Length); $st.Flush()
+    } catch { } finally { $c.Close() }
+}
+'@)
+$probe = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback, 0)
+$probe.Start(); $sport = $probe.LocalEndpoint.Port; $probe.Stop()
+Set-Setting $G @{ listen = '127.0.0.2'; apiKey = 'k'; port = $sport }
+Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -Destination (Join-Path $G 'bin\nibbler.exe') -Force
+$busyFile = Join-Path $Work 'busy'
+New-Item -ItemType File -Force -Path $busyFile | Out-Null
+$fake = Start-Process (Join-Path $G 'bin\nibbler.exe') -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$srv`"", '127.0.0.2', $sport, "`"$busyFile`"", 'k' -WindowStyle Hidden -PassThru
+try {
+    $up = $false
+    for ($i = 0; $i -lt 50 -and -not $up; $i++) {
+        try { $up = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 "http://127.0.0.2:$sport/health").StatusCode -eq 200 } catch { Start-Sleep -Milliseconds 200 }
+    }
+    Expect $up 'the stand-in server answers on 127.0.0.2'
+    $r = Invoke-Script (Join-Path $G 'stop-nibbler.ps1') @()
+    Expect ($r.Code -eq 1 -and (Has $r.Text 'working on 1 request(s)') -and (Has $r.Text 'slot 0: decode, 12 tokens written') -and -not $fake.HasExited) 'stop-nibbler.ps1 asks /slots on 127.0.0.2 with the key and leaves the busy server'
+    $r = Invoke-Script (Join-Path $G 'uninstall.ps1') @('-Target', $G, '-Unattended')
+    Expect ($r.Code -eq 1 -and (Has $r.Text 'Nothing was removed') -and -not $fake.HasExited -and (Test-Path -LiteralPath (Join-Path $G 'bin\nibbler.exe'))) 'so does uninstall.ps1: nothing is removed'
+    Remove-Item -LiteralPath $busyFile
+    $r = Invoke-Script (Join-Path $G 'stop-nibbler.ps1') @()
+    Expect ($r.Code -eq 0 -and (Has $r.Text 'Nibbler stopped') -and $fake.WaitForExit(5000)) 'idle, stop-nibbler.ps1 stops it'
+} finally {
+    if (-not $fake.HasExited) { Stop-Process -Id $fake.Id -Force -ErrorAction SilentlyContinue; [void]$fake.WaitForExit(5000) }
+}
+
 if (-not $Keep) { Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue } else { Write-Host "kept $Work" }
 Write-Host ("{0} checks, {1} failed, {2:N0} s" -f $script:checks, $script:fails, $clock.Elapsed.TotalSeconds)
 exit $(if ($script:fails) { 1 } else { 0 })

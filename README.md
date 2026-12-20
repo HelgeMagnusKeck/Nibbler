@@ -36,11 +36,16 @@ RTX Spark N1X laptops) and on **Linux** (the NVIDIA DGX Spark, whose GB10 is the
 > Qwen's official Qwen4-35B-A3B. It is the default for new installations, and on Nibbler's quality set it scores the
 > same as the RadixArk checkpoint Nibbler was built on ([The model files](#the-model-files)).
 
-> **New in 0.4.4: Nibbler for Linux on the NVIDIA DGX Spark.** The same server on DGX OS, with its own installer
-> (`Nibbler-<version>-linux-arm64.tar.gz`, [Linux (DGX Spark)](#linux-dgx-spark), [docs/linux.md](docs/linux.md)).
-> **It has not been run on a DGX Spark yet:** it was built and tested under WSL 2 on the laptop, which has the same
-> chip, and there its answers match the Windows server's bit for bit. Have a DGX Spark?
-> [Please test it](docs/linux-spark-tests.md): about an hour, and a report to paste into an issue.
+> **New in 0.4.6: the stock DGX OS driver is enough.** The Linux build now uses CUDA 13.0, so a DGX Spark runs
+> Nibbler on DGX OS's own driver 580: no manual driver upgrade, no Secure Boot change. The installer checks the driver
+> and says plainly what is missing; the start scripts show the address other machines can use when Nibbler listens
+> on the network. Nibbler for Linux on the DGX Spark came in 0.4.4 (`Nibbler-<version>-linux-arm64.tar.gz`,
+> [Linux (DGX Spark)](#linux-dgx-spark), [docs/linux.md](docs/linux.md)); two DGX Spark owners have run 0.4.5: all
+> checks passed, writing 176 tok/s, reading 32K 5,846 tok/s, four requests at once 375 tok/s
+> ([docs/linux.md](docs/linux.md#the-first-run-on-a-dgx-spark)). A third owner built 0.4.5 with CUDA 13.0 and the
+> compiler fix 0.4.6 carries and ran it on the stock driver 580: all checks passed, writing 195 tok/s, reading 32K
+> 6,282 tok/s. The 0.4.6 package itself has not been run on a Spark yet: a report is welcome
+> ([test page](docs/linux-spark-tests.md): about an hour, and a report to paste into an issue).
 
 Nibbler serves **Qwen4-35B-A3B** (the 4-bit NVFP4 checkpoint) with the **DFlash 2** drafter, and nothing else. It
 is built for **one chip**: the NVIDIA N1X of the Surface Laptop Ultra (Blackwell GPU, sm_121a, 48 SMs, 128 GB
@@ -62,7 +67,8 @@ A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbl
 - **Windows, the server on its own:** unpack the release zip and double-click its installer. It needs nothing else.
 - **Windows, with the [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App):** an optional Windows app that
   sets up the server and the model for you and starts and stops it with one click.
-- **Linux (DGX Spark):** unpack the release tar.gz and run `./install.sh`. No `sudo`, no Docker.
+- **Linux (DGX Spark):** unpack the release tar.gz and run `./install.sh`. Stock DGX OS 7 with its driver 580 is
+  enough. No `sudo` for the install, no Docker.
 
 ## Contents
 
@@ -170,7 +176,7 @@ Prefill: reading a 1M-token prompt        (█ = 200 tok/s)
   llama.cpp          FP4  out of GPU memory
   Basalt             FP4  ████████████████████ 4,051
   Nibbler RTX Spark  FP4  ████████████████████████████ 5,582
-  Nibbler DGX Spark  FP4  0 (not measured yet)
+  Nibbler DGX Spark  FP4  0 (not measured with these tests yet)
 ```
 
 The full run:
@@ -198,7 +204,10 @@ The full run:
   2026-12-17 without the new kernels: 7,048 in the mean against 7,454 now). Rewrites and edits gain from wide copy rounds; new code, tests and
   thinking never take a wide pass, and their differences from the defaults run are within the run-to-run noise below.
 - **Nibbler RTX Spark, defaults:** 2026-12-10, master 114d7d9, server defaults, 192K context, 8 slots.
-- **Nibbler DGX Spark:** not measured yet (0): the Linux version has not been run on a DGX Spark ([please test it](docs/linux-spark-tests.md)).
+- **Nibbler DGX Spark:** not measured with these tests yet (0). A user's run of the Linux test page (0.4.5, defaults:
+  8 slots, 192K context) gave writing C++ 176 tok/s, reading 4K / 32K 5,760 / 5,846 tok/s and four requests at once
+  375 tok/s, other prompts than the table's; another user's own CUDA 13.0 build of 0.4.5 on the stock driver 580
+  gave 194.6, 6,226 / 6,282 and 374 tok/s ([docs/linux.md](docs/linux.md#the-first-run-on-a-dgx-spark)).
 - **Basalt 0.8.0:** the fastest engine for this model on this machine before Nibbler. Its own pack of RadixArk's
   NVFP4 checkpoint with the DFlash 2 drafter, 1M context, 8 requests at once, 8-bit conversation cache. Its prefill is
   close to Nibbler's up to 256K: Nibbler is faster at every length but 8K, by 3 to 5 % at 4K and from 64K to 256K and
@@ -496,7 +505,7 @@ been tried yet.
 | --- | --- | --- |
 | Surface Laptop Ultra (NVIDIA RTX Spark N1X) | **tested** | not tested, could work |
 | Other RTX Spark (N1X) laptops | not tested | not tested, could work |
-| NVIDIA DGX Spark (GB10) | not tested; the Linux version is built for it ([docs/linux.md](docs/linux.md)). Have one? [Please test it](docs/linux-spark-tests.md) | - |
+| NVIDIA DGX Spark (GB10) | **run by three users** (0.4.5, the Linux version, [docs/linux.md](docs/linux.md)); one of them on the stock driver 580 with their own CUDA 13.0 build; the 0.4.6 package not yet: [please test it](docs/linux-spark-tests.md) | - |
 
 **What every machine needs:**
 - **Windows 11 on Arm, or DGX OS on the DGX Spark.** Nibbler is a Windows program (Win32 API, MSVC Arm64) with a Linux
@@ -525,14 +534,15 @@ been tried yet.
   (64K context, one request, no pictures) it fits on paper. The installer checks for 128 GB; `Install Nibbler.cmd
   -MinRamGB 60` lets a 64 GB machine through. What every option costs, and the 64 GB settings:
   [docs/memory.md](docs/memory.md).
-- **NVIDIA driver 616.41** or newer.
+- **NVIDIA driver 616.41** or newer (on the DGX Spark: 580 or newer, for CUDA 13.0; DGX OS 7 ships it).
 - **50 GB of free disk space**, and the internet for the 45 GB model download.
 
 ## Install
 
 ### The easy way: the Nibbler App (optional)
 
-The [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) is a small Windows app that lives in the tray.
+The [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) is a small app that lives in the tray (Windows; since
+App 0.3.3 also Linux arm64, where it installs the server's Linux version).
 Its setup checks the PC, installs the latest server release and downloads the model. Then it loads and unloads
 the model with one click, shows the live speed and the experts each token goes through, puts every server setting in
 a form and has a built-in benchmark. It installs into the same folder and layout as the zip below, so either can
@@ -556,7 +566,16 @@ The server runs without the app. Download `Nibbler-<version>-win-arm64.zip` from
 
 ### Linux (DGX Spark)
 
-Not yet run on a DGX Spark: see the note at the top, and [please test it](docs/linux-spark-tests.md) if you can.
+Run by three DGX Spark owners so far (0.4.5, below); [please test it](docs/linux-spark-tests.md) if you can.
+
+**The driver: stock DGX OS 7 is enough.** Since 0.4.6 Nibbler for Linux is built with CUDA 13.0, which DGX OS 7's
+driver 580 runs; a newer driver runs it too. No driver upgrade by hand, no change to Secure Boot. `nvidia-smi` shows
+the driver and its CUDA version, and the installer checks it. 0.4.5 was built with CUDA 13.5 and refused to start on
+driver 580; one owner updated the driver to R620 by hand (Secure Boot off) and it ran
+([docs/linux.md](docs/linux.md#the-first-run-on-a-dgx-spark)). Another owner built 0.4.5 with CUDA 13.0 and the
+compiler fix 0.4.6 carries and ran it on the stock driver 580.142: all checks passed. The 0.4.6 package itself has not
+been run on a DGX Spark yet: a report is welcome.
+
 Download `Nibbler-<version>-linux-arm64.tar.gz` from the [releases](https://github.com/HelgeMagnusKeck/Nibbler/releases),
 then:
 
@@ -573,6 +592,8 @@ cd Nibbler-<version>-linux-arm64
   stops resumes when you run it again. `--source <folder>`, `--model-dir <folder>` and `--checkpoint` work as on
   Windows.
 - It writes a systemd user service and asks whether Nibbler should start with your session.
+- To have that service start with the machine and keep running after you log out (lingering):
+  `sudo loginctl enable-linger $USER`.
 
 **Use:**
 
@@ -586,7 +607,8 @@ cd Nibbler-<version>-linux-arm64
 The server listens on `http://127.0.0.1:8085`, with the same APIs, dashboard and `settings.json` keys as on Windows.
 Linux and the GPU share the DGX Spark's 128 GB, so there is no GPU memory share to set. Video needs FFmpeg on the
 PATH (`sudo apt install ffmpeg`). `uninstall.sh` removes it again and asks whether to keep the model files. The
-Nibbler App is Windows only. Everything else, and the differences from Windows: [docs/linux.md](docs/linux.md).
+Nibbler App (0.3.3 or newer) runs on Linux arm64 too and can install the server there. Everything else, and the
+differences from Windows: [docs/linux.md](docs/linux.md).
 
 ### After the install (Windows)
 
@@ -711,7 +733,8 @@ pwsh -File tools\stop-nibbler.ps1
 ```
 
 `start-nibbler.ps1` takes these options: `-Build <name>`, `-Port`, `-Ctx`, `-Slots`, `-Listen 0.0.0.0` (for the
-LAN, together with `-ApiKey`), `-PromptK8 on|off` and `-KvGib <GiB>` (memory for the conversation cache; by default
+LAN, together with `-ApiKey`; once the server answers it also prints `From other machines: http://<address>:8085/`,
+the first IPv4 address of a network adapter that is up), `-PromptK8 on|off` and `-KvGib <GiB>` (memory for the conversation cache; by default
 4 to 16 GiB, whatever the GPU share has free, and less than 4 when even that does not fit), `-Models <folder>` (a
 models folder such as an installation's `%LOCALAPPDATA%\Nibbler\models`), `-ModelDir <folder>` (the checkpoint's own
 folder, when it is not `qwen4-nvfp4` in the models folder) and `-W4File <file>` (another dense W4 side file; an
@@ -731,10 +754,10 @@ installation reads `modelDir` and `w4File` from its settings.json, as the Nibble
 
 **Making the release zip:** `tools\release\build-release.ps1`, then `tools\release\package.ps1`.
 
-**On Linux** (DGX OS or Ubuntu 24.04 on aarch64, g++-14, CUDA 13.5; also in WSL 2 on the laptop):
+**On Linux** (DGX OS or Ubuntu 24.04 on aarch64, g++-14, CUDA 13.0; also in WSL 2 on the laptop):
 
 ```bash
-./build.sh main all                          # GCC 14 + CUDA 13.5 + CMake/Ninja; binaries in build/main/bin
+./build.sh main all                          # GCC 14 + CUDA 13.0 + CMake/Ninja; binaries in build/main/bin
 build/main/bin/nibbler --models ~/.local/share/nibbler/models --port 8085
 tools/gpu.sh <program>                       # one GPU program at a time, like gpu.ps1
 ```

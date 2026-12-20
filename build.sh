@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build for Linux on aarch64 (the DGX Spark, or WSL on the laptop with the N1X): GCC 14 + CUDA 13.5, Ninja, Release.
+# Build for Linux on aarch64 (the DGX Spark, or WSL on the laptop with the N1X): GCC 14 + CUDA 13.0 (what DGX OS's stock driver 580 runs; CUDA_DIR for another), Ninja, Release.
 # The Linux twin of build.cmd.
 #
 # usage: build.sh <build name> [components] [target ...]
@@ -20,9 +20,9 @@ comp=${2:-all}
 shift
 [ $# -gt 0 ] && shift
 
-cuda=${CUDA_DIR:-/usr/local/cuda-13.5}
+cuda=${CUDA_DIR:-/usr/local/cuda-13.0}
 if [ ! -x "$cuda/bin/nvcc" ]; then
-    echo "CUDA 13.5 not found in $cuda: install cuda-minimal-build-13-5 from NVIDIA's apt repository, or set CUDA_DIR" >&2
+    echo "CUDA 13.0 not found in $cuda: install cuda-minimal-build-13-0 from NVIDIA's apt repository, or set CUDA_DIR" >&2
     exit 1
 fi
 cxx=${NIBBLER_CXX:-g++-14}

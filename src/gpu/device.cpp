@@ -55,22 +55,54 @@ Result<void> check(cudaError_t status, std::string_view what) {
 
 const DeviceInfo& device() { return g_device; }
 
-Result<DeviceInfo> start(const StartOptions& options) {
-    // Plain words for the two ways a start fails on another laptop before anything is checked (docs/spec/15 2.1:
-    // the device needs driver 616.41 or later; the driver must support the CUDA runtime this build talks to).
-    constexpr const char* kNotN1X = "this build runs only on the NVIDIA N1X (compute capability 12.1)";
-    auto too_old = [](int driver, int runtime) {
-        return fail("the NVIDIA driver is too old: it supports CUDA {}.{}, this build needs CUDA {}.{}. Update the NVIDIA "
-                    "driver to 616.41 or later (one for CUDA {}.{}: NVIDIA app > Drivers), then start again",
-                    driver / 1000, driver % 1000 / 10, runtime / 1000, runtime % 1000 / 10, runtime / 1000,
-                    runtime % 1000 / 10);
-    };
-    int driver = 0, runtime = 0;
-    FP4_CUDA(cudaDriverGetVersion(&driver));    // neither call creates a context
-    FP4_CUDA(cudaRuntimeGetVersion(&runtime));
-    if (driver == 0)
+namespace {
+
+constexpr const char* kNotN1X = "this build runs only on the NVIDIA N1X (compute capability 12.1)";
+
+// Plain words for the two ways a start fails on another laptop before anything is checked (docs/spec/15 2.1:
+// the device needs driver 616.41 or later; the driver must support the CUDA runtime this build talks to).
+#ifdef _WIN32
+std::unexpected<Error> too_old(int driver, int runtime) {
+    return fail("the NVIDIA driver is too old: it supports CUDA {}.{}, this build needs CUDA {}.{}. Update the NVIDIA "
+                "driver to 616.41 or later (one for CUDA {}.{}: NVIDIA app > Drivers), then start again",
+                driver / 1000, driver % 1000 / 10, runtime / 1000, runtime % 1000 / 10, runtime / 1000,
+                runtime % 1000 / 10);
+}
+#else
+// On Linux the release is built with CUDA 13.0, which DGX OS 7's stock driver 580 runs (issue #5: 0.4.5, built with
+// 13.5, landed here on a stock DGX Spark). Name the CUDA version the driver must support.
+std::unexpected<Error> too_old(int driver, int runtime) {
+    return fail("the NVIDIA driver is too old: it supports CUDA {}.{}, this build needs CUDA {}.{}. Install an NVIDIA "
+                "driver for CUDA {}.{} or newer (DGX OS 7's driver 580 runs CUDA 13.0 builds; nvidia-smi shows the "
+                "driver's CUDA version), then start again",
+                driver / 1000, driver % 1000 / 10, runtime / 1000, runtime % 1000 / 10, runtime / 1000,
+                runtime % 1000 / 10);
+}
+#endif
+
+}  // namespace
+
+Result<DriverVersions> check_driver() {
+    DriverVersions v;
+    FP4_CUDA(cudaDriverGetVersion(&v.driver));    // neither call creates a context
+    FP4_CUDA(cudaRuntimeGetVersion(&v.runtime));
+#ifdef _WIN32
+    if (v.driver == 0)
         return fail("no NVIDIA driver was found: install the NVIDIA driver 616.41 or later; {}", kNotN1X);
-    if (driver < runtime) return too_old(driver, runtime);
+#else
+    if (v.driver == 0)
+        return fail("no NVIDIA driver was found: install an NVIDIA driver for CUDA {}.{} or newer (DGX OS 7's "
+                    "driver 580 runs CUDA 13.0 builds); {}",
+                    v.runtime / 1000, v.runtime % 1000 / 10, kNotN1X);
+#endif
+    if (v.driver < v.runtime) return too_old(v.driver, v.runtime);
+    return v;
+}
+
+Result<DeviceInfo> start(const StartOptions& options) {
+    const auto versions = check_driver();
+    if (!versions) return std::unexpected(versions.error());
+    const int driver = versions->driver, runtime = versions->runtime;
     auto early = [&](cudaError_t status, std::string_view what) -> Result<void> {
         if (status == cudaErrorInsufficientDriver || status == cudaErrorCallRequiresNewerDriver)
             return too_old(driver, std::max(runtime, CUDART_VERSION));

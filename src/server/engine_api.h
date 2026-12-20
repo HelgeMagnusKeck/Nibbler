@@ -262,8 +262,10 @@ public:
     // What a start with these settings would take on this machine as it is now, as one line of JSON (nibbler.exe
     // --plan, src/server/README.md "Memory plan"): Windows' numbers, the GPU and pinned bytes, the pools the start
     // would choose, and when it would not fit, why and the GPU share that would. No CUDA context, no weights read.
-    // `device_before`: the device bytes the server takes before the engine (the vision tower). src/engine only.
-    static std::string plan(const Settings&, double device_before);
+    // `device_before`: the device bytes the server takes before the engine (the vision tower). `port`: the port the
+    // start would listen on; a nibbler server there would be replaced, so its memory counts as free (system.
+    // runningServer; Windows only, Linux cannot see it). src/engine only.
+    static std::string plan(const Settings&, double device_before, int port);
 
     // Any thread. Queued for the launch thread; the sink must live until its done() has returned.
     virtual Result<SlotId> submit(const RequestSpec&, Sink*) = 0;

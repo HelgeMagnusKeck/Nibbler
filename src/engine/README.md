@@ -213,7 +213,9 @@ needs (the block without the pool, bytes per KV page, the pinned tables, buffers
   > Performance > GPU shows the applied one). On the report's machine: at most 80 GB (62 %).
 - The start's report has a line "memory plan: ..." (what was chosen and why, the machine's numbers).
 - `Core::plan()` runs the same without starting (`plan_only`: no hash of the side file, no CUDA), for `nibbler.exe
-  --plan` (src/server/README.md).
+  --plan` (src/server/README.md), on the machine's numbers Engine::plan gives it: with a nibbler server on the plan's
+  port (`gpu::server_on_port`) those are `without_server()`'s, its memory free again, as the start that replaces it
+  would find the machine (docs/memory.md "--plan while a server runs").
 - Linux (2026-12-19, the port for the DGX Spark; never run on one). `gpu::system_memory()` reports one of two cases
   (src/gpu/system_memory.h) and the start report's "memory plan" line and `--plan`'s `system.unified` say which:
   - `unified` (the DGX Spark: cudaMalloc and pinned host memory come out of the RAM, free = MemAvailable): the same

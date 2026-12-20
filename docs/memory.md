@@ -5,8 +5,8 @@ What the Nibbler server keeps in memory, what every option costs, and which sett
 Every number here was measured on one machine, the Surface Laptop Ultra (RTX Spark N1X, 128 GB, a 64 GiB GPU share),
 with `nibbler.exe --plan` (server 0.4.4 with `--tables-gpu` and `--snapshots`, 2026-12-19, NVIDIA's checkpoint and the
 DFlash 2 drafter). `--plan` reads only the model files' headers and does no GPU work: the numbers are what the start
-would take. Where a running server was checked, the text says so. Numbers for 64 GB machines and for the DGX Spark
-are **computed** from these: no such machine has been tested.
+would take. Where a running server was checked, the text says so. Numbers for 64 GB machines are **computed** from
+these: no such machine has been tested. For the DGX Spark there is one user's report (below).
 
 GiB = 2^30 bytes, as `--plan` and the server's log count. The NVIDIA app and Task Manager say "GB" for the same unit.
 
@@ -41,9 +41,13 @@ pinned (tables 20.3, 64 snapshots 4.7, buffers 0.2), of the 62.5 GiB Windows has
 The DGX Spark has the same chip with **unified memory**: Linux and the GPU take their memory from one pool of 128 GB,
 and there is no share to set. The server plans the block and the pinned memory against the one free figure
 (MemAvailable): the pinned memory first at its usual size, the block with the KV pool from the rest; when memory is
-short the KV pool gives way first. `--tables-gpu` changes nothing there: both places are the same memory. Not measured:
-how much of the 128 GB a DGX Spark leaves free, and whether the kernel's CMA area limits pinned memory (docs/linux.md,
-"What a DGX Spark run should check").
+short the KV pool gives way first. `--tables-gpu` changes nothing there: both places are the same memory.
+
+The first DGX Spark report ([issue #6](https://github.com/HelgeMagnusKeck/Nibbler/issues/6), one run; a Dell GB10,
+DGX OS 7.5.0, server 0.4.5 with the installer's defaults, 8 slots and 196,608 tokens of context): MemTotal 121.6 GiB,
+116 GiB free at the start; the plan put 40.24 GiB in the device block and 25.07 GiB in pinned memory, 65.3 GiB in
+all. CmaTotal was 0, so the kernel's CMA area did not limit the pinned memory, and the start said `unified memory`
+(docs/linux.md, "The first run on a DGX Spark").
 
 ## What every option costs
 
@@ -121,12 +125,25 @@ what each setting costs:
 `plan.snapshotsAuto`: the snapshot pool. `deviceTables` and the `engine*` fields are new (2026-12-19); every other
 field keeps its meaning.
 
-**`--plan` while a server runs.** The plan works from what Windows says is free now, so a running Nibbler server's
-memory counts as another program's. With the defaults' server running on this laptop, `--plan` for the same defaults
-said `ok: false` ("only 17.5 GiB of the 64.0 GiB share are free (other programs hold 46.5 GiB)"), chose a 1 GiB pool
-and 8 snapshots, and gave share advice that is wrong in that case ("at most 62 GB": the running server's pinned memory
-looks like RAM Windows' programs hold). The `need` parts of a fixed `--kv-gib` and `--snapshots` stay right; `ok`, the
-auto choices and the advice need the server stopped. The installer's check says when a Nibbler runs.
+**`--plan` while a server runs.** The plan works from what Windows says is free now. Up to 0.4.5 a running Nibbler
+server's memory therefore counted as another program's: with the defaults' server running on this laptop, `--plan` for
+the same defaults said `ok: false` ("only 17.5 GiB of the 64.0 GiB share are free (other programs hold 46.5 GiB)"),
+chose a 1 GiB pool and 8 snapshots, and gave share advice that was wrong in that case ("at most 62 GB": the running
+server's pinned memory looked like RAM Windows' programs hold). Since 2026-12-20 `--plan` looks for a nibbler server
+on the port the start would take (the TCP table's listener on `--port`, its program `nibbler.exe`): the start would
+replace it, so its memory counts as free. Windows' counters for that process on the NVIDIA adapter (`\GPU Process
+Memory(pid_N_*)`, Dedicated and Shared Usage) are taken off the used share and the used shared GPU memory; the shared
+part (its pinned memory) and the rest of its resident RAM (working set less shared usage) are added to the free RAM.
+The plan, `ok` and the advice are then those of the machine with the server stopped, the `system` figures are the
+adjusted ones, and `system.runningServer` says so: `pid`, `port`, `counted` (true), `device`, `pinned` and `ram` (the
+bytes given back). A server on another port is another program (both would run). Measured 2026-12-20 with the
+defaults' server (192K, 8 slots) on port 8095: `--plan` on 8095 gave back 46.3 GB of share, 27.0 GB of shared memory
+and 1.2 GB of other RAM, and said used share 1.268 GB, used shared memory 29 MB, free RAM 51.51 GB; the same `--plan`
+3 s after the server was stopped read 1.268 GB, 29 MB and 51.90 GB, and both chose the same plan (`ok`, 16 GiB pool, 64
+snapshots). `--plan` on 8096 beside the server was refused (1 GiB pool, 8 snapshots, "at most 62 GB" advice). Linux finds the server too (`/proc/net/tcp` and `tcp6`, the socket's
+process, its `comm`), but cannot count its memory (no NVML): `runningServer` has `counted` false and no `device`,
+`pinned` or `ram`, the figures and the plan still hold the server's memory, so there `ok`, the auto choices and the
+advice need the server stopped. The installer's check says when a Nibbler runs.
 
 ## Defaults and automatic choices
 
@@ -197,4 +214,4 @@ tokens in all four runs, and in the smallest start with and without the option.
 | 64 GB RTX Spark laptop (experimental, computed) | 48 GB | `--tables-gpu --ctx 65536 --slots 1 --kv8 --kv-gib 1 --no-vision --snapshots 8` | 44.9 / 0.7 GiB |
 | 128 GB RTX Spark laptop | 64 GB (32-80 GB fit) | the defaults (auto: 16 GiB cache, 64 snapshots) | 41.9 / 25.1 GiB |
 | 128 GB with a 96 GB share | lower it to at most 80 GB; or keep it and add `--tables-gpu` (experimental) | the defaults | at 96 GB with `--tables-gpu`: 61 / 5 GiB |
-| DGX Spark (Linux, not tested) | none: one pool | the defaults (`--tables-gpu` changes nothing) | ~67 GiB of the pool in all |
+| DGX Spark (Linux; one user's report) | none: one pool | the defaults (`--tables-gpu` changes nothing) | 40.24 / 25.07 GiB of the pool (8 slots, 196,608 context; 116 GiB free) |

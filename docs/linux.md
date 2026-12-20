@@ -5,8 +5,11 @@ laptops Nibbler was written for, and DGX OS (Ubuntu 24.04, aarch64) in place of 
 the APIs and the settings are the same; only the calls into the system differ.
 
 **Status.** There is no DGX Spark where Nibbler is developed. The Linux version is built and tested in WSL 2 on the
-Windows laptop, whose GPU CUDA sees from Linux. Nothing on this page was run on a DGX Spark, and no speed was
-measured on one: the numbers in the README are the laptop's, under Windows. If you have a DGX Spark:
+Windows laptop, whose GPU CUDA sees from Linux. One DGX Spark has run it so far, in a user's report
+([issue #6](https://github.com/HelgeMagnusKeck/Nibbler/issues/6)): server 0.4.5 with the installer's defaults started,
+passed every check of `spark-check.py` and wrote C++ at 176 tok/s, one run (see
+[The first run on a DGX Spark](#the-first-run-on-a-dgx-spark)). The other numbers in the README are the laptop's,
+under Windows. If you have a DGX Spark:
 [Testing Nibbler on a DGX Spark](linux-spark-tests.md) takes you through a first run and says what to send back.
 
 Text and pictures work as on Windows (the same answers, bit for bit, in WSL); video does with FFmpeg (see
@@ -14,15 +17,20 @@ Text and pictures work as on Windows (the same answers, bit for bit, in WSL); vi
 
 ## Requirements
 
-- **An NVIDIA DGX Spark** (GB10: compute capability 12.1, aarch64) with **DGX OS 7** (Ubuntu 24.04) and its NVIDIA
-  driver. `nvidia-smi` must work and name a GPU with compute capability 12.1. The program is built with CUDA 13.5;
-  the installer warns when the driver names an older CUDA.
+- **An NVIDIA DGX Spark** (GB10: compute capability 12.1, aarch64) with **DGX OS 7** (Ubuntu 24.04). `nvidia-smi`
+  must work and name a GPU with compute capability 12.1.
+- **NVIDIA driver 580 or newer (CUDA 13.0): stock DGX OS 7 is enough.** Since 0.4.6 the program is built with
+  CUDA 13.0, which DGX OS 7's driver 580 runs, so there is no driver to upgrade by hand. A newer driver runs it too
+  (a driver runs programs built for its CUDA version and older ones). The server does not start when the driver
+  supports an older CUDA than the build's, and the installer stops then (`--force` installs anyway). `nvidia-smi`
+  shows the driver and its CUDA version. 0.4.5 was built with CUDA 13.5 and needed driver R620 (see
+  [The first run on a DGX Spark](#the-first-run-on-a-dgx-spark)).
 - **128 GB of memory.** Linux and the GPU take their memory from the same 128 GB, so there is no GPU memory share to
   set, as there is on Windows. The memory must be free when the server starts: `start-nibbler.sh --plan` prints
   what a start would take and whether it fits now.
 - **50 GB of free disk space**, and the internet for the 45 GB model download.
 - **bash, curl, sha256sum, python3** (standard library only) and **systemd**: all part of DGX OS. Nothing is
-  installed system-wide, nothing needs `sudo`, and there is no Docker image.
+  installed system-wide, the install needs no `sudo`, and there is no Docker image.
 - The program needs glibc and the system's `libcurl.so.4` (package `libcurl4t64`, which `curl` brings), and the
   driver's `libcuda.so.1`. The C++ runtime and CUDA's own runtime are linked in.
 
@@ -81,6 +89,15 @@ again (`--verify` hashes them again).
 The server listens on `http://127.0.0.1:8085`: the APIs, the model id and the dashboard are those of the
 [README](../README.md#api-compatibility).
 
+**Reaching it from other machines.** With `listen` set to `0.0.0.0` (or `::`), `start-nibbler.sh` (in a terminal at
+the start, with `--service` once the server answers) and the installer's last lines print, besides
+`Dashboard: http://127.0.0.1:8085/`, the address other machines use: `From other machines: http://<address>:8085/`,
+the first IPv4 address of `hostname -I`. It is an address, not the host name: without an API key the server answers
+IP addresses and `localhost`, and host names only when `allowedHosts` lists them. When `apiKey` is empty they also
+print `No API key is set: anyone on your network can use this server. Set "apiKey" in settings.json.` With one
+specific address in `listen` (say `<lan-address>`), the server answers only there: `--service` waits for it at that
+address, and the dashboard line names it.
+
 **Settings** are in `settings.json` in the install folder, with the same keys as on Windows: `port`, `ctx`, `slots`,
 `listen` (`0.0.0.0` for the local network, then also set `apiKey`), `apiKey`, and the optional ones the comment at
 the top of `start-nibbler.sh` lists. `start-nibbler.sh` turns them into the server's options exactly as
@@ -97,8 +114,9 @@ with FFmpeg.
 
 **Start by itself.** Enabled (`install.sh --autostart`, or "yes" when the installer asks), the service starts with
 your user session, at login. A user's services stop when the user's last session ends, an SSH session too. On a
-machine nobody logs in to, `loginctl enable-linger` makes systemd start your services when the machine starts and
-keep them running after you log out. The installer says so and does not change that setting.
+machine nobody logs in to, lingering makes systemd start your services when the machine starts and keep them
+running after you log out: `sudo loginctl enable-linger $USER`. The installer says so and does not change that
+setting.
 
 **Stopping.** `nibbler` stops cleanly on SIGINT (Ctrl+C), SIGTERM (`stop-nibbler.sh`, `systemctl --user stop`) and
 SIGHUP (the terminal went away): it ends the running requests and exits with 0. `stop-nibbler.sh` leaves a server
@@ -130,17 +148,31 @@ On the DGX Spark, or any aarch64 Ubuntu 24.04 with the GPU:
 ```bash
 # the toolchain: GCC 14, CMake, Ninja, libcurl's headers
 sudo apt install g++-14 cmake ninja-build libcurl4-openssl-dev
-# CUDA 13.5: the compiler and the headers only, from NVIDIA's apt repository
+# CUDA 13.0: the compiler and the headers only, from NVIDIA's apt repository
 #   https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa
-sudo apt install cuda-minimal-build-13-5 cuda-cccl-13-5
+sudo apt install cuda-minimal-build-13-0 cuda-cccl-13-0
 
 ./build.sh main all                                  # everything; binaries in build/main/bin
 ./build.sh text src/text+tests/text                  # some components: binaries in build/text/bin
 ```
 
 `build.sh <build name> [components] [targets]` is the twin of `build.cmd`: a build name of your own, component
-folders joined with `+` (or `all`), then Ninja targets. It takes CUDA from `/usr/local/cuda-13.5` (`CUDA_DIR` names
+folders joined with `+` (or `all`), then Ninja targets. It takes CUDA from `/usr/local/cuda-13.0` (`CUDA_DIR` names
 another folder) and compiles with `g++-14` (`NIBBLER_CXX`). `NIBBLER_CMAKE_ARGS` adds cmake options.
+
+**CUDA 13.0.** The Linux build uses CUDA 13.0 (the Windows build 13.5), so that a release runs on DGX OS 7's stock
+driver 580: a program needs a driver for its CUDA version or a newer one. `package.sh` writes the build's CUDA version
+into `package.json`, and the installer checks the driver against it. 13.0's `ptxas` has a bug 13.5's does not: it
+assembles `cp.async` with an L2 cache hint (`.L2::cache_hint`) into a copy instruction (LDGSTS) that reads uniform
+registers nothing has written, and the hyper-connection chunk kernels stop with an illegal instruction. Below CUDA
+13.5 those copies go without the hint (`FP4_HC_CP_ASYNC_HINT` in `src/kern/hc/device.cuh`, used there and in
+`src/kern/hc/chunk.cu`); the hint only steers the L2 cache, so the results are the same bits. Every Linux test passes
+with 13.0 with output equal to a 13.5 build's, and the server's speed measured the same (WSL, A B B A runs). To build
+with 13.5 instead (its program then needs driver R620 or newer):
+
+```bash
+CUDA_DIR=/usr/local/cuda-13.5 bash build.sh main all
+```
 
 **GPU programs run one at a time**, through `tools/gpu.sh [-t seconds] <program> [arguments]`, the twin of
 `gpu.ps1`: a lock and a time limit.
@@ -199,25 +231,82 @@ there, in Ubuntu 24.04 (arm64), from the same work tree as the Windows build.
 ## The first run on a DGX Spark
 
 Everything above was built and tested in WSL on the laptop. What only a real DGX Spark can show, and what to look at
-the first time:
+the first time, with what the first report says.
 
-- **The driver.** DGX OS 7.6 ships driver 580 with CUDA 13.0; Nibbler is built with CUDA 13.5. NVIDIA's minor-version
-  compatibility should run it (the GPU code is compiled for the chip, the CUDA runtime is linked in), as long as no
-  feature newer than the driver is used. A failure shows at once in `start-nibbler.sh --plan` or at the start.
+**The first report** ([issue #6](https://github.com/HelgeMagnusKeck/Nibbler/issues/6), one run): a Dell GB10 with
+DGX OS 7.5.0 (kernel 7.0.0-1027-nvidia, MemTotal 121.6 GiB, CmaTotal 0). The driver was updated by hand to
+620.73.04 with CUDA 13.5 from NVIDIA's CUDA apt repository (`nvidia-driver-620-open`, `cuda-toolkit-13-5`), since
+the DGX Dashboard did not offer them; Secure Boot had to be off for the driver to load. Server 0.4.5 with the
+installer's defaults (8 slots, 196,608 tokens of context):
+
+- the start said `unified memory`; no CMA limit; the `O_DIRECT` reads went straight into pinned memory, with no
+  bounce buffer;
+- the plan: a 40.24 GiB device block and 25.07 GiB pinned, of 116 GiB free;
+- load 14.3 s, start-up 17.8 s;
+- `spark-check.py`: all 8 checks passed. Writing C++ (1,024 tokens) 176.0 tok/s with 51 % of the drafts taken;
+  reading 4K 5,760 and 32K 5,846 tok/s; four requests at once 375 tok/s in all; pictures work;
+- Ctrl+C stopped the server cleanly (`nibbler: stopping`); `start-nibbler.sh --service` said it was ready after
+  18 s, and `stop-nibbler.sh` stopped it, with 118.0 of 122 GB available afterwards;
+- with `listen` set to `0.0.0.0` the 0.4.5 script still printed only `Dashboard: http://127.0.0.1:8085/`. It now
+  also prints the address for other machines (see [Use](#use)).
+
+**Before the driver update** the machine was as it came: DGX OS 7.5.0 (build 2026-03-23), kernel 7.0.0-1025-nvidia,
+driver 580.178.04 with CUDA 13.0, MemTotal 127,533,140 kB, CmaTotal 0. The DGX Dashboard lags behind the driver
+versions NVIDIA supports, so it offered nothing newer. The 0.4.5 installer only warned (`[warn] NVIDIA driver:
+580.178.04, CUDA 13.0, older than the CUDA 13.5 Nibbler is built with`, with `sudo apt update && sudo apt
+full-upgrade` as the fix), and its last check said `[ok] nibbler --plan: the server would start`. The server then
+refused to start, with the message written for Windows ("Update the NVIDIA driver to 616.41 or later ...
+NVIDIA app > Drivers") inside "the vision tower did not start", and the hint to start with `--no-vision`, which
+would have failed the same way. Since then (0.4.6): the Linux version is built with CUDA 13.0, which the stock driver
+580 runs; on a driver for an older CUDA than the build's the installer fails the driver check and names the driver to
+install; `--plan` checks the driver too (without opening a CUDA context) and says the server would not start; and the
+server checks the GPU before the vision tower, so the message reads, for example, `nibbler: the NVIDIA driver is too
+old: it supports CUDA 12.9, this build needs CUDA 13.0. Install an NVIDIA driver for CUDA 13.0 or newer ...`, with no
+`--no-vision` hint.
+
+**The second report** ([issue #6](https://github.com/HelgeMagnusKeck/Nibbler/issues/6), a different owner): an ASUS
+Ascent GX10 on the stock driver 580.142 (CUDA 13.0). The prebuilt 0.4.4 refused to start there, as it should for a
+CUDA 13.5 build. Built from source with CUDA 13.0 (nvcc 13.0.88) and DGX OS's GCC 13.3 (`NIBBLER_CXX=g++`), the
+first prompt stopped with an illegal instruction: the same ptxas 13.0 fault 0.4.6 works around (no L2 cache hint on
+`cp.async` below CUDA 13.5), found on their own with `compute-sanitizer` and fixed the same way. Server 0.4.5 with that
+change, RadixArk's checkpoint, 196,608 tokens of context, 8 slots:
+
+- the start said `driver 13000, runtime 13000`; the kernel tests gdn, qsa, hc, prod and moe passed (head and ple need
+  `NIBBLER_MODEL_DIR` pointed at RadixArk's checkpoint, see the [test page](linux-spark-tests.md));
+- `spark-check.py`: all checks passed. Writing C++ 194.6 tok/s with 58 % of the drafts taken; think then answer
+  287.8 tok/s; reading 4K 6,226 and 32K 6,282 tok/s; four requests at once 374 tok/s in all; a picture's 281 tokens
+  in 108 ms;
+- load 46 s at 0.97 GB/s with `O_DIRECT`, from a disk slower than the internal NVMe;
+- against vLLM on the same machine with the same weights (their own runs, 0.4.4 built with CUDA 13.0; vLLM with
+  MTP-3): one request writing 216 against 87 tok/s, 8 agents at once 503 against 300 tok/s, a 24K-token prompt read in
+  3.7 against 4.4 s, and the same score on their graded question set (71 of 72).
+
+What to look at:
+
+- **The driver.** DGX OS 7 ships driver 580 with CUDA 13.0, and since 0.4.6 Nibbler is built with CUDA 13.0 for it
+  (see [Requirements](#requirements)). On an older driver the server refuses to start with a message that says so
+  (its own check: the driver must support the CUDA runtime it was built with), and the installer stops. First report:
+  0.4.5, built with CUDA 13.5, ran on 620.73.04 (updated by hand, Secure Boot off); on the stock 580.178.04 it
+  refused, as it should for that build, though with the Windows wording and too late (see above). Second report: an
+  own CUDA 13.0 build of 0.4.5 with 0.4.6's compiler fix ran on the stock 580.142, all checks passed. The 0.4.6
+  package itself has not been run on a DGX Spark yet: a report from a Spark on the stock driver is welcome.
 - **Memory.** The first log line of a start says `unified memory` and prints both what CUDA calls free and
   `/proc/meminfo`'s MemAvailable; the plan uses the second (CUDA counts the page cache as used there). Under WSL the
-  line says `not unified`. If a Spark says `not unified`, the detection is wrong.
+  line says `not unified`. If a Spark says `not unified`, the detection is wrong. First report: `unified memory`.
 - **Loading.** The start's `load read path:` line should say `O_DIRECT` (the weights then leave nothing in the page
-  cache). The NVMe can read about 11 GiB/s; a load should take seconds, not the minutes it takes under WSL.
+  cache). The NVMe can read about 11 GiB/s; a load should take seconds, not the minutes it takes under WSL. First
+  report: load 14.3 s, start-up 17.8 s. Second report: 46 s at 0.97 GB/s from a slower disk.
 - **Pinned memory.** Whether the kernel reserves a large CMA area (`CmaTotal` in `/proc/meminfo`), which pinned
   memory cannot use, and whether `O_DIRECT` reads go straight into CUDA's pinned memory (if not, the load report names
-  the stand-in it took).
+  the stand-in it took). First report: CmaTotal 0, and straight into pinned memory.
 - **Speed.** The DGX Spark's memory runs at 8533 MT/s (273 GB/s), the laptop's at 9400 MT/s: decode, which is bound
   by memory reads, is expected to be somewhat slower there, prompt reading maybe faster (140 W against the laptop's
-  45-80 W). Nothing was measured.
+  45-80 W). First report: the numbers above, one run of `spark-check.py`; its tests differ from the README's
+  benchmark, so they do not compare one to one with the laptop's.
 - **Staying awake.** A DGX Spark without a monitor, at the login screen, may suspend after about 20 minutes
   (reported by users): switch that off in the system's power settings if the server should stay reachable.
-- **Building there.** DGX OS's own GCC is 13; `build.sh` needs `g++-14` (`sudo apt install g++-14`). A program built
+- **Building there.** DGX OS's own GCC is 13; `build.sh` uses `g++-14` (`sudo apt install g++-14`), which is what
+  the project builds and tests with. One user built it with GCC 13.3 too (`NIBBLER_CXX=g++ ./build.sh ...`). A program built
   on the laptop runs on the Spark: the laptop's CPU features are a subset of the Spark's (same chip).
 
 ## Differences from Windows
@@ -237,7 +326,7 @@ What a user sees:
 | Start, stop | Start Menu shortcuts; the server in a window of its own, its output also in `logs\` | `start-nibbler.sh`, `stop-nibbler.sh`; in the terminal, or as a systemd user service with its output in the journal |
 | Start by itself | a shortcut in the Startup folder, at sign-in | the systemd user service, with the user session; at boot with lingering |
 | Stopping | the process is ended | SIGTERM: the server ends its requests and exits with 0 |
-| Nibbler App | installs, starts and configures the server | none |
+| Nibbler App | installs, starts and configures the server | the same, App 0.3.3 or newer (Linux arm64) |
 | Pictures | yes | yes |
 | Video | with FFmpeg 8.1 on the PATH | with FFmpeg on the PATH; Ubuntu's 6.1 gives frames that differ by up to 3 levels |
 | `--model-dir`, `--source`, `--checkpoint`, `settings.json` | the same meaning on both | |

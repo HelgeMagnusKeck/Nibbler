@@ -270,14 +270,44 @@ $style = if ($Minimized) { 'Minimized' } else { 'Normal' }
 $proc = Start-Process $shell -ArgumentList '-NoProfile', '-NoExit', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $enc -WindowStyle $style -PassThru
 
 # ---- Wait until it answers ----------------------------------------------------
+# The listen address as the host of a URL on this machine: the loopback for the addresses that take every interface
+# (0.0.0.0, "::") and for localhost; any other address is the only one the server answers on, so it is asked itself.
+$pollHost = if ($Listen -in '', '0.0.0.0', '::', 'localhost') { '127.0.0.1' } elseif ($Listen -like '*:*') { "[$Listen]" } else { $Listen }
+# This machine's address for other machines: the first IPv4 address of an adapter that is up and not the loopback,
+# one with a default gateway (the network the other machines are on) before virtual ones without. An IP, not the
+# computer's name: without an API key the server answers host names only through allowedHosts.
+function Get-LanAddress {
+    $found = @()
+    foreach ($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        if ($nic.OperationalStatus -ne 'Up' -or $nic.NetworkInterfaceType -eq 'Loopback') { continue }
+        $ip = $nic.GetIPProperties()
+        $gateway = @($ip.GatewayAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' -and "$($_.Address)" -ne '0.0.0.0' }).Count -gt 0
+        foreach ($u in $ip.UnicastAddresses) {
+            if ($u.Address.AddressFamily -eq 'InterNetwork' -and -not "$($u.Address)".StartsWith('169.254.')) {
+                $found += [pscustomobject]@{ Address = "$($u.Address)"; Gateway = $gateway }
+            }
+        }
+    }
+    $pick = @($found | Where-Object Gateway) + @($found | Where-Object { -not $_.Gateway }) | Select-Object -First 1
+    if ($pick) { return $pick.Address }
+    return ''
+}
 $t0 = Get-Date
 while (((Get-Date) - $t0).TotalSeconds -lt $WaitSec) {
     Start-Sleep -Milliseconds 500
     try {
-        $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 "http://127.0.0.1:$Port/health"
+        $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 "http://${pollHost}:$Port/health"
         if ($r.StatusCode -eq 200) {
             Write-Host ("Nibbler is ready on port {0} after {1:N0} s." -f $Port, ((Get-Date) - $t0).TotalSeconds) -ForegroundColor Green
-            Write-Host "Dashboard: http://127.0.0.1:$Port/"
+            Write-Host "Dashboard: http://${pollHost}:$Port/"
+            if ($Listen -in '0.0.0.0', '::') {
+                $lan = Get-LanAddress
+                if ($lan) { Write-Host "From other machines: http://${lan}:$Port/" }
+            }
+            $keyed = [bool]$ApiKey -or $serverArgs -match '(^|\s)--api-key\s'
+            if (-not $keyed -and $Listen -notin '', 'localhost', '::1' -and -not $Listen.StartsWith('127.')) {
+                Write-Host 'No API key is set: anyone on your network can use this server. Set "apiKey" in settings.json.' -ForegroundColor Yellow
+            }
             exit 0
         }
     } catch { }

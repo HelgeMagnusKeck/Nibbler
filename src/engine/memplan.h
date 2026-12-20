@@ -101,6 +101,14 @@ struct PoolPlan {
 
 PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a);
 
+// The machine as a start would find it once the server it replaces has stopped (--plan while a nibbler server
+// listens on the same port: the Nibbler app's memory preview asks with the server loaded). That server's memory is
+// free again: `device` its bytes in the share (Windows' Dedicated Usage of the process), `shared` the Windows RAM it
+// maps for the GPU (Shared Usage: its pinned memory, and any of its block that spilled out of the share), which comes
+// back as free RAM too, as does `ram`, the rest of its resident RAM. Unified memory: all three come out of the one
+// pool. Never below zero in use, never more free RAM than there is; a figure that is not known (0) stays unknown.
+SystemMemory without_server(const SystemMemory& m, uint64_t device, uint64_t shared, uint64_t ram = 0);
+
 ShareAdvice share_advice(const SystemMemory& m, double device_need, double pinned_need);
 
 // The sentence that says how to change the share in the NVIDIA app, with the numbers of `advice`; empty when the

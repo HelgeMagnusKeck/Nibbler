@@ -659,10 +659,16 @@ __device__ __forceinline__ void st8_hint(void* p, uint2 v, uint64_t pol) {
     asm volatile("st.global.L2::cache_hint.v2.b32 [%0], {%1,%2}, %3;" ::"l"(p), "r"(v.x), "r"(v.y), "l"(pol) : "memory");
 }
 // 8 bytes by cp.async (.ca: the only form below 16 bytes) with an L2 eviction policy.
+// (Below CUDA 13.5 without the hint: FP4_HC_CP_ASYNC_HINT, device.cuh.)
 __device__ __forceinline__ void cp_async8_hint(void* smem, const void* gmem, uint64_t pol) {
+#if FP4_HC_CP_ASYNC_HINT
     asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 8, %2;" ::"r"((uint32_t)__cvta_generic_to_shared(smem)),
                  "l"(gmem), "l"(pol)
                  : "memory");
+#else
+    (void)pol;
+    cp_async8(smem, gmem);
+#endif
 }
 
 template <bool E4, bool R16, int F = 0>

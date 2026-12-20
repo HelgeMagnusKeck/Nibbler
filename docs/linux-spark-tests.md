@@ -5,8 +5,24 @@ tested under WSL 2 on a laptop with the same chip (the RTX Spark N1X): there eve
 are the same as under Windows, bit for bit. What only a real DGX Spark can show is listed below. If you have one,
 this page takes you through a first run and tells you what to send back.
 
-**Time:** about an hour, most of it the 45 GB model download. **Needs:** a DGX Spark with DGX OS 7, 50 GB of free disk
-space, the internet, no `sudo`. Nothing is installed system-wide, and `uninstall.sh` removes everything again.
+**Time:** about an hour, most of it the 45 GB model download. **Needs:** a DGX Spark with DGX OS 7 and its stock
+NVIDIA driver 580 or newer (CUDA 13.0; see [section 2](#2-install)), 50 GB of free disk space, the internet, no
+`sudo` for Nibbler itself. Nothing is installed system-wide, and `uninstall.sh` removes everything again.
+
+**The first report** ([issue #6](https://github.com/HelgeMagnusKeck/Nibbler/issues/6), one run on a Dell GB10, DGX
+OS 7.5.0, driver 620.73.04 / CUDA 13.5, server 0.4.5 with the installer's defaults: 8 slots, 196,608 tokens of
+context): unified memory detected, no CMA limit, `O_DIRECT` straight into pinned memory; plan 40.24 GiB block +
+25.07 GiB pinned of 116 GiB free; load 14.3 s, start-up 17.8 s; `spark-check.py` passed all 8 checks, writing C++
+176.0 tok/s (51 % of drafts taken), reading 4K / 32K 5,760 / 5,846 tok/s, four at once 375 tok/s, pictures work.
+Ctrl+C stopped it cleanly; `--service` was ready after 18 s and `stop-nibbler.sh` worked (118.0 of 122 GB available
+afterwards). Before that, on the machine as it came (DGX OS 7.5.0, kernel 7.0.0-1025-nvidia, driver 580.178.04 /
+CUDA 13.0; the DGX Dashboard offered nothing newer), the 0.4.5 installer only warned about the driver and its plan
+said the server would start, and the server then refused with the Windows wording of its driver message. Both are
+fixed since, and since 0.4.6 the Linux version is built with CUDA 13.0, which the stock driver 580 runs (see
+[section 2](#2-install)). More reports are still welcome: a Spark on the stock driver, other machines and settings
+above all.
+The details:
+[docs/linux.md](linux.md#the-first-run-on-a-dgx-spark).
 
 **Nothing is sent anywhere by itself.** You copy the outputs into a report yourself (see
 [What to send back](#what-to-send-back)). Read them before you post them: the start log names folders, and so your
@@ -40,8 +56,23 @@ The installer checks the machine first, then downloads the model files and check
 when it asks about starting Nibbler by itself (you can turn that on later). Its last lines are the server's own
 memory plan (`nibbler --plan`).
 
-**Look for:** a warning about the driver's CUDA version. Nibbler is built with CUDA 13.5; DGX OS 7 ships a driver for
-CUDA 13.0. Whether that works is the most important open question: please report it either way.
+**The driver.** Since 0.4.6 Nibbler for Linux is built with CUDA 13.0, which DGX OS 7's stock driver 580 runs: no
+driver upgrade by hand, no change to Secure Boot. A newer driver runs it too. `nvidia-smi | head -4` shows
+`CUDA Version: 13.0` or newer. On a driver for an older CUDA the server refuses to start (its own check: the driver
+must support the CUDA runtime the program was built with), and the installer stops with a failed driver check that
+names the driver to install. One owner built 0.4.5 with CUDA 13.0 and the compiler fix 0.4.6 carries and ran it on
+the stock driver 580.142 with all checks passing; the 0.4.6 package itself has not been run on a DGX Spark yet: your
+report is the first that can show it.
+
+The first report shows what 0.4.5 did on the stock driver (580.178.04, CUDA 13.0, kernel 7.0.0-1025-nvidia): the
+installer only warned, with `sudo apt update && sudo apt full-upgrade` as the fix, its last check said `[ok] nibbler --plan: the server would start`, and the server refused with the message written for
+Windows ("Update the NVIDIA driver to 616.41 or later ... NVIDIA app > Drivers", inside "the vision tower did not
+start ... start with --no-vision"). The DGX Dashboard lags behind the driver versions NVIDIA supports, so the owner
+updated the driver by hand to 620.73.04 (CUDA 13.5) from NVIDIA's CUDA apt repository, with Secure Boot off, and 0.4.5
+ran; that still works, since a newer driver runs older CUDA. Since then the build needs only CUDA 13.0; on a driver
+for an older CUDA the installer fails the driver check, `start-nibbler.sh --plan` says the server would not start
+(`"ok": false` with the driver message), and the server says `nibbler: the NVIDIA driver is too old: ... Install an
+NVIDIA driver for CUDA 13.0 or newer ...` before anything else.
 
 ## 3. What a start would take
 
@@ -103,11 +134,16 @@ Press **Ctrl+C** in the first terminal. The server should finish within a few se
 `nibbler-start.log` and `echo ${PIPESTATUS[0]}` (exit code 0 expected) go into the report. Then the background way:
 
 ```bash
-~/.local/share/nibbler/start-nibbler.sh --service     # waits until the server answers
+~/.local/share/nibbler/start-nibbler.sh --service     # waits until the server answers, then prints the dashboard
 python3 -I spark-check.py --quick
 ~/.local/share/nibbler/stop-nibbler.sh
 journalctl --user -u nibbler.service --no-pager | tail -20
 ```
+
+With `"listen": "0.0.0.0"` in `settings.json`, `--service` prints, after `Dashboard: http://127.0.0.1:8085/`, the
+address other machines use (`From other machines: http://<address>:8085/`, the first IPv4 address of
+`hostname -I`) and, while `apiKey` is empty, a reminder to set one. With one specific address in `listen` it waits
+for the server at that address.
 
 ## 7. Optional: staying awake
 
@@ -121,8 +157,8 @@ For those who want to dig deeper. It needs `sudo` for the compilers:
 
 ```bash
 sudo apt install g++-14 cmake ninja-build libcurl4-openssl-dev
-# CUDA 13.5's compiler and headers, from NVIDIA's repository for ubuntu2404/sbsa:
-sudo apt install cuda-minimal-build-13-5 cuda-cccl-13-5
+# CUDA 13.0's compiler and headers, from NVIDIA's repository for ubuntu2404/sbsa:
+sudo apt install cuda-minimal-build-13-0 cuda-cccl-13-0
 git clone https://github.com/HelgeMagnusKeck/Nibbler.git && cd Nibbler
 ./build.sh main all                       # about 15-30 minutes; binaries in build/main/bin
 ```
@@ -131,6 +167,7 @@ Then, with the model files of the installation:
 
 ```bash
 export NIBBLER_MODELS=~/.local/share/nibbler/models
+export NIBBLER_MODEL_DIR=<RadixArk checkpoint folder>   # only if you have it: kern_head and kern_ple compare with its shards
 b=build/main/bin
 for t in json_tests net_tests media_tests text_tests chat_tests server_tests; do $b/$t > $t.log 2>&1; echo "$t: exit $?"; done
 tools/gpu.sh $b/probe 2048 | tee probe.log          # memory and launch speeds of this machine

@@ -32,6 +32,12 @@ function Ask([string]$Question, [bool]$Default) {
     if ([string]::IsNullOrWhiteSpace($a)) { return $Default }
     return $a.Trim().ToLowerInvariant().StartsWith('y')
 }
+# The address a server listens on as the host of a URL on this machine, as start-nibbler.ps1's $pollHost: the loopback
+# for the addresses that take every interface (0.0.0.0, "::") and for localhost; any other address is the only one the
+# server answers on, so it is asked itself
+function Get-UrlHost([string]$Listen) {
+    if ($Listen -in '', '0.0.0.0', '::', 'localhost') { '127.0.0.1' } elseif ($Listen -like '*:*') { "[$Listen]" } else { $Listen }
+}
 function Test-Install([string]$Dir) {
     (Test-Path -LiteralPath (Join-Path $Dir 'settings.json')) -or (Test-Path -LiteralPath (Join-Path $Dir 'bin\nibbler.exe'))
 }
@@ -48,13 +54,22 @@ Say "Removing Nibbler from $TargetFull" White
 # ---- Stop the server (every nibbler.exe of this installation) ----------------------------------------------------
 $exe = Join-Path $TargetFull 'bin\nibbler.exe'
 $procs = @(Get-Process nibbler -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -eq $exe })
+# /slots wants the API key when settings.json has one
+$headers = @{}
+try {
+    $key = (Get-Content -Raw -LiteralPath (Join-Path $TargetFull 'settings.json') -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).apiKey
+    if ($key) { $headers['Authorization'] = "Bearer $key" }
+} catch { }
 foreach ($p in $procs) {
-    $ports = @(Get-NetTCPConnection -State Listen -OwningProcess $p.Id -ErrorAction SilentlyContinue | ForEach-Object { $_.LocalPort } | Sort-Object -Unique)
+    # one listening socket per port: its address is where the server answers (a LAN address: not on 127.0.0.1)
+    $sockets = @(Get-NetTCPConnection -State Listen -OwningProcess $p.Id -ErrorAction SilentlyContinue | Sort-Object LocalPort -Unique)
+    $ports = @($sockets | ForEach-Object { $_.LocalPort })
     $busy = 0
-    foreach ($port in $ports) {
+    foreach ($c in $sockets) {
         # through a variable: Invoke-RestMethod hands the whole JSON array on as one object, and is_processing of an
         # array of slots is a non-empty list (true) even when every slot is idle
-        try { $slots = Invoke-RestMethod -TimeoutSec 3 "http://127.0.0.1:$port/slots"; $busy += @($slots | Where-Object { $_.is_processing }).Count } catch { }
+        $url = "http://{0}:{1}/slots" -f (Get-UrlHost "$($c.LocalAddress)"), $c.LocalPort
+        try { $slots = Invoke-RestMethod -TimeoutSec 3 -Headers $headers $url; $busy += @($slots | Where-Object { $_.is_processing }).Count } catch { }
     }
     if ($busy -and -not $Force) {
         if (-not (Ask ("Nibbler (PID {0}) is working on {1} request(s). Stop it anyway?" -f $p.Id, $busy) $false)) {

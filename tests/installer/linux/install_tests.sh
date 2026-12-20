@@ -1,8 +1,8 @@
 #!/bin/bash
 # install_tests.sh - the Linux installer end to end: the real scripts of installer/linux install a stand-in package
 # (a script as bin/nibbler, model files of a few KB) into folders under /tmp, start, stop and remove it. No GPU and
-# no network: the downloads come from fake_hub.py on 127.0.0.1 (NIBBLER_HF_BASE), and nvidia-smi, systemctl and
-# loginctl are stand-ins on the PATH, so no real service is touched. HOME is a folder of the test.
+# no network: the downloads come from fake_hub.py on 127.0.0.1 (NIBBLER_HF_BASE), and nvidia-smi, systemctl,
+# loginctl and hostname -I are stand-ins on the PATH, so no real service is touched. HOME is a folder of the test.
 #   bash tests/installer/linux/install_tests.sh [--keep]      (--keep: leave the work folder for a look)
 set -euo pipefail
 
@@ -60,9 +60,9 @@ start_hub() {   # root, then fake_hub.py's options
     NIBBLER_HF_BASE=http://127.0.0.1:$(cat "$port_file")
     export NIBBLER_HF_BASE
 }
-wait_health() {   # port; 0 when the server answers within 10 s
+wait_health() {   # port, the address (127.0.0.1); 0 when the server answers within 10 s
     for _ in $(seq 100); do
-        if curl -fsS -m 2 -o /dev/null "http://127.0.0.1:$1/health" 2> /dev/null; then return 0; fi
+        if curl -fsS -m 2 -o /dev/null "http://${2:-127.0.0.1}:$1/health" 2> /dev/null; then return 0; fi
         sleep 0.1
     done
     return 1
@@ -79,10 +79,12 @@ export FAKE_LOG=$WORK/systemctl.log
 UNIT=$HOME/.config/systemd/user/nibbler.service
 cat > "$WORK/fakebin/nvidia-smi" <<'EOF'
 #!/bin/bash
-# a GPU as nvidia-smi names one; FAKE_GPU and FAKE_CUDA for another machine
+# a GPU as nvidia-smi names one (DGX OS 7's stock driver 580, CUDA 13.0); FAKE_GPU, FAKE_DRIVER and FAKE_CUDA for
+# another machine
+drv=${FAKE_DRIVER:-580.95.05}
 case "$*" in
-    *--query-gpu=*) echo "${FAKE_GPU:-NVIDIA GB10, 12.1, 580.95.05}" ;;
-    *) echo "| NVIDIA-SMI 580.95.05    Driver Version: 580.95.05    CUDA Version: ${FAKE_CUDA:-13.5}     |" ;;
+    *--query-gpu=*) echo "${FAKE_GPU:-NVIDIA GB10, 12.1, $drv}" ;;
+    *) echo "| NVIDIA-SMI $drv    Driver Version: $drv    CUDA Version: ${FAKE_CUDA:-13.0}     |" ;;
 esac
 EOF
 cat > "$WORK/fakebin/systemctl" <<'EOF'
@@ -95,13 +97,28 @@ case "$*" in
     '--user enable nibbler.service') mkdir -p "$wants"; ln -sf ../nibbler.service "$wants/nibbler.service" ;;
     '--user disable nibbler.service' | '--user disable --now nibbler.service') rm -f "$wants/nibbler.service" ;;
     '--user show nibbler.service -p MainPID --value') echo 0 ;;
-    '--user is-active nibbler.service') echo inactive; exit 3 ;;
+    # with FAKE_SERVICE (a start script) "start" runs it in the background as systemd would, its PID in
+    # FAKE_SERVICE_PID; the service is active while that process lives
+    '--user start nibbler.service')
+        if [ -n "${FAKE_SERVICE:-}" ]; then
+            setsid "$FAKE_SERVICE" > "$FAKE_SERVICE_PID.out" 2>&1 < /dev/null &
+            echo $! > "$FAKE_SERVICE_PID"
+        fi ;;
+    '--user is-active nibbler.service')
+        if [ -n "${FAKE_SERVICE_PID:-}" ] && kill -0 "$(cat "$FAKE_SERVICE_PID" 2> /dev/null)" 2> /dev/null; then echo active; exit 0; fi
+        echo inactive; exit 3 ;;
 esac
 exit 0
 EOF
 cat > "$WORK/fakebin/loginctl" <<'EOF'
 #!/bin/bash
 echo "${FAKE_LINGER:-no}"
+EOF
+cat > "$WORK/fakebin/hostname" <<'EOF'
+#!/bin/bash
+# this machine's addresses as "hostname -I" lists them (documentation addresses, an IPv6 one first); else the real one
+if [ "$*" = -I ]; then echo "${FAKE_IPS:-2001:db8::7 192.0.2.7 }"; exit 0; fi
+exec /bin/hostname "$@"
 EOF
 chmod +x "$WORK/fakebin"/*
 export PATH=$WORK/fakebin:$PATH
@@ -126,7 +143,7 @@ PKG=$WORK/package
 mkdir -p "$PKG/bin"
 cp "$REPO"/installer/linux/{install.sh,uninstall.sh,start-nibbler.sh,stop-nibbler.sh,INSTALL.txt} "$PKG/"
 cp "$REPO/installer/THIRD-PARTY-NOTICES.md" "$REPO/LICENSE" "$PKG/"
-echo '{"name": "Nibbler", "version": "0.0.0", "commit": "test", "glibc": "2.17", "cuda": "13.5", "bin": ["nibbler"]}' > "$PKG/package.json"
+echo '{"name": "Nibbler", "version": "0.0.0", "commit": "test", "glibc": "2.17", "cuda": "13.0", "bin": ["nibbler"]}' > "$PKG/package.json"
 python3 -I - "$HUB" > "$PKG/models.json" <<'EOF'
 import hashlib, json, os, sys
 hub = sys.argv[1]
@@ -144,7 +161,8 @@ json.dump({'format': 1, 'files': radix + others, 'checkpoints': {'dir': cp, 'def
     {'id': 'nvidia', 'name': 'NVIDIA', 'repo': 'example/nvidia', 'detail': '', 'files': nvidia},
     {'id': 'radixark', 'name': 'RadixArk', 'repo': 'example/radix', 'detail': '', 'files': radix}]}}, sys.stdout, indent=1)
 EOF
-# bin/nibbler: answers --plan, else serves /health and /slots on --port until SIGTERM, which it says and obeys
+# bin/nibbler: answers --plan, else serves /health and /slots on --host and --port until SIGTERM, which it says and
+# obeys; with --api-key, /slots wants the key as the real server does
 cat > "$PKG/bin/nibbler" <<'EOF'
 #!/usr/bin/python3
 import http.server, json, os, signal, sys
@@ -157,6 +175,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
         if self.path == '/health': data = b'{"status":"ok"}'
+        elif self.path == '/slots' and '--api-key' in args and self.headers.get('Authorization') != 'Bearer ' + args[args.index('--api-key') + 1]:
+            self.send_response(401); self.send_header('Content-Length', '0'); self.end_headers(); return
         elif self.path == '/slots':
             data = json.dumps([{'id': 0, 'is_processing': os.path.exists(busy), 'state': 'decode', 'generated': 12},
                                {'id': 1, 'is_processing': False, 'state': 'idle', 'generated': 0}]).encode()
@@ -168,7 +188,7 @@ def stop(signum, frame):
 signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
 print('nibbler: stand-in, NIBBLER_PROMPT_K8=%s, arguments: %s' % (os.environ.get('NIBBLER_PROMPT_K8'), ' '.join(args)), flush=True)
-http.server.HTTPServer(('127.0.0.1', int(args[args.index('--port') + 1])), Handler).serve_forever()
+http.server.HTTPServer((args[args.index('--host') + 1], int(args[args.index('--port') + 1])), Handler).serve_forever()
 EOF
 chmod +x "$PKG/bin/nibbler"
 
@@ -186,10 +206,17 @@ stop_hub
 FAKE_GPU='NVIDIA GeForce RTX 5090, 12.0, 580.95.05' run bash "$PKG/install.sh" --target "$A" --unattended --min-disk-gb 0.001 --min-ram-gb 1
 expect 'another GPU than the GB10 or N1X stops the install' '[ "$CODE" = 1 ] && has "$OUT" "[FAIL] NVIDIA GPU: found: NVIDIA GeForce RTX 5090 (12.0)"'
 expect 'and nothing was written' 'has "$OUT" "nothing was changed" && [ ! -e "$A" ]'
-FAKE_CUDA=12.9 run bash "$PKG/install.sh" --target "$A" --unattended --min-disk-gb 0.001 --min-ram-gb 1
-expect 'a driver for an older CUDA stops it too' '[ "$CODE" = 1 ] && has "$OUT" "[FAIL] NVIDIA driver: 580.95.05, CUDA 12.9" && [ ! -e "$A" ]'
+FAKE_DRIVER=575.57.08 FAKE_CUDA=12.9 run bash "$PKG/install.sh" --target "$A" --unattended --min-disk-gb 0.001 --min-ram-gb 1
+expect 'a driver for an older CUDA than the build'"'"'s 13.0 stops it too; the line names 580' '[ "$CODE" = 1 ] && has "$OUT" "[FAIL] NVIDIA driver: 575.57.08, CUDA 12.9; Nibbler is built with CUDA 13.0 and needs the NVIDIA driver 580 or newer (CUDA 13.0)" && has "$OUT" "DGX OS 7 already ships it" && [ ! -e "$A" ]'
+# a package built with CUDA 13.5 (CUDA_DIR) needs R620: the stock driver 580 fails its check
+PKG135=$WORK/package-cuda135
+cp -r "$PKG" "$PKG135"
+sed 's/"cuda": "13.0"/"cuda": "13.5"/' "$PKG/package.json" > "$PKG135/package.json"
+run bash "$PKG135/install.sh" --target "$A" --unattended --min-disk-gb 0.001 --min-ram-gb 1
+expect 'a build made with CUDA 13.5 fails on driver 580 and names R620' '[ "$CODE" = 1 ] && has "$OUT" "[FAIL] NVIDIA driver: 580.95.05, CUDA 13.0; Nibbler is built with CUDA 13.5 and needs the NVIDIA driver R620 or newer (CUDA 13.5)" && has "$OUT" "nvidia-driver-620-open" && [ ! -e "$A" ]'
 run bash "$PKG/install.sh" --target "$A" --unattended --min-disk-gb 0.001 --min-ram-gb 100000
 expect 'too little memory stops it; the line says where the GPU'"'"'s memory comes from' '[ "$CODE" = 1 ] && has "$OUT" "[FAIL] Memory:" && { has "$OUT" "no GPU memory share to set" || has "$OUT" "WSL:"; }'
+expect 'DGX OS 7'"'"'s stock driver 580 (CUDA 13.0) passes the driver check of a CUDA 13.0 build' 'has "$OUT" "[ok]   NVIDIA driver: 580.95.05, CUDA 13.0 (Nibbler is built with CUDA 13.0)"'
 run bash "$PKG/install.sh" --target "$A" --unattended --min-ram-gb 1 --min-disk-gb 100000000
 expect 'too little disk space stops it' '[ "$CODE" = 1 ] && has "$OUT" "[FAIL] Free disk space:" && has "$OUT" "--target <folder>"'
 run bash "$PKG/install.sh" --help
@@ -198,12 +225,12 @@ expect '--help prints the options' '[ "$CODE" = 0 ] && has "$OUT" "--model-dir" 
 # ---- B: a first install from the hub, with a download that breaks off ----------------------------------------------------
 echo 'B: a first install; the download of the shard breaks off after 1000 bytes'
 start_hub "$HUB" --cut "example/nvidia/$SHARD:1000"
-FAKE_CUDA=13.2 install "$A"
+FAKE_DRIVER=575.57.08 FAKE_CUDA=12.9 install "$A"
 expect 'the installer ends with 1 and names the file' '[ "$CODE" = 1 ] && has "$OUT" "1 model file(s) are missing or wrong: $CP/$SHARD"'
 expect 'it says how to go on' 'has "$OUT" "curl stopped (exit 18) with 1000 of 11700 bytes; run the installer again to resume"'
 expect 'the part that came is kept' '[ "$(stat -c %s "$A/models/$CP/$SHARD.part")" = 1000 ] && [ ! -e "$A/models/$CP/$SHARD" ]'
 expect 'the other files are in place' 'same "$A/models/dflash2/model.safetensors" "$HUB/example/drafter/model.safetensors" && same "$A/models/$CP/tiktoken.model" "$NV/tiktoken.model"'
-expect 'the checks name the GPU; an older CUDA of the same generation is a warning' 'has "$OUT" "[ok]   NVIDIA GPU: NVIDIA GB10, compute capability 12.1" && has "$OUT" "[warn] NVIDIA driver: 580.95.05, CUDA 13.2"'
+expect 'the checks name the GPU; an older CUDA fails the driver check, and --force goes on' 'has "$OUT" "[ok]   NVIDIA GPU: NVIDIA GB10, compute capability 12.1" && has "$OUT" "[FAIL] NVIDIA driver: 575.57.08, CUDA 12.9" && has "$OUT" "going on because of --force"'
 expect 'the default checkpoint is NVIDIA' 'has "$OUT" "checkpoint NVIDIA (nvidia); another: install.sh --checkpoint <nvidia|radixark>"'
 install "$A"
 expect 'the next run ends with 0' '[ "$CODE" = 0 ] && has "$OUT" "5 model files kept, 1 fetched"'
@@ -212,6 +239,7 @@ expect 'the shard is whole and no .part is left' 'same "$A/models/$CP/$SHARD" "$
 expect 'the redirect of the hub was followed' 'grep -q "GET /example/nvidia/resolve/0000000/$SHARD" "$HUB_LOG"'
 expect 'the installed program'"'"'s --plan is asked at the end' 'has "$OUT" "[ok]   nibbler --plan: the server would start; it takes 27.0 GB of GPU memory and 22.8 GB of pinned memory (a 4.0 GB conversation cache)"'
 expect 'the program and the scripts are in place and can be run' '[ -x "$A/bin/nibbler" ] && [ -x "$A/start-nibbler.sh" ] && [ -x "$A/stop-nibbler.sh" ] && [ -x "$A/uninstall.sh" ] && [ -f "$A/models.json" ] && [ -f "$A/LICENSE" ]'
+expect 'the last lines name the dashboard on this machine, and nothing else for a server on the loopback' 'has "$OUT" "Dashboard: http://127.0.0.1:8085/" && ! has "$OUT" "From other machines" && ! has "$OUT" "No API key is set"'
 expect 'settings.json holds the defaults, the keys Windows has' '[ "$(python3 -I -c "import json, sys; print(json.load(open(sys.argv[1])) == {\"port\": 8085, \"ctx\": 196608, \"slots\": 8, \"listen\": \"127.0.0.1\", \"apiKey\": \"\"})" "$A/settings.json")" = True ]'
 
 # ---- C: a rerun keeps what is right ---------------------------------------------------------------------------------------
@@ -356,6 +384,10 @@ expect 'every key of settings.json becomes the option start-nibbler.ps1 gives it
 expect 'a W4 file that does not exist is a note, not an option' 'has "$OUT" "the W4 file /nowhere/dense.safetensors does not exist" && ! has "$OUT" "--w4-file"'
 install "$A"
 expect 'a rerun of the installer keeps the keys it does not know' '[ "$CODE" = 0 ] && [ "$(setting "$A" copyWide)" = 128 ] && [ "$(setting "$A" port)" = 8123 ] && has "$OUT" "settings.json: port 8123, context 524288, 4 slots, listening on 0.0.0.0, with an API key"'
+expect 'listening on 0.0.0.0, the last lines also give the address for other machines (the first IPv4 address)' 'has "$OUT" "Dashboard: http://127.0.0.1:8123/" && has "$OUT" "From other machines: http://192.0.2.7:8123/" && ! has "$OUT" "No API key is set"'
+python3 -I -c 'import json, sys; s = json.load(open(sys.argv[1])); s["apiKey"] = ""; json.dump(s, open(sys.argv[1], "w"))' "$A/settings.json"
+install "$A"
+expect 'without an API key they remind of it' '[ "$CODE" = 0 ] && has "$OUT" "From other machines: http://192.0.2.7:8123/" && has "$OUT" "No API key is set: anyone on your network can use this server. Set \"apiKey\" in settings.json."'
 echo '{"port": 80' > "$A/settings.json"
 run bash "$A/start-nibbler.sh" --print-only
 expect 'start-nibbler.sh refuses a settings.json that is not JSON' '[ "$CODE" = 1 ] && has "$OUT" "settings.json is not valid JSON"'
@@ -376,7 +408,7 @@ else
 fi
 install "$A" --autostart
 expect '--autostart enables it' '[ "$CODE" = 0 ] && grep -qx -- "--user enable nibbler.service" "$FAKE_LOG" && grep -qx -- "--user daemon-reload" "$FAKE_LOG" && has "$OUT" "enabled: Nibbler starts with your user session"'
-expect 'and says what lingering does, without turning it on' 'has "$OUT" "loginctl enable-linger" && has "$OUT" "The installer does not change that setting" && ! grep -q linger "$FAKE_LOG"'
+expect 'and says what lingering does and the command for it, without turning it on' 'has "$OUT" "sudo loginctl enable-linger \$USER" && has "$OUT" "The installer does not change that setting" && ! grep -q linger "$FAKE_LOG"'
 FAKE_LINGER=yes install "$A"
 expect 'a rerun keeps it enabled, and says so when lingering is on' '[ "$CODE" = 0 ] && has "$OUT" "enabled: Nibbler starts with your user session" && has "$OUT" "Lingering is on for"'
 install "$A" --no-autostart
@@ -416,15 +448,59 @@ expect 'stopping again says it is not running' '[ "$CODE" = 0 ] && has "$OUT" "N
 run bash "$A/start-nibbler.sh" --plan
 expect 'start-nibbler.sh --plan prints the server'"'"'s plan and starts nothing' '[ "$CODE" = 0 ] && has "$OUT" "\"ok\": true" && ! curl -fsS -m 1 -o /dev/null "http://127.0.0.1:$PORT/health" 2> /dev/null'
 
+# a server on a specific address (127.0.0.2 stands for a LAN address) does not answer on 127.0.0.1: stop-nibbler.sh
+# asks it where it listens
+set_listen() { python3 -I -c 'import json, sys; s = json.load(open(sys.argv[1])); s["listen"] = sys.argv[2]; json.dump(s, open(sys.argv[1], "w"))' "$A/settings.json" "$1"; }
+set_listen 127.0.0.2
+bash "$A/start-nibbler.sh" > "$WORK/server.out" 2>&1 &
+SERVER=$!
+READY=0
+if wait_health "$PORT" 127.0.0.2; then READY=1; fi
+expect 'listening on 127.0.0.2, the server answers there' '[ "$READY" = 1 ] && ! curl -fsS -m 1 -o /dev/null "http://127.0.0.1:$PORT/health" 2> /dev/null'
+touch "$A/busy"
+run bash "$A/stop-nibbler.sh"
+expect 'stop-nibbler.sh asks /slots on 127.0.0.2 and leaves the busy server' '[ "$CODE" = 1 ] && has "$OUT" "working on 1 request(s)" && kill -0 "$SERVER"'
+rm "$A/busy"
+run bash "$A/stop-nibbler.sh"
+SERVER_CODE=0
+wait "$SERVER" || SERVER_CODE=$?
+SERVER=''
+expect 'idle, it is stopped' '[ "$CODE" = 0 ] && has "$OUT" "Nibbler stopped; its memory is free." && [ "$SERVER_CODE" = 0 ]'
+set_listen 127.0.0.1
+
+# --service: the readiness check asks the address the server listens on
+service_start() {   # listen address, API key; starts through the stand-in systemctl, the server's PID in SERVER
+    python3 -I -c 'import json, sys; s = json.load(open(sys.argv[1])); s["listen"] = sys.argv[2]; s["apiKey"] = sys.argv[3]; json.dump(s, open(sys.argv[1], "w"))' "$A/settings.json" "$1" "$2"
+    FAKE_SERVICE=$A/start-nibbler.sh FAKE_SERVICE_PID=$WORK/service.pid run bash "$A/start-nibbler.sh" --service
+    SERVER=$(cat "$WORK/service.pid" 2> /dev/null || true)
+}
+service_stop() {   # the server of service_start, stopped by stop-nibbler.sh
+    local saved_out=$OUT saved_code=$CODE
+    bash "$A/stop-nibbler.sh" --force > /dev/null 2>&1 || true
+    for _ in $(seq 50); do if ! kill -0 "$SERVER" 2> /dev/null; then break; fi; sleep 0.1; done
+    SERVER='' OUT=$saved_out CODE=$saved_code
+}
+service_start 127.0.0.2 ''
+expect '--service with a specific address (127.0.0.2) waits for the server there and finds it ready' '[ "$CODE" = 0 ] && has "$OUT" "Nibbler is ready on port $PORT after" && has "$OUT" "Dashboard: http://127.0.0.2:$PORT/" && ! has "$OUT" "From other machines"'
+expect 'no API key reminder: 127.0.0.2 is on the loopback too' '! has "$OUT" "No API key is set"'
+service_stop
+service_start 0.0.0.0 'k'
+expect '--service on 0.0.0.0 asks 127.0.0.1 and names the address for other machines; with a key, no reminder' '[ "$CODE" = 0 ] && has "$OUT" "Dashboard: http://127.0.0.1:$PORT/" && has "$OUT" "From other machines: http://192.0.2.7:$PORT/" && ! has "$OUT" "No API key is set"'
+service_stop
+FAKE_IPS='2001:db8::7' service_start 0.0.0.0 'k'
+expect 'a machine with IPv6 addresses only gets the first in brackets' '[ "$CODE" = 0 ] && has "$OUT" "From other machines: http://[2001:db8::7]:$PORT/"'
+service_stop
+
 # ---- K: uninstall -------------------------------------------------------------------------------------------------------------
 echo 'K: uninstall'
 install "$A" --autostart
+set_listen 127.0.0.2   # the busy check asks the server on the address it listens on, with the key "k" of above
 touch "$A/busy"
 bash "$A/start-nibbler.sh" > "$WORK/server.out" 2>&1 &
 SERVER=$!
-wait_health "$PORT" || true
+wait_health "$PORT" 127.0.0.2 || true
 run bash "$A/uninstall.sh" --unattended
-expect 'unattended, a busy server is left and nothing is removed' '[ "$CODE" = 1 ] && has "$OUT" "Nothing was removed" && [ -x "$A/bin/nibbler" ] && kill -0 "$SERVER"'
+expect 'unattended, a busy server (on 127.0.0.2, with an API key) is left and nothing is removed' '[ "$CODE" = 1 ] && has "$OUT" "Nothing was removed" && [ -x "$A/bin/nibbler" ] && kill -0 "$SERVER"'
 : > "$FAKE_LOG"
 run bash "$A/uninstall.sh" --unattended --force
 SERVER_CODE=0

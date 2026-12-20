@@ -46,8 +46,6 @@ public:
 
     static Result<std::unique_ptr<TowerBackend>> open(const GpuTowerOptions& o) {
         static_assert(vision::kOut == kVisionWidth);
-        auto dev = gpu::start();
-        if (!dev) return std::unexpected(dev.error());
         std::unique_ptr<GpuTower> t(new GpuTower);
         auto st = gpu::Stream::create(0);   // normal priority; the engine's stream has the highest
         if (!st) return std::unexpected(st.error());

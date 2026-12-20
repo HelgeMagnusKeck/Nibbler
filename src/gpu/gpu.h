@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -48,8 +49,16 @@ struct DeviceInfo {
     bool unified_memory = false;                      // Linux: the first of the two cases; always false on Windows
 };
 
-// Call once, first, before any other CUDA call of the process. Fails unless the device is the N1X this engine
-// is built for (compute capability 12.1, integrated, can map host memory).
+// The driver's and the runtime's CUDA versions (cudaDriverGetVersion, cudaRuntimeGetVersion: 13050 = 13.5), and the
+// first of start()'s checks on them: a driver is there and supports this build's runtime. Creates no context, so
+// --plan can ask it (Engine::plan); the error is start()'s sentence for people.
+struct DriverVersions {
+    int driver = 0, runtime = 0;
+};
+Result<DriverVersions> check_driver();
+
+// Call once, first, before any other CUDA call of the process (check_driver() may come before it). Fails unless the
+// device is the N1X this engine is built for (compute capability 12.1, integrated, can map host memory).
 Result<DeviceInfo> start(const StartOptions& options = {});
 
 // The device found by start(); zeros before it.
@@ -66,6 +75,23 @@ struct MemoryCounters {
     uint64_t shared = 0;
 };
 Result<MemoryCounters> process_memory();
+
+// The nibbler server that listens on TCP `port`, another process than this one: a start on that port would replace
+// it, so --plan counts its memory as free (Engine::plan). `counted`: its memory is known, from Windows' counters for
+// that process on the NVIDIA adapter (\GPU Process Memory(pid_N_*), as process_memory: dedicated in the share, shared
+// the Windows RAM it maps for the GPU, its pinned memory included). Empty: nothing listens on the port, or a program
+// that is not nibbler (or one this user cannot look into). No CUDA call.
+// `ram`: the rest of its RAM, its working set less the shared usage (that is in the working set: pinned pages are
+// resident), which Windows has free again when it ends too (2026-12-20: 1.2 GB of the defaults' server).
+// Linux: the process is found (/proc/net/tcp and tcp6, /proc/<pid>/fd, its comm), its GPU memory is not: only NVML
+// counts it per process, and NVML is not linked. counted is false there.
+struct ServerProcess {
+    uint32_t pid = 0;
+    bool counted = false;
+    MemoryCounters memory;
+    uint64_t ram = 0;
+};
+std::optional<ServerProcess> server_on_port(int port);
 
 // All processes' dedicated usage of the CUDA adapter (\GPU Adapter Memory(luid_*)\Dedicated Usage).
 // Linux: what is in use of the memory cudaMalloc takes from (DeviceInfo::share_bytes), read now. After start() only.

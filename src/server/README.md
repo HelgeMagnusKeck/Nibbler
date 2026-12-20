@@ -316,7 +316,10 @@ where that folder came from, and "run the Nibbler installer again, or start with
 an error: the engine starts without dense_w4 (slower) and says so.
 
 Other start errors in plain words (stderr, exit code 1): not an N1X ("this build runs only on the NVIDIA N1X (compute
-capability 12.1)"), a driver older than the CUDA runtime ("update the NVIDIA driver to 616.41 or later"), a GPU share
+capability 12.1)"), a driver older than the CUDA runtime ("update the NVIDIA driver to 616.41 or later"; on Linux
+"install an NVIDIA driver for CUDA 13.0 or newer", the build's CUDA version). Those two come from `gpu::start()`, which main calls once before the
+vision tower and the engine, so they read `nibbler: <sentence>` and not as a fault of the tower (issue #6: with
+`--no-vision` the same check would fail the same way). Then a GPU share
 without room for the device block (the GiB needed and free, and "NVIDIA app > System > Advanced > GPU memory (set at
 least 32 GB), then restart"), and too little free RAM or shared GPU memory for the pinned tables, or a share another
 program holds (src/engine README "Memory plan": checked before the first big allocation, with the share the NVIDIA
@@ -325,11 +328,17 @@ app should be set to).
 `--plan` (2026-12-18): prints what a start with the other options would take on this PC as one line of JSON on
 stdout and ends, exit code 0 when it would fit, 1 when not; it opens no CUDA context and reads only the model files'
 headers (~2 s), so it runs beside a running server or another GPU program (the numbers are then those of the machine
-as it is, with that program's memory in use). The Nibbler app's setup asks it, and so does `installer\install.ps1`
+as it is, with that program's memory in use; but a nibbler server on the plan's `--port` is the one the start would
+replace, so its memory counts as free: `system.runningServer`, below). The Nibbler app's setup asks it, and so does `installer\install.ps1`
 once the model files are in place (with the settings' memory options; before that it uses the same rule in
 PowerShell, tested by `tests\installer\install_memory_tests.ps1`). Fields: `format` (1), `ok`, `error`
-(the start's sentence when not ok), `system` (`gpuShare`, `gpuShareUsed`, `sharedGpuMemory`, `sharedGpuMemoryUsed`,
-`ramTotal`, `ramFree`, `ramInstalled`: bytes), `need` (`device` = `deviceWeights` + `deviceEngine` (buffers and KV
+(the start's sentence when not ok; since issue #6 also a driver older than this build's CUDA, from
+`cudaDriverGetVersion` against `cudaRuntimeGetVersion`, neither of which opens a context: then `ok` is false with the
+driver sentence of the start, `system` and nothing else), `system` (`gpuShare`, `gpuShareUsed`, `sharedGpuMemory`, `sharedGpuMemoryUsed`,
+`ramTotal`, `ramFree`, `ramInstalled`: bytes; `runningServer` only when a nibbler listens on `--port`: `pid`, `port`,
+`counted`, and when counted `device`, `pinned` and `ram`, its bytes in the share, of Windows RAM mapped for the GPU
+and of its other resident RAM, which the figures before it and the plan then count as free; Linux finds the server but cannot count its memory, `counted`
+false; docs/memory.md "--plan while a server runs"), `need` (`device` = `deviceWeights` + `deviceEngine` (buffers and KV
 pool) + `deviceVision`; `pinned` = `pinnedTables` + `pinnedSnapshots` + `pinnedHostTier` + `pinnedBuffers`;
 `freeShare`, `pinnedRoom` (-1: no limit known)), `plan` (`kvGib`, `kvAuto`, `kvTokens`, `snapshots`, `snapshotsAuto`,
 `context`, `slots`, `why`), `advice` (`minShareGb`, `maxShareGb`, `installedGib`, `text`: empty when the share fits).

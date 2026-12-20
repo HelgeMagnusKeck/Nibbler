@@ -298,6 +298,24 @@ PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a) {
     return p;
 }
 
+SystemMemory without_server(const SystemMemory& m, uint64_t device, uint64_t shared, uint64_t ram) {
+    const auto less = [](uint64_t a, uint64_t b) { return a > b ? a - b : 0; };
+    const auto more = [&](uint64_t free, uint64_t back) {
+        if (free == 0) return free;   // unknown
+        return m.ram_total ? std::min(m.ram_total, free + back) : free + back;
+    };
+    SystemMemory r = m;
+    if (m.unified) {
+        r.share_used = less(m.share_used, device + shared + ram);
+        r.ram_free = more(m.ram_free, device + shared + ram);
+    } else {
+        r.share_used = less(m.share_used, device);
+        r.shared_used = less(m.shared_used, shared);
+        r.ram_free = more(m.ram_free, shared + ram);
+    }
+    return r;
+}
+
 bool memory_failure(std::string_view error) {
     return error.find("out of memory") != std::string_view::npos ||
            error.find("placement check failed") != std::string_view::npos;

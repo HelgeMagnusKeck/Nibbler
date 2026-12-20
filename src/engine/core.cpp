@@ -4302,17 +4302,13 @@ std::unique_ptr<Core> Core::open(const CoreOptions& options, std::string* error,
     return std::unique_ptr<Core>(new Core(std::move(impl)));
 }
 
-bool Core::plan(const CoreOptions& options, double device_before, MemoryReport* out, std::string* error) {
+bool Core::plan(const CoreOptions& options, double device_before, const SystemMemory& machine, MemoryReport* out,
+                std::string* error) {
     auto impl = std::make_unique<Impl>();
     impl->opt = options;
     impl->plan_only = true;
     impl->device_before = device_before;
-    auto sm = gpu::system_memory();
-    if (!sm) {
-        if (error) *error = sm.error().message;
-        return false;
-    }
-    impl->sys = *sm;
+    impl->sys = machine;
     auto lp = impl->configure();
     if (!lp) {
         if (error) *error = lp.error().message;

@@ -3,8 +3,10 @@ Nibbler for Linux - a fast server for Qwen4-35B-A3B (4-bit NVFP4) on the NVIDIA 
 https://github.com/HelgeMagnusKeck/Nibbler
 
 What it needs
-  - An NVIDIA DGX Spark (the GB10 chip, aarch64) with DGX OS 7 (Ubuntu 24.04) and its NVIDIA driver: nvidia-smi
-    must work
+  - An NVIDIA DGX Spark (the GB10 chip, aarch64) with DGX OS 7 (Ubuntu 24.04); nvidia-smi must work
+  - NVIDIA driver 580 or newer (CUDA 13.0): DGX OS 7 ships it, so the stock system is enough. Nibbler is built
+    with CUDA 13.0 and does not start on a driver for an older CUDA; a newer driver runs it too. nvidia-smi shows
+    the driver and its CUDA version
   - Its 128 GB of memory. Linux and the GPU share them, so there is no GPU memory share to set; the memory has to
     be free when the server starts (other model servers hold a lot of it)
   - 50 GB of free disk space, and the internet for the 45 GB model download from Hugging Face
@@ -46,8 +48,9 @@ Use
   --service runs it as a systemd service of your user (nibbler.service); its output is in the journal:
   journalctl --user -u nibbler.service -f. With --autostart the service starts when you log in.
   A user's services stop when the user's last session ends, an SSH session too. On a machine nobody logs in to,
-  "loginctl enable-linger" makes systemd start your services when the machine starts and keep them running after
-  you log out. The installer says so and leaves that setting to you.
+  lingering makes systemd start your services when the machine starts and keep them running after you log out:
+      sudo loginctl enable-linger $USER
+  The installer says so and leaves that setting to you.
 
 First run on a DGX Spark
   Nibbler's Linux version has not yet been run on a real DGX Spark. With the server running, spark-check.py (in
@@ -56,7 +59,8 @@ First run on a DGX Spark
 
 Settings
   settings.json in the install folder, the same keys as on Windows: port, ctx (context length in tokens), slots
-  (requests at once), listen (127.0.0.1; 0.0.0.0 for the local network, then also set apiKey) and apiKey. More
+  (requests at once), listen (127.0.0.1; 0.0.0.0 for the local network, then also set apiKey; start-nibbler.sh
+  then also prints the address other machines use: "From other machines: http://<address>:8085/") and apiKey. More
   keys, each optional (absent means the server's default): kvGib (conversation cache, GiB), modelDir (the
   checkpoint's folder when it is not in the install folder; --model-dir above sets it), w4File, promptK8
   ("on"/"off"), alias, thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists),

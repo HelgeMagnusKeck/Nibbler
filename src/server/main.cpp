@@ -28,6 +28,9 @@
 #include "src/server/fake_engine.h"
 #include "src/server/server.h"
 #include "src/server/vision.h"
+#ifdef FP4_WITH_ENGINE
+#include "src/gpu/gpu.h"
+#endif
 #ifdef FP4_WITH_VISION
 #include "src/server/gpu_tower.h"
 #endif
@@ -359,7 +362,7 @@ int main(int argc, char** argv) {
             json = plan_error(missing);
         } else {
             json = fp4::Engine::plan(engine_settings(pp),
-                                     cfg.vision.enabled ? vision_plan_bytes(max_patch_rows, cache_rows) : 0.0);
+                                     cfg.vision.enabled ? vision_plan_bytes(max_patch_rows, cache_rows) : 0.0, cfg.port);
         }
         std::printf("%s\n", json.c_str());
         return json.find("\"ok\":true") != std::string::npos ? 0 : 1;
@@ -385,6 +388,16 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "nibbler: tokenizer (%s): %s\n", model_dir.c_str(), err.c_str());
         return 1;
     }
+#ifdef FP4_WITH_ENGINE
+    // The GPU before the tower and the engine (the process's first CUDA call; Engine::open calls it again): a driver
+    // too old or no N1X is the machine's fault, not the tower's, and --no-vision would not get past it either.
+    if (!fake) {
+        if (auto d = fp4::gpu::start(); !d) {
+            std::fprintf(stderr, "nibbler: %s\n", d.error().message.c_str());
+            return 1;
+        }
+    }
+#endif
     // The tower first: it must outlive the engine (a running request holds rows of its cache), and on the GPU it is
     // allocated before Engine::open so the automatic KV pool is sized from what is left (design 5 step 7).
     std::unique_ptr<fp4::server::TowerBackend> tower;

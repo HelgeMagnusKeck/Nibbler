@@ -105,8 +105,12 @@ status, payload = http("GET", "/props")
 props = json.loads(payload) if status == 200 else {}
 report["props"] = {k: props.get(k) for k in ("build_info", "modalities", "default_generation_settings") if k in props}
 report["props"]["nibbler"] = props.get("nibbler")
+# The settings the speeds were measured with: requests at once and context length
+report["total_slots"] = props.get("total_slots")
+report["n_ctx"] = props.get("default_generation_settings", {}).get("n_ctx")
 check("props", status == 200 and bool(props.get("modalities", {}).get("vision")),
-      "build %s, modalities %s" % (props.get("build_info"), props.get("modalities")))
+      "build %s, modalities %s, %s slots, context %s" % (props.get("build_info"), props.get("modalities"),
+                                                       report["total_slots"], report["n_ctx"]))
 
 # ---- Writing: the README's first speed test, C++ new code -----------------------------------------------------------
 t, u, text = chat("Write a header-only C++20 class template: a thread-safe LRU cache whose entries also expire after "
@@ -163,15 +167,6 @@ if not args.quick:
     report["four_at_once"] = {"tokens": tokens, "seconds": wall, "tok_s": tokens / wall if wall else 0}
     check("four at once", len(good) == 4, "%d answers, %d tokens in %.1f s: %.0f tok/s together" % (
         len(good), tokens, wall, tokens / wall if wall else 0))
-
-# ---- The server's own memory view -----------------------------------------------------------------------------------
-status, payload = http("GET", "/metrics")
-if status == 200:
-    try:
-        m = json.loads(payload)
-        report["metrics_memory"] = m.get("memory") or m.get("engine", {}).get("memory")
-    except ValueError:
-        pass
 
 report["failed"] = failed
 with open(args.out, "w", encoding="utf-8") as f:

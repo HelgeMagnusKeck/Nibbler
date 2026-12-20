@@ -487,10 +487,23 @@ private:
 
 }  // namespace
 
-std::string Engine::plan(const Settings& s, double device_before) {
+std::string Engine::plan(const Settings& s, double device_before, int port) {
     engine::MemoryReport r;
     std::string err;
-    const bool made = engine::Core::plan(core_options(s), device_before, &r, &err);
+    // The driver first: a start on a driver older than this build's CUDA fails before the memory matters (issue #6:
+    // a stock DGX Spark's plan said "would start", the start refused). No context either way.
+    const auto driver = gpu::check_driver();
+    auto machine = gpu::system_memory();
+    // A nibbler server on the port: the start would replace it, so the plan is made as if it had stopped (its memory
+    // free again). Otherwise its memory would count as used, and the plan would refuse options that fit once it is
+    // gone, or advise a larger share. Linux cannot count its memory (gpu.h server_on_port): it stays used there.
+    const std::optional<gpu::ServerProcess> running = gpu::server_on_port(port);
+    if (machine && running && running->counted)
+        *machine = engine::without_server(*machine, running->memory.dedicated, running->memory.shared, running->ram);
+    bool made = false;
+    if (!driver) err = driver.error().message;
+    else if (!machine) err = machine.error().message;
+    else made = engine::Core::plan(core_options(s), device_before, *machine, &r, &err);
     std::string out(16384, '\0');
     json::Writer w(out.data(), out.size());
     auto sys = [&](const SystemMemory& m) {
@@ -504,12 +517,24 @@ std::string Engine::plan(const Settings& s, double device_before) {
         // true: one pool for the GPU and the RAM (the DGX Spark); false: the GPU's memory apart (WSL).
         w.key("unified").boolean(m.unified);
 #endif
+        // Only when a server listens on the port: the figures above are then as if it had stopped (counted), its
+        // device bytes and Windows RAM given back; not counted (Linux), they still hold its memory.
+        if (running) {
+            w.key("runningServer").begin_object();
+            w.key("pid").unsigned_integer(running->pid).key("port").integer(port);
+            w.key("counted").boolean(running->counted);
+            if (running->counted) {
+                w.key("device").unsigned_integer(running->memory.dedicated);
+                w.key("pinned").unsigned_integer(running->memory.shared).key("ram").unsigned_integer(running->ram);
+            }
+            w.end_object();
+        }
         w.end_object();
     };
     w.begin_object().key("format").integer(1);
     if (!made) {
         w.key("ok").boolean(false).key("error").string(err);
-        if (auto m = gpu::system_memory()) sys(*m);
+        if (machine) sys(*machine);
     } else {
         const engine::PoolPlan& p = r.pool;
         w.key("ok").boolean(p.ok).key("error").string(p.error);

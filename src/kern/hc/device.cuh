@@ -155,10 +155,24 @@ __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((uint32_t)__cvta_generic_to_shared(smem)), "l"(gmem)
                  : "memory");
 }
+// ptxas of CUDA 13.0 (sm_121a) assembles cp.async with .L2::cache_hint into LDGSTS that reads UR0:UR1 for the shared
+// base and policy pair instead of the pair it set up (13.5 does not): garbage operands, an illegal instruction on the
+// GPU (2026-12-20, the Linux build for the DGX Spark's driver 580). Below 13.5 the copies go without the hint: the
+// hint only steers L2, the bits are the same. 13.1 to 13.4 were not tried.
+#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 5)
+#define FP4_HC_CP_ASYNC_HINT 1
+#else
+#define FP4_HC_CP_ASYNC_HINT 0
+#endif
 __device__ __forceinline__ void cp_async16_hint(void* smem, const void* gmem, uint64_t pol) {
+#if FP4_HC_CP_ASYNC_HINT
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" ::"r"((uint32_t)__cvta_generic_to_shared(smem)),
                  "l"(gmem), "l"(pol)
                  : "memory");
+#else
+    (void)pol;
+    cp_async16(smem, gmem);
+#endif
 }
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_all;" ::: "memory"); }

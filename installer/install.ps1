@@ -59,6 +59,30 @@ $Optional = @('package.json', 'INSTALL.txt', 'nibbler.ico')
 function Say([string]$Text, [string]$Color = 'Gray') { Write-Host $Text -ForegroundColor $Color }
 function GB([double]$Bytes) { '{0:N1} GB' -f ($Bytes / 1GB) }
 function Stop-Install([string]$Text) { Say $Text Red; exit 1 }
+# The listen address as the host of a URL on this machine, as start-nibbler.ps1's $pollHost: the loopback for the
+# addresses that take every interface (0.0.0.0, "::") and for localhost; any other address is the only one the server
+# answers on, so it is used itself
+function Get-UrlHost([string]$Listen) {
+    if ($Listen -in '', '0.0.0.0', '::', 'localhost') { '127.0.0.1' } elseif ($Listen -like '*:*') { "[$Listen]" } else { $Listen }
+}
+# This machine's address for other machines, as start-nibbler.ps1's Get-LanAddress: the first IPv4 address of an
+# adapter that is up and not the loopback, one with a default gateway before virtual ones without
+function Get-LanAddress {
+    $found = @()
+    foreach ($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        if ($nic.OperationalStatus -ne 'Up' -or $nic.NetworkInterfaceType -eq 'Loopback') { continue }
+        $ip = $nic.GetIPProperties()
+        $gateway = @($ip.GatewayAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' -and "$($_.Address)" -ne '0.0.0.0' }).Count -gt 0
+        foreach ($u in $ip.UnicastAddresses) {
+            if ($u.Address.AddressFamily -eq 'InterNetwork' -and -not "$($u.Address)".StartsWith('169.254.')) {
+                $found += [pscustomobject]@{ Address = "$($u.Address)"; Gateway = $gateway }
+            }
+        }
+    }
+    $pick = @($found | Where-Object Gateway) + @($found | Where-Object { -not $_.Gateway }) | Select-Object -First 1
+    if ($pick) { return $pick.Address }
+    return ''
+}
 
 $CanAsk = -not $Unattended
 try { if ([Console]::IsInputRedirected) { $CanAsk = $false } } catch { }
@@ -686,6 +710,8 @@ if ($Port -gt 0) { $settings['port'] = $Port }
 # the model folder, for start-nibbler.ps1 (--model-dir), the Nibbler app and the next run of this installer
 if ($ModelFolder) { $settings['modelDir'] = $ModelFolder } elseif ($settings.Contains('modelDir')) { $settings.Remove('modelDir') }
 Write-Text $settingsFile (($settings | ConvertTo-Json) + "`r`n")
+$listen = [string]$settings.listen
+$dashboard = "http://{0}:{1}/" -f (Get-UrlHost $listen), $settings.port
 Say ("  settings.json: port {0}, context {1}, {2} slots, listening on {3}{4}" -f $settings.port, $settings.ctx, $settings.slots, $settings.listen, $(if ($settings.apiKey) { ', with an API key' } else { '' }))
 
 # ---- The model files ----------------------------------------------------------------------------------------------
@@ -893,7 +919,7 @@ if (-not $NoShortcuts) {
     New-Shortcut (Join-Path $menu 'Stop Nibbler.lnk') (Join-Path $TargetFull 'Stop Nibbler.cmd') 'Stop the Nibbler server'
     New-Shortcut (Join-Path $menu 'Uninstall Nibbler.lnk') (Join-Path $TargetFull 'Uninstall Nibbler.cmd') 'Remove Nibbler'
     $urlIcon = if (Test-Path -LiteralPath $Icon) { "IconFile=$Icon`r`nIconIndex=0`r`n" } else { '' }
-    Write-Text (Join-Path $menu 'Nibbler Dashboard.url') (("[InternetShortcut]`r`nURL=http://127.0.0.1:{0}/`r`n" -f $settings.port) + $urlIcon)
+    Write-Text (Join-Path $menu 'Nibbler Dashboard.url') (("[InternetShortcut]`r`nURL={0}`r`n" -f $dashboard) + $urlIcon)
     Say "  Start Menu > Nibbler: Start Nibbler, Stop Nibbler, Nibbler Dashboard, Uninstall Nibbler"
     if ($DesktopShortcuts -or (Ask '  Put Start Nibbler and Stop Nibbler on the desktop?' $false)) {
         $desk = [Environment]::GetFolderPath('Desktop')
@@ -959,7 +985,14 @@ if ($Bad.Count) {
 }
 Say ("Nibbler is installed in {0} ({1} model files kept, {2} fetched)." -f $TargetFull, $counts.kept, $counts.got) Green
 if ($ModelFolder) { Say ("The checkpoint is read from {0}." -f $ModelFolder) Green }
-Say ("Start it: Start Menu > Nibbler > Start Nibbler, or `"{0}`". Dashboard: http://127.0.0.1:{1}/" -f (Join-Path $TargetFull 'Start Nibbler.cmd'), $settings.port)
+Say ("Start it: Start Menu > Nibbler > Start Nibbler, or `"{0}`". Dashboard: {1}" -f (Join-Path $TargetFull 'Start Nibbler.cmd'), $dashboard)
+if ($listen -in '0.0.0.0', '::') {
+    $lan = Get-LanAddress
+    if ($lan) { Say ("From other machines: http://{0}:{1}/" -f $lan, $settings.port) }
+}
+if (-not $settings.apiKey -and $listen -notin '', 'localhost', '::1' -and -not $listen.StartsWith('127.')) {
+    Say 'No API key is set: anyone on your network can use this server. Set "apiKey" in settings.json.' Yellow
+}
 if ($autostartOn) { Say 'It also starts by itself when you sign in to Windows (its window opens minimized).' }
 if ($MemoryWarn) { Say 'Before you start it: fix the memory warning above (the GPU share in the NVIDIA app), or Nibbler may not start.' Yellow }
 exit 0

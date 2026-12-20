@@ -18,7 +18,7 @@ namespace fp4::server {
 
 // The product version, as released: /props (build_info and nibbler.version) and the first line of nibbler --help.
 // tools/release/package.ps1 -Version writes the same number into package.json; keep the two equal.
-inline constexpr const char* kVersion = "0.4.5";
+inline constexpr const char* kVersion = "0.4.6";
 
 struct ServerConfig {
     std::string address = "127.0.0.1";              // "0.0.0.0" for the LAN

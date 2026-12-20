@@ -11,7 +11,7 @@ Every decision is questioned and every claim is measured on this machine.
 
 - **Roles.** The orchestrator is the main session the user works with. The rules below on installs, root files,
   commits and pushes bind the agents it starts for tasks; every other rule holds for both.
-- **This machine only, and its chip under Linux.** CUDA arch `sm_121a`, MSVC Arm64, CUDA 13.5. No fallbacks, no
+- **This machine only, and its chip under Linux.** CUDA arch `sm_121a`, MSVC Arm64, CUDA 13.5 (Linux: CUDA 13.0, so DGX OS's stock driver 580 runs it; the user's decision, 2026-12-20). No fallbacks, no
   portability layers, no "if the GPU supports" branches. The one other target is the same chip under Linux: the DGX
   Spark (GB10), built with GCC 14 by `build.sh`, developed and tested in WSL 2 on this laptop (`docs/linux.md`; the
   user's decision, 2026-12-19). Platform code is a pair, `#ifdef _WIN32` (the Windows code, its text unchanged) /
@@ -51,7 +51,7 @@ Every decision is questioned and every claim is measured on this machine.
   jinja2, yaml; no pip, no torch, no tiktoken, no transformers).
 - Shell: PowerShell 7 (`pwsh`). `curl.exe` is there for downloads (public documentation and source only).
 - Linux (WSL 2, `wsl.exe -d Ubuntu-24.04`, arm64, 30 GB RAM, the laptop's GPU through the Windows driver): g++-14,
-  CUDA 13.5 (`/usr/local/cuda-13.5`, compiler and headers only), CMake 3.28, Ninja, gdb, libcurl headers, python3,
+  CUDA 13.0 (`/usr/local/cuda-13.0`, what `build.sh` uses) and 13.5 (`/usr/local/cuda-13.5`; `CUDA_DIR=` selects it), compiler and headers only, CMake 3.28, Ninja, gdb, libcurl headers, python3,
   FFmpeg 8.1.4 in `~/ffmpeg-8.1/bin` (Ubuntu's 6.1 in `/usr/bin` rounds video frames differently from the goldens).
   Build: `wsl.exe -d Ubuntu-24.04 -- bash /mnt/c/<work tree>/build.sh <name> <components> [targets]`; from a Windows
   drive the build lands in `~/nibbler-build/<work tree's folder>/<name>`. In PowerShell, `[IO.File]` calls take

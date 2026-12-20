@@ -19,8 +19,8 @@ struct GpuTowerOptions {
     int64_t cache_rows = 131072;        // the embedding cache: rows of 2048 BF16 (4 KiB each)
 };
 
-// Starts the GPU (gpu::start, the process's first CUDA call; Engine::open calls it again), loads the tower and
-// allocates the cache. Errors are sentences for the start-up message.
+// Loads the tower and allocates the cache, on a GPU started before (main calls gpu::start first, so a driver or
+// device fault is reported as the machine's, not the tower's). Errors are sentences for the start-up message.
 Result<std::unique_ptr<TowerBackend>> open_gpu_tower(const GpuTowerOptions& options);
 
 }  // namespace fp4::server

@@ -419,9 +419,12 @@ public:
     static std::unique_ptr<Core> open(const CoreOptions& options, std::string* error, OpenInfo* info = nullptr);
     // The memory plan of a start with `options` on this machine as it is now, without starting: the options, the load
     // plan (file headers), the block's sizes and memplan.h, no CUDA context (it can run beside a GPU program).
-    // `device_before`: the device bytes the caller takes before Core::open (the server's vision tower). False and
-    // *error when it cannot be made (no NVIDIA adapter, model files unreadable, an option out of range).
-    static bool plan(const CoreOptions& options, double device_before, MemoryReport* out, std::string* error);
+    // `device_before`: the device bytes the caller takes before Core::open (the server's vision tower). `machine`:
+    // the machine's memory to plan against (gpu::system_memory(), or as Engine::plan adjusts it for a running server
+    // the start would replace). False and *error when it cannot be made (model files unreadable, an option out of
+    // range).
+    static bool plan(const CoreOptions& options, double device_before, const SystemMemory& machine, MemoryReport* out,
+                     std::string* error);
     ~Core();
     Core(const Core&) = delete;
     Core& operator=(const Core&) = delete;

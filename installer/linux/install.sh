@@ -366,6 +366,24 @@ unit_word() {
     s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//%/%%}; s=${s//\$/\$\$}
     printf '"%s"' "$s"
 }
+# The listen address as the host of a URL on this machine, and this machine's address for other machines: as
+# start-nibbler.sh has them (local_host, lan_url_host)
+local_host() {
+    case $1 in
+        '' | 0.0.0.0 | :: | '*' | localhost) printf '127.0.0.1' ;;
+        *:*) printf '[%s]' "$1" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+lan_url_host() {
+    local all a
+    all=$(hostname -I 2> /dev/null) || all=''
+    for a in $all; do
+        case $a in *:*) ;; *) printf '%s' "$a"; return 0 ;; esac
+    done
+    a=${all%% *}
+    if [ -n "$a" ]; then printf '[%s]' "$a"; fi
+}
 systemd_user() { command -v systemctl > /dev/null 2>&1 && systemctl --user show-environment > /dev/null 2>&1; }
 
 main() {
@@ -529,7 +547,25 @@ main() {
     # The GPU and its driver, from nvidia-smi. On the DGX Spark it reports no memory size (the memory is the
     # system's), so only the name, the compute capability and the versions are read.
     local smi rows line gpu_name='' gpu_cap='' gpu_driver='' seen='' cuda='' n cap drv
-    local driver_fix='nvidia-smi must work: DGX OS ships the NVIDIA driver, so update the system (sudo apt update && sudo apt full-upgrade) and restart. Under WSL the driver is the Windows one.'
+    # The driver must know the CUDA version the program was built with (package.json; 13.0 today, which DGX OS 7's
+    # stock driver 580 runs)
+    local want_cuda=''
+    if [ -f "$HERE/package.json" ]; then want_cuda=$(py pkg "$HERE/package.json" cuda); fi
+    want_cuda=${want_cuda:-13.0}
+    # The server refuses to start on a driver for an older CUDA (src/gpu/device.cpp), so that is a failed check.
+    # CUDA 13.0 comes with driver branch 580, what DGX OS 7 ships; a build made with CUDA 13.5 needs R620, which the
+    # DGX Dashboard does not offer (issue #5: 0.4.5 was such a build).
+    local want_branch="for CUDA $want_cuda or newer"
+    local driver_old_fix="Install an NVIDIA driver for CUDA $want_cuda or newer and restart. nvidia-smi shows the driver's CUDA version. Under WSL the driver is the Windows one."
+    case $want_cuda in
+        13.0)
+            want_branch='580 or newer (CUDA 13.0)'
+            driver_old_fix="Install the NVIDIA driver 580 or newer (CUDA 13.0) and restart. DGX OS 7 already ships it: no manual driver upgrade is needed there. Under WSL the driver is the Windows one." ;;
+        13.5)
+            want_branch='R620 or newer (CUDA 13.5)'
+            driver_old_fix="Install the NVIDIA driver R620 or newer (CUDA 13.5) and restart. This package was built with CUDA 13.5; DGX OS 7 ships driver 580 (CUDA 13.0), and R620 comes from NVIDIA's CUDA apt repository (nvidia-driver-620-open). Under WSL the driver is the Windows one." ;;
+    esac
+    local driver_fix="nvidia-smi must work. $driver_old_fix"
     smi=$(command -v nvidia-smi || true)
     if [ -n "$smi" ]; then
         rows=$("$smi" --query-gpu=name,compute_cap,driver_version --format=csv,noheader,nounits 2> /dev/null || true)
@@ -548,19 +584,13 @@ main() {
         check fail 'NVIDIA GPU' "${seen:+found: }${seen:-nvidia-smi lists no GPU}" 'Nibbler needs the GB10 or N1X GPU (compute capability 12.1): the NVIDIA DGX Spark.'
     else
         check ok 'NVIDIA GPU' "$gpu_name, compute capability $gpu_cap"
-        # The driver must know the CUDA version the program was built with (package.json; 13.5 today)
-        local want_cuda=''
-        if [ -f "$HERE/package.json" ]; then want_cuda=$(py pkg "$HERE/package.json" cuda); fi
-        want_cuda=${want_cuda:-13.5}
         local driver_text="$gpu_driver${cuda:+, CUDA $cuda}"
         if [ -n "$MIN_DRIVER" ] && ! version_ge "$gpu_driver" "$MIN_DRIVER"; then
             check fail 'NVIDIA driver' "$driver_text (needs $MIN_DRIVER or newer)" "$driver_fix"
         elif [ -z "$cuda" ]; then
-            check warn 'NVIDIA driver' "$driver_text; nvidia-smi does not say which CUDA version it supports (Nibbler is built with CUDA $want_cuda)" "If Nibbler does not start, update the driver. $driver_fix"
-        elif ! version_ge "$cuda" "${want_cuda%%.*}"; then
-            check fail 'NVIDIA driver' "$driver_text (Nibbler is built with CUDA $want_cuda)" "$driver_fix"
+            check warn 'NVIDIA driver' "$driver_text; nvidia-smi does not say which CUDA version it supports (Nibbler is built with CUDA $want_cuda)" "If Nibbler does not start: $driver_old_fix"
         elif ! version_ge "$cuda" "$want_cuda"; then
-            check warn 'NVIDIA driver' "$driver_text, older than the CUDA $want_cuda Nibbler is built with" "If Nibbler does not start, update the driver. $driver_fix"
+            check fail 'NVIDIA driver' "$driver_text; Nibbler is built with CUDA $want_cuda and needs the NVIDIA driver $want_branch" "$driver_old_fix"
         else
             check ok 'NVIDIA driver' "$driver_text (Nibbler is built with CUDA $want_cuda)"
         fi
@@ -888,8 +918,9 @@ UNIT
                     say "  Lingering is on for $me: your services start when the machine starts and keep running after you log out."
                 else
                     say '  It starts when you log in, and stops when your last session ends (an SSH session too).'
-                    say '  For a machine nobody logs in to: "loginctl enable-linger" makes systemd start your services when the'
-                    say '  machine starts and keep them running after you log out. The installer does not change that setting.'
+                    say '  For a machine nobody logs in to, lingering makes systemd start your services when the machine starts'
+                    say '  and keep them running after you log out:  sudo loginctl enable-linger $USER'
+                    say '  The installer does not change that setting.'
                 fi
             fi
         fi
@@ -928,7 +959,17 @@ UNIT
     fi
     good "Nibbler is installed in $TARGET ($KEPT model files kept, $GOT fetched)."
     if [ -n "$MODEL_FOLDER" ]; then good "The checkpoint is read from $MODEL_FOLDER."; fi
-    say "Start it: $TARGET/start-nibbler.sh (in this terminal) or $TARGET/start-nibbler.sh --service (in the background). Dashboard: http://127.0.0.1:$s_port/"
+    say "Start it: $TARGET/start-nibbler.sh (in this terminal) or $TARGET/start-nibbler.sh --service (in the background). Dashboard: http://$(local_host "$s_listen"):$s_port/"
+    case $s_listen in
+        0.0.0.0 | ::)
+            local lan
+            lan=$(lan_url_host)
+            if [ -n "$lan" ]; then say "From other machines: http://$lan:$s_port/"; fi ;;
+    esac
+    case $s_listen in
+        '' | localhost | ::1 | 127.*) ;;
+        *) if [ -z "$s_key" ]; then note 'No API key is set: anyone on your network can use this server. Set "apiKey" in settings.json.'; fi ;;
+    esac
     if [ "$autostart_on" = 1 ]; then say 'It also starts by itself with your user session.'; fi
     if [ "$memory_warn" = 1 ]; then note 'Before you start it: fix the memory warning above, or Nibbler may not start.'; fi
     exit 0

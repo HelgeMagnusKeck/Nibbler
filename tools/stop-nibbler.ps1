@@ -11,8 +11,19 @@ param(
 )
 
 $settingsFile = Join-Path $PSScriptRoot 'settings.json'
-if (-not $PSBoundParameters.ContainsKey('Port') -and (Test-Path (Join-Path $PSScriptRoot 'bin\nibbler.exe')) -and (Test-Path $settingsFile)) {
-    try { $s = Get-Content -Raw $settingsFile | ConvertFrom-Json -ErrorAction Stop; if ($s.port) { $Port = [int]$s.port } } catch { }
+$apiKey = ''
+if ((Test-Path (Join-Path $PSScriptRoot 'bin\nibbler.exe')) -and (Test-Path $settingsFile)) {
+    try {
+        $s = Get-Content -Raw $settingsFile | ConvertFrom-Json -ErrorAction Stop
+        if ($s.port -and -not $PSBoundParameters.ContainsKey('Port')) { $Port = [int]$s.port }
+        if ($s.apiKey) { $apiKey = [string]$s.apiKey }
+    } catch { }
+}
+# The address a server listens on as the host of a URL on this machine, as start-nibbler.ps1's $pollHost: the loopback
+# for the addresses that take every interface (0.0.0.0, "::") and for localhost; any other address is the only one the
+# server answers on, so it is asked itself
+function Get-UrlHost([string]$Listen) {
+    if ($Listen -in '', '0.0.0.0', '::', 'localhost') { '127.0.0.1' } elseif ($Listen -like '*:*') { "[$Listen]" } else { $Listen }
 }
 
 $owner = Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -26,11 +37,14 @@ if (-not $p -or $p.ProcessName -ne 'nibbler') {
     exit 0
 }
 
-# Requests in progress? (the server answers /slots without a key only on its own PC)
+# Requests in progress? Asked on the address the server listens on (one bound to a LAN address does not answer on
+# 127.0.0.1), with settings.json's API key when there is one (the server then wants it for /slots too)
 if (-not $Force) {
     $busy = @()
     try {
-        $slots = Invoke-RestMethod -TimeoutSec 3 "http://127.0.0.1:$Port/slots"
+        $headers = @{}
+        if ($apiKey) { $headers['Authorization'] = "Bearer $apiKey" }
+        $slots = Invoke-RestMethod -TimeoutSec 3 -Headers $headers ("http://{0}:{1}/slots" -f (Get-UrlHost "$($owner.LocalAddress)"), $Port)
         $busy = @($slots | Where-Object { $_.is_processing })
     } catch { }
     if ($busy.Count) {

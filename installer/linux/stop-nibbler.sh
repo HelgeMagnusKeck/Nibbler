@@ -28,6 +28,35 @@ listener() {
     if [ -z "$line" ]; then return 0; fi
     if [[ $line =~ users:\(\(\"([^\"]*)\",pid=([0-9]+) ]]; then echo "${BASH_REMATCH[2]} ${BASH_REMATCH[1]}"; else echo '0 ?'; fi
 }
+# The address the program listening on a TCP port is bound to, as ss prints it, without the port, the brackets of an
+# IPv6 address and an interface ("127.0.0.1", "0.0.0.0", "::", "*" for every interface, "192.0.2.7")
+listen_address() {
+    local a
+    a=$(ss -ltnH "sport = :$1" 2> /dev/null | awk 'NR == 1 { print $4 }') || true
+    a=${a%:*}; a=${a%%\%*}; a=${a#\[}; a=${a%\]}
+    printf '%s' "$a"
+}
+# The listen address as the host of a URL on this machine, as start-nibbler.sh has it: the loopback for the addresses
+# that take every interface and for localhost; any other address is the only one the server answers on
+local_host() {
+    case $1 in
+        '' | 0.0.0.0 | :: | '*' | localhost) printf '127.0.0.1' ;;
+        *:*) printf '[%s]' "$1" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+# The server's /slots on a port: asked on the address it listens on (one bound to a LAN address does not answer on
+# 127.0.0.1), with settings.json's API key when there is one (the server then wants it for /slots too). The key goes
+# to curl on its standard input, not on its command line, which other users can read.
+slots_json() {   # port, settings.json
+    local url key=''
+    url="http://$(local_host "$(listen_address "$1")"):$1/slots"
+    if [ -f "$2" ]; then
+        key=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8-sig")).get("apiKey") or "")' "$2" 2> /dev/null) || key=''
+    fi
+    if [ -n "$key" ]; then printf 'Authorization: Bearer %s\n' "$key" | curl -fsS -m 3 -H @- "$url"
+    else curl -fsS -m 3 "$url"; fi
+}
 alive() { kill -0 "$1" 2> /dev/null; }
 wait_gone() {   # pid, seconds
     local t0=$SECONDS
@@ -63,10 +92,10 @@ main() {
         exit 0
     fi
 
-    # Requests in progress? (the server answers /slots without a key only on its own machine)
+    # Requests in progress?
     if [ "$FORCE" = 0 ]; then
         local busy
-        busy=$(curl -fsS -m 3 "http://127.0.0.1:$PORT/slots" 2> /dev/null | python3 -I -c '
+        busy=$(slots_json "$PORT" "$HERE/settings.json" 2> /dev/null | python3 -I -c '
 import json, sys
 try: slots = json.load(sys.stdin)
 except Exception: slots = []

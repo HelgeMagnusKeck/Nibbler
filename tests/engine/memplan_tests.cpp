@@ -6,6 +6,7 @@
 // And unified memory (SystemMemory::unified, the DGX Spark under Linux): a 128 GB machine with enough free memory,
 // too little, and the borderline, where the block and the pinned memory are planned out of one free figure.
 // And a 64 GB machine (a user's report, 2026-12-19) with the gather tables pinned and in the share (--tables-gpu).
+// And --plan while a server runs on the same port: its memory given back (without_server).
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -444,6 +445,51 @@ void test_memory_failure() {
     expect(!memory_failure("tensor x not loaded"), "anything else");
 }
 
+// --plan while a server runs on the same port (the Nibbler app's memory preview): the server's memory is given back
+// (without_server) and the plan is the one of the idle machine. The server as this machine's defaults load it
+// (docs/memory.md): 41.9 GiB in the share with the 16 GiB pool and the vision tower, 25.1 GiB of pinned Windows RAM.
+void test_running_server() {
+    std::printf("a server running on the port\n");
+    const uint64_t device = gib(41.9), shared = gib(25.1);
+    const SystemMemory idle = surface64();
+    SystemMemory busy = idle;
+    busy.share_used += device, busy.shared_used += shared, busy.ram_free -= shared;
+    const PoolPlan with = plan_pool(busy, server_defaults());
+    std::printf("  counted as used: %s\n", with.ok ? with.why.c_str() : with.error.c_str());
+    expect(!with.ok || with.kv_gib < kKvAutoMinGiB, "counted as used, the server's memory leaves the defaults no room "
+                                                    "(the wrong answer the plan gave)");
+    const SystemMemory back = without_server(busy, device, shared);
+    expect(back.share_used == idle.share_used && back.shared_used == idle.shared_used && back.ram_free == idle.ram_free,
+           "without_server gives back exactly what the server held (share, shared segment, free RAM)");
+    expect(back.share == idle.share && back.shared_segment == idle.shared_segment && back.ram_total == idle.ram_total &&
+               back.ram_installed == idle.ram_installed && !back.unified,
+           "and leaves the sizes alone");
+    const PoolPlan a = plan_pool(back, server_defaults()), b = plan_pool(idle, server_defaults());
+    std::printf("  as if stopped: %s\n", a.why.c_str());
+    expect(a.ok && a.ok == b.ok && a.kv_gib == b.kv_gib && a.snapshots == b.snapshots && a.advice_text == b.advice_text,
+           "as if stopped: the idle machine's plan (fits, the same pools, no advice)");
+
+    // never below zero in use, never more free RAM than Windows has, unknown stays unknown
+    SystemMemory odd = idle;
+    odd.share_used = gib(1), odd.shared_used = gib(1), odd.ram_free = gib(60);
+    const SystemMemory c = without_server(odd, device, shared);
+    expect(c.share_used == 0 && c.shared_used == 0 && c.ram_free == odd.ram_total, "clamped: 0 in use, free RAM at most the total");
+    odd.ram_free = 0;
+    expect(without_server(odd, device, shared).ram_free == 0, "free RAM unknown (0): stays unknown");
+    expect(without_server(idle, 0, 0).share_used == idle.share_used, "nothing held: nothing changes");
+
+    // the rest of its resident RAM comes back as free RAM, not as shared GPU memory
+    const SystemMemory w = without_server(busy, device, shared, gib(1.15));
+    expect(w.ram_free == idle.ram_free + gib(1.15) && w.shared_used == idle.shared_used, "its other RAM: free RAM only");
+
+    // unified memory: the block and the pinned memory come back to the one pool
+    const SystemMemory u = without_server(unified128(45), gib(30), gib(25));
+    expect(u.ram_free == gib(100) && u.share_used == gib(20) && u.shared_used == 0,
+           "unified: both come back as free memory (45 + 55 GiB free)");
+    expect(plan_pool(u, server_defaults()).ok && !plan_pool(unified128(45), server_defaults()).ok,
+           "unified: refused with the server counted, fits without it");
+}
+
 }  // namespace
 
 int main() {
@@ -459,6 +505,7 @@ int main() {
     test_tables_gpu();
     test_unified();
     test_memory_failure();
+    test_running_server();
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("engine_memplan_tests: %lld checks, %lld failed (%.2f s)\n", g_checks, g_fails, s);
     return g_fails == 0 ? 0 : 1;

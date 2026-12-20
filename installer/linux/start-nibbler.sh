@@ -144,6 +144,42 @@ unit_word() {
     s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//%/%%}; s=${s//\$/\$\$}
     printf '"%s"' "$s"
 }
+# The listen address as the host of a URL on this machine: the loopback for the addresses that take every interface
+# (0.0.0.0, "::") and for localhost; any other address is the only one the server answers on, so it is used itself
+local_host() {
+    case $1 in
+        '' | 0.0.0.0 | :: | '*' | localhost) printf '127.0.0.1' ;;
+        *:*) printf '[%s]' "$1" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+# This machine's address for other machines (the first IPv4 address of "hostname -I", else its first address): an IP,
+# not the host name, because without an API key the server answers host names only through allowedHosts
+lan_url_host() {
+    local all a
+    all=$(hostname -I 2> /dev/null) || all=''
+    for a in $all; do
+        case $a in *:*) ;; *) printf '%s' "$a"; return 0 ;; esac
+    done
+    a=${all%% *}
+    if [ -n "$a" ]; then printf '[%s]' "$a"; fi
+}
+# The lines that say where the dashboard is: on this machine, from other machines when the server listens on every
+# interface, and a reminder of the API key when the server can be reached from the network without one
+where_lines() {   # listen address, port, 1 when an API key is set
+    local lan
+    say "Dashboard: http://$(local_host "$1"):$2/"
+    case $1 in
+        0.0.0.0 | ::)
+            lan=$(lan_url_host)
+            if [ -n "$lan" ]; then say "From other machines: http://$lan:$2/"; fi ;;
+    esac
+    case $1 in
+        '' | localhost | ::1 | 127.*) ;;
+        *) if [ "$3" != 1 ]; then note 'No API key is set: anyone on your network can use this server. Set "apiKey" in settings.json.'; fi ;;
+    esac
+}
+
 # One argument as a shell would need it typed
 shell_word() {
     case $1 in
@@ -183,6 +219,8 @@ main() {
     local CTX=${R[3]} SLOTS=${R[4]} LISTEN=${R[5]}
     k8=${R[6]}
     ARGS=("${R[@]:7}" "${MORE[@]}")
+    local KEYED=0 w
+    for w in "${ARGS[@]}"; do if [ "$w" = --api-key ]; then KEYED=1; fi; done
     case $k8 in
         on) export NIBBLER_PROMPT_K8=1 ;;
         off) export NIBBLER_PROMPT_K8=0 ;;
@@ -224,9 +262,9 @@ main() {
         local t0=$SECONDS state
         while [ $((SECONDS - t0)) -lt "$WAIT_SEC" ]; do
             sleep 0.5
-            if curl -fsS -m 2 -o /dev/null "http://127.0.0.1:$PORT/health" 2> /dev/null; then
+            if curl -fsS -m 2 -o /dev/null "http://$(local_host "$LISTEN"):$PORT/health" 2> /dev/null; then
                 good "Nibbler is ready on port $PORT after $((SECONDS - t0)) s."
-                say "Dashboard: http://127.0.0.1:$PORT/"
+                where_lines "$LISTEN" "$PORT" "$KEYED"
                 say 'Its output: journalctl --user -u nibbler.service -f'
                 exit 0
             fi
@@ -244,7 +282,10 @@ main() {
     # The server takes this process's place: Ctrl+C and the service's stop signal reach it directly, and its output
     # goes where this script's went (the terminal, the service's journal, a file the caller named).
     cd "$HERE/bin"
-    if [ -t 1 ]; then say "Starting Nibbler: port $PORT, context $CTX, $SLOTS slots, listening on $LISTEN. Ctrl+C stops it."; fi
+    if [ -t 1 ]; then
+        say "Starting Nibbler: port $PORT, context $CTX, $SLOTS slots, listening on $LISTEN. Ctrl+C stops it."
+        where_lines "$LISTEN" "$PORT" "$KEYED"
+    fi
     exec "$EXE" "${ARGS[@]}"
 }
 
