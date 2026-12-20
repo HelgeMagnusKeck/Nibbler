@@ -56,7 +56,7 @@ FakeEngine checks it again.
 | `GET /health`, `/api/health` | `{"status": "ok", "max_context", "model", "images": bool, "image_fetch": bool}`, and with the engine `"memory": {"device", "pinned"}` (bytes the server holds by its own count, `gpu::held`; a `--plan` beside it on Linux counts them as free); no API key needed. |
 | `GET /props`, `/v1/models`, `/models`, `/v1/models/<id>` | Model id `qwen4-35b-a3b-nibbler` (`--alias`), n_ctx, slots, `build_info`. `/props`: `modalities: {"vision", "video"}` and `nibbler.capabilities` with `"vision"` / `"video"` when served; `/v1/models`: `architecture.input_modalities` `["text", "image", "video"]` as served. |
 | `GET /slots` | Basalt's field names, one row per slot, from the snapshot. |
-| `GET /metrics` | Basalt's JSON: the 12 newest finished requests and the totals (llmtop reads it because `build_info` starts with "basalt"); `engine.vision` holds the image counters (below). |
+| `GET /metrics` | Basalt's JSON: the 12 newest finished requests and the totals (llmtop reads it because `build_info` starts with "basalt"); `engine.vision` holds the image counters (below), `engine.cache` the conversation cache's (hits, tokens reused, evictions, snapshots; below). |
 | `GET /api/monitor`, `?id=`; `POST /api/monitor/clear` | Last 100 requests; detail with input (indented as Basalt, so llmtop splits the messages), reasoning, answer, tool calls, usage, as they stream. |
 | `GET /api/agents?window=S` | The monitor's requests as agents (agents.h, for the dashboard page), conversations active in the last S seconds (default 10800): `{"now", "agents": [{key, title, state, kind, requests, tools, ctx_tokens, slot, started_at, last_at, active}]}`, working ones first. 400 for a window that is not a number >= 0. |
 | `GET /api/agents/detail?key=K` | One agent's task, latest instruction, error, and its latest request's thinking, answer and tool calls (main argument), unwrapped: `{"key", "lines": [{"kind": "text\|thinking\|answer\|call\|info", "s"}]}`; `info` lines head the sections. 404 for an unknown key, 400 without one. |
@@ -276,6 +276,22 @@ off; a read resumed from one of these snapshots rounds like any cache hit (with 
 read on the 4-bit path; with `--prompt-gdnc` the fork cut changes the chunking), src/engine README. No extra GPU memory (snapshot entries come from the
 existing pool; a conversation keeps at most 4). `tools\start-nibbler.ps1 -SnapStride 8192`, installed settings.json
 `"snapStride": 8192`; without the flag `NIBBLER_SNAP_STRIDE` still sets it.
+
+`--prompt-slice-ms N` (2026-12-20, default 0): while other slots decode, a prompt read goes on with further chunk
+parts until N ms have passed before the next decode round (engine `BatchConfig::prompt_slice_ms`, src/engine README
+"Many readers behind writers"); 0 is one chunk part (2 layers of an 8,192-row chunk) per round. Larger values bring
+the first token of long prompts queued behind writers sooner and give the writers fewer rounds meanwhile; the same
+tokens either way. For many agents with long contexts (docs/linux.md "Many agents, long contexts").
+`tools\start-nibbler.ps1 -PromptSliceMs 600`, installed settings.json `"promptSliceMs": 600`; without the flag
+`NIBBLER_PROMPT_SLICE_MS` still sets it. The start log says `engine: prompt_slice_ms N` when it is on.
+
+`/metrics` `engine.cache` (2026-12-20): the conversation cache's counters (engine_api.h `CacheStatus`, from
+`ConvCache::stats()`): `conversations`, `idle`, `lookups` (requests matched), `hits` (those that resumed),
+`tokens_reused` (prompt tokens not read again), `evictions` (conversations dropped or moved to the host tier for
+room), `snapshots_used` / `snapshots` (the pool), `snapshots_taken`, `host_conversations`, `host_saves`,
+`host_restores`. A pool that stays full while `evictions` climb wants more snapshots or a larger KV pool. The
+FakeEngine fills the ones its small cache has (lookups, hits, tokens_reused, evictions, conversations). `/slots` stays
+llama.cpp's array of slots: the counters belong to no slot.
 
 `--host-cache-gib N` (2026-12-17, default 0 = off): the conversation cache's host tier (engine `host_cache_gib`,
 src/engine README "Host tier"): conversations the GPU pool evicts keep their KV pages and snapshots in N GiB of pinned

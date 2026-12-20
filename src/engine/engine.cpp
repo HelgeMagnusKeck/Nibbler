@@ -76,6 +76,13 @@ engine::CoreOptions core_options(const Settings& s) {
     o.snapshots = kDefaultSnapshots;
     if (const char* e = std::getenv("NIBBLER_SNAPSHOTS")) o.snapshots = std::clamp(std::atoi(e), 0, 4096);
     if (s.snapshots >= 0) o.snapshots = std::min(s.snapshots, 4096);   // --snapshots wins over NIBBLER_SNAPSHOTS
+    // snapshots along long reads (README "Snapshots along long reads"): the setting, else NIBBLER_SNAP_STRIDE, else
+    // off; the core sizes the auto snapshot pool by it, the batch takes it from here
+    o.snap_stride = s.snap_stride;
+    if (o.snap_stride < 0) {
+        const char* e = std::getenv("NIBBLER_SNAP_STRIDE");
+        o.snap_stride = e && *e ? std::max(0, std::atoi(e)) : 0;
+    }
     o.chunk_parts = o.slots > 1;
     o.multi_draft = o.slots > 1;
     return o;
@@ -300,15 +307,22 @@ private:
         n_ctx_ = std::min(core_->max_context(), core_->kv_tokens());
         cache_ = std::make_unique<engine::ConvCache>(*core_);
         engine::BatchConfig bc;
-        // snapshots along long reads (README "Snapshots along long reads"): the setting, else NIBBLER_SNAP_STRIDE, else off
-        bc.snap_stride = settings_.snap_stride;
-        if (bc.snap_stride < 0) {
-            const char* e = std::getenv("NIBBLER_SNAP_STRIDE");
-            bc.snap_stride = e && *e ? std::max(0, std::atoi(e)) : 0;
-        }
+        bc.snap_stride = o.snap_stride;   // core_options: the setting, else NIBBLER_SNAP_STRIDE, else off
         if (bc.snap_stride > 0 && core_->prompt_chunk() > 0)
             std::printf("engine: snap_stride %d (snapshots every %d tokens of a long read, and at the cached prefix's end)\n",
                         bc.snap_stride, (bc.snap_stride + core_->prompt_chunk() - 1) / core_->prompt_chunk() * core_->prompt_chunk());
+        // prompt work between two decode rounds (README "Many readers behind writers"): the setting, else
+        // NIBBLER_PROMPT_SLICE_MS, else 0 (one chunk part per round)
+        bc.prompt_slice_ms = settings_.prompt_slice_ms;
+        if (bc.prompt_slice_ms < 0) {
+            const char* e = std::getenv("NIBBLER_PROMPT_SLICE_MS");
+            bc.prompt_slice_ms = e && *e ? std::atof(e) : 0.0;
+        }
+        bc.prompt_slice_ms = std::clamp(bc.prompt_slice_ms, 0.0, 60000.0);
+        if (bc.prompt_slice_ms > 0)
+            std::printf("engine: prompt_slice_ms %.0f (while others write, a prompt read goes on for up to %.0f ms "
+                        "between two decode rounds)\n",
+                        bc.prompt_slice_ms, bc.prompt_slice_ms);
         batch_ = std::make_unique<engine::Batch>(*core_, cache_.get(), bc);
         batch_->set_routes(&routes_);
         trace_.open();
@@ -457,6 +471,11 @@ private:
             st.ttft_s = v.ttft_ms >= 0 ? v.ttft_ms / 1000.0 : -1.0;
             st.prompt_ms = v.prompt_ms;
             st.read_ms = v.read_ms;
+        }
+        if (cache_) {   // a walk over the cache's conversations and snapshot entries (a few hundred), no allocation
+            const engine::ConvCache::Stats c = cache_->stats();
+            s.cache = {c.conversations, c.idle, c.snapshots_used, c.snapshots, c.lookups, c.hits, c.tokens_reused,
+                       c.evictions, c.snapshots_taken, c.host_conversations, c.host_saves, c.host_restores};
         }
         std::lock_guard lock(snap_mu_);
         snap_ = s;

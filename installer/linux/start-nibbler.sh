@@ -17,7 +17,7 @@
 # NIBBLER_PROMPT_K8), alias, images (false: --no-vision), imageMaxPixels, imageCacheMib, imageFetch (false:
 # --no-image-fetch), thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists), buildInfo,
 # promptChunk, kv8, promptR16, promptHc2, promptGdnc, promptK4x2 (false: --no-prompt-k4x2), promptA16, promptK8Min,
-# copyWide, snapStride, hostCacheGib, qsaKey16, tablesGpu (experimental, for 64 GB machines), snapshots
+# copyWide, snapStride, promptSliceMs, hostCacheGib, qsaKey16, tablesGpu (experimental, for 64 GB machines), snapshots
 # (entries; absent: auto). A key that is absent leaves the server's default.
 set -euo pipefail
 
@@ -90,6 +90,8 @@ wide = number(s.get('copyWide'), int)
 if wide and wide > 0: a += ['--copy-wide', wide]
 stride = number(s.get('snapStride'), int)
 if stride and stride > 0: a += ['--snap-stride', stride]
+slice_ms = number(s.get('promptSliceMs'), float)
+if slice_ms and slice_ms > 0: a += ['--prompt-slice-ms', text(slice_ms)]
 if s.get('qsaKey16') is True: a += ['--qsa-key16']
 if s.get('tablesGpu') is True: a += ['--tables-gpu']
 snaps = number(s.get('snapshots'), int)

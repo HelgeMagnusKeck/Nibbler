@@ -7,6 +7,8 @@
 // too little, and the borderline, where the block and the pinned memory are planned out of one free figure.
 // And a 64 GB machine (a user's report, 2026-12-19) with the gather tables pinned and in the share (--tables-gpu).
 // And --plan while a server runs on the same port: its memory given back (without_server).
+// And the many-agents sizing (2026-12-20, GitHub issue 6): the auto snapshot pool by slots and snap_stride, a set
+// kv_gib that grows it too, and on unified memory the auto KV pool past 16 GiB up to every slot's context.
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -148,7 +150,8 @@ void test_share80() {
     PoolAsk set = server_defaults();
     set.kv_gib = 12;
     p = plan_pool(share80(0.5), set);
-    expect(p.ok && !p.kv_auto && std::abs(p.kv_gib - 12) < 1e-9 && p.snapshots == kSnapAuto, "kv_gib 12: as set, 32 snapshots");
+    expect(p.ok && !p.kv_auto && std::abs(p.kv_gib - 12) < 1e-9 && p.snapshots == kSnapAuto,
+           "kv_gib 12: as set, 32 snapshots (more would not leave the pinned room here)");
     // a segment of three quarters (as this machine has): 64 fit
     p = plan_pool(share80(0.744), server_defaults());
     expect(p.ok && p.snapshots == kSnapAutoLarge, "80 GiB share, three quarters: 64 snapshots");
@@ -371,7 +374,9 @@ void test_unified() {
     p = plan_pool(unified128(60), a);   // 60 - 22.89 pinned = 37.11 for the block: 2.21 above a 4 GiB pool + reserve
     std::printf("  60 GiB free: %s\n", p.why.c_str());
     expect(p.ok && p.kv_gib > 6.1 && p.kv_gib < 6.3, "60 GiB free: the pool grows by what is free above the reserve (6.2 GiB)");
-    expect(p.snapshots == kSnapAuto && has(p.why, "64 would leave less than"), "60 GiB free: 32 snapshots, 64 would leave too little");
+    // 64 snapshots would leave less than 4 GiB of the free memory, 48 do not (before 2026-12-20: 64 or 32, so 32)
+    expect(p.snapshots == 48 && has(p.why, "space for 48 of 64") && p.pinned_bytes + kPinnedGrowRoomGiB * kGiB <= p.pinned_room,
+           "60 GiB free: 48 snapshots, the 4 GiB margin kept");
     expect(fits_free(p, 60), "60 GiB free: block + pinned within the free memory");
     p = plan_pool(unified128(53), a);
     expect(p.ok && std::abs(p.kv_gib - kKvAutoMinGiB) < 1e-9 && p.snapshots == kSnapAuto && fits_free(p, 53),
@@ -490,6 +495,84 @@ void test_running_server() {
            "unified: refused with the server counted, fits without it");
 }
 
+// The many-agents sizing (memplan.h kSnapAutoPerSlot, kKvAutoMaxUnifiedGiB): GitHub issue 6, 8 coding agents to 240K
+// tokens each on a DGX Spark, whose conversations were evicted (16 GiB of pool, 32 snapshots with a set kv_gib).
+PoolAsk agents_ask(int slots, int context, bool kv8, bool stride) {
+    PoolAsk a = server_defaults();
+    a.slots = slots, a.context = context, a.snap_stride = stride;
+    a.page_cost = (kv8 ? 11680.0 : 21760.0) * 256;
+    a.pinned_buffers = 96 * kMiB + 8.0 * context * 4 + 64 * kMiB;
+    return a;
+}
+
+void test_many_agents() {
+    std::printf("many agents: snapshots by slots and snap_stride, the unified KV cap\n");
+    // this machine (64 GiB share): 8 slots 64 as before, 96 with snap_stride, 16 slots 128; the KV pool stays 16 GiB
+    PoolPlan p = plan_pool(surface64(), agents_ask(8, 524288, false, false));
+    expect(p.ok && std::abs(p.kv_gib - kKvAutoMaxGiB) < 1e-9 && p.snapshots == 64, "64 GiB share, 8 slots: 16 GiB, 64 snapshots");
+    p = plan_pool(surface64(), agents_ask(8, 524288, false, true));
+    std::printf("  %s\n", p.why.c_str());
+    expect(p.ok && p.snapshots == 96, "64 GiB share, 8 slots, snap_stride: 96 snapshots");
+    p = plan_pool(surface64(), agents_ask(16, 262144, false, false));
+    expect(p.ok && p.snapshots == kSnapAutoMax, "64 GiB share, 16 slots: 128 snapshots");
+    p = plan_pool(surface64(), agents_ask(32, 131072, true, true));
+    expect(p.ok && p.snapshots == kSnapAutoMax, "32 slots with snap_stride: at most 128");
+    p = plan_pool(surface64(), agents_ask(4, 524288, false, false));
+    expect(p.ok && p.snapshots == 64, "4 slots: still 64 when the pool grew");
+    p = plan_pool(surface64(), agents_ask(8, 524288, true, false));
+    expect(p.ok && std::abs(p.kv_gib - kKvAutoMaxGiB) < 1e-9, "Windows, kv8: the 16 GiB cap stays");
+    // a set kv_gib larger than the minimum grows the snapshot pool too (before: 32); one at the minimum does not
+    PoolAsk set = agents_ask(8, 262144, true, true);
+    set.kv_gib = 12;
+    p = plan_pool(surface64(), set);
+    expect(p.ok && !p.kv_auto && p.snapshots == 96, "kv_gib 12 with snap_stride: 96 snapshots");
+    set.kv_gib = 4;
+    p = plan_pool(surface64(), set);
+    expect(p.ok && p.snapshots == kSnapAuto, "kv_gib 4: 32 snapshots");
+    // pinned room for 64 but not for 96: steps of 16 down
+    SystemMemory tight = surface64();
+    tight.ram_free = gib(30.0);   // 20.3 tables + 64 x 0.075 + 4 GiB margin fits, 96 does not
+    p = plan_pool(tight, agents_ask(8, 524288, false, true));
+    std::printf("  tight: %s\n", p.why.c_str());
+    expect(p.ok && p.snapshots > kSnapAuto && p.snapshots < 96 && p.pinned_bytes + kPinnedGrowRoomGiB * kGiB <= p.pinned_room,
+           "tight pinned room: between 32 and 96, the margin kept");
+    // a retry's cap wins
+    PoolAsk capped = agents_ask(8, 524288, false, true);
+    capped.snapshots_auto_max = 48;
+    p = plan_pool(surface64(), capped);
+    expect(p.ok && p.snapshots == 48, "a retry's cap of 48: 48");
+
+    // unified memory, ~118 GiB free (the Spark's report): 8 slots, 256K, kv8, snap_stride -> every slot's context and
+    // a quarter (8 x 262,144 x 11,680 B = 22.8 GiB, x 1.25 -> 29 GiB), 96 snapshots
+    p = plan_pool(unified128(118), agents_ask(8, 262144, true, true));
+    std::printf("  spark, 8 x 256K, kv8: %s\n", p.why.c_str());
+    expect(p.ok && std::abs(p.kv_gib - 29) < 1e-9 && p.snapshots == 96, "unified, 8 x 256K kv8: 29 GiB pool, 96 snapshots");
+    expect(p.kv_pages * 256.0 >= 8 * 262144.0, "unified, 8 x 256K kv8: every slot's whole context fits");
+    // the installer's defaults (192K, BF16): 8 x 196,608 x 21,760 B = 31.9 GiB, x 1.25 -> 40 GiB
+    p = plan_pool(unified128(118), agents_ask(8, 196608, false, false));
+    std::printf("  spark, installer defaults: %s\n", p.why.c_str());
+    expect(p.ok && std::abs(p.kv_gib - 40) < 1e-9 && p.snapshots == 64, "unified, 8 x 192K BF16: 40 GiB pool, 64 snapshots");
+    // the server's defaults (512K, BF16) want 106 GiB: at most 64, and kUnifiedKeepGiB stays free
+    p = plan_pool(unified128(118), agents_ask(8, 524288, false, false));
+    expect(p.ok && p.kv_gib <= kKvAutoMaxUnifiedGiB && p.kv_gib > kKvAutoMaxGiB, "unified, 8 x 512K: more than 16, at most 64");
+    const PoolAsk big = agents_ask(8, 524288, false, false);
+    const double pinned32 = big.pinned_tables + big.pinned_buffers + 32 * big.snapshot_bytes;
+    expect(p.device_bytes + pinned32 + (kKvAutoReserveGiB + kUnifiedKeepGiB) * kGiB <= 118 * kGiB + 1e6 &&
+               p.device_bytes + p.pinned_bytes + kPinnedGrowRoomGiB * kGiB <= 118 * kGiB,
+           "unified, 8 x 512K: the reserve and the kept memory stay free (the snapshots' growth keeps its own margin)");
+    // less free memory: back to 16, never below what the old rule gave
+    p = plan_pool(unified128(70), agents_ask(8, 262144, true, true));
+    std::printf("  spark, 70 GiB free: %s\n", p.why.c_str());
+    expect(p.ok && std::abs(p.kv_gib - kKvAutoMaxGiB) < 1e-9, "unified, 70 GiB free: 16 GiB (the growth keeps 10 GiB free)");
+    p = plan_pool(unified128(118), agents_ask(1, 32768, true, false));
+    expect(p.ok && std::abs(p.kv_gib - kKvAutoMaxGiB) < 1e-9, "unified, one 32K slot: the 16 GiB floor of the cap");
+    // a retry halves it as before
+    PoolAsk retry = agents_ask(8, 262144, true, true);
+    retry.kv_auto_max = 14;
+    p = plan_pool(unified128(118), retry);
+    expect(p.ok && std::abs(p.kv_gib - 14) < 1e-9, "unified, a retry's cap of 14 GiB: 14");
+}
+
 }  // namespace
 
 int main() {
@@ -504,6 +587,7 @@ int main() {
     test_advice();
     test_tables_gpu();
     test_unified();
+    test_many_agents();
     test_memory_failure();
     test_running_server();
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

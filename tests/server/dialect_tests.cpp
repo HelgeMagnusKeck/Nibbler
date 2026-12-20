@@ -704,6 +704,19 @@ void test_cache_salt(const text::Tokenizer& tok) {
         const Got g = chat("\"cache_salt\": \"cold-" + std::to_string(i) + "\"");
         expect(g.status == 200 && g.cached == 0, "salt: cold read %d (cached %lld)", i, static_cast<long long>(g.cached));
     }
+    // /metrics engine.cache (2026-12-20): the 10 chat requests so far, 4 of them hits, and the tokens they reused (the
+    // fake publishes its status after a round: a poll may come before the last request's)
+    {
+        const int64_t reused = a1.cached + s1b.cached + a2.cached + a3.cached;
+        J m(rig.get("/metrics").body);
+        for (const double t = now_ms(); m["engine"]["cache"]["lookups"].as_int64() < 10 && now_ms() - t < 2000;)
+            m.parse(rig.get("/metrics").body);
+        const json::Value& c = m["engine"]["cache"];
+        expect(c["lookups"].as_int64() == 10 && c["hits"].as_int64() == 4 && c["tokens_reused"].as_int64() == reused &&
+                   c["conversations"].as_int64() >= 1 && c["conversations"].as_int64() <= 16 && c["evictions"].as_int64() == 0 &&
+                   c.find("snapshots_used") && c.find("snapshots") && c.find("host_restores"),
+               "cache stats in /metrics: %s (reused %lld)", dump(c).c_str(), static_cast<long long>(reused));
+    }
     // Anthropic and Responses carry it to the engine as well
     const std::string mbody = "{\"max_tokens\": 16, \"thinking\": {\"type\": \"disabled\"}, \"cache_salt\": \"m1\", "
                               "\"messages\": [{\"role\": \"user\", \"content\": " + q(user) + "}]}";

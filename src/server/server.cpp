@@ -421,6 +421,13 @@ void ApiServer::Impl::metrics_route(net::Response& res) {
     JsonOut j(engine_json);
     j.obj().key("eos_ids").arr().integer(248046).integer(248044).end_arr().kv_int("slots", st.total_slots);
     j.kv_int("queued", st.queued).kv_int("rounds", static_cast<int64_t>(st.round)).kv_int("text_prompt", 0);
+    // the conversation cache (engine_api.h CacheStatus): hit rate, tokens not read again, evictions, snapshot pool
+    const CacheStatus& c = st.cache;
+    j.key("cache").obj().kv_int("conversations", c.conversations).kv_int("idle", c.idle);
+    j.kv_int("lookups", c.lookups).kv_int("hits", c.hits).kv_int("tokens_reused", c.tokens_reused);
+    j.kv_int("evictions", c.evictions).kv_int("snapshots_used", c.snapshots_used).kv_int("snapshots", c.snapshots);
+    j.kv_int("snapshots_taken", c.snapshots_taken).kv_int("host_conversations", c.host_conversations);
+    j.kv_int("host_saves", c.host_saves).kv_int("host_restores", c.host_restores).end_obj();
     j.key("vision").raw(vision.stats_json()).end_obj();
     send_json(res, 200, metrics.json(engine_json));
 }

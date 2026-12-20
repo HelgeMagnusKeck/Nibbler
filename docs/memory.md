@@ -71,7 +71,8 @@ snapshots). It needs **33.95 GiB in the GPU share** (weights 21.69; engine 10.66
 | `--copy-wide 128` (`copyWide`; Wide copy rounds) | up to 128 rows per round after a copy from the prompt | +0.59 GiB (row buffers, PLE rings) | +0.09 GiB (larger snapshots) |
 | `--host-cache-gib G` (`hostCacheGib`; Keep evicted conversations in RAM) | conversations the GPU pool evicts kept in RAM | 0 | exactly G (8: +8.00) |
 | `--tables-gpu` (`tablesGpu`), **experimental** | the gather tables in the GPU share instead of pinned RAM | +20.26 GiB | -20.26 GiB |
-| `--snap-stride N` (`snapStride`; Fast follow-up questions on long documents) | more snapshots along long reads | 0 | 0 (the same pool) |
+| `--snap-stride N` (`snapStride`; Fast follow-up questions on long documents) | more snapshots along long reads | 0 | 0 (the same pool; the auto pool takes half as many entries again, 96 instead of 64, when the room allows) |
+| `--prompt-slice-ms N` (`promptSliceMs`) | how long a prompt read goes on between two rounds of the writers | 0 | 0 |
 | `--prompt-r16`, `--prompt-hc2`, `--prompt-gdnc`, `--prompt-a16`, `--no-prompt-k4x2`, `--prompt-k8-min N`, `NIBBLER_PROMPT_K8` | how prompts are read | 0 | 0 |
 
 The environment variables with an option of the same meaning cost what the option costs: `NIBBLER_SNAPSHOTS`
@@ -87,14 +88,16 @@ its new tokens. The KV pages alone are not enough to go on: the model's 30 linea
 is not in the pages. A **snapshot** saves that state (with the attention's TAIL, the PLE ring and the drafter's ring)
 at a restart point, 74.4 MiB in pinned RAM. A conversation resumes only from a snapshot: in ~60 ms instead of reading
 its whole prompt again (a 47K-token conversation: 6.3 s). Each conversation keeps up to 4 (its root and its newest);
-when the pool is full, the least recently used idle conversation gives its entries up.
+when the pool is full, the least recently used idle conversation gives its entries up, and with them the whole
+conversation: its next turn reads everything again. So the pool needs room for 4 per conversation that should stay.
 
 | `--snapshots` | Pinned RAM | What it means |
 | --- | --- | --- |
 | 0 | 0 | no conversation cache: every turn reads its whole conversation again |
 | 8 | 0.58 GiB | a few conversations stay resumable (2 to 8, by their number of snapshots) |
-| 32 (auto, usual) | 2.33 GiB | the default on most machines |
-| 64 (auto, with room) | 4.65 GiB | auto takes it when the KV pool grew above 4 GiB and the pinned room has 4 GiB to spare (this laptop's defaults) |
+| 32 (auto, usual) | 2.33 GiB | the default when the KV pool is 4 GiB or less |
+| 64 (auto, with room) | 4.65 GiB | auto takes it when the KV pool is larger than 4 GiB (auto or `--kv-gib`) and the pinned room has 4 GiB to spare (this laptop's defaults) |
+| 8 per slot, 1.5x with `--snap-stride` (auto, with room) | 96: 6.98 GiB, 128: 9.30 GiB | since 2026-12-20 the same rule takes 8 per slot (at least 64, at most 128) and half as many again with `--snap-stride`, in steps of 16 down to what the pinned room allows: 8 slots with `--snap-stride` get 96, 16 slots 128 |
 
 ### Which `--plan` field belongs to which option
 

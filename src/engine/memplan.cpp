@@ -120,19 +120,33 @@ PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a) {
     std::string kv_why;
     double kv = a.kv_gib;
     if (p.kv_auto) {
-        const double cap = std::max(kKvAutoFloorGiB, std::min(a.kv_auto_max, kKvAutoMaxGiB));
+        // the platform's cap: 16 GiB; unified memory: every slot's whole context and a quarter more (memplan.h)
+        double platform_cap = kKvAutoMaxGiB;
+        if (m.unified && a.slots > 0 && a.context > 0 && a.page_cost > 0) {
+            const double all = static_cast<double>(a.slots) * std::ceil(a.context / 256.0) * a.page_cost / kGiBp;
+            platform_cap = std::clamp(std::ceil(all * kKvAutoAllSlotsShare), kKvAutoMaxGiB, kKvAutoMaxUnifiedGiB);
+        }
+        const double cap = std::max(kKvAutoFloorGiB, std::min(a.kv_auto_max, platform_cap));
         const double base = std::min(kKvAutoMinGiB, cap);
         const double block_min = a.device_fixed + pages_of(base, a.page_cost) * a.page_cost;
         const double spare = p.free_share - block_min - kKvAutoReserveGiB * kGiBp;
         const double short_by = block_min + kKvAutoHeadroomGiB * kGiBp - p.free_share;
         if (spare > 0) {
             kv = std::min(cap, base + spare / kGiBp);
+            // unified: what grows past the usual 16 GiB leaves kUnifiedKeepGiB more to the machine's other programs
+            if (kv > kKvAutoMaxGiB) kv = std::max(kKvAutoMaxGiB, std::min(kv, base + spare / kGiBp - kUnifiedKeepGiB));
             kv_why = std::format("{:.1f} GiB of the share free above the block and the {:.0f} GiB reserve{}", gib(spare),
                                  kKvAutoReserveGiB, cap < kKvAutoMaxGiB ? std::format(", at most {:.1f} GiB", cap) : "");
             if (m.unified)
                 kv_why = std::format("{:.1f} GiB free above the block, the pinned memory and the {:.0f} GiB reserve{}",
                                      gib(spare), kKvAutoReserveGiB,
-                                     cap < kKvAutoMaxGiB ? std::format(", at most {:.1f} GiB", cap) : "");
+                                     cap != kKvAutoMaxGiB ? std::format(", at most {:.1f} GiB{}", cap,
+                                                                        cap > kKvAutoMaxGiB
+                                                                            ? std::format(" (every slot's context and a "
+                                                                                          "quarter; {:.0f} GiB kept free)",
+                                                                                          kUnifiedKeepGiB)
+                                                                            : "")
+                                                         : "");
         } else if (short_by > 0) {
             kv = std::max(kKvAutoFloorGiB, base - short_by / kGiBp);
             kv_why = std::format("the share is {:.2f} GiB short of a {:.0f} GiB pool", gib(short_by), base);
@@ -157,15 +171,22 @@ PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a) {
     std::string snap_why;
     int n = a.snapshots;
     if (p.snapshots_auto) {
-        const int top = std::min(a.snapshots_auto_max, kSnapAutoLarge);
-        const bool grew = p.kv_auto && kv > kKvAutoMinGiB;
-        if (grew && top >= kSnapAutoLarge && need(kSnapAutoLarge) + kPinnedGrowRoomGiB * kGiBp <= p.pinned_room) {
-            n = kSnapAutoLarge;
-            snap_why = "the pool grew and the pinned room has space";
+        // 8 per slot, at least 64, half as many again with snap_stride, at most kSnapAutoMax (memplan.h)
+        int want = std::max(kSnapAutoLarge, a.slots * kSnapAutoPerSlot);
+        if (a.snap_stride) want += want / 2;
+        want = std::min(want, kSnapAutoMax);
+        const int top = std::min(a.snapshots_auto_max, want);
+        const bool grew = kv > kKvAutoMinGiB;
+        int g = top;
+        while (grew && g > kSnapAuto && need(g) + kPinnedGrowRoomGiB * kGiBp > p.pinned_room) g = std::max(kSnapAuto, g - 16);
+        if (grew && g > kSnapAuto) {
+            n = g;
+            snap_why = std::format("the KV pool is larger than {:.0f} GiB and the pinned room has space{}", kKvAutoMinGiB,
+                                   g < top ? std::format(" for {} of {}", g, top) : "");
         } else {
             n = std::clamp(top, kSnapAutoMin, kSnapAuto);
-            if (grew && top >= kSnapAutoLarge)
-                snap_why = std::format("{} would leave less than {:.0f} GiB of the pinned room", kSnapAutoLarge,
+            if (grew && top > kSnapAuto)
+                snap_why = std::format("{} would leave less than {:.0f} GiB of the pinned room", std::min(top, kSnapAuto + 16),
                                        kPinnedGrowRoomGiB);
             while (n > kSnapAutoMin && need(n) > p.pinned_room) n /= 2;
             if (n < std::clamp(top, kSnapAutoMin, kSnapAuto)) snap_why = "fewer, the pinned room is short";

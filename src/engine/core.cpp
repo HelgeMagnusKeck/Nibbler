@@ -984,6 +984,9 @@ Result<load::LoadPlan> Core::Impl::configure() {
     ask.snapshots = snap_auto ? -1 : opt.snapshots;
     if (opt.kv_auto_max > 0) ask.kv_auto_max = opt.kv_auto_max;
     if (opt.snapshots_auto_max > 0) ask.snapshots_auto_max = opt.snapshots_auto_max;
+    ask.slots = opt.slots;
+    ask.context = opt.max_context;
+    ask.snap_stride = opt.snap_stride > 0;
     pool = plan_pool(sys, ask);
     kv_auto = pool.kv_auto;
     opt.kv_gib = pool.kv_gib;

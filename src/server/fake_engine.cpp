@@ -157,6 +157,7 @@ struct FakeEngine::Impl {
     std::vector<std::unique_ptr<Job>> rows;
     // prompt + reply of finished requests with their cache_salt, newest first
     std::deque<std::pair<std::string, std::vector<int32_t>>> conversations;
+    CacheStatus cache_counts;   // the real engine's ConvCache counters, as far as this cache has them (launch thread)
 
     mutable std::shared_mutex snap_mu;
     StatusSnapshot snap;
@@ -380,7 +381,10 @@ struct FakeEngine::Impl {
             for (int32_t id : j.written)
                 if (id != kImEnd && id != kEndOfText) conv.push_back(id);
             conversations.emplace_front(j.salt, std::move(conv));
-            while (conversations.size() > static_cast<size_t>(std::max(1, opt.cache_conversations))) conversations.pop_back();
+            while (conversations.size() > static_cast<size_t>(std::max(1, opt.cache_conversations))) {
+                conversations.pop_back();
+                ++cache_counts.evictions;
+            }
         }
         {
             std::lock_guard lock(mu);
@@ -552,6 +556,8 @@ struct FakeEngine::Impl {
         s.n_ctx = opt.n_ctx;
         s.total_slots = opt.slots;
         s.queued = static_cast<int32_t>(queue.size());
+        s.cache = cache_counts;
+        s.cache.conversations = s.cache.idle = static_cast<int32_t>(conversations.size());
         const double now = mono_ms();
         for (size_t r = 0; r < rows.size(); ++r) {
             SlotStatus& st = s.slots[r];
@@ -631,6 +637,8 @@ struct FakeEngine::Impl {
                 j.slot = static_cast<int32_t>(r);
                 j.cached = j.cache ? cached_prefix(j.prompt, j.salt) : 0;
                 j.processed = j.cached;
+                ++cache_counts.lookups;
+                if (j.cached > 0) ++cache_counts.hits, cache_counts.tokens_reused += j.cached;
                 j.t_prefill = mono_ms();
             }
 

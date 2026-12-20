@@ -263,7 +263,13 @@ expect 'the next run ends with 0' '[ "$CODE" = 0 ] && has "$OUT" "5 model files 
 expect 'it went on where the download stopped (a range request)' 'has "$OUT" "resume   $CP/$SHARD" && grep -q "GET /cdn/example/nvidia/$SHARD range=bytes=1000-" "$HUB_LOG"'
 expect 'the shard is whole and no .part is left' 'same "$A/models/$CP/$SHARD" "$NV/$SHARD" && [ ! -e "$A/models/$CP/$SHARD.part" ]'
 expect 'the redirect of the hub was followed' 'grep -q "GET /example/nvidia/resolve/0000000/$SHARD" "$HUB_LOG"'
-expect 'the installed program'"'"'s --plan is asked at the end' 'has "$OUT" "[ok]   nibbler --plan: the server would start; it takes 27.0 GB of GPU memory and 22.8 GB of pinned memory (a 4.0 GB conversation cache)"'
+# a Nibbler outside this test (a developer's server in WSL) makes install.sh skip its plan, as it should
+OTHER_NIBBLER=$(for d in /proc/[0-9]*; do if [ "$(cat "$d/comm" 2> /dev/null || true)" = nibbler ]; then echo "${d#/proc/}"; fi; done | head -n 1 || true)
+if [ -n "$OTHER_NIBBLER" ]; then
+    expect 'a Nibbler outside the test runs (PID '"$OTHER_NIBBLER"'): the plan is not asked' 'has "$OUT" "[ok]   not checked while Nibbler runs (PID $OTHER_NIBBLER)"'
+else
+    expect 'the installed program'"'"'s --plan is asked at the end' 'has "$OUT" "[ok]   nibbler --plan: the server would start; it takes 27.0 GB of GPU memory and 22.8 GB of pinned memory (a 4.0 GB conversation cache)"'
+fi
 expect 'the program and the scripts are in place and can be run' '[ -x "$A/bin/nibbler" ] && [ -x "$A/start-nibbler.sh" ] && [ -x "$A/stop-nibbler.sh" ] && [ -x "$A/uninstall.sh" ] && [ -f "$A/models.json" ] && [ -f "$A/LICENSE" ]'
 expect 'the last lines name the dashboard on this machine, and nothing else for a server on the loopback' 'has "$OUT" "Dashboard: http://127.0.0.1:8085/" && ! has "$OUT" "From other machines" && ! has "$OUT" "No API key is set"'
 expect 'settings.json holds the defaults, the keys Windows has' '[ "$(python3 -I -c "import json, sys; print(json.load(open(sys.argv[1])) == {\"port\": 8085, \"ctx\": 196608, \"slots\": 8, \"listen\": \"127.0.0.1\", \"apiKey\": \"\"})" "$A/settings.json")" = True ]'
@@ -402,10 +408,10 @@ cat > "$A/settings.json" <<'EOF'
  "thinkingLoop": 0, "answerRoom": -1, "lateSystemAsUser": true, "allowedHosts": ["spark.local", "*"],
  "trustedOrigins": ["http://a"], "buildInfo": "x y", "promptChunk": 16384, "kv8": true, "promptR16": true,
  "promptHc2": true, "promptGdnc": true, "promptK4x2": false, "promptA16": true, "promptK8Min": 0, "copyWide": 128,
- "snapStride": 8192, "hostCacheGib": 8, "qsaKey16": true, "tablesGpu": true, "snapshots": 8, "w4File": "/nowhere/dense.safetensors"}
+ "snapStride": 8192, "promptSliceMs": 600, "hostCacheGib": 8, "qsaKey16": true, "tablesGpu": true, "snapshots": 8, "w4File": "/nowhere/dense.safetensors"}
 EOF
 run bash "$A/start-nibbler.sh" --print-only
-WANT="nibbler --port 8123 --ctx 524288 --slots 4 --host 0.0.0.0 --api-key 'se cret' --kv-gib 12.5 --prompt-chunk 16384 --kv8 --prompt-r16 --prompt-hc2 --prompt-gdnc --no-prompt-k4x2 --prompt-a16 --copy-wide 128 --snap-stride 8192 --qsa-key16 --tables-gpu --snapshots 8 --prompt-k8-min 0 --host-cache-gib 8 --models '$A/models' --alias 'my model' --no-vision --image-max-pixels 1048576 --image-cache-mib 64 --no-image-fetch --thinking-loop 0 --answer-room -1 --late-system-as-user --allowed-host spark.local --allowed-host '*' --trusted-origin http://a --build-info 'x y'"
+WANT="nibbler --port 8123 --ctx 524288 --slots 4 --host 0.0.0.0 --api-key 'se cret' --kv-gib 12.5 --prompt-chunk 16384 --kv8 --prompt-r16 --prompt-hc2 --prompt-gdnc --no-prompt-k4x2 --prompt-a16 --copy-wide 128 --snap-stride 8192 --prompt-slice-ms 600 --qsa-key16 --tables-gpu --snapshots 8 --prompt-k8-min 0 --host-cache-gib 8 --models '$A/models' --alias 'my model' --no-vision --image-max-pixels 1048576 --image-cache-mib 64 --no-image-fetch --thinking-loop 0 --answer-room -1 --late-system-as-user --allowed-host spark.local --allowed-host '*' --trusted-origin http://a --build-info 'x y'"
 expect 'every key of settings.json becomes the option start-nibbler.ps1 gives it, in its order' '[ "$CODE" = 0 ] && [ "$(printf "%s\n" "$OUT" | tail -n 1)" = "$WANT" ]'
 expect 'a W4 file that does not exist is a note, not an option' 'has "$OUT" "the W4 file /nowhere/dense.safetensors does not exist" && ! has "$OUT" "--w4-file"'
 install "$A"

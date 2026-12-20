@@ -35,6 +35,9 @@
 #   start-nibbler.ps1 -SnapStride 8192 long reads also keep a snapshot every this many tokens and where a prompt
 #                                      leaves the cached prefix (--snap-stride; 0 off): a new question about the same
 #                                      long document resumes near its end instead of reading it again
+#   start-nibbler.ps1 -PromptSliceMs 600  while other requests write, a prompt read goes on for up to this many ms
+#                                      between two of their rounds (--prompt-slice-ms; 0: one chunk part per round, the
+#                                      default): many agents with long prompts get their first tokens sooner
 #   start-nibbler.ps1 -HostCacheGib 8  keep conversations the GPU cache evicts in this many GiB of Windows RAM (pinned,
 #                                      taken at start; --host-cache-gib; 0 off): a later turn copies them back instead
 #                                      of reading the prompt again, the same tokens
@@ -58,7 +61,7 @@
 # promptGdnc (true: prompts read with the GDN scan in chunked form, --prompt-gdnc), promptK4x2 (false: --no-prompt-k4x2; on by default),
 # promptA16 (true: --prompt-a16), promptK8Min (tokens, --prompt-k8-min;
 # absent: the server's 4,096), copyWide (rows, --copy-wide; absent or 0: off), snapStride (tokens, --snap-stride;
-# absent or 0: off), hostCacheGib (GiB of Windows RAM, --host-cache-gib; absent or 0: off),
+# absent or 0: off), promptSliceMs (ms, --prompt-slice-ms; absent or 0: the server's default), hostCacheGib (GiB of Windows RAM, --host-cache-gib; absent or 0: off),
 # qsaKey16 (true: --qsa-key16), tablesGpu (true: --tables-gpu, experimental, for 64 GB machines),
 # snapshots (entries, --snapshots; absent: auto);
 # a key that is absent leaves the server default.
@@ -96,6 +99,8 @@ param(
                                 # installed: settings.json "copyWide"
     [int]$SnapStride = -1,      # snapshots along long reads every this many tokens (--snap-stride; 0 off); -1: the
                                 # server's default (off); installed: settings.json "snapStride"
+    [double]$PromptSliceMs = -1,  # prompt work between two decode rounds in ms (--prompt-slice-ms; 0: one chunk part);
+                                # -1: the server's default (0); installed: settings.json "promptSliceMs"
     [double]$HostCacheGib = -1, # host tier of the conversation cache in GiB of Windows RAM (--host-cache-gib); 0 off,
                                 # -1: the server's default (off); installed: settings.json "hostCacheGib"
     [switch]$QsaKey16,          # decode selects from a 16-bit copy of the attention index keys (--qsa-key16): faster
@@ -152,6 +157,7 @@ if ($Installed) {
         if (-not $PSBoundParameters.ContainsKey('PromptA16') -and $s.promptA16 -eq $true) { $PromptA16 = $true }
         if (-not $PSBoundParameters.ContainsKey('CopyWide') -and "$($s.copyWide)".Trim() -ne '') { $CopyWide = [int]$s.copyWide }
         if (-not $PSBoundParameters.ContainsKey('SnapStride') -and "$($s.snapStride)".Trim() -ne '') { $SnapStride = [int]$s.snapStride }
+        if (-not $PSBoundParameters.ContainsKey('PromptSliceMs') -and "$($s.promptSliceMs)".Trim() -ne '') { $PromptSliceMs = [double]$s.promptSliceMs }
         if (-not $PSBoundParameters.ContainsKey('QsaKey16') -and $s.qsaKey16 -eq $true) { $QsaKey16 = $true }
         if (-not $PSBoundParameters.ContainsKey('TablesGpu') -and $s.tablesGpu -eq $true) { $TablesGpu = $true }
         if (-not $PSBoundParameters.ContainsKey('Snapshots') -and "$($s.snapshots)".Trim() -ne '') { $Snapshots = [int]$s.snapshots }
@@ -223,6 +229,7 @@ if ($NoPromptK4x2) { $serverArgs += ' --no-prompt-k4x2' }
 if ($PromptA16) { $serverArgs += ' --prompt-a16' }
 if ($CopyWide -gt 0) { $serverArgs += ' --copy-wide ' + $CopyWide }
 if ($SnapStride -gt 0) { $serverArgs += ' --snap-stride ' + $SnapStride }
+if ($PromptSliceMs -gt 0) { $serverArgs += ' --prompt-slice-ms ' + $PromptSliceMs.ToString([Globalization.CultureInfo]::InvariantCulture) }
 if ($QsaKey16) { $serverArgs += ' --qsa-key16' }
 if ($TablesGpu) { $serverArgs += ' --tables-gpu' }
 if ($Snapshots -ge 0) { $serverArgs += ' --snapshots ' + $Snapshots }

@@ -128,6 +128,51 @@ that is working on requests unless `--force` is given, sends SIGTERM, and kills 
 whether to keep the model files (kept by default; `--remove-models`, `--keep-models`). A model folder of your own is
 never touched.
 
+## Many agents, long contexts
+
+Several coding agents at once whose conversations grow long (a DGX Spark owner runs 8 agents to ~240K tokens each,
+[issue #6](https://github.com/HelgeMagnusKeck/Nibbler/issues/6)) need three things: room for every conversation in the
+conversation cache, resume points for every conversation, and reads that do not wait too long behind the writers.
+The settings.json keys (all optional; `start-nibbler.sh` and `start-nibbler.ps1` turn them into the options):
+
+| Key | Option | What it does | For 8 agents to 256K |
+| --- | --- | --- | --- |
+| `kv8` | `--kv8` | the cache as 8-bit codes: twice the tokens in the same memory, reads a little faster | `true` |
+| `kvGib` | `--kv-gib G` | the cache's size; absent: auto. On Linux, in servers after 0.4.6, auto takes every slot's whole context and a quarter more (at most 64 GiB, keeping 10 GiB free for other programs): 8 x 256K with kv8 29 GiB, 2.67M tokens (before: 16 GiB, 1.47M) | absent, or 32 |
+| `snapshots` | `--snapshots N` | resume points (74.4 MiB of memory each, up to 4 per conversation); a full pool drops whole idle conversations, whose next turn reads everything again. Absent: auto; in servers after 0.4.6 8 per slot when the cache is larger than 4 GiB (at least 64, at most 128), half as many again with `snapStride` (8 slots: 96) | absent, or 96 |
+| `snapStride` | `--snap-stride N` | long reads also keep a snapshot every N tokens and where a prompt leaves the cached part | 32768 |
+| `promptSliceMs` | `--prompt-slice-ms N` | while others write, a prompt read goes on for up to N ms between two of their rounds (0, the default: a 20th of a prompt chunk per round) | 600 |
+| `ctx`, `slots` | `--ctx`, `--slots` | context per conversation, requests at once | 262144, 8 |
+
+```json
+{ "ctx": 262144, "slots": 8, "kv8": true, "snapStride": 32768, "promptSliceMs": 600 }
+```
+
+`start-nibbler.sh --plan` shows what the cache and the snapshot pool come to. `/metrics` (`engine.cache`) counts the
+cache's hits, the tokens it saved, evictions and the snapshots in use: evictions that climb mean the cache or the
+snapshot pool is too small. `tools/agentsbench.py` (in the repository) runs N synthetic agents against a server and
+reports the whole run, the time to the first token (mean, p50, p90), the turn time, tokens per second and the cache's
+share of the prompts.
+
+**What `promptSliceMs` does.** Prompt reads run one at a time. While others write, the reading request gets one
+part of its prompt chunk per decode round, a little more than half of the GPU, so the reads of the other agents queue
+behind it. With 600 ms it reads for up to 0.6 s between two rounds: reads finish sooner, the writers write more slowly
+meanwhile. The owner's runs (8 agents to 240K, 32 GiB kv8 cache): the first token 36.4 s -> 11.0 s (150) -> 6.8 s
+(600), a turn 62 -> 47 s, the whole run 8.7 -> 8.0 min; short prompts 503 -> 483 tok/s with 8 at once. On the laptop
+(8 agents to 96K, ~12K tokens per turn, 2026-12-20, src/engine/README.md "Many readers behind writers"): the first
+token 18.5 s -> 9.2 s (150) -> 4.0 s (600), a turn 25 -> 21 s, the whole run 195-224 s -> 171-189 s; 8 short
+prompts at once 550-559 -> 535-580 tok/s, within the runs' spread. It stays off by default because a single writer beside a
+long read suffers: beside a 64K-token read its stream slowed from 28-51 to 4-7 chunks a second, with 0.7 s pauses. Use
+it for agents, which wait for whole answers, not for a chat that streams while long documents are read.
+
+**Snapshots and the cache.** In the owner's runs the defaults (a set `--kv-gib 32`, so 32 snapshots, no
+`--snap-stride`) took 34 min with a median first token of 119 s; `--snap-stride 32768` with 96 snapshots 8.7 min. On
+the laptop's smaller run nothing was evicted with 32 snapshots or with 96 (8 agents on 8 slots keep 32-35). With 12
+agents on 8 slots (to 64K, ~12K tokens per turn) 32 snapshots evicted whole conversations 29 times: 386-407 s, first
+token 61-64 s on average, 33 % of the prompt tokens cached; 64 snapshots evicted none: 194 s, 29 s, 71 %. The new
+auto sizes give 64 snapshots for 8 slots, 96 with `snapStride`, and, on Linux, a cache that holds every slot's
+whole context, without setting `kvGib` or `snapshots`.
+
 ## Video
 
 Video, and pictures in other formats than JPEG, PNG, BMP and GIF, need FFmpeg (`ffmpeg` and `ffprobe`) on the

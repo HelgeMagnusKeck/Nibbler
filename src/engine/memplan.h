@@ -37,14 +37,30 @@ inline constexpr double kKvAutoMaxGiB = 16.0;
 inline constexpr double kKvAutoReserveGiB = 6.0;
 inline constexpr double kKvAutoFloorGiB = 1.0;
 inline constexpr double kKvAutoHeadroomGiB = 1.0;
-// Auto snapshot pool (CoreOptions::snapshots -1): 32 entries (~2.4 GiB pinned), 64 when the auto KV pool grew (more
-// conversations stay, so more snapshots pay) and the pinned total still leaves kPinnedGrowRoomGiB of both the free RAM
-// and the free shared segment. A machine short of pinned room gets fewer, down to kSnapAutoMin, before it is refused.
+// Unified memory (2026-12-20, the DGX Spark's many-agents report, GitHub issue 6): 16 GiB holds 0.79M tokens (1.47M
+// with kv8), too few for 8 agents whose conversations reach 240K tokens each; they were evicted and read again cold.
+// There the auto pool may grow past kKvAutoMaxGiB up to what every slot's whole context needs plus a quarter for idle
+// conversations (PoolAsk::slots x context), at most kKvAutoMaxUnifiedGiB, and the part above kKvAutoMaxGiB leaves
+// kUnifiedKeepGiB more of the free memory to the machine's other programs (the agents, their tools). Windows keeps 16
+// (unchanged): there the pool comes out of the GPU share the user set, and --kv-gib asks for more when wanted.
+inline constexpr double kKvAutoMaxUnifiedGiB = 64.0;
+inline constexpr double kKvAutoAllSlotsShare = 1.25;
+inline constexpr double kUnifiedKeepGiB = 10.0;
+// Auto snapshot pool (CoreOptions::snapshots -1): 32 entries (~2.4 GiB pinned); when the KV pool is larger than
+// kKvAutoMinGiB (auto or as set: more conversations stay, so more snapshots pay) 8 per slot (a conversation keeps up to
+// 4, cache.h, and the newer turn of an agent often opens a second one beside its older idle one before that goes), at
+// least 64, half as many again with snap_stride (its long reads cut more of them), at most kSnapAutoMax, as far as the
+// pinned total still leaves kPinnedGrowRoomGiB of both the free RAM and the free shared segment (else in steps of 16
+// down to 32). A full pool evicts whole idle conversations (ConvCache::alloc_snap), so too few cost cold reads.
+// (Before 2026-12-20: 64 only when the auto KV pool grew; a fixed kv_gib kept 32.) A machine short of pinned room gets
+// fewer, down to kSnapAutoMin, before it is refused.
 // 2026-12-18: a 128 GB machine with an 80 GiB share (46.5 GiB for Windows) failed with "out of memory" at the first
 // kernel after the pinned allocations with 64 entries and started with 32 (a fixed kv_gib keeps 32): the larger pool
 // had passed the free-RAM test with no margin, and most likely did not fit the GPU's shared segment.
 inline constexpr int kSnapAuto = 32;
 inline constexpr int kSnapAutoLarge = 64;
+inline constexpr int kSnapAutoPerSlot = 8;
+inline constexpr int kSnapAutoMax = 128;
 inline constexpr int kSnapAutoMin = 8;
 inline constexpr double kPinnedGrowRoomGiB = 4.0;
 
@@ -76,8 +92,12 @@ struct PoolAsk {
     double snapshot_bytes = 0;   // one entry of the snapshot pool (pinned)
     double kv_gib = 0;           // asked: 0 = auto
     int snapshots = -1;          // asked: -1 = auto
-    double kv_auto_max = kKvAutoMaxGiB;    // the most an auto pool takes (a retry after an out-of-memory lowers it)
-    int snapshots_auto_max = kSnapAutoLarge;
+    double kv_auto_max = kKvAutoMaxUnifiedGiB;   // the most an auto pool takes (a retry after an out-of-memory lowers
+                                                 // it); beside the platform's own cap (kKvAutoMaxGiB off unified memory)
+    int snapshots_auto_max = kSnapAutoMax;
+    int slots = 0;               // the server's slots and context per slot: the auto snapshot pool (8 per slot) and on
+    int context = 0;             // unified memory the auto KV pool's cap; 0: not known (64 snapshots, a 16 GiB cap)
+    bool snap_stride = false;    // snapshots along long reads are on: the auto snapshot pool half as large again
 };
 
 struct PoolPlan {

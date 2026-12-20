@@ -145,9 +145,11 @@ The Generator writes them itself, in the same pass, as forced rows:
   after the other pushed the first one out: its next turn read 46,827 tokens again (8,478 ms to the first token);
   with 16 GiB it resumed from the cache (54 ms). Writing speed is the same (new code C++, 3 runs each, 4 GiB
   222.6-223.3 tok/s, auto 221.6-227.2).
-- Snapshot entries: auto (`CoreOptions::snapshots` -1): 32, or 64 when an auto pool grew and the pinned room (the
-  free RAM and the free shared GPU memory) keeps 4 GiB besides (64 x 74.4 MiB = 4.65 GiB pinned); fewer, down to 8,
-  when even 32 do not fit ("Memory plan"). `NIBBLER_SNAPSHOTS` (0..4096) overrides this; 0 turns the cache off.
+- Snapshot entries: auto (`CoreOptions::snapshots` -1): 32; when the KV pool is larger than 4 GiB (auto or set) 8 per
+  slot, at least 64, half as many again with snap_stride, at most 128 (`kSnapAutoPerSlot`, `kSnapAutoMax`; since
+  2026-12-20, before: 64 only when an auto pool grew), as far as the pinned room (the free RAM and the free shared GPU
+  memory) keeps 4 GiB besides, in steps of 16 down to 32; fewer, down to 8, when even 32 do not fit ("Memory plan",
+  "Many readers behind writers"). `NIBBLER_SNAPSHOTS` (0..4096) overrides this; 0 turns the cache off.
 - A start that runs out of memory with auto pools (a CUDA "out of memory", the arena's placement check) is tried
   again with half the KV pool and half the snapshots, at most twice (`kMemoryRetries`); stderr says so ("engine: the
   start ran out of memory (...); starting again with a smaller conversation cache ...").
@@ -192,7 +194,12 @@ plan (file headers), the block's buffers (a dry layout) and then `plan_pool()` (
 adapter, the adapter's Dedicated / Shared Usage counters, `GlobalMemoryStatusEx`, the modules) and what the start
 needs (the block without the pool, bytes per KV page, the pinned tables, buffers, host tier, bytes per snapshot).
 - The KV pool as before (auto: 4 GiB plus the free share above the block and the 6 GiB reserve, at most 16, down to
-  1 GiB when the share is short); a retry's cap (`CoreOptions::kv_auto_max`) lowers the most.
+  1 GiB when the share is short); a retry's cap (`CoreOptions::kv_auto_max`) lowers the most. On unified memory
+  (since 2026-12-20) the most is what every slot's whole context needs plus a quarter (slots x context x bytes per
+  token x 1.25, rounded up), at least 16 and at most 64 GiB (`kKvAutoMaxUnifiedGiB`), and the part above 16 GiB leaves
+  10 GiB more free (`kUnifiedKeepGiB`) for the machine's other programs. A DGX Spark with ~118 GiB free: 8 x 256K
+  with kv8 29 GiB (2.67M tokens, was 16 = 1.47M), the installer's 8 x 192K in BF16 40 GiB (1.97M, was 0.79M).
+  Windows keeps 16.
 - The pinned memory (cudaHostAlloc, mapped) has to fit twice: in the free RAM (`ullAvailPhys`: pinned pages cannot be
   paged out) and in the free part of the GPU's shared segment, as mapped memory counts as the process's Shared Usage
   (src/gpu README). The segment is a fixed fraction of Windows' RAM: 74 % on this machine (46.48 of 62.48 GiB), half
@@ -985,6 +992,62 @@ Interleaving: an 8,192-token read while one writer decodes (no drafts).
 All three rows are from one session; an earlier session measured 2.8-4.7 s for the same reads.
 
 One sub-graph of a 4,096-row chunk takes about 90-110 ms, against the design's estimate of 60 ms.
+
+That measurement is one read beside one writer: there `prompt_slice_ms` changes nothing. It does change the case of
+many long reads queued behind several writers (next section).
+
+### Many readers behind writers (2026-12-20, `--prompt-slice-ms N`, `NIBBLER_PROMPT_SLICE_MS`; default 0)
+
+A DGX Spark owner ran 8 coding agents whose conversations grow to ~240K tokens (GitHub issue 6): an agent's ~30K-token
+turn waited a long time behind the 7 writers. Reads run one at a time (`read_order_`), and while anyone writes, the
+reading slot gets one chunk part per decode round: an 8,192-row chunk is cut into 20 parts of 2 layers (the start
+line "chunk parts"), so the read gets ~55-60 % of the GPU and every queued read waits for all reads before it.
+`BatchConfig::prompt_slice_ms` (Settings::prompt_slice_ms, `--prompt-slice-ms`, -1: `NIBBLER_PROMPT_SLICE_MS`, else 0)
+lets the reading slot go on with further parts until that many ms have passed before the next decode round. The same
+tokens either way (the parts and their order do not change, only when the decode rounds come between them).
+
+Measured on the laptop (2026-12-20, branch pr-slice, `tools/agentsbench.py --agents 8 --target-tokens 98304
+--turn-tokens 12000`: 8 conversations of real source text, ~12K tokens appended per turn, answers up to 200 tokens,
+66 turns, 778K tokens read and 4.08M prompt tokens in all; server `--ctx 262144 --slots 8 --kv8`, the 64 GiB share:
+16 GiB auto KV pool = 1.47M tokens, so no conversation was evicted in any run; A B C150 C600 C150 B A in one session
+(C600's second run failed to start twice: WSL held 22 GiB of Windows' RAM, the plan refused 96 snapshots; it ran
+at the end of the session with `--snapshots 64`, after the 12-agent runs below), the mean of the runs, first token
+per turn):
+
+| setting | whole run | first token mean / p50 / p90 | a turn, mean | written tok/s | 8 / 4 at once (short prompts) |
+| --- | --- | --- | --- | --- | --- |
+| A: the defaults (64 snapshots) | 207 / 216 s | 18.5 / 20.6 / 23.8 s | 25.2 s | 54 | 556 / 452 |
+| B: `--snap-stride 32768 --snapshots 96` | 224 / 195 s | 18.3 / 20.2 / 22.7 s | 24.9 s | 55 | 552 / 460 |
+| B + `--prompt-slice-ms 150` | 212 / 200 s | 9.2 / 9.8 / 13.6 s | 24.4 s | 56 | 544 / 452 |
+| B + `--prompt-slice-ms 600` | 189 / 171 s | 4.0 / 2.9 / 6.7 s | 21.0 s | 64 | 558 / 473 |
+| A with `--kv-gib 16 --snapshots 32` (the old rule for a set pool; after the series) | 208 / 238 s | 19.6 / 21.6 / 25.5 s | 26.7 s | 51 | - |
+
+- The first token comes 4x sooner with 600 ms (2x with 150); the turn (first token plus 200 tokens written) and the
+  whole run gain less, ~10 % at 600: the GPU does the same work, the writers' answers now wait instead of the reads.
+- B is A here: every turn resumed from the snapshot at its last turn header (81 % of the prompt tokens cached in every
+  run, no turn read its earlier prompt again), and 8 conversations kept 32-35 snapshots. 32 sufficed for 8 agents on 8
+  slots (X runs: 32 of 32 used, no eviction); more conversations than slots: below.
+- Short prompts (appbench "at once", 1,536 tokens each) read whole (`whole_prompt_max`), so the slice should not touch
+  them: 8 at once 535-580 tok/s with a slice against 550-559 without, within the runs' spread (2 at once 329-438 in
+  every setting). The reporter saw 503 -> 483 (-4 %).
+- One writer beside one 64K-token read (scratch script, 3 reads per server, 0 / 600 / 600 / 0): the read's first
+  token 12.1-16.5 s at 0 against 9.4-12.7 s at 600, but the writer's stream fell from 28-51 to 3.6-7.2 content
+  chunks a second during the read, with 0.68-0.72 s stalls instead of 0.10-0.16 s. That is why the default stays 0: an interactive writer
+  beside a long read (a chat while an agent reads a file) would stutter; agents that only need whole answers gain.
+
+More conversations than slots (same session, `--agents 12 --target-tokens 65536 --turn-tokens 12000`, 8 slots,
+`--kv-gib 16`, no slice; 32 / 64 / 32 / 64 snapshots; ~63 turns, 2.6M prompt tokens):
+
+| snapshots | whole run | first token mean / p50 / p90 | a turn, mean | written tok/s | cached | evictions, turns read again |
+| --- | --- | --- | --- | --- | --- | --- |
+| 32 (the old rule for a set pool, and auto with < 4 GiB pinned room to spare) | 407 / 386 s | 64.1 / 68.9 / 104 s, 61.0 / 61.3 / 104 s | 70.8 / 67.3 s | 25 / 27 | 32.8 % | 29, 27 |
+| 64 (the new rule: 8 per slot) | 194 / 194 s | 28.8 / 33.0 / 35.4 s, 28.7 / 33.1 / 35.5 s | 34.8 s | 54 | 70.6 % | 0, 0 |
+
+- 12 conversations need 48 snapshots (4 each); with 32 the pool evicted a whole idle conversation 29 times and 27
+  turns read their prompt again from the start: twice the time. A third 32-snapshot run (auto, which fell to 32
+  because WSL held 22 GiB of Windows' RAM: "48 would leave less than 4 GiB of the pinned room") took 361 s with the
+  same 29 evictions. Hence the auto pool's 8 per slot (at least 64, at most 128, half again with snap_stride), and a
+  set kv_gib above 4 grows it like an auto one.
 
 ## Prompt reading, where the time goes (2026-12-08, branch prompt-read)
 

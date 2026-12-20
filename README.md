@@ -608,7 +608,9 @@ The server listens on `http://127.0.0.1:8085`, with the same APIs, dashboard and
 Linux and the GPU share the DGX Spark's 128 GB, so there is no GPU memory share to set. Video needs FFmpeg on the
 PATH (`sudo apt install ffmpeg`). `uninstall.sh` removes it again and asks whether to keep the model files. The
 Nibbler App (0.3.3 or newer) runs on Linux arm64 too and can install the server there. Everything else, and the
-differences from Windows: [docs/linux.md](docs/linux.md).
+differences from Windows: [docs/linux.md](docs/linux.md). Several coding agents with long conversations at once:
+[docs/linux.md, "Many agents, long contexts"](docs/linux.md#many-agents-long-contexts) (`snapStride`, `snapshots`,
+`kv8`, `kvGib`, `promptSliceMs`).
 
 ### After the install (Windows)
 
@@ -748,6 +750,9 @@ folder, when it is not `qwen4-nvfp4` in the models folder) and `-W4File <file>` 
 installation reads `modelDir` and `w4File` from its settings.json, as the Nibbler app does). The model loads in about
 10-15 s. `nibbler.exe` itself also takes `--no-vision`, `--image-max-pixels` (default 4,194,304),
 `--image-cache-mib` (default 512) and `--no-image-fetch` (no downloads: picture URLs are refused).
+`-SnapStride`, `-Snapshots` and `-PromptSliceMs` (`--prompt-slice-ms`: how long a prompt read goes on between two
+rounds of the requests that are writing) are for many agents at once
+([docs/linux.md](docs/linux.md#many-agents-long-contexts)); `tools\agentsbench.py` measures that case.
 
 **Switches** (environment, read at start):
 

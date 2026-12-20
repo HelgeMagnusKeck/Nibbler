@@ -172,6 +172,21 @@ struct SlotStatus {
 
 inline constexpr int kMaxSlots = 64;
 
+// The conversation cache's counters (src/engine/cache.h ConvCache::Stats; /metrics engine.cache, 2026-12-20): how
+// often a request found a resume point and how many prompt tokens that saved, how many conversations had to go, and
+// how full the snapshot pool is. A pool that stays full while evictions climb wants more snapshots (--snapshots) or
+// a larger KV pool (--kv-gib). All zero for an engine without a cache.
+struct CacheStatus {
+    int32_t conversations = 0, idle = 0;          // kept now (idle: no request on them)
+    int32_t snapshots_used = 0, snapshots = 0;    // entries of the snapshot pool in use, the pool's size
+    int64_t lookups = 0, hits = 0;                // requests matched against the cache, those that resumed
+    int64_t tokens_reused = 0;                    // prompt tokens not read again (the resume points' positions)
+    int64_t evictions = 0;                        // conversations dropped (or moved to the host tier) for room
+    int64_t snapshots_taken = 0;
+    int32_t host_conversations = 0;               // host tier (--host-cache-gib): conversations kept there now
+    int64_t host_saves = 0, host_restores = 0;    // copies out and back
+};
+
 // A copy, cheap enough to take for every status request (about 5 KB, no allocation).
 struct StatusSnapshot {
     uint64_t round = 0;             // rounds run since start
@@ -179,6 +194,7 @@ struct StatusSnapshot {
     int32_t total_slots = 0;        // rows of `slots` that are in use
     int32_t queued = 0;             // submitted requests waiting for a slot
     std::array<SlotStatus, kMaxSlots> slots{};
+    CacheStatus cache{};            // 2026-12-20: a trailing member with defaults (an engine that leaves it: zeros)
 };
 
 struct Settings {
@@ -213,6 +229,11 @@ struct Settings {
                                     // one-slot round may verify up to this many rows (0 off, 64, 128): with 128
                                     // rewrites and edits +8-61 %, other writing unchanged; greedy the same tokens,
                                     // sampled the same distribution (2026-12-17); -1: NIBBLER_COPY_WIDE, else off
+    double prompt_slice_ms = -1;    // prompt work between two decode rounds while other slots write (BatchConfig::
+                                    // prompt_slice_ms, 2026-12-20): the reading slot goes on with further chunk parts
+                                    // until this many ms have passed; 0: one chunk part (4 layers) per decode round,
+                                    // the default. Larger: long prompts queued behind writers get their first token
+                                    // sooner, the writers write less meanwhile. -1: NIBBLER_PROMPT_SLICE_MS, else 0
     int32_t snap_stride = -1;       // snapshots along long reads (BatchConfig::snap_stride, 2026-12-17): a snapshot
                                     // every this many tokens of a read and where a prompt leaves the cached prefix, so
                                     // a new question about the same long document resumes near its end (0 off);

@@ -30,7 +30,11 @@ namespace fp4::engine {
 struct BatchConfig {
     int slots = 0;                  // slots used (0: all of the core's, at most kMaxWindowSlots)
     double prompt_slice_ms = 0;     // prompt work between two decode rounds while other slots decode (D8; 0: one
-                                    // chunk part of 4 layers, the design's "at most one sub-graph")
+                                    // chunk part, the design's "at most one sub-graph": 2 layers of an 8,192-row chunk
+                                    // with 8 slots). Larger (--prompt-slice-ms, 2026-12-20): long reads queued behind
+                                    // writers finish sooner, the writers get fewer rounds (README "Many readers behind
+                                    // writers": 8 agents, 600 ms, first token 18.5 -> 4.5 s; a lone writer beside a
+                                    // 64K read stalls 0.7 s at a time)
     int window_prompt_max = kMaxWindow;   // prompt pieces up to this many tokens go through 32-row windows
     int interleave_chunk = 0;       // while other slots decode, prompt segments of at most this many tokens (shorter
                                     // chunk parts: shorter gaps for the writers, slower reads; 0: no limit)
