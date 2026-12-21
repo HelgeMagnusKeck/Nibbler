@@ -61,7 +61,8 @@ Settings
   thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists) and buildInfo. They apply at
   the next start. snapshots (resume points of the conversation cache, 74.4 MiB of RAM each; absent: automatic) and
   tablesGpu (true: experimental, for 64 GB machines: the model's tables in the GPU memory share; set the share to
-  48 GB). What each setting costs in memory: docs/memory.md in the source repository.
+  48 GB). ngramSsd (true: the 19 GB n-gram table stays on the SSD behind a page cache of ngramCacheMib MiB, default
+  1024; for 64 GB machines, writing about 9 % and long reads about 15 % slower). What each setting costs in memory: docs/memory.md in the source repository.
 
 Uninstall
   Start Menu > Nibbler > Uninstall Nibbler. It asks whether to keep the model files (kept by default). A model

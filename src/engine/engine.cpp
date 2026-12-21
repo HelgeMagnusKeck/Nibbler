@@ -85,6 +85,8 @@ engine::CoreOptions core_options(const Settings& s) {
     if (s.host_cache_gib >= 0) o.host_cache_gib = s.host_cache_gib;   // else NIBBLER_HOST_CACHE_GIB (off)
     o.qsa_key16 = server_default(s.qsa_key16, "NIBBLER_QSA_KEY16", tight ? 0 : 1);
     if (s.tables_gpu) o.tables_gpu = 1;   // else -1: NIBBLER_TABLES_GPU decides (off by default)
+    o.ngram_ssd = s.ngram_ssd;            // the n-gram table on the SSD (off by default)
+    o.ngram_cache_mib = s.ngram_cache_mib;
     if (s.prompt_k8_min >= 0) o.prompt_k8_min = s.prompt_k8_min;   // else NIBBLER_PROMPT_K8_MIN / 4,096
     // stage-2 groups: the gated set (core.h kStageServe) with kv8, the server's default since 2026-12-20 (docs/LEVERS.md
     // 40; serve_stage2() applies NIBBLER_KV8 when the setting leaves it to the variable), unless NIBBLER_STAGE2 /
@@ -488,6 +490,10 @@ private:
         s.round = round_;
         s.n_ctx = n_ctx_;
         s.total_slots = batch_ ? batch_->slots() : 0;
+        if (core_ && core_->ngram_on()) {
+            s.ngram_ssd = true;
+            core_->ngram_totals(&s.ngram_pages, &s.ngram_hits, &s.ngram_reads, &s.ngram_us);
+        }
         {
             std::lock_guard lock(mu_);
             s.queued = static_cast<int32_t>(incoming_.size()) + (batch_ ? batch_->queued() : 0);
@@ -631,7 +637,7 @@ std::string Engine::plan(const Settings& s, double device_before, int port) {
         w.key("engineOther").number(r.engine_parts[engine::kPartOther]);
         w.key("pinned").number(p.pinned_bytes).key("pinnedTables").number(r.pinned_tables);
         w.key("pinnedSnapshots").number(r.pinned_snapshots).key("pinnedHostTier").number(r.pinned_host);
-        w.key("pinnedBuffers").number(r.pinned_buffers);
+        w.key("pinnedBuffers").number(r.pinned_buffers).key("hostNgramCache").number(r.host_ngram_cache);
         w.key("freeShare").number(p.free_share).key("pinnedRoom").number(std::isfinite(p.pinned_room) ? p.pinned_room : -1.0);
         w.end_object();
         w.key("plan").begin_object();

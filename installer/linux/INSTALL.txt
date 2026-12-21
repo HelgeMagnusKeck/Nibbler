@@ -72,7 +72,9 @@ Settings
   checkpoint's folder when it is not in the install folder; --model-dir above sets it), w4 (false: without the
   dense W4 side file; --no-w4 / --w4 above set it), w4File, promptK8
   ("on"/"off"), alias, thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists),
-  snapshots (resume points of the conversation cache, 74.4 MiB each; absent: automatic) and buildInfo; the comment at the top of start-nibbler.sh lists all of them. They apply at the next start.
+  snapshots (resume points of the conversation cache, 74.4 MiB each; absent: automatic), ngramSsd (true: the 19 GB n-gram
+  table stays on the SSD behind a page cache of ngramCacheMib MiB, default 1024; writing about 9 % and long reads about
+  15 % slower) and buildInfo; the comment at the top of start-nibbler.sh lists all of them. They apply at the next start.
 
 Uninstall
   ~/.local/share/nibbler/uninstall.sh. It stops the server, removes the service and the program, and asks whether
