@@ -59,11 +59,20 @@ __global__ void tap_kernel(TapPiece a, TapPiece b, TapPiece c) {
 // the ones after it (each triggers at its start), could launch before the copy is done and read the previous round's
 // table. Without a trigger the next kernel launches only when this one has completed, so every later kernel sees the
 // copy. Costs the launch overlap of one tiny kernel per pass.
+// A thread's words are all loaded before any is stored: a loop of load -> store waited one mapped-memory round trip
+// per 256 words (6.7 us per round for the decode Control, lever 6), now one per 4,096.
 __global__ void copy_kernel(const int32_t* src, int32_t* dst, int words) {
     gpu::pdl_wait();
-    const int end = min(words, (blockIdx.x + 1) * 4096);
-    for (int i = blockIdx.x * 4096 + threadIdx.x; i < end; i += blockDim.x)
-        dst[i] = reinterpret_cast<const volatile int32_t*>(src)[i];
+    constexpr int kPer = 4096 / 256;
+    const int i0 = blockIdx.x * 4096 + threadIdx.x;
+    const volatile int32_t* s = src;
+    int32_t v[kPer];
+#pragma unroll
+    for (int u = 0; u < kPer; ++u)
+        if (i0 + 256 * u < words) v[u] = s[i0 + 256 * u];
+#pragma unroll
+    for (int u = 0; u < kPer; ++u)
+        if (i0 + 256 * u < words) dst[i0 + 256 * u] = v[u];
 }
 
 // One CTA per source row, 256 threads x 8 floats. T = float: copied; T = uint16_t: rounded to f16 (RN).

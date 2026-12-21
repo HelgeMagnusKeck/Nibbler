@@ -83,6 +83,16 @@ thread's (up to 4) candidates instead of once per candidate. 50.6 -> 34-37 us pe
 order in the list came from atomics before too, and the rank is a total order (value, then id), so the K-th is the same
 element (`kern_head2_tests approx`: screened == masked full, kept logits == the exact pass, rows == the row alone).
 
+**tau kernel, second pass (2026-12-21, lever 6, branch pr-lv6).** Still the longest serial kernel of the head in the
+decode round (own CUPTI trace, src/engine README "Zero-byte kernels: shorter chains"): 34.9 us per round at 8 rows
+plus 32.7 at 4 rows. Two chains shortened: the gather takes 32 ids per thread at once instead of 8 (nq / 8 dependent L2
+round trips became nq / 32), and the rank pass (cnt x 4 dependent compares per thread) became a bitonic sort of the
+list in shared memory, padded to a power of two with (-inf, id 0x7fffffff), best first by `better` (value desc, id
+asc); tau = element K - 1, the same element as the one with rank K - 1, so the same bits. Same session, base -> new:
+34.9 -> 28.8 us (8 rows), 32.7 -> 27.0 (4 rows); in the first trace 35.5 -> 25.9 and 32.3 -> 24.4. `kern_head2_tests
+check`: all checks ok; `approx`: 4 CHECK ok (C = 32 / 64 / 128 screened == full masked bit for bit, rows alone equal;
+argmax differs 0 of 10,016, top-K 0 / 0 / 2 of 3,360 / 3,328 / 3,328 as before).
+
 **Calls.** `head2` (top-k, argmax; lse/top_logprob NaN on screened rows), `head2_scores` (pass 1 only; with
 `head_select` k = 16: the drafter's candidates from the high plane), `head2_rescore_ids` (exact z of given ids, same
 bits as the full pass), `head2_full`. Scratch `head2_scratch_bytes()` (1.88 MB).
@@ -236,3 +246,55 @@ wide rounds against rounds of at most 32 rows, greedy and sampled, tokens and sl
 Speed (`engine_wide_tests profile approx`, serving stage set, head family alone, same session): 128 rows 5.79 ->
 3.10-3.26 ms, 64 rows 2.93 -> 2.48 ms; the whole 128-row round 64.3 -> 61.5-61.7 ms. Rows that ask for logprobs (full
 rows, `exact_full`) do not read y; the screen is computed for them anyway (one product for all rows).
+
+## Screen in 2 or 3 bits (lever 4, 2026-12-21, branch pr-lv4): dropped
+
+Idea: the approximate head's NVFP4 screen (286.1 MB, ~1.05 ms per round at 1-8 rows) replaced by a 2-bit copy (~159
+MB) or a 3-bit copy (~222 MB) built at load, the C best ids rescored exactly as today (C up to 480, the tau kernel's
+limit). Lossy whenever an id of the exact top-20 is not among the C, so it would be an option, default off.
+
+**Recall first** (`head2_study approx <rows> 3`, CPU, 30 min). Rows: the 34 real h of spec 07 + every 3rd of the 34,860
+gate positions with the serving groups and kv8 (`gate_run <out> --ref tests\gate\ref --stage
+gdn,hc,head,attn_q,attn_k,attn_o,shared,moe_y,dense_a8,moe_a8,dense_w4,kv8` with `NIBBLER_DUMP_H=<file>`), 11,654
+rows, rounded to f16. Copies: uniform symmetric levels (k - (L-1)/2) d per group of 16 with an E4M3 scale per group and
+one f32 scale (as NVFP4 stores its scales), d by least squared error over 64 candidates. "aw": the squared error
+weighted by the mean x_i^2 of the 34 spec-07 rows; "o64": the 64 dims of largest mean x^2 (33 % of sum x^2) kept
+exact (+64 B per id). Exact top-20 all among the C screened ids, % of rows:
+
+| copy | MB | C = 64 | 128 | 256 | 480 | 1024 | largest rank of the top-20: median / p99.9 / max | rank of the argmax: p99.9 / max |
+|---|---|---|---|---|---|---|---|---|
+| NVFP4 (served) | 286 | 99.983 | 100 | 100 | 100 | 100 | 21 / 44 / 77 | 3 / 5 |
+| 3-bit | 222 | 99.039 | 99.923 | 100 | 100 | 100 | 24 / 126 / 188 | 5 / 7 |
+| 3-bit aw | 222 | 99.554 | 100 | 100 | 100 | 100 | 23 / 91 / 115 | 3 / 8 |
+| 2-bit | 159 | 75.811 | 92.432 | 98.189 | 99.537 | 99.897 | 41 / 1,041 / 2,646 | 43 / 95 |
+| 2-bit o64 | 175 | 90.106 | 97.846 | 99.459 | 99.871 | 99.957 | 33 / 573 / 2,661 | 27 / 79 |
+| 2-bit aw | 159 | 86.640 | 96.851 | 99.073 | 99.768 | 99.931 | 35 / 905 / 1,455 | 25 / 91 |
+| 2-bit aw o64 | 175 | 88.622 | 97.331 | 99.442 | 99.768 | 99.966 | 34 / 653 / 1,683 | 19 / 91 |
+
+The default sampler (T 1, top-k 20, top-p 0.95) on the C against the exact row, total variation mean / max: 2-bit at
+C = 480 1.2e-5 / 0.022, 3-bit at C = 128 1.5e-6 / 0.0088, at 256 0 / 0. A scale per 32 (f16) instead of per 16 at the
+same bits is worse (34 spec-07 rows: largest rank of the top-20 4,171 instead of 2,646 for 2-bit, 190 instead of 93
+for 3-bit). The NVFP4 line reproduces the table in "Approximate head" (max rank 77).
+
+Also tried, offline in numpy (chat rows every 2nd for training, the other sets' rows for the test): a rank-r screen
+y = Q(W P)(P^T x) with P the top r directions of the rows' covariance (r = 1,024: 143 MB, 94.9 % of the rows' energy)
+or of W^T W. Exact top-20 inside C = 480: 88.2 % (rows, r = 1,024), 98.2 % (rows, r = 1,536, 98.4 % of the energy;
+max rank 8,916), 20-38 % (W^T W). x is not low-rank enough for a screen.
+
+**Speed bound.** At 1-8 rows the screen reads at ~271 GB/s, so a 3-bit copy saves at most 64 MB = 0.24 ms per round
+(est. +1.3 % at one request) and a 2-bit copy 127 MB = 0.47 ms (+2.6 %), less a larger tau and rescore at C = 480.
+At 16-32 rows (several requests) the NVFP4 screen is already bound by its activation reads (1,295 / 1,508 us against
+1,058 at one row), which a smaller copy does not shrink.
+
+**Verdict: dropped.** 2-bit is not near-perfect at any C the kernels take: at C = 480, 0.13-0.46 % of the rows lose
+an id of their exact top-20 (54 of 11,654 in the plain form), against 0 for NVFP4 at C = 128. 3-bit keeps every
+top-20 at C = 256, but for at most 0.24 ms per round at one request and nothing at 16-32 rows, as a default-off option
+(not exact), it would need a new weight format and two products (up to 32 rows, and the wide rounds' many-row form,
+else 128-row rounds read the copy four times): not built. Kept: `head2_study approx` measures all these copies in
+one pass.
+
+Not built either, for later: the drafter's hot screen (lever 4's note, ~0.55 ms per round) only chooses drafts, so a
+2-bit form there would be an "unchanged" lever (the target verifies every row): it keeps the 32 best screened ids and
+takes the top 16 of their exact values, and the 2-bit argmax rank above (p99.9 43, max 95, on the target's rows, not
+the drafter's) says the drafts would rarely change, for about -0.25 ms per round. It needs the 2-bit product this
+lever did not build.

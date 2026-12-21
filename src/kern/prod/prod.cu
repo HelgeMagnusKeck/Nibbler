@@ -690,3 +690,6 @@ cudaError_t prod_rows(const ProdMatrix& m, XFmt xf, const void* x, int ldx, floa
 }
 
 }  // namespace fp4::kern
+
+// Bound probes (src/gpu/probe.h): this file's weight loads and product loops as family "prod" (probe builds only).
+FP4_PROBE_FAMILY("prod")

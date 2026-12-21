@@ -62,8 +62,8 @@ Built with `--fmad=false`; every fusion is an explicit `__fmaf_rn`.
 
 ## Window kernel (window.cu, 9..32 rows)
 
-Same CTA plan and reduction orders as M1 (tile T x segment s, warp tree, CTA-ordered partials), with n = 8 NG
-column groups. Exchanges between CTAs avoid a second and third grid barrier: one grid barrier after phase 0
+Same reduction orders as M1 (chains, warp tree, CTA-ordered partials), with n = 8 NG column groups; since 2026-12-21
+the down product runs in CTAs of 4 tiles x 4 of the 16 chains ("Down product in 4 x 4 CTAs" below). Exchanges between CTAs avoid a second and third grid barrier: one grid barrier after phase 0
 (R', Xg, sums of squares, inject partials), then the down partials z and the lo values go through tagged 64-bit
 words (`{value, tag}` stored with one `st.relaxed.gpu`; tag = launch count + 1, read from the workspace after the
 PDL wait, CTA 0 advances it at the end). A reader spins on the tag of each word it needs, so it waits only for
@@ -126,7 +126,8 @@ CTAs of a segment read the same rows, 8.4 MB per read at ~1.2 TB/s (its time gro
 (176 KB each at 8 rows), 24 us against 16.6 at 1 row. Cutting the bytes needs fewer CTAs per segment row: e.g. CTA = 4
 tiles x 4 of the 16 chains (chains h, h + 4, h + 8, h + 12; the tree's first two levels in the CTA, its last two,
 (P0 + P2) + (P1 + P3), in phase 2), W_down in registers and the CTA's 12 chunks of xg staged in shared memory: 2.1
-instead of 8.4 MB from L2, but 4x the tagged z partials (1.6 MB). Estimated 3-4 us at 32 rows; not built.
+instead of 8.4 MB from L2, but 4x the tagged z partials (1.6 MB). Estimated 3-4 us at 32 rows; built 2026-12-21
+("Down product in 4 x 4 CTAs" below).
 
 Tried and not kept (same bits in each):
 
@@ -140,6 +141,89 @@ Tried and not kept (same bits in each):
 - 6 or 8 weight pieces in flight instead of 4 (dedicated pump): 32 rows 37.8 / 38.7 vs 36.2 us.
 - M1: the B-operand build with 4 groups per thread in flight (one L2 round trip per 4 instead of per group): 24.1 vs
   24.1 us at 8 rows (it is bound by L2 bandwidth, not latency).
+
+### Down product in 4 x 4 CTAs (2026-12-21, lever 3, branch pr-lv3)
+
+The form planned above, built. CTA b: segment s = b % 3, chain group H = (b / 3) % 4, tile group TG = b / 12; warp w:
+tile T = 4 TG + w / 4, chain H + 4 (w % 4). The CTA stages its chunks (c0 + H + 4 lc, at most 11) of every xg row
+once in the region's lower half (cp.async, 16-byte pieces swizzled by the row's parity: conflict-free B loads); the 4
+tile warps of a chain share them. The chains' sum keeps M1's tree ((c0 + c8) + (c4 + c12)) + ((c2 + c10) + (c6 +
+c14)): the CTA does the first two levels (shared-memory buffers at the region's end) and writes one tagged partial
+per (segment, piece, chain group); phase 2 adds the last two levels, (P0 + P2) + (P1 + P3), in the old order, with two
+threads per (row, k) (12 instead of 24 tagged loads each, a shuffle joins the pair). Same bits: `cmpdump` against a
+dump of master, E4M3 and BF16, 0 of 163,904,000 bytes differ (80 sections, emb_x null and set).
+
+What made the plain form slow, and the fixes (each a measured variant, E4M3, 16 / 32 rows):
+
+- W_down fragments loaded into registers from memory (`ldw`, before the PDL wait or anywhere before the barrier):
+  every later load of the SM waits behind them, phase 0's activation loads included (26.2-30.3 / 38.8-39.9 us,
+  against 26.5 / 37.6 before). Unbounded bulk L2 prefetches of W_down do the same to L2 hits and make the barrier's
+  fence wait (v20, v21: 30.7-37.9 / 39.5-51.3).
+- Kept: the pump thread streams W_down first, 16 TMA rows per CTA (row 64 TG + 16 H + k of the segment: the 4 chain
+  groups of a tile group bring its 64 rows into L2, a quarter each), bounded to 4 in flight like the W_up pieces. The
+  data in shared memory is never read: it only warms L2. The fragments are loaded after the barrier, after the staging
+  copies are issued (L2 hits). The rows land in the region's upper half (E4: 16 slots; BF16: 8 slots, row k in slot
+  k % 8), so the staging need not wait for them; the tree waits.
+- Phase 2 with two threads per (row, k): 32 rows 37.1 -> 33.7-35.5 us.
+- Not kept: the pump thread kept out of the staging (27.4 / 35.3), fragments loaded before the barrier (29.6 / 38.4),
+  fragments loaded inside phase 0 (27.3-27.5 / 34.8 but 1-8 rows slower), BF16 rows in the whole region with a wait
+  before the staging (BF16 window +3.5-4 us at every row count; the 8-slot form replaced it).
+
+### M1: W_down by L2 prefetch (2026-12-21, lever 3)
+
+M1's fragments were register loads before the PDL wait: the B-operand build (176 KB of R and y per CTA at 8 rows)
+queued behind them. Now 16 threads issue one bulk L2 prefetch per W_down row of the CTA's tile and segment (E4: one
+more for the exponent bytes) before the wait, and the register loads move after the B operand is built (phase 1
+(c)). Same bits. Tried and not kept: two tiles per warp in 24 down CTAs (1 row 19.3, 8 rows 25.2 us).
+
+Kernel, `kern_hc_tests quick nochunk nocheck [e4m3]`, best us per read, graph of 32 with PDL, master (A) and this
+branch (B), A B B A in one session (the GPU shared with other work: the first B run of the E4M3 set was slower at
+every size, 27-43 us, and is left out):
+
+| E4M3 | M1 1 | M1 8 | win 1 | win 8 | win 16 | win 32 |
+|---|---|---|---|---|---|---|
+| A (two runs) | 16.6-16.7 | 24.1 | 23.6-23.7 | 23.5-23.6 | 25.6-25.8 | 36.2 |
+| B | 16.0 | 22.3 | 25.6 | 25.1 | 26.1 | 34.2 |
+
+| BF16 | M1 1 | M1 8 | win 1 | win 8 | win 16 | win 32 |
+|---|---|---|---|---|---|---|
+| A (two runs) | 29.5-30.5 | 35.4-36.4 | 35.2-36.0 | 35.4-36.5 | 37.3-38.3 | 44.2-45.5 |
+| B (two runs) | 29.9 | 35.1-35.2 | 37.9-38.5 | 38.0-38.2 | 37.9 | 44.1-44.6 |
+
+M1: -0.6 us at 1 row, -1.8 us at 8 rows (E4M3; earlier sessions -2.7 to -3). Window: -2 us at 32 rows (earlier
+sessions -3 to -4), even at 16 rows, +1.5-2 us at 1-8 rows. The engine never runs the window kernel on 1-8 live rows
+(a window of 1-8 rows takes the 8-row bucket, M1; the 16-row bucket holds 9-16), so that loss does not reach it. BF16
+(not served) gains less: the window is even at 16-32 rows and +2.5 us at 1-8.
+
+Engine. In the engine's own graph (`engine_wide_tests profile`, a 32-row greedy window, each kernel family alone,
+NIBBLER_STAGE2 as below), two sets: A B B A: hyper-connections 2.94 / 2.78 / 2.75 / (3.74) ms per pass, the pass
+30.99 / 30.72 / 30.00 / (35.84) ms (the last run slower in every family, GDN 5.26 against 4.31-4.47); A B A B: hc
+2.91 / 3.07 / 2.91 / (3.44), pass 30.70 / 32.89 / 30.75 / (30.97) (the last again with GDN 5.04). A is steady at
+2.91-2.94 ms; B lies at 2.75-2.78 in two runs (-0.15 ms, -2 us per read as in the kernel test) and above A in two,
+one of them disturbed. At one row (`nibbler-run --profile 50`, served stage set): hc 1.361 / 1.375 ms, pass 10.13 /
+10.02 ms: unchanged, as expected at 1 row.
+
+`batch_probe same 1 4 8 tokens=384`, served stage set (NIBBLER_STAGE2 = gdn, attn_q, attn_k, attn_o, shared, hc,
+head, moe_y, dense_a8, moe_a8, dense_w4, kv8), ms per round, three sessions on a GPU shared with other agents'
+runs (clocks 1,580-2,480 MHz at the start of a run, 62-80 C):
+
+| session, order | A: 1 / 4 / 8 at once | B: 1 / 4 / 8 at once |
+|---|---|---|
+| 1, A B B A | 16.3 / 27.3 / 35.5, 17.9 / 30.0 / 39.1 | 16.3 / 27.0 / 35.5, 16.9 / 29.6 / 39.5 |
+| 2, A B B A B A A B | 16.2 / 27.3 / 36.1, 16.1 / 26.4 / 35.2, 16.7 / 26.9 / 34.7, 16.0 / 26.3 / 34.5 | 17.4 / 29.3 / 40.1, 17.1 / 27.6 / 36.1, 17.1 / 30.2 / 40.5, 16.2 / 26.9 / 36.7 |
+| 3, A B M W W M B A | 18.5 / 32.0 / 43.6, 17.5 / 29.9 / 40.2 | 17.7 / 29.0 / 37.9, 16.1 / 26.6 / 34.8 |
+| means (8 runs each) | 16.9 / 28.3 / 37.4 | 16.9 / 28.3 / 37.6 |
+
+(M = only the M1 change: 17.6 / 28.7 / 37.5, 16.1 / 26.9 / 36.3; W = only the window change: 17.3 / 28.4 / 37.3,
+17.7 / 29.1 / 38.9.) Runs of one build spread by 10-15 %; the expected -0.5 % is far inside it. Same tokens per round
+and drafts (126 or 127 rounds at 1 at once in both builds).
+
+Verdict: kept as a small step, its engine gain not shown. Exact bits; the kernel test saves 2-4 us per read at 32
+rows and 1.8-3 us for M1 at 8 rows in three sessions, the engine graph shows it in two of four runs, and
+`batch_probe` cannot resolve the expected ~0.5 % (about -0.15 ms per round at 4-8 at once, less at 1) on a shared,
+hot GPU. The lever's +1-3 % did not come: the down product is no longer L2-bound, but at 32 rows it was 7.2 of 36 us
+and phases 0, 2 and 3 are unchanged. Worth a quiet-GPU A B B A before release; if it shows nothing, M1's prefetch
+(a few lines in hc.cu) is the part to keep and the window form can go.
 
 ## Chunk path (chunk.cu, compute-bound tiles)
 
@@ -485,7 +569,7 @@ in L2 cost the same per row as 8,192, so the path is not bound by DRAM any more)
   not fold and stores no streams, and its gates are `sigmoid_fast` (common.cuh: the hardware's `ex2.approx` and
   `rcp.approx`, two instructions instead of about 22 and a branch). up: 46 -> 25.5 us per CTA (epilogue 18.9 -> 4.5,
   fold 5.9 -> 0.1, load issue 7.0 -> 5.3, output stores 0.9 -> 2.4). The read: x 0.81-0.85 (PDL 0.84, plain 0.81).
-- Level 2 (`kHc2Level`, what the engine's option runs): also `prep2_kernel`, 48 CTAs of 256 threads, one thread per
+- Level 2 (what the engine's option ran until level 3, below): also `prep2_kernel`, 48 CTAs of 256 threads, one thread per
   8 d of all four streams. A thread keeps its gains and injection weights in registers (220 registers, loaded before
   the PDL wait), y is read once per row and not once per stream, CTA b takes rows b, b + 48, .. and loads the next
   row while it computes this one. Sum of squares and injection: per thread, the warp's tree, the 8 warps in order
@@ -516,4 +600,91 @@ Measured and not kept:
 What is left (per sub-chunk at level 2: prep2 19.8, down 26.3, lo 3.0, up 25.5 us per CTA, plus 4-11 us per kernel
 of launch and tail under nsys): prep2's row loads (48 KB per row in 1.6 us, 30 GB/s per SM) run at the rate lab/l2req
 measured for loads next to stores; a bulk copy (TMA, pieces of 4 KB) would not move the bytes faster but would let
-the warps compute meanwhile. down's load issue and waits (about 9-12 us) are the same case. Neither was built.
+the warps compute meanwhile. down's load issue and waits (about 9-12 us) are the same case. Both were tried in
+lever 28 (next section).
+
+## Tensor copies in the chunk path: hc2 level 3 (lever 28, 2026-12-21, branch pr-lv28; measured: hc reads x 0.93-0.95, prompt reads +2.4-3.4 % at 8K, +1.7-2.2 % at 32K)
+
+`Read::hc2 = 3` (`kHc2Level` now, what `prompt_hc2` runs; `NIBBLER_PROMPT_HC2=2` still picks the level-2 kernels)
+gives level 2's bits from three changed kernels:
+
+- **prep2, V 1.** Level 2 gave each warp its row's four injection weights through lane 0 and `__shfl_sync`. The
+  shuffle waits for lane 0's load, and with it for the whole row's loads issued before it, so the next row's loads did
+  not overlap this row's arithmetic as meant. Now every lane loads the 16 bytes (one request per warp all the same).
+- **down by tensor copies (`down_kernel<true, true>`, E4M3 modules; BF16 modules keep the cp.async form).** Per stage
+  one 2D TMA copy of the 128 W_down rows' 64 code bytes (no swizzle, evict_last as before) and one of the 64 xg rows'
+  128 bytes (128-byte swizzle: piece p of row r at p ^ (r & 7), so the B reads need no padding). Both are issued by
+  thread 0 and land on the stage's mbarrier. 4 stages of 16 KB, 1,024-byte aligned. Thread 0 issues the weights of
+  the first 4 stages before the PDL wait and their xg right after it. The loop has no CTA barrier: each warp counts
+  itself done with a stage (shared atomic), and the warp that completes the count issues that stage's refill (chunk
+  k + 4) right away.
+- **up's lo rows by tensor copies (`up_kernel<.., 1, true>`, both formats).** Per tile, four 2D copies of 64 values x 32
+  rows (128-byte swizzle) into the place of the padded lo rows, plus the 32 rows' scales as one 512-byte bulk copy.
+  Thread 0 issues them on the stage's mbarrier; R' stays on cp.async. The rows past the live ones get whatever the
+  workspace holds, and their outputs are dropped as before.
+
+Same fragments, same mma order, same arithmetic. The bits equal level 2's.
+
+Tensor maps: `cuTensorMapEncodeTiled` comes through `cudaGetDriverEntryPointByVersion`, so nothing links against the
+driver library. The maps are encoded per `read_chunk` call and passed as `__grid_constant__` parameters. One trap:
+cuda.h aligns `CUtensorMap` only where `__cplusplus >= 201103L`, and MSVC reports 199711L. As a plain parameter after
+the `Read`, the map landed at parameter offset 176, and the copy failed with "misaligned address" (TMA needs 64).
+The maps therefore travel in an `alignas` wrapper (64 under MSVC, which refuses parameters aligned to 128 with C2719;
+cuda.h's 128 under GCC) as the first parameter. compute-sanitizer does not run on this machine (WDDM), and the SASS
+showed the offset.
+
+Tests: `kern_hc_tests quick e4m3` 49 checks and `quick` (BF16) 53, 0 failed. New check per case: every output bit of
+hc2=3 (R', mixed, the bf16 and f16 rows, w) equals hc2=2's. The chunk-order and R16 checks run at level 3 too. The
+Linux build (`build.sh`, CUDA 13.0, GCC 14) passes `kern_hc_tests quick e4m3` with 49 checks in WSL (the tensor copies
+there go without the L2 hint, `FP4_HC_CP_ASYNC_HINT`). With the serving stage set, prompt_r16 and level 3:
+`forward_tests prompt identity short` 51 passed (prompt_gdnc off), `cache k8` 59 passed (prompt_gdnc on). Decode does
+not touch these kernels (windows and M1 only).
+
+Speed of the hc read (`kern_hc_tests chunkspeed e4m3 r16 rows=8192 [plain] hc2=2 ab=3`, A B B A in one process,
+median / best ratio):
+
+| step | PDL | graph | plain |
+|---|---|---|---|
+| prep2 V 1 + down by tensor copies | 0.962 / 0.966 (2,738 -> 2,633 us per read) | 0.971 | |
+| + up's lo rows by tensor copies (level 3 as kept) | 0.926 / 0.954 (2,962 -> 2,744 us) | 0.920 / 0.939 | 0.947 / 0.948 (2,884 -> 2,729 us) |
+
+The second row ran while other jobs shared the GPU, so the plain run (its own process, cooler) is the steadiest
+number: x 0.95. The phase timer (`HC_CTIME=1`, plain, us per CTA and sub-chunk, level 2 -> 3): prep2 19.26 -> 18.59,
+down 26.22 -> 23.78 (load issue 5.51 and stage waits 3.85 gone; start 0.49 + 2.73 -> 1.61 + 5.51, mbarrier waits
+4.43, mma 11.44 -> 8.50), lo 3.07 -> 3.05, up 25.23 -> 24.17 (load issue 2.35 -> 1.76, issue + prefetch 5.24 -> 4.75).
+
+Engine (`forward_tests prompt speed 8192 32768 ab=hc2:2:3` and `ab=hc2:3:2`: four openings per run in one process,
+best of 2 reads each; serving stage set, `NIBBLER_PROMPT_R16=1 NIBBLER_PROMPT_GDNC=1 NIBBLER_PROMPT_A16=1`,
+`NIBBLER_MODEL_DIR` = the NVIDIA checkpoint):
+
+| run (order) | 8K level 2 / 3 (mean of 2 openings) | change | 32K level 2 / 3 | change |
+|---|---|---|---|---|
+| 1 (3 2 2 3) | 6,622 / 7,530 tok/s | +13.7 % | 6,938 / 7,331 | +5.7 % |
+| 2 (2 3 3 2) | 6,994 / 7,298 | +4.3 % | 7,146 / 7,260 | +1.6 % |
+| 3 (3 2 2 3) | 8,126 / 8,324 | +2.4 % | 7,233 / 7,359 | +1.7 % |
+| 4 (2 3 3 2) | 8,105 / 8,384 | +3.4 % | 7,258 / 7,421 | +2.2 % |
+
+Runs 1 and 2 ran while other jobs heated the GPU between them: single openings fell to 6,128-6,882 tok/s, and the
+middle pair of a run was always the slower one. Runs 3 and 4 were steady (every opening between 7,987 and 8,388 tok/s at 8K),
+and at 8K every level-3 opening beat every level-2 opening of its run (at 32K too in run 3; in run 4 the first
+level-2 opening, 7,484, beat both level-3 ones, 7,456 and 7,386, and the last fell to 7,046). Verdict: **reads +2.4-3.4 % at 8K and
++1.7-2.2 % at 32K, kept.** That is more than the kernel ratio predicts (x 0.95 of hc's ~30 us per token would be
+about +1.2 %). The per-kernel shares inside the engine's graphs could not be measured (nsys crashes on the engine,
+next list), so the extra part is not explained. Two earlier runs of the build without up's tensor copies (order
+2 3 3 2 only, a calm session) gave +1.9 / +1.8 % at 8K and -0.5 / -0.5 % at 32K by best opening.
+
+Measured and not kept (all exact, kernel A B B A against the kept form unless said):
+
+- prep2 with bulk loads: the row's R and y pieces by `cp.async.bulk` into a 3-stage ring issued by one thread
+  (V 2): x 1.012 PDL / 1.009 graph against V 1. With bulk stores of R', xg and the scales on top (V 3): x 1.005 /
+  1.006. prep2 went 21.4 -> 19.0 us per CTA under V 3, but its data wait stayed 7.5 us: prep2 is bound by its
+  traffic (32 KB of stores per row at about 20 GB/s per SM, lab/l2req), not by blocked issue. Bulk copies do not move
+  bytes faster.
+- down with a CTA barrier per pair of chunks (the cp.async form's schedule on tensor copies): x 0.965 against level
+  2 (the kept refill by the last warp: x 0.960). 5 stages instead of 4: x 0.966. The ticket checked one chunk later
+  (refill deferred): x 1.006 against the immediate check.
+- Diagnostics, not configurations: down with the A or the B copies skipped (wrong bits, timing only) keeps its
+  in-loop waits (4.5 / 4.2 us per CTA). They come from latency and warp skew, not bytes. Only the start (the first
+  stages after the PDL wait) is bound by bytes.
+- nsys 2026.5.2 cannot profile the engine here (it crashes, as lever 6 found), so the per-kernel shares of a real read
+  are not measured; the engine number above is the whole read.

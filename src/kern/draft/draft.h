@@ -97,9 +97,9 @@ size_t draft_screen_bytes(int hot = 0);
 
 // Hot vocabulary (README "Hot vocabulary", env NIBBLER_DRAFT_VOCAB in the engine): the screen holds only the rows of
 // draft_hot_rows(hot) ids: the 33 added tokens 248044..248076 (chat template, thinking, tool calls), the ids most
-// frequent in local code and text (hot_vocab.inc, tools/hot_vocab.py), then the lowest ids (the tokenizer's merge
-// ranks). Drafts then never propose another id; the target verifies every row as before, so the output does not
-// change (greedy: the same tokens; sampled: q = 0 outside the candidates, as for any id the drafter did not offer).
+// frequent in the model's own replies, then in local code and text (hot_vocab.inc, tools/hot_vocab.py), then the
+// lowest ids (the tokenizer's merge ranks). Drafts then never propose another id; the target verifies every row as
+// before, so the output does not change (greedy: the same tokens; sampled: q = 0 outside the candidates, as for any id the drafter did not offer).
 // Returns the row count (hot rounded up to 128) or 0 (hot <= 0 or not below the vocabulary: the full screen).
 inline constexpr int kDraftAdded0 = 248044, kDraftAdded = 33;
 int draft_hot_rows(int hot);

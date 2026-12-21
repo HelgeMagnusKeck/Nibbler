@@ -63,6 +63,11 @@
 #                                      less Windows RAM, writing about 9 % and long reads about 15 % slower, the same tokens
 #   start-nibbler.ps1 -Snapshots 8     the snapshot pool's entries (--snapshots; resume points of the conversation
 #                                      cache, 74.4 MiB of pinned RAM each; 0 none); -1: auto (the default)
+#   start-nibbler.ps1 -NoK8Tma         the kernel forms of 2026-12-21 back to the ones before them, for a machine where a
+#   start-nibbler.ps1 -NoQfuse         new kernel misbehaves (the same tokens, reads 1-3 % slower each): --no-k8-tma,
+#   start-nibbler.ps1 -Hc2Level 2      --no-qfuse, --hc2-level 2, --sel8 v1, --no-pick-parts (writing beyond 256K
+#   start-nibbler.ps1 -Sel8 v1         tokens of context); installed: settings.json "k8Tma": false, "qfuse": false,
+#   start-nibbler.ps1 -NoPickParts     "hc2Level": 2, "sel8": "v1", "pickParts": false
 # Installed by installer\install.ps1 (bin\nibbler.exe next to this script): that nibbler.exe, the model files in
 # models\, the defaults from settings.json (the options above still win), the log in logs\nibbler-<port>.log.
 # settings.json keys, as the Nibbler app's settings page writes them: port, ctx, slots, listen, apiKey, kvGib, w4File,
@@ -79,7 +84,8 @@
 # --snap-stride; 0 off; absent: the server's 8,192), promptSliceMs (ms, --prompt-slice-ms; absent or 0: the server's default), hostCacheGib (GiB of Windows RAM, --host-cache-gib; absent or 0: off),
 # qsaKey16 (false: --no-qsa-key16), tablesGpu (true: --tables-gpu, experimental, for 64 GB machines), ngramSsd (true:
 # --ngram-ssd) and ngramCacheMib (MiB, --ngram-cache-mib; with ngramSsd only),
-# snapshots (entries, --snapshots; absent: auto);
+# snapshots (entries, --snapshots; absent: auto); the kernel forms of 2026-12-21, on by default: k8Tma, qfuse and
+# pickParts (false: --no-k8-tma, --no-qfuse, --no-pick-parts), hc2Level (2: --hc2-level 2), sel8 ("v1": --sel8 v1);
 # a key that is absent leaves the server default.
 param(
     [string]$Build = '',        # a folder under build\; empty: the newest build that has bin\nibbler.exe
@@ -136,6 +142,18 @@ param(
     [switch]$NgramSsd,          # the n-gram table on the SSD behind a page cache (--ngram-ssd); installed: settings.json
                                 # "ngramSsd": true
     [int]$NgramCacheMib = 0,    # its page cache in MiB (--ngram-cache-mib, 64..65536); 0: the server's 1024
+    # The kernel forms of 2026-12-21 are on by default and give the same tokens; the -No switches (settings.json false)
+    # go back to the forms before them on a machine where one misbehaves
+    [switch]$K8Tma,             # long prompts' 8-bit dense products on TMA-fed tiles (--k8-tma); the server's default
+    [switch]$NoK8Tma,           # the tiles before them (--no-k8-tma); installed: settings.json "k8Tma": false
+    [switch]$Qfuse,             # the GDN scan and attention write the 8-bit rows themselves (--qfuse); the server's default
+    [switch]$NoQfuse,           # a quantization pass reads them back (--no-qfuse); installed: settings.json "qfuse": false
+    [int]$Hc2Level = 0,         # the hyper-connection kernels' level with -PromptHc2 (--hc2-level 2 or 3); 0: the
+                                # server's (3); installed: settings.json "hc2Level"
+    [ValidateSet('', 'v3', 'v1')][string]$Sel8 = '',  # long prompts' 8-bit attention kernel (--sel8); empty: the
+                                # server's (v3); installed: settings.json "sel8"
+    [switch]$PickParts,         # deep decode windows pick in several blocks per row (--pick-parts); the server's default
+    [switch]$NoPickParts,       # one block per row (--no-pick-parts); installed: settings.json "pickParts": false
     [switch]$Fake,              # tests only: the fake engine (no GPU, no weights; it still reads the tokenizer)
     [switch]$Minimized,         # the server window starts minimized
     [switch]$PrintOnly          # tests only: print nibbler.exe's arguments, start nothing
@@ -197,6 +215,11 @@ if ($Installed) {
         if (-not $PSBoundParameters.ContainsKey('Snapshots') -and "$($s.snapshots)".Trim() -ne '') { $Snapshots = [int]$s.snapshots }
         if (-not $PSBoundParameters.ContainsKey('PromptK8Min') -and "$($s.promptK8Min)".Trim() -ne '') { $PromptK8Min = [int]$s.promptK8Min }
         if (-not $PSBoundParameters.ContainsKey('HostCacheGib') -and "$($s.hostCacheGib)".Trim() -ne '') { $HostCacheGib = [double]$s.hostCacheGib }
+        if (-not (& $given 'K8Tma' 'NoK8Tma')) { if ($s.k8Tma -eq $true) { $K8Tma = $true } elseif ($s.k8Tma -eq $false) { $NoK8Tma = $true } }
+        if (-not (& $given 'Qfuse' 'NoQfuse')) { if ($s.qfuse -eq $true) { $Qfuse = $true } elseif ($s.qfuse -eq $false) { $NoQfuse = $true } }
+        if (-not $PSBoundParameters.ContainsKey('Hc2Level') -and "$($s.hc2Level)".Trim() -ne '') { $Hc2Level = [int]$s.hc2Level }
+        if (-not $PSBoundParameters.ContainsKey('Sel8') -and $s.sel8 -in 'v3', 'v1') { $Sel8 = [string]$s.sel8 }
+        if (-not (& $given 'PickParts' 'NoPickParts')) { if ($s.pickParts -eq $true) { $PickParts = $true } elseif ($s.pickParts -eq $false) { $NoPickParts = $true } }
     }
     if ($Build) { Write-Host "-Build is for the repository; this is an installation ($PSScriptRoot)." -ForegroundColor Red; exit 1 }
     $exe = Join-Path $PSScriptRoot 'bin\nibbler.exe'
@@ -270,6 +293,12 @@ if ($NgramSsd) { $serverArgs += ' --ngram-ssd'; if ($NgramCacheMib -gt 0) { $ser
 if ($Snapshots -ge 0) { $serverArgs += ' --snapshots ' + $Snapshots }
 if ($PromptK8Min -ge 0) { $serverArgs += ' --prompt-k8-min ' + $PromptK8Min }
 if ($HostCacheGib -gt 0) { $serverArgs += ' --host-cache-gib ' + $HostCacheGib.ToString([Globalization.CultureInfo]::InvariantCulture) }
+if ($NoK8Tma) { $serverArgs += ' --no-k8-tma' } elseif ($K8Tma) { $serverArgs += ' --k8-tma' }
+if ($NoQfuse) { $serverArgs += ' --no-qfuse' } elseif ($Qfuse) { $serverArgs += ' --qfuse' }
+if ($Hc2Level -in 2, 3) { $serverArgs += ' --hc2-level ' + $Hc2Level }
+elseif ($Hc2Level) { Write-Host "Note: hc2Level $Hc2Level is not 2 or 3; the server's default is used." -ForegroundColor Yellow }
+if ($Sel8) { $serverArgs += ' --sel8 ' + $Sel8 }
+if ($NoPickParts) { $serverArgs += ' --no-pick-parts' } elseif ($PickParts) { $serverArgs += ' --pick-parts' }
 # the fake engine takes only the tokenizer's folder (the checkpoint's: the model folder when there is one); the real
 # one the models root (qwen4-nvfp4, dflash2, w4)
 if ($Fake) {

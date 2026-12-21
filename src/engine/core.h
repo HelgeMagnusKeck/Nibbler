@@ -213,7 +213,9 @@ struct CoreOptions {
                                     // chunk kernels (hc.h Read::hc2 = kHc2Level; src/kern/hc README "hc2",
                                     // 2026-12-18): the fold once, cheaper gates, a row-wise prep. The streams keep
                                     // prompt_r16's bits; block inputs differ in the last bits. 1 on, 0 off, -1: on
-                                    // only with NIBBLER_PROMPT_HC2=1 (default off; =<n> above 1: that level)
+                                    // only with NIBBLER_PROMPT_HC2=1 (default off; =<n> above 1: that level).
+                                    // 2..kHc2Level: that level (the server's --hc2-level; 2 = the kernels before
+                                    // lever 28, the same bits)
     int prompt_a16 = -1;            // with prompt_k8 and kv8: the K8 prompt chunks' selecting rows attend with q and P
                                     // rounded once to bf16 (one mma per k-step) and ex2.approx (qsa::Layer::a16;
                                     // docs/research/basalt-0.8-attention.md R2). 1 on, 0 off, -1: on with
@@ -228,6 +230,19 @@ struct CoreOptions {
                                     // instead of moe_a8's W4A8 H4. 1 on, 0 off, -1: off with NIBBLER_PROMPT_K4X2=0, else
                                     // on (the default since 2026-12-17). Decode, windows and the NVFP4 chunks unchanged; score mode follows it only
                                     // with NIBBLER_SCORE_FORM=prompt (gate)
+    int prompt_qfuse = -1;          // dense_a8 groups in prompt chunks: the GDN scan and the attention write out_proj's /
+                                    // o_proj's int8 group codes and scales themselves instead of bf16 rows that a
+                                    // quantization pass reads back (docs/LEVERS.md 26; same bytes, so same bits).
+                                    // 1 on, 0 off, -1: on unless NIBBLER_QFUSE=0
+    // Kernel forms of 2026-12-21 that give the bits of the forms before them (docs/LEVERS.md 23, 31, 32), on by default;
+    // the server's switches turn them off on a machine where one misbehaves. Process-wide (the kernels' own setters,
+    // applied at open before any graph is captured); -1 leaves them to their environment variables (read once).
+    int k8_tma = -1;                // the K8 prompt tiles on TMA (k8.h prod8g_tma_select): 1 on, 0 off (the tiles
+                                    // before lever 23), -1: on unless NIBBLER_K8_TMA=0
+    int sel8 = -1;                  // prompt_sel8's form (qsa::set_sel8_form): 0 v3, 1 v1 (before lever 31), -1:
+                                    // NIBBLER_SEL8 (v1, old), else v3
+    int pick_parts = -1;            // pick's partitioned pass in deep decode windows (qsa::set_pick_parts): 1 the
+                                    // default policy, 0 off (before lever 32), -1: NIBBLER_PICK_PARTS, else the policy
     int wide = -1;                  // wide copy rounds (kMaxWide): the most rows of a one-slot decode window, 0 (off),
                                     // 64 or 128; -1: NIBBLER_COPY_WIDE=<rows> (0, 64, 128), else 0. Needs the chunk
                                     // path (prompt_chunk > 0). On: +~0.6 GB device memory (row buffers, GDN staging,
@@ -470,6 +485,7 @@ public:
     int prompt_k8_min() const;  // with prompt_k8: reads shorter than this run NVFP4 chunks (0: none)
     bool prompt_r16() const;    // CoreOptions::prompt_r16 in effect: the K8 prompt chunks keep the streams in BF16
     int prompt_hc2() const;     // CoreOptions::prompt_hc2 in effect: the hc::Read::hc2 level of the K8 chunks (0: off)
+    bool prompt_qfuse() const;  // CoreOptions::prompt_qfuse in effect (dense_a8 groups only)
     // --ngram-ssd: true when the table stays on the SSD, and the page-cache counters since open (0 without it).
     bool ngram_on() const;
     void ngram_totals(uint64_t* requested, uint64_t* hit, uint64_t* reads, uint64_t* wait_us) const;
@@ -515,6 +531,10 @@ public:
     void prompt_abort();
     int prompt_slot() const;    // -1: no read in progress
     bool prompt_mid_chunk() const;
+    // Measurement only (forward_tests parallel interleave, docs/LEVERS.md 29): chunks read in parts take this many rows
+    // (a bucket up to the part chunk, whose part graphs exist; the far guard off), 0: the layout's own choice. The same
+    // bits either way (a part is a cut of the same node sequence, the chunk size changes no bit).
+    void set_part_chunk(int rows);
 
     // KV pages (design A17): pages of the shared pool are reference counted; a slot holds one reference on each page
     // of its page table, and the conversation cache holds references on the pages of idle conversations.

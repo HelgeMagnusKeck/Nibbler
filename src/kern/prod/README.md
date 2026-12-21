@@ -151,6 +151,36 @@ Every kernel triggers its dependents at the start. With static weights (`kStatic
 units of weight loads, then `griddepcontrol.wait`, then reads `n_live` and x and writes y. Kernels whose weights
 depend on the previous kernel (MoE experts) wait first.
 
+### L2 prefetch before the PDL wait (2026-12-21, branch pr-lv5, lever 5): dropped
+
+Tried: besides the two register units, each warp of `prodcore::run` and `k8core::run` issued
+`cp.async.bulk.prefetch.L2` for the rest of its K-chain of its first tile (NVFP4: codes and their scales from lane 0
+and 1; BF16: one prefetch per tile row; K8: one per chain) and of its next tiles, up to a byte budget per warp, before
+`griddepcontrol.wait`. Only the decode products (`prod()`, `prod8()`, `prod8a8()`, `prod8g()`; not the 32-row slices of
+the `*_rows` calls), the budget from `NIBBLER_PREFETCH` (read once) so one binary ran both legs. This is the form the
+Mistral fork kept (its README "CTA placement under PDL", -0.06 to -0.15 ms per step there). Same bits by
+construction (no arithmetic changed); `kern_prod_tests all` passed with it on, `batch_probe same` PASS.
+
+Measured (same binary, `NIBBLER_PREFETCH=0` against the budget, each lock one A and one B leg, A B then B A;
+`batch_probe rounds 9 slots=1,8`, median ms of a decode round, served set, NVIDIA checkpoint):
+
+| budget per warp | 1 x 1 | 1 x 8 | 8 x 1 | 8 x 4 | all 13 shapes (sum) | with the drafter block |
+|---|---|---|---|---|---|---|
+| 32 KB (the fork's) | 17.66 -> 17.88 | 24.76 -> 25.40 | 30.27 -> 30.68 | 41.62 -> 41.75 | +1.37 % | +1.50 % |
+| 8 KB | 19.11 -> 18.83 | 27.28 -> 27.03 | 32.38 -> 32.44 | 46.38 -> 46.38 | -0.01 % | -0.10 % |
+
+(The 8 KB pair ran in a slower, warmer stretch of the session; its two A legs differ by up to 3 % on a shape.) At 32 KB all
+13 shapes are slower on the mean of the two pairs (+0.3 to +2.6 %); at 8 KB they scatter around zero. The plain chain
+of products (`kern_prod_tests speed`, A B B A, 32 KB; a first form that also prefetched the first unit's scales again)
+points the same way: with the prefetch on, small and medium matrices lose read rate, NVFP4 512x2048 at one row 102 / 101 -> 83 / 83 % of the raw read, NVFP4 2048x512 100 / 98 -> 81 / 82 %, BF16
+2048x4096 at 8 rows 92 / 91 -> 78 / 81 %, BF16 256x8192 81 -> 75 %; the large ones lose 1-5 %. The likely reason: the products
+already stream their first units before the wait, and the kernel before them is mostly still reading weights itself
+(hc, GDN, the other products), so DRAM is not idle during the wait; the prefetch only reorders the same bytes and adds
+requests. `batch_probe same` (1,536 tokens, 32 KB) agreed: in one adjacent B / A pair 170.3 / 170.3 against
+167.6 / 171.5 tok/s at one request (two runs each), 539.2 against 542.6 at eight. Code not kept. Not repeated
+here: (b) of docs/research/decode-kernel-techniques.md item 4 (a latency-bound kernel prefetching the next product's
+weights) is a different idea and still open.
+
 ## Device building block (`prod_core.cuh`)
 
 `run<FMT, NT, G, XT>(policy, K, C, smem)` is the loop; a policy says where tiles, rows and results are:
@@ -511,6 +541,147 @@ the row kernel calls per step (same bits); prompt chunks (more rows) keep a warp
   (rows past it untouched) equals the row form's codes and scales; all checks pass.
 - nsys, `batch_probe same 1 tokens=256`: quantization 0.70 -> 0.19 ms per round (2-4 us per call); `same 4`: 0.95 ->
   0.38 ms. The products after it start the same way (PDL), so the saving goes straight off the round.
+
+### W8A8 groups on TMA tiles (2026-12-21, lever 23, branch pr-lv23)
+
+`k8tma.cu`, shape 6 of `prod8g_rows`, the default for ungated 2-chain matrices (in_proj, in_proj_qkv, QSA q and
+o_proj) from 1,024 rows; `NIBBLER_K8_TMA=0` goes back to shape 4. The arithmetic is D2's above in the same order, so
+every value keeps its bits. Lab and the variants that did not pay: `lab/k8tma/README.md`.
+
+- One persistent CTA of 8 warps per SM, 128 x 128 jobs in raster groups. Thread 0 issues every copy by TMA: the
+  weights through a 3-D map over the fragment-order tiles (128-byte swizzle, so the A fragments come by `ldmatrix.x4`
+  without bank conflicts), the rows through a 2-D map with 64-byte swizzle, the group scales through a 2-D f32 map;
+  full / empty mbarriers per stage, a slot refilled as soon as all 8 warps have left it.
+- The K-plan's two chains run side by side: warps 0-3 sum chain 0, warps 4-7 chain 1 of the same job, each a 64 x 64
+  tile; a stage holds step s of both chains (32 KiB, 2 stages). At the job's end each warp pair swaps half of its sums
+  through 16 KiB of shared memory, and each warp adds c0 + c1, scales and stores its half. One chain after the other
+  in one 64 x 64 warp tile has no registers for the second chain's sums (255 per thread), and parking chain 0 in y
+  cost the whole gain.
+- Rows: `n_live` is read on the device (jobs = tiles x ceil(n / 128)), PDL as the other tiles. Gated (GDN out_proj
+  behind the scan), 4- and 8-chain matrices and fewer than 1,024 rows keep shapes 4 / 1.
+- Kernel alone, `lab/k8tma few` (median of 5 interleaved rounds, every round the same sign): in_proj 12352 x 2048
+  1,024 / 2,048 / 8,192 rows 0.621 / 1.210 / 4.538 -> 0.587 / 1.123 / 4.197 ms (-5.5 / -7.2 / -7.5 %; 87.3 -> 94.1
+  TOPS with the quantization at 8,192); out_proj 2048 x 4096 -6 to -8 %, q 8192 x 2048 -5 %.
+
+Tests: `k8_tests a8gcheck` (6 tile shapes + the loop, slice, n_live 1 / 3 / 4 / 6 and gated cases == host on the five
+matrices) PASS; `lab/k8tma` compares shape 6 to shape 4 on every value of each matrix; `forward_tests` in the served
+form (NVIDIA checkpoint, `NIBBLER_STAGE2=gdn,attn_q,attn_k,attn_o,shared,hc,head,moe_y,kv8,moe_a8,dense_a8,dense_w4`,
+`NIBBLER_PROMPT_R16=1`, `HC2=1`, `A16=1`; its K8 chunks of 8,192 rows take shape 6, its 64-row K8 calls shape 1):
+`prompt identity short` 51, `long` 6, `parallel identity` 22, `cache identity` 43 checks passed.
+
+Reads (`lab/k8tma k8tma_reads 8192 32768`: two engines open at once with the server's stage-2 groups and prompt
+options, one on shape 4 and one on shape 6 (`prod8g_tma_select`), reads alternating today / TMA / TMA / today per
+round; NVIDIA checkpoint; tok/s, mean of the rounds and median of the per-round gains; two sessions):
+
+| Session | 8K today | 8K TMA | median gain | 32K today | 32K TMA | median gain |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 (4 rounds) | 7,885 | 7,785 | +1.2 % (-8.3 .. +2.2) | 5,912 | 6,101 | +1.0 % (+0.3 .. +13.1) |
+| 2 (6 rounds) | 7,328 | 7,417 | +1.0 % (-0.7 .. +5.0) | 6,813 | 6,998 | +1.0 % (+0.4 .. +12.2) |
+
+The means move with single rounds in which the GPU slowed down (heat; one round each way), the medians do not: reads
++1 %, what the kernel numbers predict (in_proj, q and o_proj together save about 1.5 us of a 32K read's ~130 us per
+token). Two first tries are not counted: processes in A B B A order varied by +-25 % between openings, and a run
+without `NIBBLER_STAGE2` measured nothing (a Core alone runs stage 2 with the head only: no product reaches these
+tiles; that is why the reads program sets the server's groups itself).
+### K8 copies in two's complement: dropped (2026-12-21, lever 27, branch pr-lv27, code not kept)
+
+The idea (docs/research/basalt-0.8-hc-dense.md D1, last note): the prompt_k8 copies (GDN in_proj and out_proj, q, k,
+o_proj) are read only by the W8A8 products, so they could be stored as two's complement at load and the W8A8 loops
+(`kI8G` / `kI8A8` tiles, `k8core::run` with int8 rows) would drop their XOR 0x80808080 per A word. Built and checked:
+`K8Matrix::s8`, `prod8_quantize(.., s8)` writing q instead of q + 128 (one copy, converted where it is made), a policy
+flag `kS8` that makes the XOR constant 0 in the four loops, the bf16 forms (prod8, prod8_rows, prod8_expand)
+refusing such a matrix, and the engine's `both()` (convert_stage2) storing the copy signed where dense_a8 is on and no
+gate emulation (and a8_out for out_proj / o_proj). `k8_tests s8` (written for it): codes == excess-128 ^ 0x80, scales
+equal, 74-88 W8A8 cases per matrix (row and group tiles in every shape, 1..32-row loops, slices, n_live, gated)
+signed == excess-128 bit for bit on all five matrices, the bf16 forms refuse it 3/3: PASS.
+
+It is slower. `k8_tests s8 4096 8192` (default tiles, TFLOPS-equivalent, median of 7 interleaved rounds, excess-128 ->
+signed):
+
+| Matrix (chains) | N | groups (the default, a8g) | row form (A8_GROUP=row) |
+| --- | ---: | ---: | ---: |
+| GDN in_proj fused (2) | 4096 / 8192 | 82.1 -> 58.4 / 87.3 -> 69.7 | 96.7 -> 87.3 / 104.7 -> 102.3 |
+| in_proj_qkv (2) | 4096 / 8192 | 84.5 -> 69.6 / 90.4 -> 72.9 | 101.6 -> 101.0 / 109.6 -> 108.2 |
+| GDN out_proj (2) | 4096 / 8192 | 95.5 -> 77.4 / 96.6 -> 77.9 | 118.3 -> 116.3 / 120.3 -> 117.8 |
+| QSA k_proj (8) | 4096 / 8192 | 66.6 -> 65.7 / 60.1 -> 59.6 | 110.0 -> 109.1 / 88.5 -> 86.2 |
+| QSA o_proj (2) | 4096 / 8192 | 91.6 -> 74.8 / 87.9 -> 70.6 | 114.0 -> 111.8 / 108.1 -> 106.0 |
+
+Why (SASS of the default shape-4 tiles, `cuobjdump -sass`): the XOR is not an extra instruction, it is the register
+move. An mma's A operand is four consecutive registers, and the four words come from two loads (kI8G: two 8-byte
+pieces {lo.x, hi.x, lo.y, hi.y}; kI8A8: two 16-byte halves interleaved). The LOP3 writes its result straight into the
+operand quad; without it ptxas has to place the loaded words with MOVs. Group tiles (C = 2): LOP3 195 -> 71 but MOV
+122 -> 602, spills 3 -> 58 (STL + LDL), 3,176 -> 3,592 instructions; row tiles: LOP3 108 -> 44, MOV 75 -> 247, 1,704
+-> 1,816. Passing the word through an empty `asm("" : "+r"(v))` to keep the XOR's data flow did not help (MOV 602,
+spills 46). No engine A B B A was run: the products the lever was meant to speed up lose 1-29 % on their own, so
+prompt reads can only lose.
+
+What could still pay (not done; a different, larger change): a fragment order of the signed copy in which each A
+operand is one 16-byte shared load (the four words already in mma order). That drops the XOR, the MOVs and half the
+A-side LDS together; it needs a new copy layout (`k8_offset` for the signed copy, the tiles' cp.async placement and
+swizzle, the 1..32-row loop's loads and `pairs` shuffle). The LOP3s are ~4 % of the group tiles' instructions, so the
+bound is about that share of the dense W8A8 time, est. +0.5-1 % of prompt reading.
+
+### Quantizer codes written by the rows' producers (2026-12-21, lever 26, branch pr-lv26)
+
+In a K8 prompt chunk every W8A8 product's input went through `prod8g_quantize`, a pass that reads back the bf16 rows
+the kernel before had just written: per 8,192-row chunk 40 passes at K = 2,048 (the hc read's rows, before GDN
+in_proj and q / k / v), 30 at K = 4,096 (GDN r before out_proj, gated behind the scan) and 10 at K = 4,096 (attention
+u before o_proj). Their kernel times at 8,192 rows (`k8_tests a8g 8192`, RadixArk weights): 210 us at K = 2,048,
+418 us at K = 4,096, so 8.4 + 12.5 + 4.2 = 25 ms of a ~1,000 ms chunk (2.5 %; the gated GDN ones partly hidden
+behind the scan). nsys could not be used (every engine program crashed under it this day, `--trace=none` too).
+
+The 2026-12-09 note above ("fusing needs a per-row amax by atomics") was written for the row scale (D1). With the
+groups (D2) a group of 32 values lies inside one GDN value head and inside one attention head, in one warp of the
+kernel that makes it, so the producer can quantize alone. What changed (`q8g.cuh`: the pass's arithmetic as device
+functions, now also used by `quant_g32_step`, same bits):
+
+- `gdn::Layer::q8 / ld_q8 / qs8`: the gated RMS norm of the scan (`norm_rows`, chunk mode only by a template flag,
+  and `wy_norm` of `chunk_wy`) writes r as codes in group order and the group scales instead of bf16 rows; a group
+  is 8 lanes (amax: 3 shuffles), each lane stores its 4 codes as one word. The out_proj product (`prod8g_rows`) runs
+  behind the scan's own row gate (`RowGate{gw, 32, gw + 32}`) instead of the gated quantization's.
+- `qsa::Layer::q8 / ld_q8 / qs8`: the attention writes u the same way in all three prompt writers: `store_sel8_u`
+  (prompt_sel8, a16 too; a group is lanes g 0-3 or 4-7 of one t, one 8-byte store), `store_rows_u` (dense rows) and
+  `store_sel_u` (prompt_sel; a group is 8 lanes x 4 values 8 apart, single-byte stores).
+- Engine (`CoreOptions::prompt_qfuse`, on; `NIBBLER_QFUSE=0` off, `=gdn` / `=attn` one producer only): with dense_a8
+  groups, not while `NIBBLER_W4_HESS` or the gate emulation read the bf16 rows. Decode, windows, the NVFP4 chunks and
+  the hc read (below) are unchanged.
+
+Not done: the hc read's 40 passes (8.4 ms per chunk, ~0.8 %). Its up kernel gives each of 47 CTAs 44 values of d, so
+most groups of 32 straddle two CTAs; writing their codes needs cross-CTA exchange per 32-row tile (a cluster or a
+second-arriver flag), and the bf16 rows stay needed anyway (v, the index key and the attention layers' BF16 products).
+
+Bits: `forward_tests prompt qfuse` (new): reads of 4,096, 8,192 and 11,738 tokens in one K8 call and split (37 +
+rest: a 64-row chunk with the ungated out_proj; rest + 37), two engines with the passes and one with prompt_qfuse;
+states, 6 decode steps' logits and the states after them. Server form (serve set + kv8, r16, hc2, gdnc, a16): 18 / 18,
+prompt_qfuse equal to a pass engine on all 9 reads (the two pass engines differed on 1, below). On the serial scan
+(`NIBBLER_PROMPT_GDNC=0`) 16 / 18: the pass engines differed on 4 of 9 reads, and on 2 prompt_qfuse equalled neither
+(8,192 in one call, 37 + 8,155), in the KV fingerprint only, like the pass engines among themselves; the GDN states
+and both rings were equal on every read of every engine. Those cover every out_proj / o_proj output but the last GDN
+layer's (it feeds only layer 39's K / V), so the fused codes are bit-exact wherever this test can see. Also
+`prompt identity short long` with prompt_qfuse on (gdnc off, whose reads depend on their cuts): 57 / 57;
+`k8_tests a8gcheck` (the decode quantization through q8g.cuh): every case PASS.
+
+Found on the way (pre-existing, not from this change): the KV bytes of a K8 read are not always the same between two
+engines in one process, with the passes in both: the KV and TAIL fingerprints take one of a few values (e.g. 4,096
+tokens: kv 7d403f20... or d1db41df...), the GDN states, the PLE ring and the drafter ring never differ, and the 6
+decode steps after the read then give other logits. Seen at 4,096 to 11,738 tokens, with and without gdnc and with
+`NIBBLER_DEAD_TAIL=0`; within one engine the identity tests pass. Not chased further here. (Found and fixed
+2026-12-21, branch pr-kvdet: the scales of layer 39's NVFP4 index q/k matrix were written at start by a legacy-stream
+`cudaMemcpy` that landed only after the first reads of a process's second and third engine; src/engine README
+"Weights written behind the engine's back". `prompt qfuse` now requires all three engines to be equal.)
+
+Speed (`forward_tests prompt speed 8192 32768 ab2=qfuse`, new: both engines open at once with the n-gram table on
+the SSD, the reads alternating off on on off per round, so both see the same clocks; separate openings off on on off
+swung by up to 20 % this day as the GPU moved between two clock states). 6 rounds, tok/s off / on / on / off:
+
+| read | rounds (on vs off) | mean |
+|---|---|---|
+| 8,192 | +3.1, +1.1, +1.3, +2.0, +2.3, +2.8 % | 7,679 -> 7,840 (+2.1 %) |
+| 32,768 | +0.5, +3.4, +8.2 (a clock step inside the round), +1.7, +1.8, +1.7 % | 6,972 -> 7,171 (+2.9 %; median of the rounds +1.8 %) |
+
+An earlier 4-round run: 8K +1.8, +1.9, +2.1 % and one round across a clock step (-2.3 %); 32K +2.3, -0.1, -5.5
+(drift inside the round), +2.0 %. Verdict: kept, about +2 % on prompt reads at 8K and 32K, same bits.
+
 ## W4: the dense K8 groups as NVFP4 (2026-12-09, branch pr-w4, stage-2 modifier `dense_w4`)
 
 A speed test first (quality later, with calibrated values). `NIBBLER_STAGE2=...,dense_w4` (bit 4096; not in

@@ -1,9 +1,9 @@
 // hc.cu - the hyper-connection read as one kernel of 48 CTAs (one per SM) with one grid barrier. The order of the
-// work follows the order in which the weights can arrive: the down matrix streams into registers from the kernel's
-// start, and the down and inject products run on bf16(R * gain) per stream, so they need no norm first (the
-// stream's rsqrt(ms + eps) multiplies their f32 sums after the barrier); as soon as a CTA has its down weights it
-// asks the TMA unit to prefetch its up tiles into L2, so memory streams the up matrix while the barrier, the scales
-// and lo are computed. Arithmetic per row is fixed and independent of the number of rows (design A1, A5): see
+// work follows the order in which the weights can arrive: the down matrix streams into L2 from the kernel's start
+// (into registers once the B operand is built), and the down and inject products run on bf16(R * gain) per stream,
+// so they need no norm first (the stream's rsqrt(ms + eps) multiplies their f32 sums after the barrier); as soon as
+// a CTA has its down weights it asks the TMA unit to prefetch its up tiles into L2, so memory streams the up matrix
+// while the barrier, the scales and lo are computed. Arithmetic per row is fixed and independent of the number of rows (design A1, A5): see
 // README.md for every rounding point and reduction order. This is the M1 kernel (read_m1, up to 8 rows); window.cu
 // and chunk.cu compute the same bits for windows and prompt chunks.
 #include "src/kern/hc/common.cuh"
@@ -51,38 +51,15 @@ __global__ void __launch_bounds__(kThreads, 1) read_kernel(const Read a) {
     // Up product: quads [512 b / 48, 512 (b + 1) / 48) of 4 d values; warp w takes quad q0 + w, a 16-row tile whose
     // row r = 4 c + e is W_up row c * 2048 + 4 q + e (so lane (g, t) gets streams g / 4 and g / 4 + 2 of one d).
     const int q0 = (32 * b) / 3, nq = (32 * (b + 1)) / 3 - q0;
-    // E4: wd[m][0] and wd[m][2] hold the 16 codes of rows g and g + 8, decoded right before their mma; we their
-    // exponent bytes.
-    uint4 wd[3][4];
-    uint32_t we[3][2] = {{0, 0}, {0, 0}, {0, 0}};
-    if constexpr (E4) {
+    // The tile's W_down rows of the segment (E4: and its exponent bytes) stream into L2 by bulk prefetch from the
+    // start; the fragments are loaded into registers after phase 1 (a) and (b). Loaded here (as before), the 2 MB of
+    // register loads queued the B operand's L2 loads behind them (README "M1: W_down by L2 prefetch").
+    {
+        constexpr int kB = E4 ? 1 : 2;
         const uint8_t* d8 = reinterpret_cast<const uint8_t*>(a.m.down);
-        const uint8_t* r0 = d8 + (size_t)(16 * T + g) * kWidth + 16 * t;
-        const uint8_t* e0 = d8 + kE4Mat + (size_t)(16 * T + g) * (kWidth / 32) + (t >> 1);
-#pragma unroll
-        for (int m = 0; m < 3; ++m) {
-            const int c = c0 + warp + kWarps * m;
-            wd[m][1] = wd[m][3] = make_uint4(0, 0, 0, 0);
-            if (c < c1) {
-                wd[m][0] = ldw(r0 + 64 * c), wd[m][2] = ldw(r0 + 8 * (size_t)kWidth + 64 * c);
-                we[m][0] = __ldg(e0 + 2 * c), we[m][1] = __ldg(e0 + 8 * (kWidth / 32) + 2 * c);
-            } else {
-                wd[m][0] = wd[m][2] = make_uint4(0, 0, 0, 0);
-            }
-        }
-    } else {
-        const uint16_t* r0 = a.m.down + (size_t)(16 * T + g) * kWidth + 16 * t;
-        const uint16_t* r8 = r0 + 8 * (size_t)kWidth;
-#pragma unroll
-        for (int m = 0; m < 3; ++m) {
-            const int c = c0 + warp + kWarps * m;
-            if (c < c1) {
-                wd[m][0] = ldw(r0 + 64 * c), wd[m][1] = ldw(r0 + 64 * c + 8);
-                wd[m][2] = ldw(r8 + 64 * c), wd[m][3] = ldw(r8 + 64 * c + 8);
-            } else {
-                wd[m][0] = wd[m][1] = wd[m][2] = wd[m][3] = make_uint4(0, 0, 0, 0);
-            }
-        }
+        if (tid < 16) prefetch_l2(d8 + ((size_t)(16 * T + tid) * kWidth + 64 * c0) * kB, (c1 - c0) * 64 * kB);
+        if constexpr (E4)
+            if (tid == 16) prefetch_l2(d8 + kE4Mat + (size_t)16 * T * (kWidth / 32), 16 * (kWidth / 32));
     }
     if (tid == 0) prefetch_l2(a.m.norm, kWidth * 2);
     if (inj && tid >= 32 && tid < 36) prefetch_inject<E4>(a.m.inject, tid - 32, o0, o1);
@@ -137,6 +114,39 @@ __global__ void __launch_bounds__(kThreads, 1) read_kernel(const Read a) {
     }
     __syncthreads();
     // (c) Down product partials, one accumulator per stream piece of the segment (a segment spans two streams).
+    // E4: wd[m][0] and wd[m][2] hold the 16 codes of rows g and g + 8, decoded right before their mma; we their
+    // exponent bytes.
+    uint4 wd[3][4];
+    uint32_t we[3][2] = {{0, 0}, {0, 0}, {0, 0}};
+    if constexpr (E4) {
+        const uint8_t* d8 = reinterpret_cast<const uint8_t*>(a.m.down);
+        const uint8_t* r0 = d8 + (size_t)(16 * T + g) * kWidth + 16 * t;
+        const uint8_t* e0 = d8 + kE4Mat + (size_t)(16 * T + g) * (kWidth / 32) + (t >> 1);
+#pragma unroll
+        for (int m = 0; m < 3; ++m) {
+            const int c = c0 + warp + kWarps * m;
+            wd[m][1] = wd[m][3] = make_uint4(0, 0, 0, 0);
+            if (c < c1) {
+                wd[m][0] = ldw(r0 + 64 * c), wd[m][2] = ldw(r0 + 8 * (size_t)kWidth + 64 * c);
+                we[m][0] = __ldg(e0 + 2 * c), we[m][1] = __ldg(e0 + 8 * (kWidth / 32) + 2 * c);
+            } else {
+                wd[m][0] = wd[m][2] = make_uint4(0, 0, 0, 0);
+            }
+        }
+    } else {
+        const uint16_t* r0 = a.m.down + (size_t)(16 * T + g) * kWidth + 16 * t;
+        const uint16_t* r8 = r0 + 8 * (size_t)kWidth;
+#pragma unroll
+        for (int m = 0; m < 3; ++m) {
+            const int c = c0 + warp + kWarps * m;
+            if (c < c1) {
+                wd[m][0] = ldw(r0 + 64 * c), wd[m][1] = ldw(r0 + 64 * c + 8);
+                wd[m][2] = ldw(r8 + 64 * c), wd[m][3] = ldw(r8 + 64 * c + 8);
+            } else {
+                wd[m][0] = wd[m][1] = wd[m][2] = wd[m][3] = make_uint4(0, 0, 0, 0);
+            }
+        }
+    }
     float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
 #pragma unroll
     for (int m = 0; m < 3; ++m) {
@@ -350,3 +360,6 @@ cudaError_t read_m1(const Read& r, cudaStream_t stream, bool pdl) {
 cudaError_t read(const Read& r, cudaStream_t stream, bool pdl) { return read_m1(r, stream, pdl); }
 
 }  // namespace fp4::hc
+
+// Bound probes (src/gpu/probe.h): this file's weight loads and product loops as family "hc" (probe builds only).
+FP4_PROBE_FAMILY("hc")

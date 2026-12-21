@@ -138,8 +138,9 @@ candidates with their q, every other id has q = 0 as before; the hot set only ch
 the rule stays exact.
 
 The order: merge ranks are not frequencies for code and chat text (` ``` ` is id 71093, `."""` 71483, `**:` 92217),
-so `tools/hot_vocab.py` counts 14.3 M tokens of local text (the Python 3.14 standard library and the Privat
-repositories, without tests, docs and golden folders) and keeps the 39,231 ids seen at least twice, by count.
+so `tools/hot_vocab.py` counted 14.3 M tokens of local text (the Python 3.14 standard library and the Privat
+repositories, without tests, docs and golden folders) and kept the 39,231 ids seen at least twice, by count (since
+2026-12-21 the model's own output ranks first: section "Hot ids from the model's own output").
 Code cases (chat/03-05, raw/03-05, 128 tokens, `draft_probe`, drafts kept per block of 7 / loop AL):
 
 | Set | kept per block | loop AL |
@@ -192,6 +193,69 @@ Measured (NIBBLER_STAGE2 set, 128K hot set; `draft_probe ... 256`): copy/02 AL 3
 So with prompt-lookup drafts on (the engine's default) a verbatim copy is already served by them and nothing
 changes; the extras pay where DFlash drafts the copied span itself (lookup off, or text the lookup's n-gram does not
 find). No measurable cost on prompts without extras.
+
+## Hot ids from the model's own output (2026-12-21, branch pr-lv1, lever 1)
+
+The order in `hot_vocab.inc` was counted from local source text (section "Hot vocabulary"). Now it comes from what
+the model itself writes, as the Mistral fork's lever 13 did (`tools/hot_vocab.py`, which now has the subcommands
+`text` (the first order), `gen`, `rank` and `cover`):
+
+- gen: the server (8 slots, the NVIDIA checkpoint) answered the 233 prompts of `tools/hot_vocab_prompts.txt`, each
+  greedy with thinking off (800 tokens at most) and sampled with thinking on (effort low, 1,200 tokens at most; the
+  thinking is counted too). The file holds code in about 25 languages and tools, reviews, diffs, JSON,
+  explanations, reasoning, stories, essays and letters (the first 106 lines are the Mistral fork's list without
+  three that come close to batch_probe's tasks), and about 95 prompts in Chinese, German, French, Spanish,
+  Japanese, Korean, Russian, Portuguese, Italian, Dutch, Polish, Vietnamese and Turkish, all written for the list.
+  384,369 tokens (153 K greedy, 231 K with thinking), about 19 minutes of GPU in eight short server sessions. The
+  answers stay out of the repository.
+- rank: the 39,809 ids the model wrote, by count, then the 23,521 ids of the text order it did not write: 63,330 ids.
+  draft_screen_build still adds the merge ranks until the set is full.
+- held out: `tools/hot_vocab_eval.txt` (the app's new-code, think-then-code and prose tests, five more of
+  batch_probe's tasks and four more; none is in the build list), greedy and sampled, 35,899 tokens; the golden
+  cases; batch_probe's 16 tasks.
+
+Held-out tokens inside the hot set (`hot_vocab.py cover`), and the golden replies' tokens outside it (5,839 tokens):
+
+| order | 64K | 80K | 96K | 112K | 128K | golden outside at 96K / 128K |
+| --- | --- | --- | --- | --- | --- | --- |
+| local text (before) | 96.91 % | 98.03 % | 98.90 % | 99.28 % | 99.37 % | 232 / 158 |
+| model output (now) | 97.23 % | 98.72 % | 99.35 % | 99.62 % | 99.69 % | 134 / 99 |
+
+At 128K the text order missed nothing in English prose or code: of its 227 misses in the held-out answers, 176 are
+German and 32 Chinese. The model-output order removes 59 of them (the Chinese ones nearly all).
+
+AL gate (`draft_probe` chat/01..12, 128 tokens, pooled kept per block / loop AL; deterministic, a repeat gives the
+same numbers):
+
+| set | kept | loop AL | cases that move |
+| --- | --- | --- | --- |
+| full screen | 3.256 | 2.910 | |
+| text order 128K (before) | 3.247 | 2.894 | chat/07 1.50 -> 1.47, chat/09 2.00 -> 1.97 against full |
+| text order 96K | 3.206 | 2.870 | chat/09 1.88 |
+| **model order 128K (now)** | 3.254 | 2.910 | chat/09 2.03; chat/07 1.47 (its words are neither in the set nor in the prompt) |
+| model order 96K | 3.248 | 2.902 | chat/09 2.03, but chat/02 2.54 -> 2.47 |
+| model order 80K | 3.253 | 2.902 | as 96K |
+
+`batch_probe speed 1 4 8 tokens=768` (16 coding tasks; rounds, drafts kept): text 128K 206 / 231 / 320 rounds,
+53.5 / 67.6 / 71.1 %; model 128K 206 / 231 / 320, 53.1 / 67.6 / 71.1 %: code is unchanged. `think_probe 1 gen 768 0`
+(greedy thinking): 214 rounds and 554 drafts kept with either order. The identity tests pass with the new order
+(src/engine README "Tests"; reference checkpoint): `forward_tests drafted copy` / `copy2` / `chat` / `sampled`
+4 / 4 / 10 / 4 checks, `cache identity` 43, `parallel identity` 22, `think batch` 92, `batch_probe identity` 3,
+`kern_draft_tests hot 131072` 2, all passed.
+
+**A smaller set does not pay.** `kern_draft_tests hot N` (graph of 5 calls, A B A B): commit 8 + round, 1 slot
+1,441 / 1,470 us at 128K against 1,203 / 1,291 at 96K; commit 32 + round, 4 slots 2,688 / 2,609 against 2,109 /
+2,583. In the engine that does not show: `batch_probe speed 1 4 8 tokens=256`, A B B A (A = text order 128K, B =
+model order 96K), ms per round 1 slot 23.8 / 24.9 / 23.8 / 23.8, 4 slots 38.4 / 39.9 / 38.3 / 38.9, 8 slots 48.3 /
+51.9 / 48.6 / 48.9; `tokens=768`, 1 slot 23.9 / 23.7 / 24.0 / 25.7, 4 slots 39.3 / 39.5 / 38.5 / 41.9, with other
+agents' GPU runs between the legs. 96K also loses drafts: batch_probe's first task 206 rounds at 128K, 207-208 at
+96K (3.73 -> 3.69-3.71 tokens per round), chat/02 above, and every language outside the 233 prompts loses more at
+96K than at 128K. 131072 stays.
+
+Verdict: kept, the model-output order at 128K. It helps only text outside English and code (gate +0.5 % AL, all of
+it chat/09); code and English prose keep their drafts, so the tok/s of the app's tests does not move. The Mistral
+fork's gain (+1.9-2.0 points of drafts) came from a 32K set that missed 12 % of the model's tokens; Qwen's 128K set
+missed 0.6 %.
 
 ## Drafter kernels, round tail (2026-12-09, branch pr-draftk)
 
@@ -296,13 +360,86 @@ takes f32 taps, so its fc stays on prod()):
 | commit 32 + round, 4 slots | 3,236-3,237 | 2,757-2,906 |
 | commit 32 + round, 8 slots | 4,691-4,731 | 3,873-3,947 |
 
+## The block against its bytes (lever 7 of docs/LEVERS.md, 2026-12-21, branch pr-lv7)
+
+Question: the block's products take 0.8 ms per round against ~0.45 ms of NVFP4 bytes (docs/research), so which
+products sit far from their byte time? Answer: none. The 0.45 ms left out the ring: at 1 slot the block reads 138.6 MB
+of NVFP4 weights (27.7 MB per layer: kp 0.59 x 2, q|k|v 2.95, o 2.36, gate|up 14.16, down 7.08) plus 10.5 MB of ring
+cells (2,047 positions x 1 KB x 5 layers), 149 MB = 548 us at 272 GB/s. The block takes 619-711 us
+(`kern_draft_tests speed4`, the session's GPU clock decides), 87-89 % of that floor.
+
+nsys (`--cuda-graph-trace=node`, the 1-slot block graph of `kern_draft_tests`, 55 calls, median increment = end minus
+the previous kernel's end, mean of the 5 layers, us; sum 619 = the call's time):
+
+| kernel | us | bytes at 272 GB/s |
+| --- | ---: | ---: |
+| conv_addnorm x 2, conv x 2, silu_mul | 2.7 + 2.1 + 1.7 + 1.9 + 1.7 | - |
+| kp products x 2 (32 CTAs) | 1.9 + 1.9 | 2.2 + 2.2 |
+| q\|k\|v (160 CTAs) | 7.6 | 10.8 |
+| attn_tc (34 CTAs) + merge | 15.2 + 6.4 | 7.7 (ring) |
+| o (128 CTAs) | 12.0 | 8.7 |
+| gate\|up (`draft_prod_rows`, 384 CTAs) | 44.6 | 52.1 |
+| down (`draft_prod_rows`, 128 CTAs) | 23.3 | 26.0 |
+
+The products together take less than their bytes: they load their first weights before the PDL wait while the small
+kernels run. What is left is DRAM idling during the latency chains of attention + merge and the small kernels, about
+10 us per layer; o's own weights already stream during the attention.
+
+Tried at 1 slot, the same bits, not kept (`kern_draft_tests` with an env switch, configurations interleaved in one
+process, median of 5-7 passes; block 1 slot unless said):
+
+- L2 prefetch (`cp.async.bulk.prefetch.L2`) of coming weights from a kernel that waits anyway, before its PDL wait:
+  o + kp from attn_merge 631.6 -> 644.3 us; plus gate|up's second and third quarters 639-640; plus the tails of down
+  (from silu_mul) and q|k|v (from the layer's first conv_addnorm) 639.0. In nsys the attention got slower (15.1 ->
+  18.0 us: its ring reads queue behind the prefetch), o faster (11.9 -> 9.4), gate|up not at all (44.5 -> 44.9).
+- The layer's ring cells into L2 at the layer's start (conv_addnorm after its wait) or before q|k|v (conv), as
+  per-line `prefetch.global.L2` or bulk: 706.8 against 714.0-720.8 (all four slower).
+- gate|up's 8-row kernel at 3 or 4 CTAs per SM (`__launch_bounds__(256, 3 / 4)`: 80 / 64 registers, the latter
+  spilling): 652.3 / 685.6 against 656.5.
+- `draft_prod_rows` for o, q|k|v or the kp products at 8 rows: 648.7 / 663.6 / 659.7 against 656.5 (noise or worse).
+- attn_tc loading all its cells before the queries' norm and RoPE (191 registers): 718.4 against 714.9.
+- attn_merge's block-key loops unrolled (`sb` out of local memory, 32 bytes of stack gone): 666.6 against 654.0.
+
+### Attention with one key/value buffer (kept, from 2 slots)
+
+attn_tc_kernel holds the chunk's keys and values in two f16 buffers plus Q's staging: 91.6 KB of shared memory, one
+CTA per SM. From 2 slots the attention has 68+ CTAs (4 slots 136, 8 slots 272) and runs in waves: 80 us per layer at
+4 slots, 154 at 8 (nsys). `attn_tc2_kernel` uses one buffer of 34.8 KB: Q's f16 rows pass through it, then the keys
+for S = Q K^T, then the values replace them for O = P V (their loads issued right after the keys are stored, so S and
+the softmax cover their latency); 40 KB with the static arrays, 232 registers, two CTAs per SM. The same fragments,
+mma and orders: the same bits. Both kernels share their parts (`tc_qprep`, `tc_qfrag`, `tc_scores`, `tc_softmax`,
+`tc_pv_store`). `draft_block` takes attn_tc_kernel for one slot (34 CTAs; there the two-buffer kernel's chain is
+shorter: attn_tc2 alone measured 631.8 -> 653.7 us per 1-slot block) and attn_tc2_kernel from 2 slots.
+
+- Bits: `kern_draft_tests dump` of the base and the new build (16-bit, fast, fast with hot vocabulary; 1 and 4
+  slots, ring wrap, window cut) has the same SHA-256 (D12AF724...); `kern_draft_tests check` 40/40 (each slot alone,
+  through attn_tc_kernel, equals its row in the 4-, 5-, 8- and 16-slot passes, through attn_tc2_kernel);
+  `forward_tests parallel identity` 22/22, `forward_tests drafted chat` 10/10, `batch_probe identity` 16/8/5 at once
+  equal to alone.
+- `kern_draft_tests speed4`, base / new / new / base in one GPU lock (us per call; the test's slots share one ring):
+
+| call | base | new | new | base |
+| --- | ---: | ---: | ---: | ---: |
+| block, 1 slot | 636.1 | 638.2 | 634.1 | 648.9 |
+| block, 4 slots | 1,264.2 | 1,171.4 | 1,163.8 | 1,235.0 |
+| block, 8 slots | 2,214.6 | 2,101.2 | 2,063.6 | 2,203.1 |
+| block, 16 slots | 3,308.7 | 3,209.5 | 2,993.8 | 3,417.5 |
+| commit 32 + round, 4 slots | 2,761.6 | 2,705.7 | 2,655.1 | 2,727.0 |
+| commit 32 + round, 8 slots | 4,074.0 | 4,063.9 | 3,906.6 | 4,096.4 |
+
+  Block -6 % at 4 slots, -6 % at 8, -8 % at 16; the round with commit -2 %.
+- Engine, `batch_probe speed 1 4 8 tokens=128` A B B A in one GPU lock (served checkpoint; the same drafts kept: 52.0 /
+  55.5 / 59.3 %): decoding tok/s 1 at once 149.6 / 145.7 / 147.7 / 148.9, 4 at once 251.9 / 245.8 / 255.2 / 250.5,
+  8 at once 325.4 / 319.3 / 329.8 / 327.5. The expected -0.06 to -0.1 ms of a 38-48 ms round (0.2 %) is below the
+  run-to-run spread (1-3 %): not measurable in the engine.
+
 ## Kernels (one round, per layer)
 
 conv_addnorm (the previous half's output conv, residual add, norm; layer 0: embed_norm, which also writes the RoPE
 table of every block row's position for all 5 layers), kernel_projection product, conv, q/k/v products, qk_prep
 (q_norm, k_norm, RoPE, BF16 block keys; the tensor-core path does it inside attn_tc), attn_chunk (CTA per slot, kv
-head, 64 positions; padded shared rows: Q 132 floats, K/V 136 bf16; P reuses the keys' space) or attn_tc, attn_merge,
-o product, conv_addnorm, kernel_projection, conv, gate, up, silu_mul (BF16 out), down. Then the final norm, the head
+head, 64 positions; padded shared rows: Q 132 floats, K/V 136 bf16; P reuses the keys' space) or attn_tc (attn_tc2
+from 2 slots), attn_merge, o product, conv_addnorm, kernel_projection, conv, gate, up, silu_mul (BF16 out), down. Then the final norm, the head
 (`head()` on rows 1..7 of every slot, x16 input), hidden_proj, lattice (CTA per slot and row), walk (warp per slot).
 The fast drafter's block: 66 launches up to 4 slots (71 before 2026-12-09: one qk_prep fewer per layer).
 

@@ -13,8 +13,11 @@
 //   batch_probe same [N ..] [tokens=T] [slots=S]   the speed test's "N at once": N copies of its C# request (T 1,
 //                       top-p 0.95, top-k 20, seed 42, T tokens each, default 1536), at most S slots, the rest queued;
 //                       total tok/s over the wall time
-//   batch_probe rounds [reps] [slots=a,b,..]   median ms of a decode round with n slots of w rows each, without and
-//                       with the drafter block (one round keeps one row per slot, so no state needs restoring)
+//   batch_probe rounds [reps] [slots=a,b,..] [w=a,b,..] [base=P] [probes=P/P..]   median ms of a decode round with n slots of w
+//                       rows each, without and with the drafter block (one round keeps one row per slot, so no state
+//                       needs restoring); probes: in a probe build (src/gpu/probe.cmake) each bound probe P
+//                       (src/gpu/probe.h spec) A B B A A B B A against none, rounds with the drafter block, wall
+//                       and host ms (the medians of the four legs' medians); base: a probe both legs run (B: base,P)
 //   batch_probe lattice <prefix> [task ..] [tokens=T]   the tree-cut study's input (tools/treecut): each task (default
 //                       0..15) alone, greedy one-row rounds with the drafter block in every round, T tokens (default
 //                       768); writes <prefix>task<NN>.bin: int32 count, then per reply position int32 token, int32
@@ -49,6 +52,7 @@
 
 #include "src/engine/batch.h"
 #include "src/engine/core.h"
+#include "src/gpu/probe.h"
 #include "src/text/tokenizer.h"
 #include "tests/forward/common.h"
 
@@ -245,8 +249,14 @@ int run_same(const std::vector<std::string>& args) {
             batch.add(std::move(r));
         }
         std::string err;
-        while (finished < n)
+        // host share: steps that ran a decode round, their wall time minus the launch thread's spin on the done word
+        double step_ms = 0, wait_ms = 0;
+        while (finished < n) {
+            const auto r0 = batch.rounds();
+            const auto ts = Clock::now();
             if (!batch.step(&err)) return std::printf("ERROR: batch: %s\n", err.c_str()), 1;
+            if (batch.rounds() > r0) step_ms += ms_since(ts), wait_ms += core->last_wait_us() / 1000;
+        }
         const double wall = ms_since(t0);
         long long toks = 0, off = 0, acc = 0;
         for (const auto& d : done) {
@@ -258,6 +268,9 @@ int run_same(const std::vector<std::string>& args) {
                     n, bc.slots, toks, wall, toks * 1000.0 / wall, static_cast<unsigned long long>(batch.rounds()),
                     wall / std::max<double>(1, double(batch.rounds())), double(toks) / std::max(1LL, slot_rounds),
                     double(rows) / std::max(1LL, slot_rounds), off ? 100.0 * acc / off : 0.0);
+        const double nr = std::max<double>(1, double(batch.rounds()));
+        std::printf("SAME %2d host: %.2f ms per round-step, of it %.2f ms waiting for the GPU, %.3f ms host (%.1f %%)\n", n,
+                    step_ms / nr, wait_ms / nr, (step_ms - wait_ms) / nr, step_ms > 0 ? 100.0 * (step_ms - wait_ms) / step_ms : 0.0);
         std::fflush(stdout);
     }
     std::printf("RESULT PASS\n");
@@ -335,14 +348,31 @@ int run_identity(const std::vector<std::string>& args) {
 
 int run_rounds(const std::vector<std::string>& args) {
     int reps = 5;
-    std::vector<int> slots = {1, 2, 3, 4, 6, 8, 10, 12, 16};
+    std::vector<int> slots = {1, 2, 3, 4, 6, 8, 10, 12, 16}, widths = {1, 2, 3, 4, 6, 8, 12, 16, 32};
+    std::vector<std::string> probes;   // bound probes (src/gpu/probe.h), each run A B B A against no probe
+    std::string both;                  // base=: a probe both legs run (B runs base,probe), e.g. frozen routing
+    auto ints = [](const std::string& a, size_t p) {
+        std::vector<int> v;
+        for (; p < a.size();) {
+            v.push_back(std::atoi(a.c_str() + p));
+            const size_t c = a.find(',', p);
+            if (c == std::string::npos) break;
+            p = c + 1;
+        }
+        return v;
+    };
     for (const std::string& a : args) {
         if (a.starts_with("slots=")) {
-            slots.clear();
-            for (size_t p = 6; p < a.size();) {
-                slots.push_back(std::atoi(a.c_str() + p));
-                const size_t c = a.find(',', p);
-                if (c == std::string::npos) break;
+            slots = ints(a, 6);
+        } else if (a.starts_with("w=")) {
+            widths = ints(a, 2);
+        } else if (a.starts_with("base=")) {
+            both = a.substr(5);
+        } else if (a.starts_with("probes=")) {
+            for (size_t p = 7; p <= a.size();) {
+                size_t c = a.find('/', p);
+                if (c == std::string::npos) c = a.size();
+                if (c > p) probes.push_back(a.substr(p, c - p));
                 p = c + 1;
             }
         } else {
@@ -364,38 +394,105 @@ int run_rounds(const std::vector<std::string>& args) {
         if (!core->reset(s, &err) || !core->prompt(s, std::span<const int32_t>(p.data(), static_cast<size_t>(base[static_cast<size_t>(s)])), nullptr, &err))
             return std::printf("ERROR: %s\n", err.c_str()), 1;
     }
+    // Median wall ms of `reps` rounds of n slots x w rows (the first after a reset not counted); host: the median of
+    // (wall - the launch thread's spin on the done word), the time the GPU had no round to run.
+    struct Leg {
+        double ms = 0, host = 0;
+    };
+    bool ok = true;
+    auto leg = [&](int n, int w, bool draft) {
+        std::vector<double> ms, host;
+        for (int r = 0; r < reps + 1 && ok; ++r) {
+            std::vector<engine::WindowIn> in;
+            for (int s = 0; s < n; ++s) {
+                const auto& p = ps[static_cast<size_t>(s)];
+                int at = core->position(s);
+                if (at + w > static_cast<int>(p.size())) {   // back to the start of the probe's tokens
+                    if (!core->reset(s, &err) ||
+                        !core->prompt(s, std::span<const int32_t>(p.data(), static_cast<size_t>(base[static_cast<size_t>(s)])), nullptr, &err))
+                        return ok = false, Leg{};
+                    at = core->position(s);
+                }
+                engine::WindowIn wi{s, std::span<const int32_t>(p.data() + at, static_cast<size_t>(w))};
+                wi.force_keep = 1;
+                wi.draft = draft;
+                in.push_back(wi);
+            }
+            std::vector<engine::WindowOut> out(in.size());
+            const auto t = Clock::now();
+            if (!core->window(in, engine::Mode::decode, out, &err)) return ok = false, Leg{};
+            const double m = ms_since(t);
+            if (r > 0) ms.push_back(m), host.push_back(m - core->last_wait_us() / 1000);
+        }
+        std::sort(ms.begin(), ms.end());
+        std::sort(host.begin(), host.end());
+        return Leg{ms[ms.size() / 2], host[host.size() / 2]};
+    };
+    if (!probes.empty()) {
+        // A B B A per probe inside this one process (the same binary, graphs and heat): A no probe, B the probe
+        std::printf("%5s %5s  %-48s %9s %9s %8s %7s %7s\n", "slots", "rows", "probe", "A ms", "B ms", "gain", "A host", "B host");
+        for (int n : slots) {
+            if (n > maxn) continue;
+            for (int w : widths) {
+                if (n * w > engine::kMaxWindow) continue;
+                (void)leg(n, w, true), (void)leg(n, w, true);   // warm-up: clocks, first launches of this shape
+                if (!both.empty())
+                    std::printf("base (both legs): %s\n", both.c_str());
+                if (const uint8_t* rt = core->routes()) {   // routed bytes of the last round: distinct experts per layer
+                    double sum = 0;
+                    int lo = 256, hi = 0;
+                    for (int l = 0; l < engine::kLayers; ++l) {
+                        bool used[256] = {};
+                        int d = 0;
+                        for (int r = 0; r < n * w; ++r)
+                            for (int k = 0; k < 8; ++k) {
+                                const int e = rt[(static_cast<size_t>(r) * engine::kLayers + l) * 8 + k];
+                                d += !used[e], used[e] = true;
+                            }
+                        sum += d, lo = std::min(lo, d), hi = std::max(hi, d);
+                    }
+                    // an expert: gate+up 1 MiB codes + 128 KiB scales, down 512 + 64 KiB (src/kern/moe/moe.h)
+                    std::printf("experts %d x %d rows: %.1f distinct per layer (%d..%d), routed weights %.0f MB per round\n", n, w,
+                                sum / engine::kLayers, lo, hi, sum * 1.6875 * 1048576 / 1e6);
+                }
+                for (const std::string& pr : probes) {
+                    // A B B A A B B A: four legs each, the medians of the legs' medians (one slow leg, e.g. from heat or
+                    // another program, does not move the result)
+                    std::vector<Leg> a, b;
+                    for (int k = 0; k < 8 && ok; ++k) {
+                        const bool on = (k & 3) == 1 || (k & 3) == 2;
+                        const std::string spec = on ? (both.empty() ? pr : both + "," + pr) : both;
+                        if (!fp4::gpu::probe::apply(spec, &err)) return std::printf("ERROR: probe %s: %s\n", spec.c_str(), err.c_str()), 1;
+                        (on ? b : a).push_back(leg(n, w, true));
+                    }
+                    if (!ok) return std::printf("ERROR: %s\n", err.c_str()), 1;
+                    auto med = [](std::vector<Leg> v, bool host) {
+                        std::sort(v.begin(), v.end(), [&](const Leg& x, const Leg& y) { return host ? x.host < y.host : x.ms < y.ms; });
+                        return host ? (v[1].host + v[2].host) / 2 : (v[1].ms + v[2].ms) / 2;
+                    };
+                    const double am = med(a, false), bm = med(b, false);
+                    std::printf("%5d %5d  %-48s %9.3f %9.3f %+7.1f%% %7.3f %7.3f   (A", n, w, pr.c_str(), am, bm, 100.0 * (am / bm - 1),
+                                med(a, true), med(b, true));
+                    for (const Leg& l : a) std::printf(" %.2f", l.ms);
+                    std::printf(", B");
+                    for (const Leg& l : b) std::printf(" %.2f", l.ms);
+                    std::printf(")\n");
+                    std::fflush(stdout);
+                }
+            }
+        }
+        (void)fp4::gpu::probe::apply(std::string(), &err);
+        std::printf("RESULT PASS\n");
+        return 0;
+    }
     std::printf("%5s %5s %6s %12s %14s\n", "slots", "rows", "R", "ms", "ms + drafter");
     for (int n : slots) {
         if (n > maxn) continue;
-        for (int w : {1, 2, 3, 4, 6, 8, 12, 16, 32}) {
+        for (int w : widths) {
             if (n * w > engine::kMaxWindow) continue;
             double med[2];
-            for (int form = 0; form < 2; ++form) {
-                std::vector<double> ms;
-                for (int r = 0; r < reps + 1; ++r) {
-                    std::vector<engine::WindowIn> in;
-                    for (int s = 0; s < n; ++s) {
-                        const auto& p = ps[static_cast<size_t>(s)];
-                        int at = core->position(s);
-                        if (at + w > static_cast<int>(p.size())) {   // back to the start of the probe's tokens
-                            if (!core->reset(s, &err) ||
-                                !core->prompt(s, std::span<const int32_t>(p.data(), static_cast<size_t>(base[static_cast<size_t>(s)])), nullptr, &err))
-                                return std::printf("ERROR: %s\n", err.c_str()), 1;
-                            at = core->position(s);
-                        }
-                        engine::WindowIn wi{s, std::span<const int32_t>(p.data() + at, static_cast<size_t>(w))};
-                        wi.force_keep = 1;
-                        wi.draft = form == 1;
-                        in.push_back(wi);
-                    }
-                    std::vector<engine::WindowOut> out(in.size());
-                    const auto t = Clock::now();
-                    if (!core->window(in, engine::Mode::decode, out, &err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
-                    if (r > 0) ms.push_back(ms_since(t));   // the first round after a reset is not counted
-                }
-                std::sort(ms.begin(), ms.end());
-                med[form] = ms[ms.size() / 2];
-            }
+            for (int form = 0; form < 2; ++form) med[form] = leg(n, w, form == 1).ms;
+            if (!ok) return std::printf("ERROR: %s\n", err.c_str()), 1;
             std::printf("%5d %5d %6d %12.2f %14.2f\n", n, w, n * w, med[0], med[1]);
         }
     }

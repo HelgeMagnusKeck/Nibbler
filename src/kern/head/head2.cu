@@ -399,7 +399,7 @@ __global__ void __launch_bounds__(kTauThreads) tau_kernel(const float* a, int ld
     // per chunk made this loop most of the kernel's ~50 us at 1 row). The candidates' order in cv / ci depends on the
     // atomics anyway; the rank below is a total order, so tau does not.
     static_assert(kChunk == kTauThreads);
-    constexpr int kTauU = 8;
+    constexpr int kTauU = 32;   // lever 6: 8 left nq / 8 dependent L2 round trips, nq >= K = 128 at approx 128
     const float2 nm = s.norms[j];
     const float* aj = a + size_t(j) * lda;
     for (int q0 = 0; q0 < nq; q0 += kTauU) {
@@ -423,25 +423,28 @@ __global__ void __launch_bounds__(kTauThreads) tau_kernel(const float* a, int ld
         if (c == 0) s.tau[j] = L;
         return;
     }
-    // rank of each candidate (the number that are better), a thread's up to kTauCap / kTauThreads candidates in one
-    // pass over the list
-    constexpr int kPer = kTauCap / kTauThreads;
-    float mv[kPer];
-    int mi[kPer], rank[kPer];
-#pragma unroll
-    for (int e = 0; e < kPer; ++e) {
-        const int i = c + e * kTauThreads;
-        mv[e] = i < cnt ? cv[i] : 0.f, mi[e] = i < cnt ? ci[i] : 0, rank[e] = 0;
-    }
-    for (int q = 0; q < cnt; ++q) {
-        const float qv = cv[q];
-        const int qi = ci[q];
-#pragma unroll
-        for (int e = 0; e < kPer; ++e) rank[e] += better(qv, qi, mv[e], mi[e]);
-    }
-#pragma unroll
-    for (int e = 0; e < kPer; ++e)
-        if (c + e * kTauThreads < cnt && rank[e] == K - 1) s.tau[j] = mv[e];
+    // tau = the candidate of rank K - 1 in the total order `better` (value desc, id asc): a bitonic sort of the list
+    // (padded to a power of two with entries after every candidate), then element K - 1. Lever 6: the count of better
+    // ones per candidate cost cnt x 4 dependent compares per thread, the sort log2(P) (log2(P) + 1) / 2 barriers.
+    if (cnt < K) return;   // no candidate has rank K - 1 (tau stays as prep set it)
+    int P = 2;
+    while (P < cnt) P <<= 1;
+    for (int i = cnt + c; i < P; i += kTauThreads) cv[i] = -INFINITY, ci[i] = 0x7fffffff;
+    __syncthreads();
+    for (int size = 2; size <= P; size <<= 1)
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = c; i < P; i += kTauThreads) {
+                const int o = i ^ stride;
+                if (o > i) {
+                    const float x = cv[i], y = cv[o];
+                    const int xi = ci[i], yi = ci[o];
+                    const bool first = (i & size) == 0;   // this run best-first, the other best-last
+                    if (first ? better(y, yi, x, xi) : better(x, xi, y, yi)) cv[i] = y, cv[o] = x, ci[i] = yi, ci[o] = xi;
+                }
+            }
+            __syncthreads();
+        }
+    if (c == 0) s.tau[j] = cv[K - 1];
 }
 
 // ---- selection 3: every id with up >= tau into the row's candidate list (any order; the ranking below is total).

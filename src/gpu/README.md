@@ -73,6 +73,21 @@ Header rule: `.cu` files are C++20 (nvcc), host code is C++23; headers that `.cu
   times: every chain value equals the CPU's; launch to "host sees the done word" median 26 us, p99 72-104 us (two
   launches per round here: graph + done kernel). The timeout path reports an idle stream whose word never came.
 
+## Bound probes (probe builds only, 2026-12-21, lever 62)
+
+`probe.h`, `probe.cuh`, `probe.cmake`: deliberately broken forms that make one part of a round free (weight bytes,
+maths, whole kernels) to bound what any lever on it could give (src/engine README "Bound probes"). Compiled in only
+when the build is configured with `-DCMAKE_PROJECT_INCLUDE=<tree>/src/gpu/probe.cmake` (defines `NIBBLER_PROBE`); in
+any other build `FP4_PROBE(b)` is the constant false and the rest is `#ifdef`, so served code is unchanged.
+- Each kernel file that takes part ends with `FP4_PROBE_FAMILY("<name>")`: its own `__constant__` mode words (bits,
+  grid range, buffer) and a setter registered with `probe::families()`. The load helpers (`ldw` in kern/prod and
+  kern/hc, hc's TMA and L2 prefetch) redirect or replace weight loads; the product loops test `kNoMath`.
+- `probe::apply("<family>.<mode>[+mode][@gmin-gmax],skip:<kernel>&<part>|..")`: modes l2w, noload, nomath, freeze
+  (routing from the last unprobed round). `skip:` swaps the graph kernel nodes whose function names match for an
+  empty PDL kernel (`exit_kernel_fn`, the node's cluster shape kept) in every live `gpu::Graph` exec, or back; probe
+  builds keep each graph's source graph for that. `batch_probe rounds ... probes=` drives it.
+- A probe build runs 1.4-1.6 % slower with all probes off: compare probes only inside it.
+
 ## Not done here
 
 - Large pages (`SeLockMemoryPrivilege`, S15 checklist 15) and stream-ordered allocation are not used.
