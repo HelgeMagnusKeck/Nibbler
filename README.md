@@ -1,6 +1,6 @@
-<h1><img src="docs/readme/title.svg" width="500" height="56" alt="Nibbler, NVFP4 LLM inference engine for NVIDIA Blackwell, on the RTX Spark and DGX Spark"></h1>
+<h1><img src="docs/readme/title.svg" width="739" height="56" alt="Nibbler, NVFP4 LLM inference engine for NVIDIA Blackwell · RTX Spark and DGX Spark · nvidia/Qwen4-35B-A3B-NVFP4"></h1>
 
-**Streams 4-bit weights at memory speed.**
+**Streams 4-bit weights at memory speed.** · Also: [Nibbler for Mistral 5 Nano](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano)
 
 Nibbler is an inference engine for NVFP4 models on NVIDIA Blackwell: models whose weights ship in NVIDIA's 4-bit
 NVFP4 format, run at the speed of the GPU's memory. It is written from scratch in C++ and CUDA, kernel by kernel for
