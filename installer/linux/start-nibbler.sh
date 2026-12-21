@@ -19,7 +19,7 @@
 # promptChunk, kv8, promptR16, promptHc2, promptGdnc, promptK4x2, promptA16 and qsaKey16 (false: --no-prompt-r16 ..
 # --no-qsa-key16; the server's default is on for all six since 2026-12-20), promptK8Min, copyWide and snapStride (0:
 # off; absent: the server's 128 rows and 8,192 tokens), promptSliceMs, hostCacheGib, tablesGpu (experimental, for 64 GB
-# machines), snapshots (entries; absent: auto), w4 (false: --no-w4, the dense W4 side file is not read; absent or true:
+# machines), ngramSsd (true: --ngram-ssd, the n-gram table on the SSD) and ngramCacheMib (MiB, with ngramSsd), snapshots (entries; absent: auto), w4 (false: --no-w4, the dense W4 side file is not read; absent or true:
 # it is used). A key that is absent leaves the server's default.
 set -euo pipefail
 
@@ -101,6 +101,10 @@ slice_ms = number(s.get('promptSliceMs'), float)
 if slice_ms and slice_ms > 0: a += ['--prompt-slice-ms', text(slice_ms)]
 switch('qsaKey16', '--qsa-key16')
 if s.get('tablesGpu') is True: a += ['--tables-gpu']
+if s.get('ngramSsd') is True:
+    a += ['--ngram-ssd']
+    cache_mib = number(s.get('ngramCacheMib'), int)
+    if cache_mib and cache_mib > 0: a += ['--ngram-cache-mib', cache_mib]
 snaps = number(s.get('snapshots'), int)
 if snaps is not None and snaps >= 0: a += ['--snapshots', snaps]
 k8min = number(s.get('promptK8Min'), int)

@@ -58,6 +58,9 @@
 #   start-nibbler.ps1 -TablesGpu       experimental, for 64 GB machines: the lookup tables (embedding, n-gram table, codebooks;
 #                                      20.3 GiB) in the GPU share instead of pinned Windows RAM (--tables-gpu), for
 #                                      when Windows lets the GPU map too little of its RAM; the share needs ~20 GiB more
+#   start-nibbler.ps1 -NgramSsd        for 64 GB machines: the 19 GiB n-gram table stays in the checkpoint files on the
+#                                      SSD behind a page cache (--ngram-ssd; -NgramCacheMib N, default 1024): about 18 GB
+#                                      less Windows RAM, writing about 9 % and long reads about 15 % slower, the same tokens
 #   start-nibbler.ps1 -Snapshots 8     the snapshot pool's entries (--snapshots; resume points of the conversation
 #                                      cache, 74.4 MiB of pinned RAM each; 0 none); -1: auto (the default)
 # Installed by installer\install.ps1 (bin\nibbler.exe next to this script): that nibbler.exe, the model files in
@@ -74,7 +77,8 @@
 # promptA16 (false: --no-prompt-a16), promptK8Min (tokens, --prompt-k8-min;
 # absent: the server's 4,096), copyWide (rows, --copy-wide; 0 off; absent: the server's 128), snapStride (tokens,
 # --snap-stride; 0 off; absent: the server's 8,192), promptSliceMs (ms, --prompt-slice-ms; absent or 0: the server's default), hostCacheGib (GiB of Windows RAM, --host-cache-gib; absent or 0: off),
-# qsaKey16 (false: --no-qsa-key16), tablesGpu (true: --tables-gpu, experimental, for 64 GB machines),
+# qsaKey16 (false: --no-qsa-key16), tablesGpu (true: --tables-gpu, experimental, for 64 GB machines), ngramSsd (true:
+# --ngram-ssd) and ngramCacheMib (MiB, --ngram-cache-mib; with ngramSsd only),
 # snapshots (entries, --snapshots; absent: auto);
 # a key that is absent leaves the server default.
 param(
@@ -129,6 +133,9 @@ param(
     [int]$Snapshots = -1,       # snapshot pool entries (--snapshots; 0 none); -1: auto; installed: settings.json "snapshots"
     [switch]$TablesGpu,         # the lookup tables in the GPU share instead of pinned Windows RAM (--tables-gpu):
                                 # experimental, for 64 GB machines; installed: settings.json "tablesGpu": true
+    [switch]$NgramSsd,          # the n-gram table on the SSD behind a page cache (--ngram-ssd); installed: settings.json
+                                # "ngramSsd": true
+    [int]$NgramCacheMib = 0,    # its page cache in MiB (--ngram-cache-mib, 64..65536); 0: the server's 1024
     [switch]$Fake,              # tests only: the fake engine (no GPU, no weights; it still reads the tokenizer)
     [switch]$Minimized,         # the server window starts minimized
     [switch]$PrintOnly          # tests only: print nibbler.exe's arguments, start nothing
@@ -185,6 +192,8 @@ if ($Installed) {
         if (-not $PSBoundParameters.ContainsKey('PromptSliceMs') -and "$($s.promptSliceMs)".Trim() -ne '') { $PromptSliceMs = [double]$s.promptSliceMs }
         if (-not (& $given 'QsaKey16' 'NoQsaKey16')) { if ($s.qsaKey16 -eq $true) { $QsaKey16 = $true } elseif ($s.qsaKey16 -eq $false) { $NoQsaKey16 = $true } }
         if (-not $PSBoundParameters.ContainsKey('TablesGpu') -and $s.tablesGpu -eq $true) { $TablesGpu = $true }
+        if (-not $PSBoundParameters.ContainsKey('NgramSsd') -and $s.ngramSsd -eq $true) { $NgramSsd = $true }
+        if (-not $PSBoundParameters.ContainsKey('NgramCacheMib') -and "$($s.ngramCacheMib)".Trim() -ne '') { $NgramCacheMib = [int]$s.ngramCacheMib }
         if (-not $PSBoundParameters.ContainsKey('Snapshots') -and "$($s.snapshots)".Trim() -ne '') { $Snapshots = [int]$s.snapshots }
         if (-not $PSBoundParameters.ContainsKey('PromptK8Min') -and "$($s.promptK8Min)".Trim() -ne '') { $PromptK8Min = [int]$s.promptK8Min }
         if (-not $PSBoundParameters.ContainsKey('HostCacheGib') -and "$($s.hostCacheGib)".Trim() -ne '') { $HostCacheGib = [double]$s.hostCacheGib }
@@ -257,6 +266,7 @@ if ($SnapStride -ge 0) { $serverArgs += ' --snap-stride ' + $SnapStride }
 if ($PromptSliceMs -gt 0) { $serverArgs += ' --prompt-slice-ms ' + $PromptSliceMs.ToString([Globalization.CultureInfo]::InvariantCulture) }
 if ($NoQsaKey16) { $serverArgs += ' --no-qsa-key16' } elseif ($QsaKey16) { $serverArgs += ' --qsa-key16' }
 if ($TablesGpu) { $serverArgs += ' --tables-gpu' }
+if ($NgramSsd) { $serverArgs += ' --ngram-ssd'; if ($NgramCacheMib -gt 0) { $serverArgs += ' --ngram-cache-mib ' + $NgramCacheMib } }
 if ($Snapshots -ge 0) { $serverArgs += ' --snapshots ' + $Snapshots }
 if ($PromptK8Min -ge 0) { $serverArgs += ' --prompt-k8-min ' + $PromptK8Min }
 if ($HostCacheGib -gt 0) { $serverArgs += ' --host-cache-gib ' + $HostCacheGib.ToString([Globalization.CultureInfo]::InvariantCulture) }

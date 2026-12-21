@@ -28,6 +28,7 @@
 
 #include "src/engine/kernels.h"
 #include "src/engine/memplan.h"
+#include "src/engine/ngram_ssd.h"
 #include "src/gpu/arena.h"
 #include "src/gpu/gpu.h"
 #include "src/gpu/kernels.h"
@@ -38,7 +39,6 @@
 #include "src/kern/head/head.h"
 #include "src/kern/head/head2.h"
 #include "src/kern/moe/moe.h"
-#include "src/engine/ngram_ssd.h"
 #include "src/kern/ple/ple.h"
 #include "src/kern/prod/k8.h"
 #include "src/kern/prod/mx8.h"

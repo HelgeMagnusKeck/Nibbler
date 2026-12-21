@@ -79,6 +79,7 @@ snapshot stride on by default, **34.53 GiB in the share** (the KV pool 8.00 of i
 | `--copy-wide 128` (`copyWide`; Wide copy rounds); the default since 2026-12-20, `--copy-wide 0` off | up to 128 rows per round after a copy from the prompt | +0.59 GiB (row buffers, PLE rings; 0.56 measured 2026-12-20 at 8 slots, 0.49 at 1 slot) | +0.09 GiB (larger snapshots: 77.2 instead of 74.4 MiB each) |
 | `--host-cache-gib G` (`hostCacheGib`; Keep evicted conversations in RAM) | conversations the GPU pool evicts kept in RAM | 0 | exactly G (8: +8.00) |
 | `--tables-gpu` (`tablesGpu`), **experimental** | the gather tables in the GPU share instead of pinned RAM | +20.26 GiB | -20.26 GiB |
+| `--ngram-ssd` (`ngramSsd`; `--ngram-cache-mib N`, `ngramCacheMib`) | the 19.07 GiB n-gram table stays in the checkpoint files, read through a page cache; writing about 9 %, long reads about 15 % slower | -19.07 GiB with `--tables-gpu`, else 0 | -19.07 GiB pinned without `--tables-gpu`; +N MiB of plain RAM (1,024 by default) |
 | `--snap-stride N` (`snapStride`; Fast follow-up questions on long documents); 8192 by default since 2026-12-20, 0 off | more snapshots along long reads | 0 | 0 with a set `--snapshots`; the auto pool takes half as many entries again, 96 instead of 64, when the room allows: +2.4 GiB |
 | `--prompt-slice-ms N` (`promptSliceMs`) | how long a prompt read goes on between two rounds of the writers | 0 | 0 |
 | `--prompt-r16`, `--prompt-hc2`, `--prompt-gdnc`, `--prompt-a16` (on by default since 2026-12-20; `--no-` each turns it off), `--no-prompt-k4x2`, `--prompt-k8-min N`, `NIBBLER_PROMPT_K8` | how prompts are read | 0 | 0 |
@@ -316,7 +317,9 @@ reads its rows from the checkpoint files. The 81,920-token start above needs a 2
 48 GB share holds 512K tokens of context. Tested with the simulated 48 GB share: `--tables-gpu --ngram-ssd --ctx
 524288 --slots 1 --kv8 --kv-gib 6 --snapshots 32 --image-cache-mib 512` started with pictures (30.93 GiB block,
 nothing spilled), read a 143,079-token prompt at 3,388 tok/s and wrote 201.3 tok/s. The price: in an A B B A on a 128 GB
-laptop, writing about 13 % and reads 34-48 % slower than with the table in memory.
+laptop, writing about 13 % and reads 34-48 % slower than with the table in memory (2026-12-20, the older defaults);
+with the defaults of 2026-12-20, writing about 9 % and a 97K-token read about 15 % slower (2026-12-21, two runs each).
+settings.json: `"ngramSsd": true`, the page cache `"ngramCacheMib"` (MiB, default 1024).
 
 What one gives up against a 128 GB machine: 80K (or 128K) tokens of context instead of 512K, one request at a time
 instead of 8, a small picture cache or none, a conversation cache of 92K (138K) tokens and 8 resume points instead of

@@ -362,6 +362,11 @@ int main(int argc, char** argv) {
                      static_cast<long long>(cfg.vision.image_min_pixels));
         return 2;
     }
+    // checked here, so --plan refuses it as a start would (NgramSsd::open checks it again)
+    if (ngram_cache_mib < 64 || ngram_cache_mib > 65536) {
+        std::fprintf(stderr, "nibbler: --ngram-cache-mib must be 64..65536, not %d\n", ngram_cache_mib);
+        return 2;
+    }
     // The tower first: it must outlive the engine (a running request holds rows of its cache), and on the GPU it is
     // allocated before Engine::open so the automatic KV pool is sized from what is left (design 5 step 7).
     // Workspace: the largest picture (pixels / 256 patch rows) or a video frame group (768 rows = 3072 patches).

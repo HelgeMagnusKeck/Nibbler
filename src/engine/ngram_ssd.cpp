@@ -11,19 +11,18 @@
 #endif
 
 #include <algorithm>
-#include <bit>
 #include <atomic>
+#include <bit>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
-#include <mutex>
-#include <thread>
-#include <chrono>
 #include <cstring>
 #include <format>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
-#include "src/load/reader.h"
 #include "src/model/model.h"
 
 namespace fp4::engine {
@@ -34,11 +33,8 @@ using Clock = std::chrono::steady_clock;
 constexpr int kPageShift = 12, kPageBytes = 4096, kRowBytes = 128, kHeads = 16;
 constexpr int kStageRow = kHeads * kRowBytes;   // 2048: one token's 16 rows in the staging buffer
 constexpr int kReaders = 32;                    // reader threads (reads in flight at once)
-constexpr int kQueueDepth = 64;                 // overlapped reads in flight from the calling thread
-// Batches up to this many misses are read by the calling thread (overlapped, no thread to wake: a decode round);
-// larger ones by the reader pool (a prompt chunk). NIBBLER_NGRAM_POOL_FROM overrides it (tests).
-constexpr size_t kPoolFrom = 512;
 constexpr int kMaxPagesPerRow = 2 * kHeads;     // a row may straddle two pages
+constexpr size_t kMaxBatch = 16384;             // rows per batch at most: the largest prompt chunk (core.h kChunkBuckets)
 
 uint64_t page_key(int file, uint64_t page) { return (static_cast<uint64_t>(file) << 48) | page; }
 
@@ -191,13 +187,17 @@ struct NgramSsd::Impl {
 
     // The readers: unbuffered synchronous reads from a pool of threads, each with its own handles (Windows
     // serializes synchronous I/O on one file object; one thread issuing overlapped reads reached ~25K reads/s
-    // here, the SSD gives ~260K/s with 32+ reads at once). The calling thread reads too.
+    // here, the SSD gives ~260K/s with 32+ reads at once). The calling thread reads too. Every batch goes through
+    // them: a decode round's ~130 misses took a median 1.7 ms this way against 2.7-3.4 ms as overlapped reads from the
+    // calling thread alone (2026-12-21, 17 ms between calls, 150 calls each). The threads and their handles start with
+    // the first batch that has misses (start_pool).
     struct Miss {
         int slot, file;
         uint64_t page;
     };
     std::vector<Miss> misses;
-    std::vector<std::vector<File>> handles;   // [reader][file]; the last reader is the calling thread
+    std::vector<std::vector<File>> handles;   // [reader][file]; the last reader is the calling thread (opened at
+                                              // open(), the others by start_pool)
     std::vector<std::thread> threads;
     std::mutex mu;
     std::condition_variable wake, finished;
@@ -206,8 +206,6 @@ struct NgramSsd::Impl {
     bool stop = false;
     std::atomic<size_t> next{0}, done{0};
     std::atomic<uint32_t> error{0};
-    std::unique_ptr<load::ReadQueue> queue;    // the calling thread's overlapped reads
-    size_t pool_from = kPoolFrom;
 
     NgramSsdTotals t{};
 
@@ -218,7 +216,6 @@ struct NgramSsd::Impl {
         }
         wake.notify_all();
         for (std::thread& th : threads) th.join();
-        queue.reset();   // cancels and drains its reads before bufs goes
         for (auto& hs : handles)
             for (File h : hs) close_file(h);
         if (bufs) free_pages(bufs);
@@ -256,50 +253,35 @@ struct NgramSsd::Impl {
         }
     }
 
-    // Small batches: overlapped reads from this thread, up to kQueueDepth in flight.
-    Result<void> read_queued() {
-        size_t sent = 0, landed = 0;
-        load::ReadQueue::Done out[kQueueDepth];
-        while (landed < misses.size()) {
-            while (sent < misses.size() && queue->in_flight() < kQueueDepth) {
-                const Miss& x = misses[sent];
-                uint32_t tag = 0;   // a free tag: the queue's own check refuses a busy one
-                for (; tag < kQueueDepth; ++tag)
-                    if (tag_busy[tag] == 0) break;
-                FP4_TRY(queue->submit(static_cast<uint32_t>(x.file), x.page << kPageShift, kPageBytes,
-                                      bufs + static_cast<size_t>(x.slot) * kPageBytes, tag));
-                tag_busy[tag] = 1;
-                ++sent;
+    // The reader threads, with their own handles: once, before the first batch they read.
+    Result<void> start_pool() {
+        if (!threads.empty()) return {};
+        for (size_t r = 0; r < kReaders; ++r) {
+            for (const auto& p : paths) {
+                uint32_t err = 0;
+                const File h = open_unbuffered(p, &err);
+                if (h == kNoFile) return fail("ngram-ssd: cannot open {} unbuffered ({})", p.string(), err);
+                handles[r].push_back(h);
             }
-            auto got = queue->wait(out);
-            if (!got) return std::unexpected(got.error());
-            for (size_t i = 0; i < *got; ++i) {
-                tag_busy[out[i].tag] = 0;
-                if (out[i].error || out[i].bytes != kPageBytes)
-                    return fail("ngram-ssd: a table page read failed (error {}, {} bytes)", out[i].error, out[i].bytes);
-            }
-            landed += *got;
         }
+        for (size_t r = 0; r < kReaders; ++r) threads.emplace_back([this, r] { worker(r); });
         return {};
     }
-    uint8_t tag_busy[kQueueDepth]{};
+
 
     // Reads every miss of the batch and returns when all have landed.
     Result<void> read_all() {
         if (misses.empty()) return {};
-        if (misses.size() < pool_from) return read_queued();
+        FP4_TRY(start_pool());
         next = 0, done = 0, error = 0;
-        const bool pool = misses.size() > 1;
-        if (pool) {
-            {
-                std::lock_guard lock(mu);
-                left = 0;
-                ++gen;
-            }
-            wake.notify_all();
+        {
+            std::lock_guard lock(mu);
+            left = 0;
+            ++gen;
         }
+        wake.notify_all();
         read_misses(handles.size() - 1);
-        if (pool) {   // every reader has left this generation before the list changes again
+        {   // every reader has left this generation before the list changes again
             std::unique_lock lock(mu);
             finished.wait(lock, [&] { return left == threads.size(); });
         }
@@ -400,31 +382,27 @@ Result<std::unique_ptr<NgramSsd>> NgramSsd::open(const model::TensorIndex& idx, 
         m.shard_base[static_cast<size_t>(k)] = t->offset;
     }
     m.qfile_of = qfile;
-    m.handles.resize(kReaders + 1);
-    for (auto& hs : m.handles)
-        for (const auto& p : m.paths) {
-            uint32_t err = 0;
-            const File h = open_unbuffered(p, &err);
-            if (h == kNoFile) return fail("ngram-ssd: cannot open {} unbuffered ({})", p.string(), err);
-            hs.push_back(h);
-        }
+    m.handles.resize(kReaders + 1);   // the calling thread's now (the files open unbuffered or the start fails), the
+                                      // readers' with the first large batch
+    for (const auto& p : m.paths) {
+        uint32_t err = 0;
+        const File h = open_unbuffered(p, &err);
+        if (h == kNoFile) return fail("ngram-ssd: cannot open {} unbuffered ({})", p.string(), err);
+        m.handles[kReaders].push_back(h);
+    }
     const size_t nslots = static_cast<size_t>(cache_mib) * (1u << 20) / kPageBytes;
     m.slots.assign(nslots, Impl::Slot{});
     m.where.init(nslots);
     // Batches small enough that their pages always fit the cache next to the reads in flight; a batch needs at most
     // kMaxPagesPerRow pages and copies per row, so parts and misses never grow after this.
-    m.batch = static_cast<int>(std::max<size_t>(1, nslots / kMaxPagesPerRow / 2));
+    // No call brings more rows than a prompt chunk (kMaxBatch), so a large cache does not grow the reserves below.
+    m.batch = static_cast<int>(std::clamp<size_t>(nslots / kMaxPagesPerRow / 2, 1, kMaxBatch));
     m.parts.reserve(static_cast<size_t>(m.batch) * kMaxPagesPerRow);
     m.misses.reserve(static_cast<size_t>(m.batch) * kMaxPagesPerRow);
     m.bufs = alloc_pages(nslots * kPageBytes);
     if (!m.bufs) return fail("ngram-ssd: cannot allocate {} MiB of page cache", cache_mib);
     // Commit the cache now: a fresh page faults on its first read (~1 s per GiB here), which would land on the first prompt.
     std::memset(m.bufs, 0, nslots * kPageBytes);
-    auto q = load::ReadQueue::open(m.paths, kQueueDepth);
-    if (!q) return std::unexpected(q.error());
-    m.queue = std::move(*q);
-    if (const char* e = std::getenv("NIBBLER_NGRAM_POOL_FROM")) m.pool_from = static_cast<size_t>(std::max(1, std::atoi(e)));
-    for (size_t r = 0; r < kReaders; ++r) m.threads.emplace_back([&m, r] { m.worker(r); });
     return s;
 }
 
