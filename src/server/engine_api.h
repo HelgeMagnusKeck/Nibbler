@@ -272,6 +272,10 @@ struct StatusSnapshot {
     CacheStatus cache{};            // 2026-12-20: a trailing member with defaults (an engine that leaves it: zeros)
     bool dense_w4 = true;           // 2026-12-20: false when the dense W4 side file is not in use (--no-w4, or missing
                                     // or wrong): /props nibbler.dense_w4, the dashboard says what it costs
+    // --ngram-ssd (all 0 without it): 4 KiB table pages requested, served from the page cache, read from the SSD,
+    // and the host microseconds spent staging rows, since start
+    bool ngram_ssd = false;
+    uint64_t ngram_pages = 0, ngram_hits = 0, ngram_reads = 0, ngram_us = 0;
 };
 
 struct Settings {
@@ -342,6 +346,8 @@ struct Settings {
                                     // GPU share instead of pinned Windows RAM (CoreOptions::tables_gpu): experimental, for 64 GB
                                     // machines, whose GPU maps too little of Windows' RAM; same tokens. false: the
                                     // engine's default (off unless NIBBLER_TABLES_GPU=1)
+    bool ngram_ssd = false;         // the PLE n-gram table stays on the SSD (engine::CoreOptions::ngram_ssd)
+    int32_t ngram_cache_mib = 1024; // its page cache
 };
 
 // The model view (GET /api/routes, src/server/README.md "Model view"): per token a decode round ran through the model,

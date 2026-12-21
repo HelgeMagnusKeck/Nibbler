@@ -409,6 +409,13 @@ The first start on a 64 GB laptop (0.4.5, issue #4) failed at the CUDA graphs; f
 "The CUDA graphs", docs/memory.md) and tested here with the share held at 48 GB (`NIBBLER_DEV_SHARE_FREE_GIB`).
 `tools\start-nibbler.ps1 -TablesGpu`, settings.json `"tablesGpu": true`; without the flag `NIBBLER_TABLES_GPU=1`.
 
+`--ngram-ssd` (2026-12-21, default off; pull request #15): the 19.07 GiB n-gram table stays in the checkpoint files,
+and each window's and prompt chunk's rows are read through a page cache of plain RAM (`--ngram-cache-mib N`, 64..65536,
+default 1024). Without `--tables-gpu` it frees 19 GiB of pinned Windows RAM; with it, the block shrinks by as much
+(a 64 GB machine's start fits a 32 GB share instead of 48). The same tokens; writing about 9 % and long reads about
+15 % slower (src/engine README "N-gram table on the SSD"). `/metrics` `engine.ngram_ssd`: pages, hits, ssd_reads,
+stage_us. `tools\start-nibbler.ps1 -NgramSsd [-NgramCacheMib N]`, settings.json `"ngramSsd": true`, `"ngramCacheMib"`.
+
 `--snapshots N|auto` (2026-12-19): the snapshot pool's entries, the conversation cache's resume points (74.4 MiB of
 pinned RAM each); auto (no option) is the choice it always was (32, 64 with room, fewer when short), 0 turns the
 conversation cache off. It wins over `NIBBLER_SNAPSHOTS`. settings.json `"snapshots": N`, `start-nibbler.ps1

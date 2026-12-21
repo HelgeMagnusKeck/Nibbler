@@ -274,6 +274,10 @@ function Get-PlanArguments($Settings, [string]$Models) {
     if ("$($Settings['copyWide'])".Trim() -ne '' -and [int]$Settings['copyWide'] -ge 0) { $a += ' --copy-wide ' + [int]$Settings['copyWide'] }
     if ("$($Settings['snapStride'])".Trim() -ne '' -and [int]$Settings['snapStride'] -ge 0) { $a += ' --snap-stride ' + [int]$Settings['snapStride'] }
     if ($Settings['tablesGpu'] -eq $true) { $a += ' --tables-gpu' }
+    if ($Settings['ngramSsd'] -eq $true) {
+        $a += ' --ngram-ssd'
+        if ("$($Settings['ngramCacheMib'])".Trim() -ne '' -and [int]$Settings['ngramCacheMib'] -gt 0) { $a += ' --ngram-cache-mib ' + [int]$Settings['ngramCacheMib'] }
+    }
     if ("$($Settings['snapshots'])".Trim() -ne '' -and [int]$Settings['snapshots'] -ge 0) { $a += ' --snapshots ' + [int]$Settings['snapshots'] }
     if ($Settings['images'] -eq $false) { $a += ' --no-vision' }
     if ($null -ne $Settings['imageMaxPixels']) { $a += ' --image-max-pixels ' + [long]$Settings['imageMaxPixels'] }

@@ -655,6 +655,71 @@ the tokens do not change.
   (defaults, greedy 1,536-token coding request, 32K read): writing 227.8 / 246.1 / 238.6 / 236.4 tok/s, reading 6,407 /
   6,616 / 6,389 / 6,284 tok/s (off, on, on, off); the same tokens in all four, and in the smallest start off and on.
 
+## N-gram table on the SSD (option off by default: `--ngram-ssd`, `CoreOptions::ngram_ssd`)
+
+- Why: the PLE n-gram table is 19.07 GiB of the ~20.3 GiB of gather tables, and every token reads only 16 rows of it
+  (128 bytes each). Pinned, it needs room the GPU can map (a 64 GB machine has too little, see "Tables in the GPU
+  share"); in the share (`--tables-gpu`) it takes 19 GiB that the conversation cache could use. With the option it
+  stays in the checkpoint files and the host reads the rows each window and prompt chunk needs.
+- What: `LoadOptions::skip_ngram` leaves the n-gram region empty (src/load/plan.cpp: the shards are still checked, not
+  placed; loader.cpp skips the empty region), so it is neither pinned nor in the block. `NgramSsd` (ngram_ssd.h) hashes
+  the rows on the host (spec 06 4.1, the twin of the device hash in src/kern/ple/ple.cu), keeps a page cache of 4 KiB
+  pages (`--ngram-cache-mib`, default 1024, plain host memory, clock replacement; a batch never evicts its own pages)
+  and reads the misses unbuffered: on Windows a pool of 32 threads with their own `FILE_FLAG_NO_BUFFERING` handles
+  (one thread issuing overlapped reads managed ~25K reads/s here, the SSD ~230-270K/s with 32 or more at once), started
+  with the first batch that misses; every batch goes through them (2026-12-21: a decode round's ~130 misses took a
+  median 1.7 ms this way against 2.7-3.4 ms as overlapped reads from the calling thread, which the first version used
+  for small batches; 17 ms between calls, 150 calls, A B A B); on Linux `O_DIRECT` and `pread` (through the file cache
+  with `POSIX_FADV_RANDOM` where the file system refuses `O_DIRECT`). `fill()` (every window) and `job_fill_chunk()`
+  (every prompt chunk) stage the rows into a mapped buffer of their own (`[rows][16][128]`, 0.25 MiB for windows, 16
+  MiB for 8,192-row chunks) right before the launch; `ple::Gather::staged` makes both gather kernels (one CTA per row
+  and the persistent form beside layer 0) read the staged rows instead of hashing into the table. The kernels take it
+  as a template argument, so without the option they are the same code as before. Same bytes, so the same bits.
+- `/metrics`: `engine.ngram_ssd` with pages, hits, ssd_reads and stage_us (the time spent staging).
+- Tests (tests/engine/ngram_ssd_tests.cpp): `cpu` stages 6,000 real tokens and compares every row with the bytes read
+  straight from the file, cold, warm and with a 64 MiB cache that evicts all the time; `gpu --ssd 0|1` + `compare`
+  read a 2,999-token prompt and take 64 greedy steps with the table pinned and on the SSD and compare the fingerprints
+  of every logits row. 2026-12-20, 0.4.8 base: `cpu` 0 rows differ in all four passes; `gpu` 65 of 65 lines the same,
+  also with `NIBBLER_TABLES_GPU=1`; the Linux build (GCC 13, CUDA 13.0, DGX Spark) builds everything, no warning in these files.
+- Measured (2026-12-20, a Surface Laptop Ultra with 128 GB, 64 GiB share, driver 621.47, the server's defaults, base
+  bfd9071, A B B A in one session; B = `--ngram-ssd`;
+  prosebench, one 34,234-token read of src/engine/core.cpp, one greedy 1,536-token coding request):
+
+  | run | Windows RAM in use | process | start | 34K read | greedy write | prose (mean of 6) |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | A | 40.93 GB | 26.25 GB | 21.9 s | 4,080 tok/s | 217.9 tok/s | 154.6 tok/s |
+  | B | 22.67 GB | 8.20 GB | 13.2 s | 2,139 tok/s | 185.3 tok/s | 123.7 tok/s |
+  | B | 22.66 GB | 8.20 GB | 12.1 s | 2,624 tok/s | 189.4 tok/s | 128.4 tok/s |
+  | A | 40.81 GB | 26.25 GB | 20.7 s | 3,975 tok/s | 213.4 tok/s | 153.7 tok/s |
+
+  The greedy request gave the same text in all four runs. So: 18 GB less Windows RAM and a start 8 s shorter, for
+  about 13 % slower writing, 18 % slower prose and 34-48 % slower reads. The reads wait for their pages before the
+  chunk starts, and drafted rows of new text find few of their pages in the cache: what costs is the waiting, not
+  the bandwidth. Left for later: read a round's pages while the GPU runs layer 0 (the gather would wait on a mapped
+  flag), and the next prompt chunk's during the current one.
+- Again with the server's defaults of 2026-12-20 (master with the pull request, 2026-12-21, same laptop, NVIDIA's
+  checkpoint, side file v3, 524,288 context, 8 slots; two runs each in one session, one greedy coding request of 1,010
+  tokens and a 96,732-token read of src/engine/core.cpp without the cache): table pinned 234.5 / 235.3 tok/s writing,
+  7,527 / 7,727 tok/s reading, start 10 s; `--ngram-ssd` 219.2 / 206.6 and 6,397 / 6,541, start 8-9 s. About 9 %
+  slower writing and 15 % slower reading; the same text in all four. Linux (WSL 2, GCC 14, the checkpoint on a Windows
+  drive): the `cpu` test passes through `O_DIRECT`, 0 rows differ in all four passes (its timings are the WSL bridge's,
+  not an SSD's).
+- With every batch through the reader pool (2026-12-21, A B B A in one session, the same requests): `--ngram-ssd`
+  212.6 / 204.8 tok/s writing and 6,250 / 6,173 reading, table pinned 217.0 / 231.3 and 7,025 / 7,618; about 7 %
+  slower writing and 15 % slower reading, the same text in all four. The faster decode reads (above) are not clearly
+  visible against the session's noise (the two pinned runs differ by 6 %).
+- Checked with the other arguments: `--ngram-cache-mib` outside 64..65536 stops the server (and `--plan`) at start;
+  batches are capped at 16,384 rows, the largest prompt chunk, so a large cache does not grow the per-batch reserves.
+- Settings: settings.json `"ngramSsd": true` and `"ngramCacheMib"` (start-nibbler.ps1 `-NgramSsd -NgramCacheMib`, the
+  Linux start-nibbler.sh, the installers' `--plan` arguments).
+- Where it pays: with `--tables-gpu` the block shrinks by the 19.07 GiB. On a 64 GB machine (docs/memory.md "64 GB
+  machines") the start of that section needs a 32 GB share instead of 48, or a 48 GB share holds 512K tokens of
+  context. Tested with the share made to look like that machine's (`NIBBLER_DEV_SHARE_FREE_GIB=47.41` on the 128 GB laptop;
+  what this cannot copy is the smaller machine's RAM): `--tables-gpu --ngram-ssd --ctx 524288 --slots 1 --kv8
+  --kv-gib 6 --snapshots 32 --image-cache-mib 512` started (block 30.93 GiB of 45.81 GiB free after the vision tower,
+  dedicated memory grew by the block and nothing spilled; pinned 2.48 GiB; process 4.43 GB), read a 143,079-token
+  prompt at 3,388 tok/s and wrote 1,536 greedy tokens at 201.3 tok/s, prose 144.1 tok/s.
+
 ## Speculative sampling (server default for sampled requests, design A14 "rs" / spec 11 I8)
 
 Since 2026-12-08 the server (engine.cpp) runs sampled requests with rs: about +7 % in think mode over four seeds,

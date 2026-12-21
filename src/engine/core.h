@@ -247,6 +247,11 @@ struct CoreOptions {
                                     // share"): for a machine whose GPU can map too little of Windows' RAM (64 GB: about
                                     // half). The block grows by them, the pinned memory shrinks by them; same bits.
                                     // 1 on, 0 off, -1: NIBBLER_TABLES_GPU=1, else off
+    // The PLE n-gram table on the SSD (src/engine/README "N-gram table on the SSD"): the 19 GiB table is not loaded into pinned RAM;
+    // each window's and chunk's rows are read from the checkpoint files through a page cache and staged for the
+    // gather. The same bytes reach the GPU, so the results are bit-identical. Off: the table is pinned as before.
+    bool ngram_ssd = false;
+    int ngram_cache_mib = 1024;     // the page cache, 64..65536 MiB (plain host memory, not pinned)
 };
 
 // A conversation's non-positional state saved from a slot (design A17): GDN states + conv history, QSA TAIL, the
@@ -412,6 +417,7 @@ struct MemoryReport {
     double device_before = 0;       // as given: what the server takes before the engine (the vision tower)
     double device_graphs = 0;       // the CUDA graphs the start builds after the block (an estimate; memplan.h)
     double pinned_tables = 0, pinned_snapshots = 0, pinned_buffers = 0, pinned_host = 0;
+    double host_ngram_cache = 0;    // --ngram-ssd's page cache: plain Windows RAM, not pinned (0 without the option)
     int kv_tokens = 0;              // the KV pool's tokens (all slots together)
     int max_context = 0, slots = 0;
     bool dense_w4 = false;          // dense_w4 would be on (a side file found; its hash is checked only at a start;
@@ -464,6 +470,9 @@ public:
     int prompt_k8_min() const;  // with prompt_k8: reads shorter than this run NVFP4 chunks (0: none)
     bool prompt_r16() const;    // CoreOptions::prompt_r16 in effect: the K8 prompt chunks keep the streams in BF16
     int prompt_hc2() const;     // CoreOptions::prompt_hc2 in effect: the hc::Read::hc2 level of the K8 chunks (0: off)
+    // --ngram-ssd: true when the table stays on the SSD, and the page-cache counters since open (0 without it).
+    bool ngram_on() const;
+    void ngram_totals(uint64_t* requested, uint64_t* hit, uint64_t* reads, uint64_t* wait_us) const;
     // dense_w4 calibration (debug; only with NIBBLER_W4_HESS=<dir> at open, else false): writes the input Hessians
     // the prompt chunks accumulated, <dir>/L<ll>_<what>.f32 ([K][K] f32, the 128 x 128 tiles on and above the
     // diagonal; the lower ones 0) and <dir>/hess.json (layer, what, K, rows per matrix).

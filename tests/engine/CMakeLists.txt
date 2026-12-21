@@ -63,6 +63,12 @@ target_compile_definitions(engine_hostcache_tests PRIVATE FP4_REPO_DIR="${CMAKE_
 add_executable(engine_predict_tests predict_tests.cpp)
 target_link_libraries(engine_predict_tests PRIVATE fp4_engine fp4_text)
 
+# engine_ngram_ssd_tests: --ngram-ssd (src/engine/README "N-gram table on the SSD"). `cpu`: the staged rows equal the file's rows (no GPU);
+# `gpu --ssd 0|1 --out F` then `compare A B`: the table pinned and on the SSD give the same logits bits and tokens.
+add_executable(engine_ngram_ssd_tests ngram_ssd_tests.cpp)
+target_link_libraries(engine_ngram_ssd_tests PRIVATE fp4_engine fp4_text CUDA::cudart)
+target_compile_definitions(engine_ngram_ssd_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
+
 # engine_snapvictim_tests: which snapshot entry a full pool gives up before a whole idle conversation
 # (src/engine/snap_victim.h, ConvCache::alloc_snap; lever 35): the ranks, the entry each idle conversation keeps, what
 # is never taken, and a model of the cache's bookkeeping with 12 agents on 32 entries. CPU only, no model.
