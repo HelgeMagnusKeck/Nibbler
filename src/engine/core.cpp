@@ -243,9 +243,11 @@ struct W4Known { const char* sha; const char* what; };
 constexpr W4Known kW4Known[] = {
     // fitted 2026-12-09 on a corpus that is not published; this machine's file, the fastest on new code
     {"41af76fd3ac89f615076513b78aaef3896560e353fb019b520fde64052456bf3", "own corpus 2026-12-09"},
-    // fitted 2026-12-10 on publishable text only (tools/w4cal corpus v1); the file the release ships, 6-10 % slower on
-    // C# / JS new code (src/kern/prod README "W4 side file from public text")
+    // fitted 2026-12-10 on publishable text only (tools/w4cal corpus v1); what releases up to 0.4.8 download
     {"5c2bc46f42e4836af9ee2988d58f532e0ede9373112c968990c3d8aa89870417", "public text 2026-12-10"},
+    // fitted 2026-12-20 on publishable text only (corpus v3, 2.8M tokens); the file installs download since then, as
+    // fast on new code as the private one (src/kern/prod README "W4 side file from public text, v3")
+    {"7c48f3905f74ca8b83eb083b028b1a5b640f305d33f3d1b35b853142af11ef3b", "public text v3 2026-12-20"},
 };
 constexpr const char* kW4DefaultSkip = "gdn_out,shared,attn_o@11,attn_o@15,attn_o@19";
 
@@ -1277,7 +1279,7 @@ Result<void> Core::Impl::init() {
                           stage2g ? std::format(", converted in {:.2f} s, {:.2f} GB of BF16 bytes left unused in place", convert_s,
                                               k8_freed / 1e9)
                                 : std::string());
-    if (!w4_count && !w4_kept) report += w4_note;   // dense_w4 off (no valid side file): the warning
+    if (!w4_count && !w4_kept) report += w4_note;   // dense_w4 off: the warning (no valid side file) or --no-w4's line
     else
         report += w4_note + std::format("dense_w4: {} matrices as NVFP4 ({} from the side file, {} by RTN at load), "
                                         "{:.1f} MB per pass (before {:.1f} MB: K8, BF16 {:.1f} MB){}\n", w4_count,
@@ -2240,6 +2242,12 @@ std::string Core::Impl::w4_skip_note() const {
 // the side file. dense_w4 runs only with a checked file (or NIBBLER_W4_FILE=rtn): otherwise it is switched off here.
 Result<void> Core::Impl::w4_open() {
     if (!w4) return {};
+    if (opt.w4_off) {   // --no-w4: off on purpose, so no file is looked for and nothing is wrong
+        w4 = false;
+        stage2g &= ~kStageDenseW4;
+        w4_note = "dense_w4: off (--no-w4): the side file is not read, the dense matrices stay K8 / BF16: writing is about 13-20 % slower and long prompts read more slowly (the prompt options need it). settings.json \"w4\": true or install.ps1 -W4 / install.sh --w4 turns it on\n";
+        return {};
+    }
     const char* sk = std::getenv("NIBBLER_W4_SKIP");
     w4_skip_env = sk != nullptr;
     w4_skip_list = !sk ? kW4DefaultSkip : std::string_view(sk) == "none" ? "" : sk;
@@ -2262,7 +2270,7 @@ Result<void> Core::Impl::w4_open() {
         w4_index.reset();
         if (w4_fp) std::fclose(w4_fp), w4_fp = nullptr;
         w4_note = std::format("WARNING: dense_w4 is OFF: {}. The dense matrices stay K8 / BF16 as without dense_w4 "
-                              "(no RTN fallback; the server works, slower). --w4-file, NIBBLER_W4_FILE / "
+                              "(no RTN fallback; the server works, but writing is about 13-20 % slower and long prompts read more slowly (the prompt options need it)). --w4-file, NIBBLER_W4_FILE / "
                               "NIBBLER_W4_SHA256 choose the file; an installed server has it in <models>\\w4\\.\n", why);
         std::fputs(w4_note.c_str(), stderr);
         return {};
@@ -4433,6 +4441,7 @@ bool Core::plan(const CoreOptions& options, double device_before, const SystemMe
     r.pinned_snapshots = static_cast<double>(m.pool.snapshots) * static_cast<double>(m.snap_bytes);
     r.kv_tokens = m.pool.kv_pages * 256;
     r.max_context = m.opt.max_context, r.slots = m.opt.slots;
+    r.dense_w4 = m.w4;
     *out = std::move(r);
     return true;
 }
