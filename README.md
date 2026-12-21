@@ -171,8 +171,7 @@ The full run:
   0.4.11 read faster at every length. 0.4.11 (faster prompt kernels): 1M context, 8 slots, the server defaults, which
   hold all of these options, in two runs, one by the App 0.3.8 and one of the release package by
   [`tools/appbench.py`](tools/appbench.py) (the app's tests by script); every read, 2 to 8 requests at once, the prose
-  mean and the writing tests where it was faster. [Benchmarks](BENCHMARKS.md) has every run (reads: mean 8,320 and
-  7,855 for 0.4.11, 7,454 for 0.4.3, 7,048 for 0.4.2). Rewrites and edits gain from wide copy rounds; new code, tests
+  mean and the writing tests where it was faster. [Benchmarks](BENCHMARKS.md) has every test (reads: mean 8,320). Rewrites and edits gain from wide copy rounds; new code, tests
   and thinking never take a wide pass, and their differences from the defaults run are within the run-to-run noise
   below.
 - **Nibbler RTX Spark 0.1, defaults:** server 0.1 with its defaults, 192K context, 8 slots. Since 0.4.9 the server's
@@ -189,7 +188,7 @@ The full run:
   gave 194.6, 6,226 / 6,282 and 374 tok/s ([docs/linux.md](docs/linux.md#the-first-run-on-a-dgx-spark)).
 - **Basalt 0.8.0:** the fastest engine for this model on this machine before Nibbler. Its own pack of another
   NVFP4 checkpoint of the model with the DFlash 2 drafter, 1M context, 8 requests at once, 8-bit conversation cache. In
-  prefill Nibbler is faster at every length: by 8 to 14 % at 4K, 8K and 64K, by 21 to 26 % at 16K, 32K and from
+  prefill Nibbler is faster at every length: by 6 to 12 % at 4K, 8K and 64K, by 21 to 26 % at 16K, 32K and from
   128K to 256K and by 33 % at 512K; at 1M it reads 6,214 against 4,051 tok/s. Nibbler writes faster in every test,
   1.4 to 3.6 times as fast.
 - **llama.cpp b13358:** NVIDIA's NVFP4 checkpoint converted to GGUF (the experts in its NVFP4 type, the rest BF16), the
