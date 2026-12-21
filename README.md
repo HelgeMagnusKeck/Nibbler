@@ -51,7 +51,7 @@ made for coding agents, and it runs entirely on your machine, with no cloud and 
 - **Qwen3.8-Flash-Next**, the family's larger model (512 experts, 48 layers), from NVIDIA's NVFP4 checkpoint
   ([nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4)) with its own DFlash 2
   drafter, on the 128 GB machines: built from this repository with `-DNIBBLER_MODEL_FLASH_NEXT=ON`; 57-130 tok/s for
-  one request, three agents with 512K tokens of context each ([docs/flash-next.md](docs/flash-next.md)).
+  one request, three agents with 512K tokens of context each, pictures read as with Qwen4 ([docs/flash-next.md](docs/flash-next.md)).
 - **Mistral 5 Nano 95B-A7B** (preview), in its own repository with its own engine core:
   [Nibbler for Mistral 5 Nano](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano). The
   [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) installs either server or both and switches between them.
