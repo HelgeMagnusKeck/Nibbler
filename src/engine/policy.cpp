@@ -1,8 +1,11 @@
 // policy.cpp - round cost, DFlash 2 draft calibration and the E/T rule of design A13 (see policy.h).
 #include "src/engine/policy.h"
 
+#include "src/model/geometry.h"
+
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 
 namespace fp4::engine {
 namespace {
@@ -19,13 +22,27 @@ struct Point {
     int rows;
     double ms;
 };
-constexpr Point kRound[] = {{1, 19.1}, {8, 26.9}, {9, 30.0}, {32, 48.4}};
+constexpr Point kRoundQwen4[] = {{1, 19.1}, {8, 26.9}, {9, 30.0}, {32, 48.4}};
+// Flash-Next (forward_tests speed 7 with NIBBLER_STAGE2=gdn,attn_q,attn_k,attn_o,moe_y,head,hc, the serving set;
+// 2026-12-21, median of 3 runs, before 0.4.12): a row costs about 3-4 ms, against about 1 ms on Qwen4. With 512
+// experts and top-10, each row brings about 4 new experts per layer into the round, at 2.8 MB each.
+constexpr Point kRoundFlashNext[] = {{1, 29.4},  {2, 33.3},  {3, 37.3},  {4, 41.2},  {5, 44.7},  {6, 47.1},
+                                    {7, 49.0},  {8, 51.9},  {12, 62.1}, {16, 71.9}, {24, 86.7}, {32, 98.8}};
+template <class M>
+constexpr const auto& round_table() {
+    if constexpr (std::is_same_v<M, geom::FlashNext>) return kRoundFlashNext;
+    else return kRoundQwen4;
+}
+constexpr const auto& kRound = round_table<geom::G>();
+constexpr int kRoundN = static_cast<int>(sizeof kRound / sizeof kRound[0]);
 constexpr double kDrafterMs = 1.5;
 // Wide copy rounds: ms over the 32-row round of a 64- / 128-row bucket (RoundCost::ms; README "Wide copy rounds":
 // server rounds of the benchmark's edits and rewrites, 2026-12-17, with the head's screen once for all rows and the
 // K8 tiles from 33 rows: 32 rows 36 ms, 128 rows 76 ms, medians; 64 rows from Core::profile, 46.6 against 30.4 ms).
 // Each request learns its own offset from its first wide round on.
-constexpr double kWideExtra[2] = {19.0, 40.0};
+// Qwen4's, scaled by the 32-row round (the factor is exactly 1 on Qwen4)
+constexpr double kWideScale = kRound[kRoundN - 1].ms / kRoundQwen4[3].ms;
+constexpr double kWideExtra[2] = {19.0 * kWideScale, 40.0 * kWideScale};
 int wide_bucket(int rows) { return rows <= 64 ? 0 : 1; }
 constexpr double kOffsetWeight = 0.15;      // EWMA weight of a new round's offset
 

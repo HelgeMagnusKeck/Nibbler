@@ -48,6 +48,10 @@ made for coding agents, and it runs entirely on your machine, with no cloud and 
 - **Qwen4-35B-A3B**, a coding model, from NVIDIA's own NVFP4 checkpoint
   ([nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4)), with the DFlash 2 drafter
   ([Requirements](#requirements) has the files).
+- **Qwen3.8-Flash-Next**, the family's larger model (512 experts, 48 layers), from NVIDIA's NVFP4 checkpoint
+  ([nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4)) with its own DFlash 2
+  drafter, on the 128 GB machines: built from this repository with `-DNIBBLER_MODEL_FLASH_NEXT=ON`; 57-130 tok/s for
+  one request, three agents with 512K tokens of context each ([docs/flash-next.md](docs/flash-next.md)).
 - **Mistral 5 Nano 95B-A7B** (preview), in its own repository with its own engine core:
   [Nibbler for Mistral 5 Nano](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano). The
   [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) installs either server or both and switches between them.
@@ -799,12 +803,16 @@ bash tools/gpu.sh <program>                  # one GPU program at a time, like g
 The release package is made by `tools/release/build-release.sh`, then `tools/release/package.sh`
 ([docs/linux.md](docs/linux.md)).
 
+**Qwen3.8-Flash-Next:** `NIBBLER_CMAKE_ARGS=-DNIBBLER_MODEL_FLASH_NEXT=ON bash build.sh fn all`, then
+`build/fn/bin/nibbler --model-dir <checkpoint> --drafter-dir <drafter> ...` ([docs/flash-next.md](docs/flash-next.md)).
+
 ## Repository map
 
 ```
 src/<part>/     the server, one folder per component: load, model, kern/{moe,gdn,qsa,hc,head,draft,ple,prod},
                 engine (forward pass, decode round, batching, cache), chat, text, json, net, server,
                 media (pictures and video in), vision (the vision tower)
+src/model/geometry.h  the model's sizes: Qwen4-35B-A3B, or Qwen3.8-Flash-Next with -DNIBBLER_MODEL_FLASH_NEXT=ON
 tests/<part>/   test programs: each prints what it checked and exits 0 or 1, in about a minute
 third_party/    the one library by others in the build: stb_image (picture decoding)
 tests/gate/     the quality gate and its reference

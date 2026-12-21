@@ -8,13 +8,15 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/model/geometry.h"
+
 namespace fp4::qsa {
 
 // Model sizes (spec 03 section 2).
-inline constexpr int kLayers = 10;        // full-attention layers (model layers 3, 7, ..., 39)
-inline constexpr int kHeads = 16;         // query heads; head h reads key/value head h / 8
-inline constexpr int kKvHeads = 2;
-inline constexpr int kDim = 256;          // head width
+inline constexpr int kLayers = geom::G::qsa_layers;      // full-attention layers (model layers 3, 7, ..., 39)
+inline constexpr int kHeads = geom::G::q_heads;       // query heads; head h reads key/value head h / 8
+inline constexpr int kKvHeads = geom::G::kv_heads;
+inline constexpr int kDim = geom::G::head_dim;        // head width
 inline constexpr int kQg = 2 * kHeads * kDim;   // q_proj rows: per head 256 query rows, then 256 gate rows (8192)
 inline constexpr int kKv = kKvHeads * kDim;     // k_proj and v_proj rows (512)
 inline constexpr int kIdxHeads = 4;       // index query heads
@@ -23,6 +25,12 @@ inline constexpr int kIk = kIdxHeads * kIdxDim + kIdxDim;   // index_qk_proj row
 inline constexpr int kGroup = 4;          // tokens per index group
 inline constexpr int kBudget = 512;       // groups a row selects once it sees more than 512 complete groups
 inline constexpr int kOut = kHeads * kDim;      // gated attention output u, the input of o_proj (4096)
+// Query heads per key/value head (Qwen4 8, Flash-Next 12). The attention kernels put 8 heads in the n8 columns of
+// their mma tiles: a key/value head with more heads runs as kHeadTiles tiles of 8 (the last one padded with zero
+// queries whose results are dropped), each tile on its own CTA. Every head's arithmetic is the same either way.
+inline constexpr int kHpk = kHeads / kKvHeads;
+inline constexpr int kHeadTiles = (kHpk + 7) / 8;
+static_assert(kHeads % kKvHeads == 0 && kHpk % 4 == 0, "qsa: query heads per key/value head, store pairs of heads");
 
 // Softmax plan (A3): a row's cells (ascending positions: every cell 0..T-1 while T <= 4 * budget + 3, else its
 // selected groups in ascending order, then the open group's 0..3 cells) are cut into chunks of kChunk cells, merged
@@ -232,6 +240,8 @@ struct Commit {
 //         the same bits the rows get one at a time. Scores and selection run in tiles of tile_rows rows: L.scores
 //         and L.hist hold tile_rows rows (not rows_cap); sel, qn, iq, rwin and out hold rows_cap rows; part_o and
 //         part_ml are not used. Commit the TAIL afterwards with commit() as for a window (keep = nrows).
+// YaRN past the native window (factor = context / native, as llama.cpp-based servers set it); factor <= 1: off.
+cudaError_t set_yarn(double factor, int native);
 cudaError_t prep(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
 cudaError_t score(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
 cudaError_t select(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);

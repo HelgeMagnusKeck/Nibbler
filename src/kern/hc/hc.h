@@ -9,16 +9,21 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/model/geometry.h"
+
 namespace fp4::hc {
 
-inline constexpr int kHidden = 2048;   // N: one stream, every block input and output
-inline constexpr int kWidth = 8192;    // 4 streams, flat index c * 2048 + d
-inline constexpr int kRank = 256;
+inline constexpr int kHidden = geom::G::hidden;   // N: one stream, every block input and output
+inline constexpr int kWidth = 4 * kHidden;   // 4 streams, flat index c * 2048 + d
+inline constexpr int kRank = geom::G::hc_rank;
 inline constexpr int kMaxRows = 8;     // rows per read() call (the M1 interface)
 inline constexpr int kMaxWindow = 32;  // rows per read_window() call: the largest decode bucket (design A10)
 inline constexpr int kCtas = 48;       // fixed, one per SM: the reduction order depends on it, never on the rows
 inline constexpr int kThreads = 512;
-inline constexpr int kVocab = 248320;
+inline constexpr int kVocab = geom::G::vocab;
+// hc.cu, window.cu, chunk.cu and e4m3.cu are cut for Qwen4 (rank 256, hidden 2048: common.cuh checks it); other
+// geometries build generic.cu, the same API on plain kernels and the prod products (stage 1 only).
+inline constexpr bool kTuned = kRank == 256 && kHidden == 2048;
 
 // Format of a module's down, up and inject matrices (design A6). kBf16: as shipped (stage 1). kE4m3 (stage 2):
 // convert_e4m3() rewrote each matrix in its own buffer as E4M3 codes in the shipped element order (byte e = element
@@ -26,7 +31,10 @@ inline constexpr int kVocab = 248320;
 // x in [0, 22]. Code times scale is exact in f16 (at most 4 significant bits, 2^-24 .. 57,344), so the products
 // run as f16 x f16 mma on exactly the decoded weights; the activations they meet (xg, lo) are rounded to f16 instead
 // of BF16. The norm gains stay BF16.
-enum class WFmt : int32_t { kBf16 = 0, kE4m3 = 1 };
+// kI8 (stage 2 of the other geometries, generic.cu): int8 codes and one exponent byte x per 32 values, scale
+// 2^(x - 127) (the smallest with max |w| <= 127 scale), codes round to nearest even; |code| <= 127, so code times scale
+// is exact in BF16. generic.cu's convert_e4m3() writes this format (in generic.cu's tiled layout).
+enum class WFmt : int32_t { kBf16 = 0, kE4m3 = 1, kI8 = 2 };
 
 // One module as stored in the checkpoint (BF16 bits), device pointers.
 struct Module {

@@ -17,11 +17,12 @@
 #include "src/engine/memplan.h"
 #include "src/engine/mrope.h"
 #include "src/model/paths.h"
+#include "src/model/geometry.h"
 
 namespace fp4::engine {
 
-inline constexpr int kLayers = 40;
-inline constexpr int kVocab = 248320;
+inline constexpr int kLayers = geom::G::layers;
+inline constexpr int kVocab = geom::G::vocab;
 inline constexpr int kTopK = 20;            // candidates per pass from the head (sampler, logprobs)
 inline constexpr int kEndOfTurn = 248046;   // <|im_end|>
 inline constexpr int kEndOfText = 248044;   // <|endoftext|>
@@ -67,7 +68,8 @@ inline constexpr int kChunkBuckets[kChunkBucketCount] = {64, 256, 1024, 4096, 81
 // smaller bucket (a read's last chunk) gets parts of up to kPartLayersMax layers in the same row-layer budget. The
 // layers of a part are [p n, min(kLayers, (p + 1) n)): any n works, the last part may be shorter.
 // n = 0 keeps the layout before: kChunkParts parts of 4 layers, chunks of at most kPartChunk rows.
-inline constexpr int kChunkParts = 10;
+inline constexpr int kChunkParts = kLayers / 4;   // 10 for Qwen4's 40 layers, 12 for Flash-Next's 48
+static_assert(kLayers % kChunkParts == 0, "engine: the n = 0 part layout cuts the layers into kChunkParts equal parts");
 inline constexpr int kPartRowLayers = 16384;
 inline constexpr int kPartLayersMax = 10;
 // Single-layer parts whose chunk ends beyond this position fall back to the next smaller bucket (its parts have 2+
@@ -414,6 +416,8 @@ struct DebugResult {
     std::vector<float> weights;     // [40][8]
     std::vector<float> inject;      // [40][2][4]: attention read, MLP read
     std::vector<float> h;           // [2048] final mixer output
+    std::vector<float> mlp_R;       // [40][8192]: the streams before the MLP write (after the attention write)
+    std::vector<float> mlp_y;       // [40][2048]: the MLP block's output
 };
 
 // GPU time of one pass and of each kernel family alone (graphs of only that family's launches, same buffers).

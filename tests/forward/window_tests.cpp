@@ -352,7 +352,12 @@ int run_drafted(std::vector<std::string> args) {
         while (same < off.tokens.size() && same < on.tokens.size() && off.tokens[same] == on.tokens[same]) ++same;
         const bool equal = off.tokens == on.tokens && off.finish == on.finish;
         std::string prefix;
-        if (c.temperature == 0 && g.name.starts_with("copy/") && g.greedy_prefix > 0) {
+#ifdef NIBBLER_MODEL_FLASH_NEXT
+        constexpr bool qwen4_refs = false;   // the goldens' greedy text is Qwen4's
+#else
+        constexpr bool qwen4_refs = true;
+#endif
+        if (qwen4_refs && c.temperature == 0 && g.name.starts_with("copy/") && g.greedy_prefix > 0) {
             int run = 0;
             while (run < g.greedy_prefix && run < static_cast<int>(on.tokens.size()) &&
                    on.tokens[static_cast<size_t>(run)] == g.output[static_cast<size_t>(run)])
@@ -407,7 +412,8 @@ int run_speed(std::vector<std::string> args) {
         std::printf("ERROR: cannot read the golden files\n");
         return 1;
     }
-    auto core = open_window_core(1, 4096, 0.5, false);   // speed: the head as in serving (screened rows)
+    auto core = open_window_core(1, 4096, 2.0, false);   // speed: the head as in serving (screened rows); 2 GiB: the
+                                                         // expert re-layout scratch of the larger models
     if (!core) return 1;
     std::string err;
     std::vector<int32_t> seq(copy.prompt);

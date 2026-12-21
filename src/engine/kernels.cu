@@ -9,28 +9,32 @@
 #include "src/kern/draft/draft.h"
 #include "src/kern/qsa/qsa.h"
 #include "src/load/fragment.h"
+#include "src/model/geometry.h"
 
 namespace fp4::engine {
 namespace {
 
-constexpr int kH = 2048, kI = 512;
-constexpr size_t kSrcCode = 3ull * kI * kH / 2, kSrcScale = 3ull * kI * kH / 16;      // loader strides
+constexpr int kH = geom::G::hidden, kI = geom::G::moe_inner;
+constexpr int kId = (kI + 255) / 256 * 256;   // down's K as the loader places it (load::fp4_cols, padded with zeros)
+constexpr size_t kSrcCode = (2ull * kI + kId) * kH / 2, kSrcScale = (2ull * kI + kId) * kH / 16;   // loader strides
 constexpr size_t kGuCode = 2ull * kI * kH / 2, kGuScale = 2ull * kI * kH / 16;         // moe strides
-constexpr size_t kDnCode = 1ull * kI * kH / 2, kDnScale = 1ull * kI * kH / 16;
+constexpr size_t kDnCode = 1ull * kId * kH / 2, kDnScale = 1ull * kId * kH / 16;
+constexpr uint32_t kRowWords = kH / 8, kRowBlocks = kH / 16;   // code words and scale blocks of a gate+up row (256, 128)
+static_assert((kRowWords & (kRowWords - 1)) == 0 || kRowWords % 32 == 0);
 
 // Fused row rf of the interleaved gate+up matrix comes from stacked row (gate rows 0..511, up rows 512..1023).
 __device__ __forceinline__ uint32_t stacked_row(uint32_t rf) {
     const uint32_t i = rf >> 4, j = rf & 15;
-    return j < 8 ? 8 * i + j : 512 + 8 * i + (j - 8);
+    return j < 8 ? 8 * i + j : kI + 8 * i + (j - 8);
 }
 
 // One thread per 4-byte code word of a fused gate+up matrix: 1024 rows x 256 words per expert.
 __global__ void gu_codes_kernel(const uint8_t* src, uint8_t* dst, int experts) {
     const size_t t = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-    const size_t per = 1024ull * 256;
+    const size_t per = 2ull * kI * kRowWords;
     if (t >= per * experts) return;
     const uint32_t e = static_cast<uint32_t>(t / per), w = static_cast<uint32_t>(t % per);
-    const uint32_t rf = w >> 8, cb = (w & 255) * 4;
+    const uint32_t rf = w / kRowWords, cb = (w % kRowWords) * 4;
     const uint32_t v = *reinterpret_cast<const uint32_t*>(src + e * kSrcCode + load::frag_code_word(stacked_row(rf), cb, kH));
     *reinterpret_cast<uint32_t*>(dst + e * kGuCode + load::frag_code_word(rf, cb, kH)) = v;
 }
@@ -38,10 +42,10 @@ __global__ void gu_codes_kernel(const uint8_t* src, uint8_t* dst, int experts) {
 // One thread per scale byte of a fused gate+up matrix: 1024 rows x 128 blocks per expert.
 __global__ void gu_scales_kernel(const uint8_t* src, uint8_t* dst, int experts) {
     const size_t t = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-    const size_t per = 1024ull * 128;
+    const size_t per = 2ull * kI * kRowBlocks;
     if (t >= per * experts) return;
     const uint32_t e = static_cast<uint32_t>(t / per), w = static_cast<uint32_t>(t % per);
-    const uint32_t rf = w >> 7, blk = w & 127;
+    const uint32_t rf = w / kRowBlocks, blk = w % kRowBlocks;
     dst[e * kGuScale + load::frag_scale_byte(rf, blk, kH)] = src[e * kSrcScale + load::frag_scale_byte(stacked_row(rf), blk, kH)];
 }
 
@@ -75,9 +79,9 @@ __global__ void copy_kernel(const int32_t* src, int32_t* dst, int words) {
         if (i0 + 256 * u < words) dst[i0 + 256 * u] = v[u];
 }
 
-// One CTA per source row, 256 threads x 8 floats. T = float: copied; T = uint16_t: rounded to f16 (RN).
+// One CTA per source row, kH / 8 threads x 8 floats. T = float: copied; T = uint16_t: rounded to f16 (RN).
 template <class T>
-__global__ void __launch_bounds__(256) tap_rows_kernel(const float* src, T* dst, int ldd, const int32_t* nrows,
+__global__ void __launch_bounds__(kH / 8) tap_rows_kernel(const float* src, T* dst, int ldd, const int32_t* nrows,
                                                        int ncap, const int32_t* row_off, int dst_rows) {
     gpu::pdl_trigger();
     gpu::pdl_wait();
@@ -85,7 +89,7 @@ __global__ void __launch_bounds__(256) tap_rows_kernel(const float* src, T* dst,
     if (r >= (nrows ? min(ncap, *nrows) : ncap)) return;
     const int d = r + (row_off ? *row_off : 0);
     if (d < 0 || d >= dst_rows) return;
-    const float4* s = reinterpret_cast<const float4*>(src + static_cast<size_t>(r) * 2048) + 2 * threadIdx.x;
+    const float4* s = reinterpret_cast<const float4*>(src + static_cast<size_t>(r) * kH) + 2 * threadIdx.x;
     if constexpr (sizeof(T) == 4) {
         float4* o = reinterpret_cast<float4*>(dst + static_cast<size_t>(d) * ldd) + 2 * threadIdx.x;
         o[0] = s[0];
@@ -97,6 +101,35 @@ __global__ void __launch_bounds__(256) tap_rows_kernel(const float* src, T* dst,
         };
         *(reinterpret_cast<uint4*>(dst + static_cast<size_t>(d) * ldd) + threadIdx.x) =
             make_uint4(h2(a.x, a.y), h2(a.z, a.w), h2(b.x, b.y), h2(b.z, b.w));
+    }
+}
+
+// The mean of a row's 4 streams (R [row][4][kH] f32, stream-major): the Flash-Next drafter's tap (the hidden state
+// after a layer, averaged over the hyper-connection streams). ((s0 + s1) + (s2 + s3)) / 4.
+template <class T>
+__global__ void __launch_bounds__(kH / 8) tap_mean_kernel(const float* src, T* dst, int ldd, const int32_t* nrows,
+                                                       int ncap, const int32_t* row_off, int dst_rows) {
+    gpu::pdl_trigger();
+    gpu::pdl_wait();
+    const int r = blockIdx.x;
+    if (r >= (nrows ? min(ncap, *nrows) : ncap)) return;
+    const int d = r + (row_off ? *row_off : 0);
+    if (d < 0 || d >= dst_rows) return;
+    const float* row = src + static_cast<size_t>(r) * 4 * kH + 8 * threadIdx.x;
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        v[j] = __fmul_rn(__fadd_rn(__fadd_rn(row[j], row[kH + j]), __fadd_rn(row[2 * kH + j], row[3 * kH + j])), 0.25f);
+    if constexpr (sizeof(T) == 4) {
+        float* o = dst + static_cast<size_t>(d) * ldd + 8 * threadIdx.x;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) o[j] = v[j];
+    } else {
+        auto h2 = [](float lo, float hi) {
+            return uint32_t(__half_as_ushort(__float2half_rn(lo))) | uint32_t(__half_as_ushort(__float2half_rn(hi))) << 16;
+        };
+        *(reinterpret_cast<uint4*>(dst + static_cast<size_t>(d) * ldd) + threadIdx.x) =
+            make_uint4(h2(v[0], v[1]), h2(v[2], v[3]), h2(v[4], v[5]), h2(v[6], v[7]));
     }
 }
 
@@ -504,14 +537,16 @@ __global__ void hash_kernel(const uint32_t* p, size_t words, uint64_t salt, unsi
 
 // One CTA per ring cell: cells whose tag lies in [lo, hi) add their 5 layers' keys and values and the tag.
 __global__ void hash_ring_kernel(const uint32_t* kv, const int32_t* tag, int ring, int lo, int hi, unsigned long long* acc) {
-    constexpr int kCells = 2064, kCellWords = 256;   // 2 x 2 x 128 BF16 per layer and cell
+    // K and V of every kv head, BF16, per layer and cell (2 x 2 x 128 for Qwen4's drafter, 2 x 8 x 128 Flash-Next's)
+    constexpr int kCells = kern::kDraftRingCells, kCellWords = 2 * kern::kDraftKvHeads * kern::kDraftHeadDim * 2 / 4;
+    constexpr int kL = kern::kDraftLayers;
     const int cell = blockIdx.x;
     const int t = tag[static_cast<size_t>(ring) * kCells + cell];
     if (t < lo || t >= hi) return;
     unsigned long long h = 0;
-    for (int i = threadIdx.x; i < 5 * kCellWords; i += blockDim.x) {
+    for (int i = threadIdx.x; i < kL * kCellWords; i += blockDim.x) {
         const int l = i / kCellWords, w = i % kCellWords;
-        const uint32_t v = kv[((static_cast<size_t>(ring) * 5 + l) * kCells + cell) * kCellWords + w];
+        const uint32_t v = kv[((static_cast<size_t>(ring) * kL + l) * kCells + cell) * kCellWords + w];
         const unsigned long long salt = (static_cast<unsigned long long>(t) << 20) | static_cast<unsigned long long>(i);
         h += mix64(salt * 0x9E3779B97F4A7C15ull ^ (static_cast<unsigned long long>(v) << 17 | v));
     }
@@ -529,7 +564,7 @@ cudaError_t relayout_experts(uint8_t* codes, uint8_t* scales, int experts, uint8
     cudaError_t e;
     if ((e = cudaMemcpyAsync(tc, codes, code_bytes, cudaMemcpyDeviceToDevice, s)) != cudaSuccess) return e;
     if ((e = cudaMemcpyAsync(ts, scales, scale_bytes, cudaMemcpyDeviceToDevice, s)) != cudaSuccess) return e;
-    const size_t nc = 1024ull * 256 * experts, ns = 1024ull * 128 * experts;
+    const size_t nc = 2ull * kI * kRowWords * experts, ns = 2ull * kI * kRowBlocks * experts;
     gu_codes_kernel<<<static_cast<unsigned>((nc + 255) / 256), 256, 0, s>>>(tc, codes, experts);
     gu_scales_kernel<<<static_cast<unsigned>((ns + 255) / 256), 256, 0, s>>>(ts, scales, experts);
     if ((e = cudaGetLastError()) != cudaSuccess) return e;
@@ -542,13 +577,13 @@ cudaError_t relayout_experts(uint8_t* codes, uint8_t* scales, int experts, uint8
 }
 
 cudaError_t interleave_shared(uint16_t* gate_up, uint8_t* tmp, cudaStream_t s) {
-    constexpr size_t row = kH * 2, half = 512 * row;
+    constexpr size_t row = kH * 2, half = static_cast<size_t>(kI) * row;
     cudaError_t e;
     if ((e = cudaMemcpyAsync(tmp, gate_up, 2 * half, cudaMemcpyDeviceToDevice, s)) != cudaSuccess) return e;
     uint8_t* d = reinterpret_cast<uint8_t*>(gate_up);
-    // 64 groups: 8 gate rows, then 8 up rows
-    if ((e = cudaMemcpy2DAsync(d, 16 * row, tmp, 8 * row, 8 * row, 64, cudaMemcpyDeviceToDevice, s)) != cudaSuccess) return e;
-    return cudaMemcpy2DAsync(d + 8 * row, 16 * row, tmp + half, 8 * row, 8 * row, 64, cudaMemcpyDeviceToDevice, s);
+    // kI / 8 groups (64): 8 gate rows, then 8 up rows
+    if ((e = cudaMemcpy2DAsync(d, 16 * row, tmp, 8 * row, 8 * row, kI / 8, cudaMemcpyDeviceToDevice, s)) != cudaSuccess) return e;
+    return cudaMemcpy2DAsync(d + 8 * row, 16 * row, tmp + half, 8 * row, 8 * row, kI / 8, cudaMemcpyDeviceToDevice, s);
 }
 
 cudaError_t tap(TapPiece a, TapPiece b, TapPiece c, cudaStream_t s) {
@@ -564,12 +599,24 @@ cudaError_t copy_words(const int32_t* src, int32_t* dst, int words, cudaStream_t
 cudaError_t tap_rows(const float* src, float* dst, int ldd, const int32_t* nrows, int ncap, const int32_t* row_off,
                      int dst_rows, cudaStream_t s) {
     if (ncap < 1 || ldd % 4) return cudaErrorInvalidValue;
-    return gpu::launch_pdl(tap_rows_kernel<float>, dim3(ncap), dim3(256), 0, s, src, dst, ldd, nrows, ncap, row_off, dst_rows);
+    return gpu::launch_pdl(tap_rows_kernel<float>, dim3(ncap), dim3(kH / 8), 0, s, src, dst, ldd, nrows, ncap, row_off, dst_rows);
 }
 cudaError_t tap_rows(const float* src, uint16_t* dst, int ldd, const int32_t* nrows, int ncap, const int32_t* row_off,
                      int dst_rows, cudaStream_t s) {
     if (ncap < 1 || ldd % 8) return cudaErrorInvalidValue;
-    return gpu::launch_pdl(tap_rows_kernel<uint16_t>, dim3(ncap), dim3(256), 0, s, src, dst, ldd, nrows, ncap, row_off,
+    return gpu::launch_pdl(tap_rows_kernel<uint16_t>, dim3(ncap), dim3(kH / 8), 0, s, src, dst, ldd, nrows, ncap, row_off,
+                           dst_rows);
+}
+
+cudaError_t tap_mean(const float* src, float* dst, int ldd, const int32_t* nrows, int ncap, const int32_t* row_off,
+                     int dst_rows, cudaStream_t s) {
+    if (ncap < 1 || ldd % 4) return cudaErrorInvalidValue;
+    return gpu::launch_pdl(tap_mean_kernel<float>, dim3(ncap), dim3(kH / 8), 0, s, src, dst, ldd, nrows, ncap, row_off, dst_rows);
+}
+cudaError_t tap_mean(const float* src, uint16_t* dst, int ldd, const int32_t* nrows, int ncap, const int32_t* row_off,
+                     int dst_rows, cudaStream_t s) {
+    if (ncap < 1 || ldd % 8) return cudaErrorInvalidValue;
+    return gpu::launch_pdl(tap_mean_kernel<uint16_t>, dim3(ncap), dim3(kH / 8), 0, s, src, dst, ldd, nrows, ncap, row_off,
                            dst_rows);
 }
 

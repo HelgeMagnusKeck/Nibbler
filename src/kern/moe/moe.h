@@ -10,19 +10,52 @@
 #include <cstdint>
 
 #include "src/kern/prod/k8.h"
+#include "src/model/geometry.h"
 
 namespace fp4::kern {
 
-inline constexpr int kMoeHidden = 2048, kMoeExperts = 256, kMoeTopK = 8, kMoeInner = 512;
-inline constexpr int kMoeMaxRows = 32;
-inline constexpr int kMoeLogitsLd = 264;   // router row: 256 expert logits, then z = wsg . x at index 256
+inline constexpr int kMoeHidden = geom::G::hidden, kMoeExperts = geom::G::experts, kMoeTopK = geom::G::top_k,
+                     kMoeInner = geom::G::moe_inner;
+inline constexpr int kMoeMaxRows = 32, kMoeMaxRowsFused = 32;
+static_assert(geom::G::shared_inner == kMoeInner, "moe: the shared expert has the routed experts' width");
+static_assert(kMoeExperts % 32 == 0 && kMoeExperts <= 1024 && kMoeTopK <= 32 && kMoeInner % 64 == 0 && kMoeHidden % 256 == 0,
+              "moe: router lanes, top-k lanes, K steps");
+// The routed down product's K as stored: kMoeInner rounded up to the 256 of an NVFP4 scale word (Qwen4 512, Flash-Next
+// 640 -> 768). The padding columns hold zero codes and zero scales, and h's padding columns are written as zeros, so
+// they add nothing.
+inline constexpr int kMoeKdn = (kMoeInner + 255) / 256 * 256;
+// m16 tiles: routed gate+up (rows interleaved), routed and shared down, router (then the gate vector as one more)
+inline constexpr int kMoeGuTiles = 2 * kMoeInner / 16, kMoeDnTiles = kMoeHidden / 16, kMoeRouterTiles = kMoeExperts / 16;
+// The fused decode start (router, top-k, shared gate+up in one 256-thread launch) needs a thread per expert and per
+// (row, rank) pair: Qwen4's 256 experts x top-8. Other geometries run the three as their own launches.
+inline constexpr bool kMoeFusedStart = kMoeExperts <= 256 && kMoeMaxRowsFused * kMoeTopK <= 256;
+// The stage-2 forms of the block (moe_a8 / k4x2 routed experts, K8 and NVFP4 shared expert) are built for Qwen4's
+// shapes; other geometries run the A16 routed experts and the BF16 shared expert (moe() and moe_prompt() refuse the rest).
+inline constexpr bool kMoeA8Ready = kMoeExperts == 256 && kMoeTopK == 8 && kMoeInner == 512 && kMoeHidden == 2048;
+// i / N and i % N for i >= 0, as shifts and masks when N is a power of two (the code Qwen4's constants always had).
+__host__ __device__ inline constexpr int moe_log2(int n) { return n <= 1 ? 0 : 1 + moe_log2(n / 2); }
+template <int N>
+__host__ __device__ __forceinline__ int moe_div(int i) {
+    if constexpr ((N & (N - 1)) == 0) return i >> moe_log2(N);
+    else return i / N;
+}
+template <int N>
+__host__ __device__ __forceinline__ int moe_mod(int i) {
+    if constexpr ((N & (N - 1)) == 0) return i & (N - 1);
+    else return i % N;
+}
+inline constexpr int kMoeLogitsLd = kMoeExperts + 8;   // router row: 256 expert logits, then z = wsg . x at index 256
 
 // Per-expert sizes of the load-time layouts (README "Layouts"): gate+up fused and row-interleaved, then fragment
 // order; down in fragment order. Experts are contiguous: expert e at base + e * these.
-inline constexpr size_t kMoeGuCodeBytes = 1024ull * 2048 / 2, kMoeGuScaleBytes = 1024ull * 2048 / 16;
-inline constexpr size_t kMoeDnCodeBytes = 2048ull * 512 / 2, kMoeDnScaleBytes = 2048ull * 512 / 16;
-// The same scales as sc5 codes (MoeLayer::sc5; src/kern/prod/sc5.h): 64 tiles of 1,296 bytes, 128 of 336.
-inline constexpr size_t kMoeGuSc5Bytes = 64ull * (16 + 8 * 128 + 4 * 64), kMoeDnSc5Bytes = 128ull * (16 + 2 * 128 + 64);
+inline constexpr size_t kMoeGuCodeBytes = 2ull * kMoeInner * kMoeHidden / 2, kMoeGuScaleBytes = 2ull * kMoeInner * kMoeHidden / 16;
+inline constexpr size_t kMoeDnCodeBytes = 1ull * kMoeHidden * kMoeKdn / 2, kMoeDnScaleBytes = 1ull * kMoeHidden * kMoeKdn / 16;
+// The same scales as sc5 codes (MoeLayer::sc5; src/kern/prod/sc5.h): Qwen4 64 tiles of 1,296 bytes, 128 of 336. sc5
+// needs K % 512 == 0 in both products (Flash-Next's down K is 768: its experts keep the E4M3 scales, kMoeSc5Ready).
+inline constexpr bool kMoeSc5Ready = kMoeHidden % 512 == 0 && kMoeKdn % 512 == 0;
+inline constexpr size_t kMoeGuSc5Bytes = 1ull * kMoeGuTiles * (16 + kMoeHidden / 256 * 128 + kMoeHidden / 512 * 64),
+                        kMoeDnSc5Bytes = 1ull * kMoeDnTiles * (16 + kMoeKdn / 256 * 128 + kMoeKdn / 512 * 64);
+static_assert(!kMoeA8Ready || (kMoeGuSc5Bytes == 64ull * 1296 && kMoeDnSc5Bytes == 128ull * 336), "Qwen4's sc5 sizes");
 
 // One layer's weights on the device.
 struct MoeLayer {

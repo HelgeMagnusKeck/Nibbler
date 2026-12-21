@@ -11,6 +11,9 @@
 #pragma comment(lib, "bcrypt.lib")
 #else
 #include "src/engine/sha256_linux.h"
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -50,7 +53,10 @@ namespace fp4::engine {
 namespace {
 
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-constexpr int kH = 2048, kW = 8192;
+constexpr int kH = geom::G::hidden, kW = 4 * kH;
+constexpr int kGL = geom::G::gdn_layers;   // GDN layers (30 for Qwen4)
+constexpr int kEK = kern::kMoeTopK;        // routed experts per row (8 for Qwen4)
+constexpr int kVH = gdn::kHeads;           // GDN value heads: the rows of in_proj_a and in_proj_b (32 for Qwen4)
 constexpr int kRows = kMaxWide;                                // rows of the largest window (a wide copy round): the
                                                                // control block's and head results' row arrays; the row
                                                                // buffers are sized for Impl::rows_max
@@ -61,13 +67,18 @@ constexpr int kWS = kMaxWindowSlots;
 constexpr int kQsaSlots = 32;
 constexpr int kLeafCap = 16;
 static_assert(kWS <= kQsaSlots && kMaxWindow <= kQsaSlots);   // a wide window holds one slot and no leaves
-constexpr int kGdnProj = 32 + 32 + gdn::kQkv + gdn::kValue;   // [a | b | qkv | z] = 12,352 outputs
-constexpr int kOffA = 0, kOffB = 32, kOffM = 64, kOffZ = 64 + gdn::kQkv;
+constexpr int kGdnProj = kVH + kVH + gdn::kQkv + gdn::kValue;   // [a | b | qkv | z] = 12,352 outputs (Qwen4)
+constexpr int kOffA = 0, kOffB = kVH, kOffM = 2 * kVH, kOffZ = 2 * kVH + gdn::kQkv;
 constexpr int kX16Rows = 16;                                  // windows from this many rows feed 16-bit product rows
 constexpr int kRingRows = 48;                                  // PLE ring rows per slot (>= 9 + kMaxWindow, spec 06 6);
                                                                // with wide copy rounds 9 + wide (Impl::ring_rows)
 constexpr int kPleRingRows = 1024 + 9;                          // the PLE prompt ring: 1,024-row sub-chunks (33.8 MB)
-constexpr size_t kExpertBytes = 1769472;                       // one routed expert: codes + scales of gate, up, down
+constexpr size_t kExpertBytes = kern::kMoeGuCodeBytes + kern::kMoeGuScaleBytes + kern::kMoeDnCodeBytes +
+                                kern::kMoeDnScaleBytes;        // one routed expert: codes + scales of gate, up, down (1,769,472)
+// The layer whose attention read takes drafter tap k: the tap layer itself (Qwen4: its read's `mixed`), or the next one
+// (Flash-Next: the streams after the tap layer, folded at the next read).
+constexpr int tap_at(int k) { return kern::kDraftTapLayers[k] + (kern::kDraftTapAfter ? 1 : 0); }
+static_assert(tap_at(4) < geom::G::layers);
 constexpr int kTapLd = kern::kDraftTapWidth;                   // a row of taps: [5][2048] f32
 constexpr int kMaxChunk = kChunkBuckets[kChunkBucketCount - 1];
 // A snapshot point at most this far before a read's end is taken inside the chunk that covers it (README "Snapshot
@@ -241,6 +252,15 @@ constexpr uint64_t kSharedLayers = (1ull << 20) - 1;
 // files for every dense_w4 matrix (CoreOptions::w4_file; either one is accepted) and the matrix types the gate keeps
 // K8 / BF16 (tests/gate, src/kern/prod README "W4 defaults"). Both files pass the gate with this skip list.
 struct W4Known { const char* sha; const char* what; };
+#ifdef NIBBLER_MODEL_FLASH_NEXT
+constexpr W4Known kW4Known[] = {
+    // Flash-Next, fitted 2026-12-21 on publishable text only (tools/w4cal corpus v1 without generated text: Python
+    // stdlib and pydoc, Nibbler's code and docs; 520K tokens), GDN and attention matrices (the shared expert stays BF16)
+    {"e48204b1ec4fc5cadb1a3c21ab7b01b3b699c045141fbded7cf32442aa4d13ac", "Flash-Next public text 2026-12-21"},
+};
+// the gate's choice on Flash-Next: every matrix the file holds (Qwen4's list costs it accuracy)
+constexpr const char* kW4DefaultSkip = "";
+#else
 constexpr W4Known kW4Known[] = {
     // fitted 2026-12-09 on a corpus that is not published; this machine's file, the fastest on new code
     {"41af76fd3ac89f615076513b78aaef3896560e353fb019b520fde64052456bf3", "own corpus 2026-12-09"},
@@ -251,6 +271,7 @@ constexpr W4Known kW4Known[] = {
     {"7c48f3905f74ca8b83eb083b028b1a5b640f305d33f3d1b35b853142af11ef3b", "public text v3 2026-12-20"},
 };
 constexpr const char* kW4DefaultSkip = "gdn_out,shared,attn_o@11,attn_o@15,attn_o@19";
+#endif
 
 // The auto KV pool and the auto snapshot pool: memplan.h (kKvAuto*, kSnapAuto*), sized in configure().
 
@@ -432,6 +453,19 @@ struct Core::Impl {
     kern::MoeLayer moe[kLayers]{};
     kern::ProdMatrix ple_key, ple_value;
     ple::Gather ple_gather{};
+    // ple::kSharded: the checkpoint file that holds the n-gram shards, mapped read-only (map_ngram)
+    struct FileMap {
+        void* p = nullptr;
+        size_t bytes = 0;
+        FileMap() = default;
+        FileMap(const FileMap&) = delete;
+        FileMap& operator=(const FileMap&) = delete;
+        ~FileMap() {
+#ifndef _WIN32
+            if (p) munmap(p, bytes);
+#endif
+        }
+    } ngram_map;
     // --ngram-ssd: the page cache and the staged rows the gathers read ([rows][16][128], mapped; windows and prompt
     // chunks have their own, since a prompt read's parts interleave with decode rounds)
     std::unique_ptr<NgramSsd> ngram;
@@ -738,6 +772,7 @@ struct Core::Impl {
     Result<void> layout(bool dry, size_t* total);
     Result<void> relayout();
     Result<void> sc5_layer(int l, const load::ExpertLayer& ex);
+    Result<void> map_ngram(int ple_layer, float* scale);
     Result<void> convert_stage2();
     // gu8: the parts are gate and up of the shared expert, rows interleaved by 8 (moe_interleave_gate_up) on the device
     Result<void> convert_w4(const kern::ProdMatrix& m, kern::ProdMatrix* out, const std::vector<W4Part>& parts = {},
@@ -814,6 +849,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
         if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_TABLES_GPU: {} (0, 1)", e);
         lo.tables_device = std::string_view(e) == "1";
     }
+    lo.ngram_mmap = ple::kSharded;   // the n-gram table read through a file mapping (ple.h kSharded)
     lo.skip_ngram = opt.ngram_ssd;
     // 16-bit GDN state (CoreOptions::gdn16, Ultra mode): before anything is sized by gfl (layout, snap_layout)
     gdn16 = opt.gdn16 > 0 ? (opt.gdn16 == 2 ? gdn::kS16F16 : gdn::kS16Bf16) : 0;
@@ -883,6 +919,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
     const bool snap_auto = opt.snapshots < 0;
     if (snap_auto) opt.snapshots = kSnapAuto;   // more below if the KV pool grows and the RAM has room
     stage2g = (opt.stage2 < 0 ? stage2_from_env() : static_cast<unsigned>(opt.stage2)) & (kStageAvailable | kStageDenseA8 | kStageDenseW4);
+    if constexpr (!hc::kTuned) stage2g &= serve_stage2() | kStageKv8 | kStageDenseW4;   // other geometries: the forms built for them (kv8: --kv8)
     a8 = (stage2g & kStageDenseA8) != 0;
     w4 = (stage2g & kStageDenseW4) != 0;
     // NIBBLER_HEAD_APPROX=C (src/kern/head README "Approximate head"): the stage-2 head screens with an NVFP4 copy of the
@@ -921,6 +958,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
         if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_PROMPT_K4X2: {} (0, 1)", e);
         k4x2 = std::string_view(e) == "1";
     }
+    if constexpr (!kern::kMoeA8Ready) k4x2 = false;   // k4x2's routed experts are built for Qwen4's shapes (moe.h)
     if (const char* e = std::getenv("NIBBLER_SCORE_FORM"); e && *e) {
         if (std::string_view(e) != "prompt" && std::string_view(e) != "decode")
             return fail("NIBBLER_SCORE_FORM: {} (prompt, decode)", e);
@@ -938,6 +976,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
         r16_asked = e && std::string_view(e) == "1";
     }
     prompt_r16 = prompt_k8 && r16_asked;
+    if constexpr (!hc::kTuned) prompt_r16 = false;   // hc's generic read (other geometries) has no R16 / hc2 forms
     if (opt.prompt_hc2 >= 0) {   // 1: kHc2Level; 2..kHc2Level: that level (the server's --hc2-level)
         if (opt.prompt_hc2 > hc::kHc2Level)
             return fail("prompt_hc2: level {} (0, 1, or a level up to {})", opt.prompt_hc2, hc::kHc2Level);
@@ -958,6 +997,15 @@ Result<load::LoadPlan> Core::Impl::configure() {
         scratch_share = false;
         share_note = "NIBBLER_SCRATCH_SHARE=0";
     }
+    // Other geometries (hc::kTuned false): apart unless NIBBLER_SCRATCH_SHARE=1. On Qwen3.8-Flash-Next with moe_y,
+    // prompt chunks of 2,048+ rows found NaN in the routed experts' h inside the shared region (from layer 0; not
+    // with separate buffers, nor with cproj moved past the MoE scratch); the cause is not found yet (README "Shared
+    // prompt scratch").
+    if constexpr (!hc::kTuned)
+        if (const char* e = std::getenv("NIBBLER_SCRATCH_SHARE"); scratch_share && !(e && std::string_view(e) == "1")) {
+            scratch_share = false;
+            share_note = "not proven for this model (NIBBLER_SCRATCH_SHARE=1 to try)";
+        }
     if (const char* e = std::getenv("NIBBLER_W4_HESS"); e && *e && scratch_share) {   // hacc reads xb and hs: kept apart
         scratch_share = false;
         share_note = "NIBBLER_W4_HESS";
@@ -979,6 +1027,10 @@ Result<load::LoadPlan> Core::Impl::configure() {
     else if (const char* e = std::getenv("NIBBLER_SC5"); e && *e) {
         if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_SC5: {} (0, 1)", e);
         sc5 = std::string_view(e) == "1";
+    }
+    if (sc5 && !kern::kMoeSc5Ready) {   // (moe.h kMoeSc5Ready) sc5 needs K % 512 in both expert products
+        sc5 = false;
+        sc5_note = "off: not for this model's expert shapes";
     }
     if (opt.sel8 >= 0) {
         if (opt.sel8 > 1) return fail("sel8: form {} (0 v3, 1 v1)", opt.sel8);
@@ -1085,7 +1137,12 @@ Result<load::LoadPlan> Core::Impl::configure() {
     ask.pinned_host = host_gib * kGiB;
     ask.host_plain = opt.ngram_ssd ? static_cast<double>(opt.ngram_cache_mib) * 1048576.0 : 0.0;   // the page cache
     ask.snapshot_bytes = static_cast<double>(snap_bytes);
-    ask.kv_gib = opt.kv_gib > 0 ? opt.kv_gib : 0.0;
+    // the expert re-layout borrows the pool for one layer's experts (433 MiB for Qwen4, 1.5 GB for Flash-Next): a
+    // smaller kv_gib is raised to that (the pool's pages are used afterwards as usual)
+    const double relayout_b = static_cast<double>(kern::kMoeExperts) *
+                              (kern::kMoeGuCodeBytes + kern::kMoeDnCodeBytes + kern::kMoeGuScaleBytes + kern::kMoeDnScaleBytes);
+    const double relayout_gib = relayout_b / kGiB * kv_page_cost / page_b + 0.01;
+    ask.kv_gib = opt.kv_gib > 0 ? std::max(opt.kv_gib, relayout_gib) : 0.0;
     ask.snapshots = snap_auto ? -1 : opt.snapshots;
     if (opt.kv_auto_max > 0) ask.kv_auto_max = opt.kv_auto_max;
     if (opt.snapshots_auto_max > 0) ask.snapshots_auto_max = opt.snapshots_auto_max;
@@ -1099,8 +1156,9 @@ Result<load::LoadPlan> Core::Impl::configure() {
     kv_pages = pool.kv_pages;
     planned = true;
     if (!pool.ok) return plan;
-    if (static_cast<double>(kv_pages) * page_b < 433.0 * 1024 * 1024)
-        return fail("kv_gib {} is too small (the expert re-layout borrows 433 MiB of the pool)", opt.kv_gib);
+    if (static_cast<double>(kv_pages) * page_b < relayout_b)
+        return fail("kv_gib {} is too small (the expert re-layout borrows {:.0f} MiB of the pool)", opt.kv_gib,
+                    relayout_b / 1048576.0);
     FP4_TRY(layout(true, &block_mine));   // the block with the pool
     engine_device = static_cast<double>(block_mine) + static_cast<double>(16ull << 20);
     return plan;
@@ -1144,6 +1202,14 @@ double Core::Impl::graph_estimate() const {
 
 Result<void> Core::Impl::init() {
     const auto t0 = Clock::now();
+    {   // YaRN past the model's native window (factor = context / native, as llama.cpp-based servers set it);
+        // NIBBLER_YARN=<factor> sets it, 0 turns it off
+        const int native = geom::G::max_positions;
+        double f = opt.max_context > native ? static_cast<double>(opt.max_context) / native : 0.0;
+        if (const char* e = std::getenv("NIBBLER_YARN"); e && *e) f = std::atof(e);
+        FP4_CUDA(qsa::set_yarn(f, native));
+        if (f > 1.0 && opt.verbose) std::printf("rope: YaRN factor %.3f past %d positions\n", f, native);
+    }
     // Where the start's time goes, step by step (issues #6/#7 asked where a DGX Spark's 14 s went beyond the load).
     std::string steps;
     double step_at = 0;
@@ -1409,8 +1475,8 @@ Result<void> Core::Impl::init() {
                               "tiles and {:.2f} % of the down tiles kept as E4M3 beside them; the same bits, {:.2f} % fewer "
                               "routed expert bytes per read; {:.0f} MB of the scale region unused){}\n",
                               sc5_layers, kLayers, sc5_raw / 1e6, sc5_coded / 1e6,
-                              100.0 * sc5_esc_gu / (64.0 * kern::kMoeExperts * sc5_layers),
-                              100.0 * sc5_esc_dn / (128.0 * kern::kMoeExperts * sc5_layers),
+                              100.0 * sc5_esc_gu / (double(kern::kMoeGuTiles) * kern::kMoeExperts * sc5_layers),
+                              100.0 * sc5_esc_dn / (double(kern::kMoeDnTiles) * kern::kMoeExperts * sc5_layers),
                               100.0 * (sc5_raw - sc5_coded) / ex_bytes, (sc5_raw - sc5_coded) / 1e6,
                               sc5_note.empty() ? "" : ";" + sc5_note);
     } else
@@ -1418,10 +1484,10 @@ Result<void> Core::Impl::init() {
     if (gdn16)
         report += std::format("gdn16: the GDN states are kept in {} ({:.1f} MB per slot and per snapshot instead of "
                               "{:.1f}; lossy, Ultra mode)\n", gdn16 == gdn::kS16F16 ? "f16" : "bf16",
-                              30.0 * gfl * 4 / 1e6, 30.0 * gdn::kStateBytes / 1e6);
+                              double(kGL) * gfl * 4 / 1e6, double(kGL) * gdn::kStateBytes / 1e6);
     report += gdn_log ? std::format("gdn log: decode rows replayed from a log of {} rows per slot, the GDN state stored "
                                     "when it is full ({:.1f} MB per slot; same bits)\n",
-                                    gdn_log, 30.0 * gdn_log * gdn::kLogFloats * 4 / 1e6)
+                                    gdn_log, double(kGL) * gdn_log * gdn::kLogFloats * 4 / 1e6)
                       : std::string("gdn log: off (the GDN state stored every round)\n");
     if (hc2)
         report += std::format("prompt_hc2: the hc reads of those chunks run the faster kernels (level {})\n", hc2);
@@ -1514,7 +1580,7 @@ Result<void> Core::Impl::init() {
 // One snapshot entry (A17): [GDN states | TAIL | PLE ring | DFlash ring kv | tags], 4 KiB aligned pieces.
 void Core::Impl::snap_layout() {
     auto al = [](size_t b) { return (b + 4095) & ~size_t{4095}; };
-    size_t o = al(static_cast<size_t>(30) * (gfl * 4));
+    size_t o = al(static_cast<size_t>(kGL) * (gfl * 4));
     snap_off_tail = o;
     o += al(qsa::kTailFloats * 4);
     snap_off_ple = o;
@@ -1664,7 +1730,7 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
     Wv = f(N * 4, "engine: row buffers");
     proj = f(N * kGdnProj, "engine: row buffers");
     qs = f(N * 2048, "engine: row buffers");
-    stage = f(2 * 30 * N * gdn::kRowFloats, "engine: GDN staging");   // two buffers per layer (lazy commit)
+    stage = f(2 * kGL * N * gdn::kRowFloats, "engine: GDN staging");   // two buffers per layer (lazy commit)
     r = f(N * gdn::kValue, "engine: row buffers");
     q = f(N * qsa::kQg, "engine: row buffers");
     k = f(N * qsa::kKv, "engine: row buffers");
@@ -1743,7 +1809,7 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
             cq8 = static_cast<int8_t*>(take(C * std::max(gdn::kValue, qsa::kOut), "prompt: products"));
             cqs = f(a8g ? C * std::max(gdn::kValue, qsa::kOut) / 32 : 2 * C, "prompt: products");
         }
-        cgate = static_cast<unsigned*>(take(30 * 64 * 4, "prompt: control copy"));
+        cgate = static_cast<unsigned*>(take(kGL * 64 * 4, "prompt: control copy"));
         if (!share) {
             cqn = f(qsa::scratch_qn(chunk_cap), "prompt: attention");
             ciq = f(qsa::scratch_iq(chunk_cap), "prompt: attention");
@@ -1780,17 +1846,17 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         rctl_gpu = static_cast<RingControl*>(take(sizeof(RingControl), "prompt: control copy"));
         // 65.9 MB: a snapshot point near a read's end costs no piece of its own (README "Snapshot inside the chunk")
         if (opt.snapshots > 0)
-            stage_snap = f(static_cast<size_t>(30) * gfl + qsa::kTailFloats, "prompt: snapshot staging");
+            stage_snap = f(static_cast<size_t>(kGL) * gfl + qsa::kTailFloats, "prompt: snapshot staging");
     }
     ring = f(static_cast<size_t>(S + leaf_cap) * ring_rows * kW, "slots: PLE rings");   // + the leaves' spare rings
     leaf_kv = static_cast<uint8_t*>(take(qsa::kLayers * qsa::kLeafKvBytes, "engine: draft tree cells"));
     tail = f(static_cast<size_t>(S) * qsa::kTailFloats, "slots: TAIL");
-    gdn_state = f(static_cast<size_t>(S) * 30 * gfl, "slots: GDN states");
-    if (gdn_log) gdn_logs = f(static_cast<size_t>(S) * 30 * gdn_log * gdn::kLogFloats, "slots: GDN logs");
+    gdn_state = f(static_cast<size_t>(S) * kGL * gfl, "slots: GDN states");
+    if (gdn_log) gdn_logs = f(static_cast<size_t>(S) * kGL * gdn_log * gdn::kLogFloats, "slots: GDN logs");
     kv_pool = static_cast<uint8_t*>(take(static_cast<size_t>(kv_pages) * page_b, "KV pool"));
     if (key16) ikey16 = static_cast<uint8_t*>(take(static_cast<size_t>(kv_pages + 1) * qsa::kK16Page, "KV pool: key16 copy"));
     if (opt.test_hooks) {
-        snap_gdn = f(static_cast<size_t>(S) * 30 * gfl, "test: saved states");
+        snap_gdn = f(static_cast<size_t>(S) * kGL * gfl, "test: saved states");
         snap_tail = f(static_cast<size_t>(S) * qsa::kTailFloats, "test: saved states");
         if (drafter)
             snap_ring = static_cast<uint8_t*>(take(static_cast<size_t>(S) * (kern::kDraftRingKvBytes + kern::kDraftRingTagBytes),
@@ -1803,8 +1869,8 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         taps.Y = f(kLayers * kH, "debug taps");
         taps.w_attn = f(kLayers * 4, "debug taps");
         taps.w_mlp = f(kLayers * 4, "debug taps");
-        taps.idx = f(kLayers * 8, "debug taps");
-        taps.wts = f(kLayers * 8, "debug taps");
+        taps.idx = f(kLayers * kEK, "debug taps");
+        taps.wts = f(kLayers * kEK, "debug taps");
         taps.h = f(kH, "debug taps");
     }
     if (dry) {
@@ -1831,7 +1897,7 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
     }
     FP4_CUDA(cudaMemsetAsync(ple_work, 0, ple::workspace_bytes(), stream.get()));
     FP4_CUDA(cudaMemsetAsync(hc_work, 0, hc::workspace_bytes(), stream.get()));
-    if (cgate) FP4_CUDA(cudaMemsetAsync(cgate, 0, 30 * 64 * 4, stream.get()));   // the row gate's words start at zero (prod.h RowGate)
+    if (cgate) FP4_CUDA(cudaMemsetAsync(cgate, 0, kGL * 64 * 4, stream.get()));   // the row gate's words start at zero (prod.h RowGate)
     gdn_gate = opt.gdn_gate > 0;
     if (opt.gdn_gate < 0) {
         const char* e = std::getenv("NIBBLER_GDN_GATE");
@@ -1858,15 +1924,15 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
     if (!m6) return std::unexpected(m6.error());
     history_host = static_cast<int32_t*>(m6->host), history_dev = static_cast<int32_t*>(m6->dev);
     std::memset(history_host, 0, static_cast<size_t>(S) * opt.max_context * 4);
-    auto m4 = arena->mapped(kLayers * 8 * 4, "mapped: forced routing");
+    auto m4 = arena->mapped(kLayers * kEK * 4, "mapped: forced routing");
     if (!m4) return std::unexpected(m4.error());
     force_host = static_cast<int32_t*>(m4->host), force_dev = static_cast<int32_t*>(m4->dev);
-    for (int i = 0; i < kLayers * 8; ++i) force_host[i] = -1;
+    for (int i = 0; i < kLayers * kEK; ++i) force_host[i] = -1;
     {   // the route copy (README "Model view"): 10 KB the top-k kernels of the full windows write beside their idx
-        auto m9 = arena->mapped(static_cast<size_t>(kRows) * kLayers * 8, "mapped: routes");
+        auto m9 = arena->mapped(static_cast<size_t>(kRows) * kLayers * kEK, "mapped: routes");
         if (!m9) return std::unexpected(m9.error());
         route_host = static_cast<uint8_t*>(m9->host), route_dev = static_cast<uint8_t*>(m9->dev);
-        std::memset(route_host, 0, static_cast<size_t>(kRows) * kLayers * 8);
+        std::memset(route_host, 0, static_cast<size_t>(kRows) * kLayers * kEK);
     }
     if (stage2g & kStageHead) {   // masked rows (README "Call names"): 257 KB, read only for rows that have a list
         static_assert(kMaxMaskIds == kern::kHead2MaxCand);
@@ -1875,7 +1941,7 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         mask_host = static_cast<int32_t*>(m10->host), mask_dev = static_cast<int32_t*>(m10->dev);
     }
     if (const char* e = std::getenv("NIBBLER_TRIM_STATS"); e && *e) {
-        auto m8 = arena->mapped(kLayers * kMaxWindow * 8 * 4, "mapped: expert stats");
+        auto m8 = arena->mapped(kLayers * kMaxWindow * kEK * 4, "mapped: expert stats");
         if (!m8) return std::unexpected(m8.error());
         xstat_host = static_cast<int32_t*>(m8->host), xstat_dev = static_cast<int32_t*>(m8->dev);
     }
@@ -1935,7 +2001,7 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         std::memset(cctl, 0, sizeof(ChunkControl));
         if (opt.score) {
             const size_t C = static_cast<size_t>(chunk_cap), K = kScoreTop;
-            const size_t words = kScoreCtlWords + C + C * K + C * K + C * K + C + C + C * K + C + 2 * kLayers * C * 8;
+            const size_t words = kScoreCtlWords + C + C * K + C * K + C * K + C + C + C * K + C + 2 * kLayers * C * kEK;
             auto ms = arena->mapped(words * 4, "mapped: score rows");
             if (!ms) return std::unexpected(ms.error());
             std::memset(ms->host, 0, words * 4);
@@ -1951,12 +2017,12 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
                 o.next_lp = reinterpret_cast<float*>(p), p += C;
                 o.g_lp = reinterpret_cast<float*>(p), p += C * K;
                 o.g_rest = reinterpret_cast<float*>(p), p += C;
-                o.force = p, p += kLayers * C * 8;
+                o.force = p, p += kLayers * C * kEK;
                 o.experts = p;
                 return o;
             };
             sio = carve(ms->host), sio_dev = carve(ms->dev);
-            std::memset(sio.force, 0xFF, kLayers * C * 8 * 4);   // free routing
+            std::memset(sio.force, 0xFF, kLayers * C * kEK * 4);   // free routing
         }
         auto m9 = arena->mapped(sizeof(RingControl), "mapped: prompt control");
         if (!m9) return std::unexpected(m9.error());
@@ -1994,10 +2060,10 @@ Result<void> Core::Impl::describe_layers() {
     auto u16 = [](const void* p) { return static_cast<const uint16_t*>(p); };
     auto hcmod = [&](const std::string& base, bool inject, hc::Module* m) -> Result<void> {
         GET(norm, base + ".hc_norm.weight", kW * 2);
-        GET(down, base + ".input_mix_weight_down.weight", 256ull * kW * 2);
-        GET(up, base + ".input_mix_weight_up.weight", 256ull * kW * 2);
+        GET(down, base + ".input_mix_weight_down.weight", 1ull * hc::kRank * kW * 2);
+        GET(up, base + ".input_mix_weight_up.weight", 1ull * hc::kRank * kW * 2);
         m->norm = u16(norm), m->down = u16(down), m->up = u16(up), m->inject = nullptr;
-        fam_bytes[0] += kW * 2 + 2.0 * 256 * kW * 2;
+        fam_bytes[0] += kW * 2 + 2.0 * hc::kRank * kW * 2;
         if (inject) {
             GET(inj, base + ".block_inject_weight.weight", 4ull * kW * 2);
             m->inject = u16(inj);
@@ -2018,23 +2084,23 @@ Result<void> Core::Impl::describe_layers() {
         if (kind[l] == model::LayerKind::gdn) {
             gdn_index[l] = ng++;
             GdnLayer g;
-            GET(pa, lname(l, "linear_attn.in_proj_a.weight"), 32ull * kH * 2);
-            GET(pb, lname(l, "linear_attn.in_proj_b.weight"), 32ull * kH * 2);
+            GET(pa, lname(l, "linear_attn.in_proj_a.weight"), 1ull * kVH * kH * 2);
+            GET(pb, lname(l, "linear_attn.in_proj_b.weight"), 1ull * kVH * kH * 2);
             GET(pqkv, lname(l, "linear_attn.in_proj_qkv.weight"), 1ull * gdn::kQkv * kH * 2);
             GET(pz, lname(l, "linear_attn.in_proj_z.weight"), 1ull * gdn::kValue * kH * 2);
             GET(po, lname(l, "linear_attn.out_proj.weight"), 1ull * kH * gdn::kValue * 2);
-            GET(pconv, lname(l, "linear_attn.conv1d.weight"), 8192ull * 4 * 2);
-            GET(palog, lname(l, "linear_attn.A_log"), 64);
-            GET(pdt, lname(l, "linear_attn.dt_bias"), 64);
+            GET(pconv, lname(l, "linear_attn.conv1d.weight"), 1ull * gdn::kQkv * 4 * 2);
+            GET(palog, lname(l, "linear_attn.A_log"), 2ull * kVH);
+            GET(pdt, lname(l, "linear_attn.dt_bias"), 2ull * kVH);
             GET(pnorm, lname(l, "linear_attn.norm.weight"), 256);
             const auto* ba = static_cast<const uint8_t*>(pa);
             // [a; b; qkv; z] stored back to back: one canonical product of 12,352 rows (its own K-plan, A1)
-            g.fused = static_cast<const uint8_t*>(pb) == ba + 32 * kH * 2 &&
-                      static_cast<const uint8_t*>(pqkv) == ba + 64 * kH * 2 &&
-                      static_cast<const uint8_t*>(pz) == ba + (64ull + gdn::kQkv) * kH * 2;
+            g.fused = static_cast<const uint8_t*>(pb) == ba + 1ull * kVH * kH * 2 &&
+                      static_cast<const uint8_t*>(pqkv) == ba + 2ull * kVH * kH * 2 &&
+                      static_cast<const uint8_t*>(pz) == ba + (2ull * kVH + gdn::kQkv) * kH * 2;
             g.in = bf16_matrix(pa, kGdnProj, kH);
-            g.a = bf16_matrix(pa, 32, kH);
-            g.b = bf16_matrix(pb, 32, kH);
+            g.a = bf16_matrix(pa, kVH, kH);
+            g.b = bf16_matrix(pb, kVH, kH);
             g.qkv = bf16_matrix(pqkv, gdn::kQkv, kH);
             g.z = bf16_matrix(pz, gdn::kValue, kH);
             g.out = bf16_matrix(po, kH, gdn::kValue);
@@ -2045,13 +2111,13 @@ Result<void> Core::Impl::describe_layers() {
             L.b = proj + kOffB, L.ld_b = kGdnProj;
             L.a = proj + kOffA, L.ld_a = kGdnProj;
             L.state_base = gdn_state + static_cast<size_t>(gdn_index[l]) * gfl;
-            L.state_stride = 30 * gfl;
+            L.state_stride = kGL * gfl;
             L.s16 = gdn16;
             L.stage = stage + static_cast<size_t>(gdn_index[l]) * rows_max * gdn::kRowFloats;
-            L.stage_b = L.stage + static_cast<size_t>(30) * rows_max * gdn::kRowFloats;
+            L.stage_b = L.stage + static_cast<size_t>(kGL) * rows_max * gdn::kRowFloats;
             if (gdn_log) {   // slot-major as the states: [slot][layer][row]
                 L.log = gdn_logs + static_cast<size_t>(gdn_index[l]) * gdn_log * gdn::kLogFloats;
-                L.log_stride = static_cast<size_t>(30) * gdn_log * gdn::kLogFloats;
+                L.log_stride = static_cast<size_t>(kGL) * gdn_log * gdn::kLogFloats;
             }
             L.qs = qs;
             L.out = r, L.ld_out = gdn::kValue;
@@ -2070,7 +2136,7 @@ Result<void> Core::Impl::describe_layers() {
             g.Lf = L;
             g.Lf.slots = fctl_gpu->gslot, g.Lf.max_slots = opt.slots;
             gdn.push_back(g);
-            fam_bytes[1] += (double)kGdnProj * kH * 2 + (double)kH * gdn::kValue * 2 + 8192.0 * 8 + 64 + 64 + 256 +
+            fam_bytes[1] += (double)kGdnProj * kH * 2 + (double)kH * gdn::kValue * 2 + gdn::kQkv * 8.0 + 4.0 * kVH + 256 +
                             2.0 * (gfl * 4);
         } else {
             qsa_index[l] = nq++;
@@ -2127,12 +2193,12 @@ Result<void> Core::Impl::describe_layers() {
             fam_bytes[2] += ((double)qsa::kQg + 2 * qsa::kKv + qsa::kIk) * kH * 2 + (double)kH * qsa::kOut * 2 + 1536;
         }
         // MoE (codes and scales get their moe layout in relayout())
-        GET(prouter, lname(l, "mlp.gate.weight"), 256ull * kH * 2);
+        GET(prouter, lname(l, "mlp.gate.weight"), 1ull * kern::kMoeExperts * kH * 2);
         GET(pgate, lname(l, "mlp.shared_expert_gate.weight"), 1ull * kH * 2);
-        GET(psg, lname(l, "mlp.shared_expert.gate_proj.weight"), 512ull * kH * 2);
-        GET(psu, lname(l, "mlp.shared_expert.up_proj.weight"), 512ull * kH * 2);
-        GET(psd, lname(l, "mlp.shared_expert.down_proj.weight"), 1ull * kH * 512 * 2);
-        if (static_cast<const uint8_t*>(psu) != static_cast<const uint8_t*>(psg) + 512ull * kH * 2)
+        GET(psg, lname(l, "mlp.shared_expert.gate_proj.weight"), 1ull * kern::kMoeInner * kH * 2);
+        GET(psu, lname(l, "mlp.shared_expert.up_proj.weight"), 1ull * kern::kMoeInner * kH * 2);
+        GET(psd, lname(l, "mlp.shared_expert.down_proj.weight"), 1ull * kH * kern::kMoeInner * 2);
+        if (static_cast<const uint8_t*>(psu) != static_cast<const uint8_t*>(psg) + 1ull * kern::kMoeInner * kH * 2)
             return fail("layer {}: shared expert gate_proj and up_proj are not stored back to back", l);
         const load::ExpertLayer ex = w->experts(l);
         kern::MoeLayer& M = moe[l];
@@ -2152,17 +2218,17 @@ Result<void> Core::Impl::describe_layers() {
                     return fail("prompt_k4x2: layer {} expert {}: input_scale not one value per layer", l, e);
         }
         if (k4x2 && !(M.sx > 0.f && M.sh > 0.f)) return fail("prompt_k4x2: layer {}: no expert input_scale", l);
-        fam_bytes[3] += (256.0 + 1 + 1024 + 2048.0 * 512 / 2048) * kH * 2 + 8.0 * kExpertBytes;
+        fam_bytes[3] += (kern::kMoeExperts + 1.0 + 3.0 * kern::kMoeInner) * kH * 2 + double(kEK) * kExpertBytes;
     }
     // PLE (layer c.ple_layer)
     {
         const int l = c.ple_layer;
-        GET(pk, lname(l, "ple.key_proj.weight"), 8192ull * kH * 2);
+        GET(pk, lname(l, "ple.key_proj.weight"), 1ull * kW * kH * 2);
         GET(pv, lname(l, "ple.value_proj.weight"), 1ull * kH * kH * 2);
         GET(pnk, lname(l, "ple.norm_key.weight"), kW * 2);
         GET(pnq, lname(l, "ple.norm_query.weight"), kW * 2);
         GET(pnc, lname(l, "ple.norm_conv.weight"), kW * 2);
-        GET(pconv, lname(l, "ple.conv1d.weight"), 8192ull * 4 * 2);
+        GET(pconv, lname(l, "ple.conv1d.weight"), 1ull * kW * 4 * 2);
         ple_key = bf16_matrix(pk, kW, kH);
         ple_value = bf16_matrix(pv, kH, kH);
         ple::Consts cs{};
@@ -2175,29 +2241,35 @@ Result<void> Core::Impl::describe_layers() {
         FP4_TRY(host(lname(l, "ple.ple_embedding.layer_multipliers"), cs.m, 24));
         FP4_TRY(host(lname(l, "ple.ple_embedding.ngram_heads_vocab_sizes"), cs.P, 128));
         FP4_TRY(host(lname(l, "ple.ple_embedding.ngram_heads_offsets"), cs.O, 128));
-        FP4_TRY(host(lname(l, "ple.ple_embedding.ngram_embedding.weight_scale"), &cs.scale, 4));
-        const load::Region& tbl = w->plan().regions[w->plan().ngram_region];
-        if (opt.ngram_ssd) {
-            auto ngo = NgramSsd::open(w->plan().main, w->plan().config, cs, opt.ngram_cache_mib);
-            if (!ngo) return std::unexpected(ngo.error());
-            ngram = std::move(*ngo);
-            auto sw = arena->mapped(static_cast<size_t>(kRows) * ple::kHeads * ple::kRowBytes, "mapped: n-gram staging (windows)");
-            if (!sw) return std::unexpected(sw.error());
-            stage_w = static_cast<uint8_t*>(sw->host), stage_w_dev = static_cast<const uint8_t*>(sw->dev);
-            std::memset(stage_w, 0, static_cast<size_t>(kRows) * ple::kHeads * ple::kRowBytes);
-            if (chunk_cap > 0) {
-                auto sc = arena->mapped(static_cast<size_t>(chunk_cap) * ple::kHeads * ple::kRowBytes, "mapped: n-gram staging (prompt)");
-                if (!sc) return std::unexpected(sc.error());
-                stage_c = static_cast<uint8_t*>(sc->host), stage_c_dev = static_cast<const uint8_t*>(sc->dev);
-                std::memset(stage_c, 0, static_cast<size_t>(chunk_cap) * ple::kHeads * ple::kRowBytes);
+        if constexpr (ple::kSharded) {
+            // a BF16 scale (Flash-Next), exact in f32; the shards where the file has them, mapped read-only
+            if (opt.ngram_ssd) return fail("--ngram-ssd: not for this model (its sharded table is read through a file mapping)");
+            FP4_TRY(map_ngram(l, &cs.scale));
+        } else {
+            FP4_TRY(host(lname(l, "ple.ple_embedding.ngram_embedding.weight_scale"), &cs.scale, 4));
+            const load::Region& tbl = w->plan().regions[w->plan().ngram_region];
+            if (opt.ngram_ssd) {
+                auto ngo = NgramSsd::open(w->plan().main, w->plan().config, cs, opt.ngram_cache_mib);
+                if (!ngo) return std::unexpected(ngo.error());
+                ngram = std::move(*ngo);
+                auto sw = arena->mapped(static_cast<size_t>(kRows) * ple::kHeads * ple::kRowBytes, "mapped: n-gram staging (windows)");
+                if (!sw) return std::unexpected(sw.error());
+                stage_w = static_cast<uint8_t*>(sw->host), stage_w_dev = static_cast<const uint8_t*>(sw->dev);
+                std::memset(stage_w, 0, static_cast<size_t>(kRows) * ple::kHeads * ple::kRowBytes);
+                if (chunk_cap > 0) {
+                    auto sc = arena->mapped(static_cast<size_t>(chunk_cap) * ple::kHeads * ple::kRowBytes, "mapped: n-gram staging (prompt)");
+                    if (!sc) return std::unexpected(sc.error());
+                    stage_c = static_cast<uint8_t*>(sc->host), stage_c_dev = static_cast<const uint8_t*>(sc->dev);
+                    std::memset(stage_c, 0, static_cast<size_t>(chunk_cap) * ple::kHeads * ple::kRowBytes);
+                }
+                if (opt.verbose)
+                    std::printf("n-gram table on the SSD: %d MiB page cache, %.1f GiB not pinned\n", opt.ngram_cache_mib,
+                                ple::kTableRows * ple::kRowBytes / kGiB);
+            } else if (tbl.bytes != ple::kTableRows * ple::kRowBytes) {
+                return fail("n-gram table has {} bytes", tbl.bytes);
             }
-            if (opt.verbose)
-                std::printf("n-gram table on the SSD: %d MiB page cache, %.1f GiB not pinned\n", opt.ngram_cache_mib,
-                            ple::kTableRows * ple::kRowBytes / kGiB);
-        } else if (tbl.bytes != ple::kTableRows * ple::kRowBytes) {
-            return fail("n-gram table has {} bytes", tbl.bytes);
+            ple_gather.table = static_cast<const uint8_t*>(tbl.ptr);
         }
-        ple_gather.table = static_cast<const uint8_t*>(tbl.ptr);
         ple_gather.c = cs;
         ple_gather.rows = ctl_gpu->prow;
         ple_gather.nrows = &ctl_gpu->nrows;
@@ -2215,12 +2287,12 @@ Result<void> Core::Impl::describe_layers() {
         m.ring = ring;
         m.ring_rows = ring_rows;
         m.work = ple_work;
-        fam_bytes[4] = (8192.0 + 2048) * kH * 2 + 3.0 * kW * 2 + 8192.0 * 8 + 16 * 128;
+        fam_bytes[4] = (double(kW) + kH) * kH * 2 + 3.0 * kW * 2 + kW * 8.0 + 16.0 * ple::kRowBytes;
     }
     GET(phead, "lm_head.weight", 1ull * kVocab * kH * 2);
     lm_head = phead;
     fam_bytes[5] = (double)kVocab * kH * 2;
-    fam_bytes[6] = drafter ? 2048.0 * 10240 * 2 + 5.0 * 2 * 256 * 2048 * 2 : 0;   // ring commit: fc, k, v
+    fam_bytes[6] = drafter ? double(kH) * kern::kDraftTapWidth * 2 + 5.0 * 2 * kern::kDraftKv * kH * 2 : 0;   // ring commit: fc, k, v
     GET(pemb, "model.language_model.embed_tokens.weight", 1ull * kVocab * kH * 2);
     embed = u16(pemb);
 #undef GET
@@ -2282,8 +2354,67 @@ Result<void> Core::Impl::describe_layers() {
             FP4_CUDA(kern::draft_compress(dmodel, draft_scratch, stream.get()));
         }
     }
-    if (ng != 30 || nq != qsa::kLayers) return fail("layer plan: {} GDN and {} attention layers", ng, nq);
+    if (ng != kGL || nq != qsa::kLayers) return fail("layer plan: {} GDN and {} attention layers", ng, nq);
     return {};
+}
+
+// ple::kSharded: maps the file of the n-gram shards read-only and points ple_gather at it, with each shard's offset.
+// The GPU reads the rows through the page cache (pageable memory access): a table larger than the free memory is
+// read from disk as the rows are needed, and its pages can be dropped again.
+Result<void> Core::Impl::map_ngram(int l, float* scale) {
+#ifdef _WIN32
+    (void)l, (void)scale;
+    return fail("the mapped n-gram table needs Linux");
+#else
+    if constexpr (!ple::kSharded) return {};
+    int pageable = 0;
+    FP4_CUDA(cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, 0));
+    if (!pageable) return fail("the mapped n-gram table needs a GPU that reads pageable memory");
+    const model::TensorIndex& idx = w->plan().main;
+    uint32_t file = UINT32_MAX;
+    uint64_t lo = UINT64_MAX, hi = 0;
+    [[maybe_unused]] uint64_t off[ple::kShards];   // ple::kSharded builds only (Gather::shard_off)
+    for (int k = 0; k < ple::kShards; ++k) {
+        const model::TensorInfo* t = idx.find(lname(l, std::format("ple.ple_embedding.ngram_embedding.shard_{}.weight", k)));
+        if (!t || t->bytes != ple::kShardRows * ple::kRowBytes) return fail("n-gram shard {} missing or not {} bytes", k, ple::kShardRows * ple::kRowBytes);
+        if (file != UINT32_MAX && t->file != file) return fail("n-gram shards in more than one file");
+        file = t->file, off[k] = t->offset, lo = std::min(lo, t->offset), hi = std::max(hi, t->offset + t->bytes);
+        if (t->offset % 2) return fail("n-gram shard {} at an odd file offset", k);
+    }
+    const std::filesystem::path& path = idx.files()[file];
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return fail("cannot open {}", path.string());
+    const off_t size = ::lseek(fd, 0, SEEK_END);
+    // ple's load_piece reads up to 16 bytes past a row's end when the shard is not 16-byte aligned
+    void* p = size > 0 && static_cast<uint64_t>(size) >= hi + 16 ? ::mmap(nullptr, static_cast<size_t>(size), PROT_READ, MAP_SHARED, fd, 0)
+                                                             : MAP_FAILED;
+    ::close(fd);
+    if (p == MAP_FAILED) return fail("cannot map {}", path.string());
+    ::madvise(p, static_cast<size_t>(size), MADV_RANDOM);
+    ngram_map.p = p, ngram_map.bytes = static_cast<size_t>(size);
+    // the scale: one BF16 (Flash-Next) or f32 value, in any of the main files
+    const model::TensorInfo* st = idx.find(lname(l, "ple.ple_embedding.ngram_embedding.weight_scale"));
+    if (!st || st->ndim > 1 || (st->dtype != model::DType::bf16 && st->dtype != model::DType::f32) ||
+        st->bytes != (st->dtype == model::DType::bf16 ? 2u : 4u))
+        return fail("n-gram weight_scale: missing or not one BF16 / f32 value");
+    uint8_t sb[4] = {};
+    {
+        const int sfd = ::open(idx.files()[st->file].c_str(), O_RDONLY | O_CLOEXEC);
+        const ssize_t got = sfd >= 0 ? ::pread(sfd, sb, st->bytes, static_cast<off_t>(st->offset)) : -1;
+        if (sfd >= 0) ::close(sfd);
+        if (got != static_cast<ssize_t>(st->bytes)) return fail("cannot read the n-gram weight_scale");
+    }
+    uint32_t bits = 0;
+    if (st->bytes == 2) bits = static_cast<uint32_t>(sb[0] | sb[1] << 8) << 16;
+    else std::memcpy(&bits, sb, 4);
+    *scale = std::bit_cast<float>(bits);
+    if (!(*scale > 0.f) || !std::isfinite(*scale)) return fail("n-gram weight_scale {}", *scale);
+    ple_gather.table = static_cast<const uint8_t*>(p);
+#if defined(NIBBLER_MODEL_FLASH_NEXT)
+    for (int k = 0; k < ple::kShards; ++k) ple_gather.shard_off[k] = off[k];
+#endif
+    return {};
+#endif
 }
 
 // The routed experts and the shared expert into the forms src/kern/moe reads (one copy, in place). The KV pool is
@@ -2294,7 +2425,8 @@ Result<void> Core::Impl::relayout() {
     std::vector<float> s2(3ull * E);
     for (int l = 0; l < kLayers; ++l) {
         const load::ExpertLayer ex = w->experts(l);
-        if (ex.code_stride != 1572864 || ex.scale_stride != 196608 || ex.down_codes != kern::kMoeGuCodeBytes ||
+        if (ex.code_stride != kern::kMoeGuCodeBytes + kern::kMoeDnCodeBytes ||
+            ex.scale_stride != kern::kMoeGuScaleBytes + kern::kMoeDnScaleBytes || ex.down_codes != kern::kMoeGuCodeBytes ||
             ex.down_scales != kern::kMoeGuScaleBytes)
             return fail("layer {}: unexpected expert layout of the loader", l);
         FP4_CUDA(relayout_experts(const_cast<uint8_t*>(ex.codes), const_cast<uint8_t*>(ex.scales), E, kv_pool,
@@ -2324,7 +2456,7 @@ Result<void> Core::Impl::sc5_layer(int l, const load::ExpertLayer& ex) {
     constexpr size_t E = kern::kMoeExperts;
     constexpr size_t gu_raw = kern::kMoeGuScaleBytes * E, dn_raw = kern::kMoeDnScaleBytes * E, raw = gu_raw + dn_raw;
     constexpr size_t gu_c = kern::kMoeGuSc5Bytes * E, coded = gu_c + kern::kMoeDnSc5Bytes * E;
-    constexpr int gu_tiles = 64 * static_cast<int>(E), dn_tiles = 128 * static_cast<int>(E);
+    constexpr int gu_tiles = kern::kMoeGuTiles * static_cast<int>(E), dn_tiles = kern::kMoeDnTiles * static_cast<int>(E);
     // scratch: the K3 bytes, the codes, the escape tables at their largest (every tile), the encoder's work words
     const size_t need = raw + coded + raw + (static_cast<size_t>(dn_tiles) + 4) * 4;
     if (static_cast<size_t>(kv_pages) * page_b < need) {
@@ -2344,11 +2476,11 @@ Result<void> Core::Impl::sc5_layer(int l, const load::ExpertLayer& ex) {
     FP4_CUDA(cudaMemcpyAsync(K3s, Ss, raw, cudaMemcpyDeviceToDevice, st));
     FP4_CUDA(cudaMemsetAsync(cnt, 0, 4 * sizeof(int), st));
     FP4_CUDA(kern::sc5_encode(K3s, kern::kMoeHidden, gu_tiles, Cs, Og, work, cnt, st));
-    FP4_CUDA(kern::sc5_encode(K3s + gu_raw, kern::kMoeInner, dn_tiles, Cs + gu_c, Od, work, cnt + 1, st));
+    FP4_CUDA(kern::sc5_encode(K3s + gu_raw, kern::kMoeKdn, dn_tiles, Cs + gu_c, Od, work, cnt + 1, st));
     int h[3] = {0, 0, 0};
     FP4_CUDA(cudaMemcpyAsync(h, cnt, 2 * sizeof(int), cudaMemcpyDeviceToHost, st));
     FP4_CUDA(cudaStreamSynchronize(st));
-    const size_t og = static_cast<size_t>(h[0]) * kern::kMoeHidden, od = static_cast<size_t>(h[1]) * kern::kMoeInner;
+    const size_t og = static_cast<size_t>(h[0]) * kern::kMoeHidden, od = static_cast<size_t>(h[1]) * kern::kMoeKdn;
     if (coded + og + od > raw) {   // cannot happen with these checkpoints (a few % of the tiles escape)
         sc5_note += std::format(" layer {} keeps its E4M3 scales ({} of {} gate+up tiles escape);", l, h[0], gu_tiles);
         return {};
@@ -2357,7 +2489,7 @@ Result<void> Core::Impl::sc5_layer(int l, const load::ExpertLayer& ex) {
     FP4_CUDA(cudaMemcpyAsync(Ss + coded, Og, og, cudaMemcpyDeviceToDevice, st));
     FP4_CUDA(cudaMemcpyAsync(Ss + coded + og, Od, od, cudaMemcpyDeviceToDevice, st));
     FP4_CUDA(kern::sc5_verify(Ss, Ss + coded, K3s, kern::kMoeHidden, gu_tiles, cnt + 2, st));
-    FP4_CUDA(kern::sc5_verify(Ss + gu_c, Ss + coded + og, K3s + gu_raw, kern::kMoeInner, dn_tiles, cnt + 2, st));
+    FP4_CUDA(kern::sc5_verify(Ss + gu_c, Ss + coded + og, K3s + gu_raw, kern::kMoeKdn, dn_tiles, cnt + 2, st));
     FP4_CUDA(cudaMemcpyAsync(h + 2, cnt + 2, sizeof(int), cudaMemcpyDeviceToHost, st));
     FP4_CUDA(cudaStreamSynchronize(st));
     if (h[2] != 0) {   // a bug: the E4M3 bytes back, the layer stays as loaded
@@ -2823,8 +2955,8 @@ Result<void> Core::Impl::convert_stage2() {
         };
         for (const GdnLayer& g : gdn) {
             if (has("gdn.ab")) {
-                FP4_TRY(fake(g.a.w, 0, 32, kH));
-                FP4_TRY(fake(g.b.w, 0, 32, kH));
+                FP4_TRY(fake(g.a.w, 0, kVH, kH));
+                FP4_TRY(fake(g.b.w, 0, kVH, kH));
             }
             if (has("gdn.qkvz")) {
                 FP4_TRY(fake(g.qkv.w, 0, gdn::kQkv, kH));
@@ -2880,8 +3012,8 @@ Result<void> Core::Impl::convert_stage2() {
                     const std::string na = lname(l, "linear_attn.in_proj_a"), nb = lname(l, "linear_attn.in_proj_b");
                     const bool ab = w4_index && w4_index->find(na + ".weight") && w4_index->find(nb + ".weight");
                     std::vector<W4Part> parts;
-                    if (ab) parts = {{na, 32}, {nb, 32}};
-                    else parts = {{"", 64}};
+                    if (ab) parts = {{na, kVH}, {nb, kVH}};
+                    else parts = {{"", 2 * kVH}};
                     parts.push_back({lname(l, "linear_attn.in_proj_qkv"), gdn::kQkv});
                     parts.push_back({lname(l, "linear_attn.in_proj_z"), gdn::kValue});
                     if (prompt_k8) FP4_TRY(both(g.in, &g.in, &g.in8, parts));   // in8: prompt chunks only
@@ -2992,11 +3124,13 @@ Result<void> Core::Impl::convert_stage2() {
         for (int l = 0; l < kLayers; ++l) {
             if (!(mask_shared >> l & 1)) continue;
             kern::MoeLayer& M = moe[l];
-            const double mk = 1024.0 * kH + static_cast<double>(kH) * kern::kMoeInner;
+            constexpr int kShGu = 2 * kern::kMoeInner;   // gate + up rows, interleaved (1,024 for Qwen4)
+            const double mk = static_cast<double>(kShGu) * kH + static_cast<double>(kH) * kern::kMoeInner;
             if (w4 && !w4_skip("shared", l)) {   // dense_w4: NVFP4 instead of K8, gate/up rows interleaved like the
                                                  // relayout (src/kern/moe README "Shared expert as NVFP4"); K-plans 8, 2
-                FP4_TRY(convert_w4(bf16_matrix(M.sh_gu, 1024, kH), &M.sh_gu4,
-                                   {{lname(l, "mlp.shared_expert.gate_proj"), 512}, {lname(l, "mlp.shared_expert.up_proj"), 512}},
+                FP4_TRY(convert_w4(bf16_matrix(M.sh_gu, kShGu, kH), &M.sh_gu4,
+                                   {{lname(l, "mlp.shared_expert.gate_proj"), kern::kMoeInner},
+                                    {lname(l, "mlp.shared_expert.up_proj"), kern::kMoeInner}},
                                    true));
                 FP4_TRY(convert_w4(bf16_matrix(M.sh_down, kH, kern::kMoeInner), &M.sh_dn4,
                                    {{lname(l, "mlp.shared_expert.down_proj"), kH}}));
@@ -3006,10 +3140,10 @@ Result<void> Core::Impl::convert_stage2() {
                 continue;
             }
             w4_kept += 2 * w4;   // gate+up and down
-            FP4_TRY(convert(bf16_matrix(M.sh_gu, 1024, kH), &M.sh_gu8));
+            FP4_TRY(convert(bf16_matrix(M.sh_gu, kShGu, kH), &M.sh_gu8));
             FP4_TRY(convert(bf16_matrix(M.sh_down, kH, kern::kMoeInner), &M.sh_dn8));
             M.sh_gu8.chains = pl.sh_gu, M.sh_dn8.chains = pl.sh_down;
-            fam_bytes[3] -= mk - 4.0 * (1024 + kH);
+            fam_bytes[3] -= mk - 4.0 * (kShGu + kH);
         }
     }
     if (stage2g & kStageMoeY)   // y as f16 in every layer, decode and prompt paths alike (MoeLayer::yfmt)
@@ -3209,8 +3343,11 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
             FP4_TRY(tap({Wv, taps.w_attn + 4 * l, 4}, l == 0 ? TapPiece{R, taps.stream0, kW} : TapPiece{}));
         }
         if (cut_taps && l == cut_tap) FP4_CUDA(tap_rows(X, cut_taps, kH, nlive, rows, nullptr, rows, s));
-        if (with_drafter && tap_k < 5 && l == kern::kDraftTapLayers[tap_k]) {   // DFlash 2 tap k: `mixed` of this read
-            if (dmodel.nvfp4) FP4_CUDA(tap_rows(X, reinterpret_cast<uint16_t*>(dtaps) + tap_k * kH, kTapLd, nlive, rows, nullptr, rows, s));
+        if (with_drafter && tap_k < 5 && l == tap_at(tap_k)) {   // DFlash 2 tap k: `mixed` of this read (or the streams)
+            if constexpr (kern::kDraftTapAfter) {
+                if (dmodel.nvfp4) FP4_CUDA(tap_mean(R, reinterpret_cast<uint16_t*>(dtaps) + tap_k * kH, kTapLd, nlive, rows, nullptr, rows, s));
+                else FP4_CUDA(tap_mean(R, dtaps + tap_k * kH, kTapLd, nlive, rows, nullptr, rows, s));
+            } else if (dmodel.nvfp4) FP4_CUDA(tap_rows(X, reinterpret_cast<uint16_t*>(dtaps) + tap_k * kH, kTapLd, nlive, rows, nullptr, rows, s));
             else FP4_CUDA(tap_rows(X, dtaps + tap_k * kH, kTapLd, nlive, rows, nullptr, rows, s));
             count(6, 1);
             ++tap_k;
@@ -3250,23 +3387,23 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
         if (debug) FP4_TRY(tap({Wv, taps.w_mlp + 4 * l, 4}));
         if (fam & kMoe) {
             kern::MoeLayer M = moe[l];
-            if (debug) M.force = force_dev + 8 * l;
+            if (debug) M.force = force_dev + kEK * l;
             if (many) {   // moe_prompt equals moe() per row (src/kern/moe README); no route copy (the model view skips wide rounds)
                 FP4_CUDA(kern::moe_prompt(M, X, kH, Y, kH, rows, nlive, moe_ps, s));
                 count(3, 8);
             } else {
-                if (full && !debug) M.route = route_dev + 8 * l, M.route_ld = kLayers * 8;   // [row][layer][rank]
+                if (full && !debug) M.route = route_dev + kEK * l, M.route_ld = kLayers * kEK;   // [row][layer][rank]
                 FP4_CUDA(kern::moe(M, X, kH, Y, kH, rows, nlive, moe_s, s));
                 count(3, moe_s.a8x ? 8 : 4);   // start (router + top-k + shared gate+up), routed gate+up, down, shared down
             }
             if (xstat_dev && full && !debug && !many)
-                FP4_TRY(tap({reinterpret_cast<const float*>(moe_s.idx), reinterpret_cast<float*>(xstat_dev) + l * kMaxWindow * 8,
-                             rows * 8}));
+                FP4_TRY(tap({reinterpret_cast<const float*>(moe_s.idx), reinterpret_cast<float*>(xstat_dev) + l * kMaxWindow * kEK,
+                             rows * kEK}));
         }
         if (debug) {
             FP4_TRY(tap({R, taps.R + static_cast<size_t>(l) * kW, kW}, {Y, taps.Y + static_cast<size_t>(l) * kH, kH},
-                        {moe_s.w, taps.wts + 8 * l, 8}));
-            FP4_TRY(tap({reinterpret_cast<const float*>(moe_s.idx), taps.idx + 8 * l, 8}));
+                        {moe_s.w, taps.wts + kEK * l, kEK}));
+            FP4_TRY(tap({reinterpret_cast<const float*>(moe_s.idx), taps.idx + kEK * l, kEK}));
         }
         if (l == 0 && (fam & kPle)) {
             ple::Gather g = ple_gather;
@@ -3516,7 +3653,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         return gpu::check(hess_accum(x ? x : cx16, K, K, nlive, rows, hess[i].H, hess_n + i, s), "hess_accum");
     };
     int tap_k = 0;
-    while (tap_k < 5 && kern::kDraftTapLayers[tap_k] < l0) ++tap_k;
+    while (tap_k < 5 && tap_at(tap_k) < l0) ++tap_k;
     auto nvfp4 = [&](const kern::ProdMatrix& m, const kern::K8Matrix& m8) {
         return m.fmt == kern::WFmt::nvfp4 && !(pk8 && m8.w);
     };
@@ -3529,7 +3666,8 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
     // NIBBLER_W4_HESS collects (hacc reads u, xb and hs).
     const bool tail_dead = dead_tail && !score && l1 == kLayers && hess.empty();
     for (int l = l0; l < l1; ++l) {
-        const bool tap = drafter && tap_k < 5 && l == kern::kDraftTapLayers[tap_k];
+        const bool tap = drafter && tap_k < 5 && l == tap_at(tap_k) && !kern::kDraftTapAfter;
+        const bool tap_mean_here = drafter && tap_k < 5 && l == tap_at(tap_k) && kern::kDraftTapAfter;
         // dense_w4: the NVFP4 in-projections read f16 rows: a GDN layer's only product is in_proj (f16 into cx16, no
         // bf16 rows); an attention layer's q / k (NVFP4) read f16 rows in the MoE scratch's xh (free until the MLP
         // read), its v / index key (BF16 or K8) the bf16 rows in cx16
@@ -3542,6 +3680,14 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         FP4_TRY(hc_read(hc_attn[l], l == 0 ? hc::Source::kEmbed : l == 1 ? hc::Source::kStreams : hc::Source::kFold, tap,
                         xb, xh));
         FP4_TRY(hacc(l, 0, kH));
+        if (tap_mean_here) {   // Flash-Next: the streams after layer l - 1 (folded by this read into cR)
+            if (dmodel.nvfp4)
+                FP4_CUDA(tap_mean(cR, reinterpret_cast<uint16_t*>(taps_ring) + tap_k * kH, kTapLd, nlive, rows,
+                                  &cctl_gpu->tap_off, kRingTapRows, s));
+            else
+                FP4_CUDA(tap_mean(cR, taps_ring + tap_k * kH, kTapLd, nlive, rows, &cctl_gpu->tap_off, kRingTapRows, s));
+            ++tap_k;
+        }
         if (tap) {
             if (dmodel.nvfp4)
                 FP4_CUDA(tap_rows(cX, reinterpret_cast<uint16_t*>(taps_ring) + tap_k * kH, kTapLd, nlive, rows,
@@ -3665,10 +3811,10 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         FP4_TRY(hacc(l, 2, kH, moe_ps.xb));
         if (score) {   // score mode (A7): routing given per row (or its own), the experts used recorded
             kern::MoeLayer M = moe[l];
-            M.force = sio_dev.force + static_cast<size_t>(l) * chunk_cap * 8;
+            M.force = sio_dev.force + static_cast<size_t>(l) * chunk_cap * kEK;
             M.a4 = k4x2 && pk8;
             FP4_CUDA(kern::moe_prompt(M, moe_ps.xb, moe_ps.xh, kH, cY, kH, rows, nlive, moe_ps, s));
-            FP4_CUDA(copy_words(moe_ps.idx, sio_dev.experts + static_cast<size_t>(l) * chunk_cap * 8, rows * 8, s));
+            FP4_CUDA(copy_words(moe_ps.idx, sio_dev.experts + static_cast<size_t>(l) * chunk_cap * kEK, rows * kEK, s));
         } else {
             kern::MoeLayer M = moe[l];
             M.a4 = k4x2 && pk8;   // prompt_k4x2: the K8 chunks only (README "k4x2 routed experts in K8 prompt chunks")
@@ -3696,7 +3842,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         // commit below changes it (the GDN states were stored by gdn::chunk)
         if (stage_snap && !score)
             FP4_CUDA(snapshot_tail(&cctl_gpu->snap, &cctl_gpu->qslot[0].pos0, &cctl_gpu->qslot[0].state, tail, crwin,
-                               qsa::scratch_rwin(chunk_cap), stage_snap + static_cast<size_t>(30) * gfl, s));
+                               qsa::scratch_rwin(chunk_cap), stage_snap + static_cast<size_t>(kGL) * gfl, s));
         qsa::Commit cm{cctl_gpu->qslot, 1, tail, crwin, qsa::scratch_rwin(chunk_cap)};
         cm.kv8 = kv8;
         FP4_CUDA(qsa::commit(cm, s));
@@ -4298,14 +4444,14 @@ Result<void> Core::Impl::job_run(int parts, int* read, bool* finished) {
 Result<void> Core::Impl::do_score(int s, std::span<const int32_t> tokens, std::span<const int32_t> gather,
                                   std::span<const uint8_t> force, ScoreRows* out, const MediaPlan* media) {
     if (!opt.score) return fail("the core was opened without score mode");
-    const size_t n = tokens.size(), K = kScoreTop, E = static_cast<size_t>(kLayers) * 8, C = static_cast<size_t>(chunk_cap);
+    const size_t n = tokens.size(), K = kScoreTop, E = static_cast<size_t>(kLayers) * kEK, C = static_cast<size_t>(chunk_cap);
     if (!gather.empty() && gather.size() != n * K) return fail("score: {} gather ids for {} positions", gather.size(), n);
     if (!force.empty() && force.size() != n * E) return fail("score: {} forced experts for {} positions", force.size(), n);
     FP4_TRY(job_start(s, tokens, -1, media));
     out->top_id.assign(n * K, 0), out->top_lp.assign(n * K, 0), out->rest.assign(n, 0), out->next_lp.assign(n, 0);
     out->gather_lp.assign(gather.empty() ? 0 : n * K, 0), out->gather_rest.assign(gather.empty() ? 0 : n, 0);
     out->experts.assign(n * E, 0);
-    std::memset(sio.force, 0xFF, kLayers * C * 8 * 4);   // free routing unless given
+    std::memset(sio.force, 0xFF, kLayers * C * kEK * 4);   // free routing unless given
     while (job.i < static_cast<int>(n)) {
         if (auto e = job_fill_chunk(chunk_cap); !e) {
             job.slot = -1;
@@ -4320,9 +4466,9 @@ Result<void> Core::Impl::do_score(int s, std::span<const int32_t> tokens, std::s
         if (!force.empty())
             for (int j = 0; j < c; ++j)
                 for (size_t l = 0; l < static_cast<size_t>(kLayers); ++l)
-                    for (int ek = 0; ek < 8; ++ek)
-                        sio.force[(l * C + static_cast<size_t>(j)) * 8 + static_cast<size_t>(ek)] =
-                            force[(static_cast<size_t>(i0 + j)) * E + l * 8 + static_cast<size_t>(ek)];
+                    for (int ek = 0; ek < kEK; ++ek)
+                        sio.force[(l * C + static_cast<size_t>(j)) * kEK + static_cast<size_t>(ek)] =
+                            force[(static_cast<size_t>(i0 + j)) * E + l * kEK + static_cast<size_t>(ek)];
         if (auto e = launch(g_score[job.b], kChunkTimeoutMs); !e) {
             job.slot = -1;
             return e;
@@ -4344,9 +4490,9 @@ Result<void> Core::Impl::do_score(int s, std::span<const int32_t> tokens, std::s
         }
         for (int j = 0; j < c; ++j)
             for (size_t l = 0; l < static_cast<size_t>(kLayers); ++l)
-                for (int ek = 0; ek < 8; ++ek)
-                    out->experts[(o + static_cast<size_t>(j)) * E + l * 8 + static_cast<size_t>(ek)] =
-                        static_cast<uint8_t>(sio.experts[(l * C + static_cast<size_t>(j)) * 8 + static_cast<size_t>(ek)]);
+                for (int ek = 0; ek < kEK; ++ek)
+                    out->experts[(o + static_cast<size_t>(j)) * E + l * kEK + static_cast<size_t>(ek)] =
+                        static_cast<uint8_t>(sio.experts[(l * C + static_cast<size_t>(j)) * kEK + static_cast<size_t>(ek)]);
         job_end_chunk();
     }
     auto e = job_ring();
@@ -4362,7 +4508,7 @@ Result<void> Core::Impl::do_snapshot_save(int s, int e) {
     if (job.slot == s && job.part != 0) return fail("slot {} is in the middle of a prompt chunk", s);
     FP4_TRY(flush(s));
     const SlotState& st = slot[s];
-    FP4_TRY(snap_copy(s, e, gdn_state + static_cast<size_t>(s) * 30 * gfl,
+    FP4_TRY(snap_copy(s, e, gdn_state + static_cast<size_t>(s) * kGL * gfl,
                       tail + static_cast<size_t>(s) * qsa::kTailFloats));
     snap_info[static_cast<size_t>(e)] = SnapshotInfo{true, st.pos, st.prev1, st.prev2, st.delta, st.media_end};
     return {};
@@ -4377,7 +4523,7 @@ Result<void> Core::Impl::do_snapshot_save_staged(int s, int e) {
     if (e < 0 || e >= opt.snapshots) return fail("snapshot entry {} out of range", e);
     if (!staged.valid || staged.slot != s || slot[s].pos != staged.end || job.slot >= 0)
         return fail("slot {} has no snapshot taken inside its last read", s);
-    FP4_TRY(snap_copy(s, e, stage_snap, stage_snap + static_cast<size_t>(30) * gfl));
+    FP4_TRY(snap_copy(s, e, stage_snap, stage_snap + static_cast<size_t>(kGL) * gfl));
     const Staged& g = staged;
     snap_info[static_cast<size_t>(e)] = SnapshotInfo{true, g.pos, g.prev1, g.prev2, g.delta, g.media_end};
     staged.valid = false;
@@ -4388,7 +4534,7 @@ Result<void> Core::Impl::do_snapshot_save_staged(int s, int e) {
 Result<void> Core::Impl::snap_copy(int s, int e, const float* gdn_src, const float* tail_src) {
     cudaStream_t cs = stream.get();
     uint8_t* dst = snap_pool + static_cast<size_t>(e) * snap_bytes;
-    FP4_CUDA(cudaMemcpyAsync(dst, gdn_src, 30 * (gfl * 4), cudaMemcpyDefault, cs));
+    FP4_CUDA(cudaMemcpyAsync(dst, gdn_src, kGL * (gfl * 4), cudaMemcpyDefault, cs));
     FP4_CUDA(cudaMemcpyAsync(dst + snap_off_tail, tail_src, qsa::kTailFloats * 4, cudaMemcpyDefault, cs));
     FP4_CUDA(cudaMemcpyAsync(dst + snap_off_ple, ring + static_cast<size_t>(s) * ring_rows * kW,
                              static_cast<size_t>(ring_rows) * kW * 4, cudaMemcpyDefault, cs));
@@ -4419,7 +4565,7 @@ Result<void> Core::Impl::do_resume(int s, int e, std::span<const int32_t> histor
     SlotState& st = slot[s];
     cudaStream_t cs = stream.get();
     const uint8_t* src = snap_pool + static_cast<size_t>(e) * snap_bytes;
-    FP4_CUDA(cudaMemcpyAsync(gdn_state + static_cast<size_t>(s) * 30 * gfl, src, 30 * (gfl * 4),
+    FP4_CUDA(cudaMemcpyAsync(gdn_state + static_cast<size_t>(s) * kGL * gfl, src, kGL * (gfl * 4),
                              cudaMemcpyDefault, cs));
     FP4_CUDA(cudaMemcpyAsync(tail + static_cast<size_t>(s) * qsa::kTailFloats, src + snap_off_tail, qsa::kTailFloats * 4,
                              cudaMemcpyDefault, cs));
@@ -4556,7 +4702,7 @@ Result<void> Core::Impl::do_reset(int s) {
     SlotState& st = slot[s];
     for (int p : st.pages) release_page(p);
     st = SlotState{};
-    FP4_CUDA(cudaMemsetAsync(gdn_state + static_cast<size_t>(s) * 30 * gfl, 0, 30 * (gfl * 4),
+    FP4_CUDA(cudaMemsetAsync(gdn_state + static_cast<size_t>(s) * kGL * gfl, 0, kGL * (gfl * 4),
                              stream.get()));
     if (drafter) FP4_CUDA(kern::draft_rings_clear(rings, s, stream.get()));
     if (dmodel.extra) extra_host[static_cast<size_t>(rings.count) * kern::kDraftExtra + s] = 0;
@@ -4652,7 +4798,7 @@ Result<void> Core::Impl::do_fingerprint(int s, Fingerprint* out) {
     const SlotState& st = slot[s];
     cudaStream_t cs = stream.get();
     FP4_CUDA(cudaMemsetAsync(hash_acc, 0, 64, cs));
-    FP4_CUDA(hash_add(gdn_state + static_cast<size_t>(s) * 30 * gfl, 30 * gfl, 0, hash_acc + 0, cs));
+    FP4_CUDA(hash_add(gdn_state + static_cast<size_t>(s) * kGL * gfl, kGL * gfl, 0, hash_acc + 0, cs));
     // TAIL: only the entries of the open group's committed positions 4 floor(pos/4) .. pos-1 mean anything
     for (int l = 0; l < qsa::kLayers; ++l)
         for (int p = st.pos & ~3; p < st.pos; ++p)
@@ -4944,6 +5090,10 @@ unsigned stage2_from_env() {
 }
 
 unsigned serve_stage2() {
+    // other geometries: the forms built for them (hc e4m3: src/kern/hc generic.cu); the K8 shared expert and the
+    // 8-bit MoE forms are tied to Qwen4's shapes
+    if constexpr (!hc::kTuned)
+        return kStageGdn | kStageAttnQ | kStageAttnK | kStageAttnO | kStageMoeY | kStageHead | kStageHc | kStageDenseW4;
     unsigned m = kStageServe;
     if (const char* e = std::getenv("NIBBLER_KV8"); e && *e) m = e[0] == '0' ? m & ~kStageKv8 : m | kStageKv8;
     return m;
@@ -5152,8 +5302,8 @@ bool Core::save_state(int slot, std::string* error) {
     if (auto f = m.flush(slot); !f) return fail_out(f.error(), error);
     const Impl::SlotState& st = m.slot[slot];
     cudaStream_t s = m.stream.get();
-    const size_t gs = static_cast<size_t>(slot) * 30 * m.gfl, ts = static_cast<size_t>(slot) * qsa::kTailFloats;
-    auto r = gpu::check(cudaMemcpyAsync(m.snap_gdn + gs, m.gdn_state + gs, 30 * (m.gfl * 4), cudaMemcpyDeviceToDevice, s),
+    const size_t gs = static_cast<size_t>(slot) * kGL * m.gfl, ts = static_cast<size_t>(slot) * qsa::kTailFloats;
+    auto r = gpu::check(cudaMemcpyAsync(m.snap_gdn + gs, m.gdn_state + gs, kGL * (m.gfl * 4), cudaMemcpyDeviceToDevice, s),
                         "saving the state");
     if (r) r = gpu::check(cudaMemcpyAsync(m.snap_tail + ts, m.tail + ts, qsa::kTailFloats * 4, cudaMemcpyDeviceToDevice, s),
                           "saving the TAIL");
@@ -5169,8 +5319,8 @@ bool Core::restore_state(int slot, std::string* error) {
     if (slot < 0 || slot >= m.opt.slots || !m.saved[slot].valid) return fail_out(Error{"no saved state for this slot"}, error);
     Impl::SlotState& st = m.slot[slot];
     cudaStream_t s = m.stream.get();
-    const size_t gs = static_cast<size_t>(slot) * 30 * m.gfl, ts = static_cast<size_t>(slot) * qsa::kTailFloats;
-    auto r = gpu::check(cudaMemcpyAsync(m.gdn_state + gs, m.snap_gdn + gs, 30 * (m.gfl * 4), cudaMemcpyDeviceToDevice, s),
+    const size_t gs = static_cast<size_t>(slot) * kGL * m.gfl, ts = static_cast<size_t>(slot) * qsa::kTailFloats;
+    auto r = gpu::check(cudaMemcpyAsync(m.gdn_state + gs, m.snap_gdn + gs, kGL * (m.gfl * 4), cudaMemcpyDeviceToDevice, s),
                         "restoring the state");
     if (r) r = gpu::check(cudaMemcpyAsync(m.tail + ts, m.snap_tail + ts, qsa::kTailFloats * 4, cudaMemcpyDeviceToDevice, s),
                           "restoring the TAIL");
@@ -5238,7 +5388,7 @@ bool Core::draft_lattice(int s, int32_t* cand, float* lattice, std::string* erro
 bool Core::step_debug(int slot, int token, const int* force, StepResult* out, DebugResult* dbg, std::string* error) {
     Impl& m = *impl_;
     if (!m.opt.debug) return fail_out(Error{"the core was opened without debug"}, error);
-    for (int i = 0; i < kLayers * 8; ++i) m.force_host[i] = force ? force[i] : -1;
+    for (int i = 0; i < kLayers * kEK; ++i) m.force_host[i] = force ? force[i] : -1;
     const int32_t t = token;
     const WindowIn wi{slot, std::span<const int32_t>(&t, 1)};
     WindowOut wo[1];
@@ -5246,9 +5396,9 @@ bool Core::step_debug(int slot, int token, const int* force, StepResult* out, De
     if (out) m.read_row(0, out);
     if (!dbg) return true;
     std::vector<float> R(static_cast<size_t>(kLayers) * kW), Y(static_cast<size_t>(kLayers) * kH), wa(kLayers * 4),
-        wm(kLayers * 4), idx(kLayers * 8);
-    dbg->streams.assign(41ull * kW, 0.f);
-    dbg->weights.assign(kLayers * 8, 0.f);
+        wm(kLayers * 4), idx(kLayers * kEK);
+    dbg->streams.assign((kLayers + 1ull) * kW, 0.f);
+    dbg->weights.assign(kLayers * kEK, 0.f);
     dbg->h.assign(kH, 0.f);
     auto get = [&](void* dst, const void* src, size_t bytes) {
         return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, m.stream.get());
@@ -5271,7 +5421,8 @@ bool Core::step_debug(int slot, int token, const int* force, StepResult* out, De
                 const size_t i = static_cast<size_t>(c) * kH + d;
                 dbg->streams[(l + 1ull) * kW + i] = std::fmaf(wm[4 * l + c], Y[static_cast<size_t>(l) * kH + d], R[static_cast<size_t>(l) * kW + i]);
             }
-    dbg->experts.resize(kLayers * 8);
+    dbg->mlp_R = R, dbg->mlp_y = Y;
+    dbg->experts.resize(kLayers * kEK);
     std::memcpy(dbg->experts.data(), idx.data(), idx.size() * 4);
     dbg->inject.resize(kLayers * 8);
     for (int l = 0; l < kLayers; ++l)

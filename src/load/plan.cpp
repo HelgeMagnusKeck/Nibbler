@@ -119,10 +119,12 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
 
     const model::TextConfig& c = p.config;
     const int64_t H = c.hidden, I = c.moe_intermediate, E = c.experts, L = c.layers;
-    if (H % 256 || I % 256 || H <= 0 || I <= 0 || E <= 0 || L <= 0)
-        return fail("config: hidden {} and moe_intermediate {} must be multiples of 256", H, I);
-    const uint64_t code_bytes = static_cast<uint64_t>(3 * I * H / 2);     // gate + up + down codes of one expert
-    const uint64_t scale_bytes = static_cast<uint64_t>(3 * I * H / 16);
+    if (H % 256 || I % 64 || H <= 0 || I <= 0 || E <= 0 || L <= 0)
+        return fail("config: hidden {} must be a multiple of 256 and moe_intermediate {} of 64", H, I);
+    // down's K as placed: I rounded up to 256 (load::fp4_cols; Qwen4 512 as is, Flash-Next 640 -> 768)
+    const int64_t Id = (I + 255) / 256 * 256;
+    const uint64_t code_bytes = static_cast<uint64_t>((2 * I + Id) * H / 2);     // gate + up + down codes of one expert
+    const uint64_t scale_bytes = static_cast<uint64_t>((2 * I + Id) * H / 16);
 
     const uint32_t dense = add_region(p, "weights: dense (BF16 as stored)", Where::device, 0);
     p.expert_codes = add_region(p, "weights: expert codes (fragment order)", Where::device, L * E * code_bytes);
@@ -144,9 +146,13 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
     for (size_t i = 0; i < p.main.tensors().size(); ++i) {
         const model::TensorInfo& t = p.main.tensors()[i];
         Placed& pl = p.main_placed[i];
-        if (t.offset % 4 || t.bytes % 4) return fail("tensor {} is not 4-byte aligned in its file", t.name);
         const std::string_view n = t.name;
         if (n.starts_with("model.visual.") || n.starts_with("mtp.")) continue;
+        // ngram_mmap: the table's scale (BF16 in some checkpoints, 2 bytes) is read from the mapped file, not placed
+        if (options.ngram_mmap && n == std::format("model.language_model.layers.{}.ple.ple_embedding.ngram_embedding.weight_scale", c.ple_layer))
+            continue;
+        const bool mapped_shard = options.ngram_mmap && n.find(".ngram_embedding.shard_") != std::string_view::npos;
+        if (!mapped_shard && (t.offset % 4 || t.bytes % 4)) return fail("tensor {} is not 4-byte aligned in its file", t.name);
         int layer, expert, proj, kind;
         if (n == "model.language_model.embed_tokens.weight") {
             if (!is_shape(t, model::DType::bf16, {c.vocab, H})) return fail("{} is {} {}", n, model::dtype_name(t.dtype), t.shape_text());
@@ -160,7 +166,8 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
             if (shard_bytes < 0) shard_bytes = static_cast<int64_t>(t.bytes);
             if (static_cast<int64_t>(t.bytes) != shard_bytes) return fail("n-gram shards differ in size ({})", n);
             // --ngram-ssd: the table stays in the files (src/engine/ngram_ssd.h reads its rows); nothing is placed
-            if (!options.skip_ngram) pl = {p.ngram_region, static_cast<uint64_t>(k) * t.bytes, tw, Layout::as_stored, 0};
+            if (!options.skip_ngram)
+                pl = {p.ngram_region, static_cast<uint64_t>(k) * t.bytes, options.ngram_mmap ? Where::skip : tw, Layout::as_stored, 0};
             ++shards;
         } else if (parse_expert(n, layer, expert, proj, kind)) {
             if (layer < 0 || layer >= L || expert < 0 || expert >= E) return fail("expert tensor out of range: {}", n);
@@ -170,10 +177,12 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
             bool ok = false;
             if (kind == 0) {
                 ok = is_shape(t, model::DType::u8, {R, K / 2});
-                pl = {p.expert_codes, e * code_bytes + mat / 2, Where::device, Layout::fp4_codes, static_cast<uint32_t>(K)};
+                pl = {p.expert_codes, e * code_bytes + mat / 2, Where::device, Layout::fp4_codes,
+                      fp4_cols(static_cast<uint32_t>(K), static_cast<uint32_t>(proj == 2 ? Id : K))};
             } else if (kind == 1) {
                 ok = is_shape(t, model::DType::f8_e4m3, {R, K / 16});
-                pl = {p.expert_scales, e * scale_bytes + mat / 16, Where::device, Layout::fp4_scales, static_cast<uint32_t>(K)};
+                pl = {p.expert_scales, e * scale_bytes + mat / 16, Where::device, Layout::fp4_scales,
+                      fp4_cols(static_cast<uint32_t>(K), static_cast<uint32_t>(proj == 2 ? Id : K))};
             } else {
                 ok = t.dtype == model::DType::f32 && t.ndim == 0;
                 pl = {kind == 2 ? p.expert_scale2 : p.expert_input_scale, (e * 3 + proj) * 4, Where::device, Layout::as_stored, 0};
@@ -190,7 +199,8 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
     }
     if (p.regions[p.embedding_region].bytes == 0) return fail("the checkpoint has no embed_tokens");
     if (shards != c.split_ngram_parts) return fail("{} n-gram shards found, config says {}", shards, c.split_ngram_parts);
-    if (!options.skip_ngram) p.regions[p.ngram_region].bytes = static_cast<uint64_t>(shards) * static_cast<uint64_t>(shard_bytes);
+    if (!options.skip_ngram)
+        p.regions[p.ngram_region].bytes = options.ngram_mmap ? 0 : static_cast<uint64_t>(shards) * static_cast<uint64_t>(shard_bytes);
     for (size_t i = 0; i < filled.size(); ++i)
         if (!filled[i]) return fail("expert tensor missing: layer {} expert {} matrix {} kind {}", i / 12 / E, i / 12 % E, i / 4 % 3, i % 4);
 

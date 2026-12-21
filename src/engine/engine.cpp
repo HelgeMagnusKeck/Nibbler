@@ -28,6 +28,7 @@
 #include "src/engine/batch.h"
 #include "src/engine/cache.h"
 #include "src/engine/core.h"
+#include "src/model/geometry.h"
 #include "src/engine/generate.h"
 #include "src/gpu/gpu.h"
 #include "src/json/writer.h"
@@ -130,7 +131,8 @@ engine::CoreOptions core_options(const Settings& s) {
         o.snap_stride = e && *e ? std::max(0, std::atoi(e)) : kDefaultSnapStride;
     }
     o.chunk_parts = o.slots > 1;
-    o.multi_draft = o.slots > 1;
+    o.drafter = geom::G::has_dflash;   // models without a DFlash 2 drafter: prompt-lookup drafts only
+    o.multi_draft = o.slots > 1 && o.drafter;
     o.block_verify = s.block_verify;   // lever 67: exact, off by default
     // Ultra mode (README "Ultra mode"): the master switch with its defaults, each tuning -1 = default, 0 = off
     if (s.ultra) {
