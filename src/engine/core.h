@@ -125,9 +125,9 @@ inline constexpr unsigned kStageDefault = kStageHead;
 // inside the agreed quality budget (the user's decision). kv8 stays opt-in. Since branch pr-w4def also dense_w4 (the
 // calibrated NVFP4 dense matrices, with the default skip list; off when its side file is missing or wrong).
 // Desktop app idea (not implemented): toggle these groups and the NIBBLER_* forms from a small UI.
-// kv8 in that set: the one line to flip once kv8 is chosen for serving (2026-12-16: its prompt kernel was rebuilt,
-// src/kern/qsa README "prompt_sel8"; measure reading and the short-context decode first). Without the flip,
-// NIBBLER_KV8=1 adds it for one start (serve_stage2).
+// kv8 in that set: the one line to flip to make kv8 the core's own default too. The server has added it since
+// 2026-12-20 (engine.cpp core_options, Settings::kv8, docs/LEVERS.md 40); this stays false so nibbler-run and the
+// tests keep their stored forms. NIBBLER_KV8=1 / 0 adds or drops it for one start (serve_stage2).
 inline constexpr bool kServeKv8 = false;
 inline constexpr unsigned kStageServe = kStageGdn | kStageHc | kStageHead | kStageAttnQ | kStageAttnK | kStageAttnO |
                                         kStageShared | kStageMoeY | kStageDenseA8 | kStageMoeA8 | kStageDenseW4 |
@@ -161,6 +161,9 @@ struct CoreOptions {
     std::string model_dir = model::dev_model_dir();
     std::string drafter_dir = model::dev_drafter_dir();
     std::string w4_file = model::dev_w4_file();   // the dense_w4 side file; NIBBLER_W4_FILE overrides it (w4_open)
+    bool w4_off = false;            // dense_w4 off on purpose (the server's --no-w4): w4_open neither opens nor hashes
+                                    // the side file and gives one plain line instead of the missing file's WARNING;
+                                    // wins over w4_file and NIBBLER_W4_FILE
     int slots = 2;                  // sequences with their own state (GDN 66 MB, PLE ring 1 MB, TAIL 20 KB each)
     int max_context = 131072;       // per slot, multiple of 256
     double kv_gib = 4.0;            // KV page pool shared by the slots (21,760 B per token, kv8 11,680; >= 0.45 GiB);
@@ -411,6 +414,8 @@ struct MemoryReport {
     double pinned_tables = 0, pinned_snapshots = 0, pinned_buffers = 0, pinned_host = 0;
     int kv_tokens = 0;              // the KV pool's tokens (all slots together)
     int max_context = 0, slots = 0;
+    bool dense_w4 = false;          // dense_w4 would be on (a side file found; its hash is checked only at a start;
+                                    // false with CoreOptions::w4_off, without the file or a stage set without it)
 };
 
 class Core {
