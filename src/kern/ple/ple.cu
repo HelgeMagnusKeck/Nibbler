@@ -78,13 +78,17 @@ __global__ void __launch_bounds__(kGatherThreads) gather_kernel(const Gather a, 
     pdl_trigger();
     fill_lut(lut, a.c.scale);
     __syncthreads();
-    pdl_wait();
+    // All of it before the wait (lever 6): the rows, their count and the staged bytes are host-written (the round's
+    // first kernel copied them, without an early trigger), the table is constant, and e / g are read only by the
+    // products after this kernel. The wait then only keeps completion transitive.
     const int W = min(max(*reinterpret_cast<const volatile int32_t*>(a.nrows), 0), ncap);
-    if (j >= W) return;
-    const int h = tid >> 3, part = tid & 7;
-    uint64_t g;
-    const uint8_t* src = row_src<kStaged>(a, a.c.P[h], a.c.O[h], j, h, g);
-    store_part(a.e, a.g, lut, j, h, part, g, *reinterpret_cast<const uint4*>(src + 16 * part));
+    if (j < W) {
+        const int h = tid >> 3, part = tid & 7;
+        uint64_t g;
+        const uint8_t* src = row_src<kStaged>(a, a.c.P[h], a.c.O[h], j, h, g);
+        store_part(a.e, a.g, lut, j, h, part, g, *reinterpret_cast<const uint4*>(src + 16 * part));
+    }
+    pdl_wait();
 }
 
 // Persistent form (gather_grid): a few CTAs walk the rows in groups of kGridRows, every thread with kGridRows table

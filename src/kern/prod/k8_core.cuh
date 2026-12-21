@@ -280,7 +280,7 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
             pol.ready();
             waited = true;
         }
-        work(A, group + ka * groups, ja);
+        if (!FP4_PROBE(::fp4::gpu::probe::kNoMath)) work(A, group + ka * groups, ja);
         if (ja == U - 1) finish(group + ka * groups, ka);
         if (!more) break;
         ++u;
@@ -290,7 +290,7 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
             if (ja == U) ja = 0, ++ka, tra = pol.tile(group + ka * groups);
             load(A, tra, ja);
         }
-        work(B, group + kb * groups, jb);
+        if (!FP4_PROBE(::fp4::gpu::probe::kNoMath)) work(B, group + kb * groups, jb);
         if (jb == U - 1) finish(group + kb * groups, kb);
         if (!more2) break;
         ++u;

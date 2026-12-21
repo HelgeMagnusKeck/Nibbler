@@ -13,6 +13,8 @@
 #include <cstring>
 #include <type_traits>
 
+#include "src/kern/prod/q8g.cuh"
+
 namespace fp4::qsa {
 namespace {
 
@@ -887,6 +889,34 @@ __device__ __forceinline__ void store_u(const Layer& L, int r, int c, float u) {
     else if (L.out16) L.out16[(size_t)r * L.ld_out16 + c] = __bfloat16_as_ushort(__float2bfloat16_rn(u));
     else L.out[(size_t)r * L.ld_out + c] = u;
 }
+// Layer::q8: u of head h at dims d0 + 16 m + g and d0 + 16 m + g + 8 (m = 0..M-1; lane = 4 g + t, d0 a multiple of
+// 32) as W8A8 group codes and scales, the bytes prod8g_quantize makes of store_u's bf16 values (q8g.cuh). Group c is
+// dims d0 + 32 c .. + 31: four values in each of the 8 lanes of one t (lanes t, t + 4, .., t + 28). Every lane of the
+// warp must call it (the amax shuffles).
+template <int M>
+__device__ __forceinline__ void store_u_q8(const Layer& L, int r, int h, int d0, int g, const float (&u)[M][2]) {
+    namespace q8g = kern::q8g;
+#pragma unroll
+    for (int c = 0; c < M / 2; ++c) {
+        // dims 32 c + g, + 8, + 16, + 24 as bf16 (store_u's rounding), packed as two pairs
+        const uint32_t w0 = (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(u[2 * c][0])) |
+                            (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(u[2 * c][1])) << 16;
+        const uint32_t w1 = (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(u[2 * c + 1][0])) |
+                            (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(u[2 * c + 1][1])) << 16;
+        float a = q8g::amax4(w0, w1);
+        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 4));
+        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 8));
+        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 16));
+        const float p = q8g::scale(a);
+        const int k = kDim * h + d0 + 32 * c;
+        if (g == 0) L.qs8[(size_t)r * (kOut / 32) + (k >> 5)] = p;
+        const q8g::Coder cd(p);
+        const uint32_t q = q8g::codes4(cd, w0, w1);   // bytes: dims + 0, + 8, + 16, + 24
+        int8_t* qr = L.q8 + (size_t)r * L.ld_q8;
+#pragma unroll
+        for (int tt = 0; tt < 4; ++tt) qr[q8g::byte_of(k + 8 * tt + g)] = (int8_t)(q >> (8 * tt));
+    }
+}
 
 // Warp-per-row softmax of one chunk: tiles 0..nt-1 scored, maximum, P fragments, l_z. Returns nt.
 __device__ __forceinline__ int warp_softmax(uint32_t sK, int n, const QFrag& f, int lane, uint32_t (&pf)[4][4],
@@ -1215,21 +1245,37 @@ __global__ void __launch_bounds__(kDim) merge_kernel(const Layer L) {
     const size_t base = ((size_t)r * kHeads + h) * kMaxChunks;
     const float2* ml = reinterpret_cast<const float2*>(L.part_ml + base * 2);
     const float* po = L.part_o + base * kDim + d;
-    float2 mlz[kMaxChunks];
-    float oz[kMaxChunks];
-#pragma unroll
-    for (int z = 0; z < kMaxChunks; ++z)
-        if (z < nch) mlz[z] = ml[z], oz[z] = po[(size_t)z * kDim];
-    float M = -INFINITY, l = 0.f, o = 0.f;
-#pragma unroll
-    for (int z = 0; z < kMaxChunks; ++z)
-        if (z < nch) {
-            float a, b;
-            merge_factors(M, mlz[z].x, a, b);
-            l = merge_one(l, mlz[z].y, a, b);
-            o = merge_one(o, oz[z], a, b);
-        }
     const float g = L.q[(size_t)r * L.ld_q + 512 * h + kDim + d];
+    // The chunks in batches of kMB, the next batch's loads in flight while this one merges (same order of merges, so
+    // the same bits). All 33 in registers at once took 136 registers: one CTA per SM, and beside attend's CTAs the
+    // 128 merge CTAs ran in waves (lever 6: 3.3 us between the first and the last CTA's start, layer 3 at 1 slot).
+    constexpr int kMB = 11;
+    static_assert(3 * kMB >= kMaxChunks);
+    float2 mlz[kMB];
+    float oz[kMB];
+#pragma unroll
+    for (int u = 0; u < kMB; ++u)
+        if (u < nch) mlz[u] = ml[u], oz[u] = po[(size_t)u * kDim];
+    float M = -INFINITY, l = 0.f, o = 0.f;
+    for (int z0 = 0; z0 < nch; z0 += kMB) {
+        float2 nml[kMB];
+        float noz[kMB];
+#pragma unroll
+        for (int u = 0; u < kMB; ++u) {
+            nml[u] = make_float2(0.f, 0.f), noz[u] = 0.f;
+            if (z0 + kMB + u < nch) nml[u] = ml[z0 + kMB + u], noz[u] = po[(size_t)(z0 + kMB + u) * kDim];
+        }
+#pragma unroll
+        for (int u = 0; u < kMB; ++u)
+            if (z0 + u < nch) {
+                float a, b;
+                merge_factors(M, mlz[u].x, a, b);
+                l = merge_one(l, mlz[u].y, a, b);
+                o = merge_one(o, oz[u], a, b);
+            }
+#pragma unroll
+        for (int u = 0; u < kMB; ++u) mlz[u] = nml[u], oz[u] = noz[u];
+    }
     const float u = gate_out(o, l, g);
     L.out[(size_t)r * L.ld_out + kDim * h + d] = u;
     // windows with out16: the o_proj input rows as well (the rounding pass they replace, store_u's values)
@@ -2233,20 +2279,56 @@ constexpr int kWaveCap = 8192;   // S entries in shared memory: groups in whist,
 constexpr int kWaveIn = 4;       // waves of loads in flight (4 x 16 bytes per thread)
 constexpr int kWaveLen = 8 * kSelThreads;
 
+// Warp 0 of the one-pass gather (gather_wave, gather_parts, pick_part_kernel): B = L's top byte and L's rank in bin B
+// from the histogram, c0 = the first lb with U(lb) >= f16(B << 8), and n = the groups of the bins above c0's (S holds
+// at least those, so n > kWaveCap means S does not fit).
+__device__ __forceinline__ void wave_start(const uint32_t* hist, uint32_t k_in, float w, uint32_t* s_bin, uint32_t* s_k,
+                                           uint32_t* s_c0, uint32_t* s_n) {
+    const int lane = threadIdx.x & 31;
+    pick_bin(hist, k_in, s_bin, s_k);
+    __syncwarp();
+    const uint32_t c0 = first_ub(f16_val(*s_bin << 8), w);
+    uint32_t n = 0;
+    for (int b = (int)(c0 >> 8) + 1 + lane; b < kNormWord; b += 32) n += hist[b];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) n += __shfl_xor_sync(kFull, n, o);
+    if (lane == 0) *s_c0 = c0, *s_n = n;
+}
+
+// After S (ns entries, group order: groups in sidx, bounds in slb) is in shared memory: round 2 (L's low byte from bin
+// B's members of S), the classes and the compaction of the candidates.
+__device__ __forceinline__ int wave_finish(int ns, uint32_t bin, uint32_t k1, float w, int32_t* cidx, uint16_t* uidx,
+                                           const uint32_t* sidx, const uint16_t* slb, SelShared& sh, float* lf, int* nu) {
+    const int tid = threadIdx.x;
+    if (tid < 256) sh.hist[tid] = 0;
+    __syncthreads();
+    for (int i = tid; i < ns; i += kSelThreads) {
+        const uint32_t x = slb[i];
+        if ((x >> 8) == bin) atomicAdd(&sh.hist[x & 255u], 1u);
+    }
+    __syncthreads();
+    if (tid < 32) pick_bin(sh.hist, k1, &sh.bin, &sh.k);
+    __syncthreads();
+    const uint32_t lkey = (bin << 8) | sh.bin;
+    *lf = f16_val(lkey);
+    class_bounds(lkey, w, sh);
+    const uint32_t c_lo = sh.c_lo, s_lo = sh.s_lo;
+    // thread t's S entries 8 t .. 8 t + 7 into registers: compact writes cidx (= sidx) and uidx (over slb) only after
+    // its first barrier
+    constexpr int P = kWaveCap / kSelThreads;
+    const int b = tid * P, n = max(0, min(P, ns - b));
+    uint32_t gi[P], lv[P];
+#pragma unroll
+    for (int j = 0; j < P; ++j) gi[j] = j < n ? sidx[b + j] : 0u, lv[j] = j < n ? slb[b + j] : 0u;
+    return compact<P>(n, [&](int j) { return cand_class(lv[j], c_lo, s_lo); }, [&](int j) { return (int)gi[j]; },
+                      cidx, uidx, sh, nu);
+}
+
 __device__ __noinline__ int gather_wave(const uint16_t* row, int cg, uint32_t k_in, float w, int32_t* cidx,
                                         uint16_t* uidx, uint32_t* sidx, uint16_t* slb, SelShared& sh, float* lf,
                                         int* nu) {
     const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
-    if (tid < 32) {
-        pick_bin(sh.hist, k_in, &sh.bin, &sh.k);
-        __syncwarp();
-        const uint32_t c0 = first_ub(f16_val(sh.bin << 8), w);
-        uint32_t n = 0;
-        for (int b = (int)(c0 >> 8) + 1 + lane; b < kNormWord; b += 32) n += sh.hist[b];
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) n += __shfl_xor_sync(kFull, n, o);
-        if (lane == 0) sh.c_lo = c0, sh.cnt = n;
-    }
+    if (tid < 32) wave_start(sh.hist, k_in, w, &sh.bin, &sh.k, &sh.c_lo, &sh.cnt);
     __syncthreads();
     const uint32_t bin = sh.bin, k1 = sh.k, c0 = sh.c_lo, bound = sh.cnt;
     __syncthreads();   // every thread has read them (a fallback form writes them again)
@@ -2302,30 +2384,191 @@ __device__ __noinline__ int gather_wave(const uint16_t* row, int cg, uint32_t k_
         }
     }
     if (base > (uint32_t)kWaveCap) return -1;   // the same for every thread; the histogram is untouched
-    // round 2: L's low byte from bin B's members of S
-    const int ns = (int)base;
-    if (tid < 256) sh.hist[tid] = 0;
+    return wave_finish((int)base, bin, k1, w, cidx, uidx, sidx, slb, sh, lf, nu);
+}
+
+// Partitioned pass (lever 32, 2026-12-21). gather_wave streams a deep row's bounds through one 1,024-thread CTA: one
+// SM for a row, which is all a decode window of a few rows gets (1M positions: 512 KB of bounds, ~50 us per layer).
+// pick_part_kernel runs that pass over partitions of the row, one 256-thread CTA each (grid: partitions x rows), and
+// leaves each partition's members of S in the free upper half of the row's scratch (the bounds take its lower half:
+// 2 bytes per group of a row of ld_scores floats): partition p = groups [e_p, e_p+1) owns the u32 words
+// [ld/2 + e_p/2, ld/2 + e_p+1/2): its count, then (group - e_p) << 16 | lb per member in group order. pick then
+// concatenates the partitions' lists (gather_parts) and goes on as after gather_wave's pass: the same S in the same
+// order, so the same L, candidates and selection bits. The same tests decide in both kernels (B, c0 and the bound
+// from the same histogram); a partition whose members outgrow its slot makes pick take gather_wave itself.
+constexpr int kPartThreads = 256;              // = the histogram's words: one per thread
+constexpr int kPartWave = 8 * kPartThreads;    // bounds per wave of a partition CTA
+constexpr int kPartMin = 2048;                 // fewest groups per partition
+constexpr int kPartsMax = 64;                  // partitions per row (gather_parts' scan: two per lane)
+constexpr int kPickPartsLeast = 24;            // fewer per row from the policy (kPickPartsCtas / rows): none
+constexpr int kPartMax = 65536;                // most groups per partition (16-bit offsets)
+// A row of cg groups in a launch of np partitions per row: n partitions of at least kPartMin groups, edges multiples
+// of 8 (16-byte loads), the last at cg.
+__device__ __forceinline__ int part_count(int cg, int np) { return max(1, min(min(np, kPartsMax), cg / kPartMin)); }
+__device__ __forceinline__ int part_edge(int cg, int n, int p) {
+    return p >= n ? cg : (int)(((long long)p * cg / n) & ~7ll);
+}
+// Entries partition [b0, b1) has room for: its words of the upper half but the count.
+__device__ __forceinline__ uint32_t slot_cap(int b0, int b1) { return (uint32_t)(b1 / 2 - b0 / 2 - 1); }
+// Partitions in use for the row (both kernels test the same): at least two, each under kPartMax groups.
+__device__ __forceinline__ bool parts_on(int cg, int n) { return n >= 2 && cg / n + 8 <= kPartMax; }
+// The row's width W (see bound_kernel) from histogram words 252-255, rounded up (a NaN: every group a candidate).
+__device__ __forceinline__ float row_width(const uint32_t* hrow) {
+    const float* nw = reinterpret_cast<const float*>(hrow + kNormWord);
+    const float x = __fmaf_ru(__ldcg(nw + 1), __ldcg(nw + 3), __fmul_ru(__ldcg(nw), __ldcg(nw + 2)));
+    const float wv = __fmaf_ru(2.f + 0x1p-17f, x, 0x1p-96f);
+    return wv == wv ? wv : INFINITY;
+}
+
+// CTA (p, x): partition p of tile scratch row x (row rb + x), for rows of more than min_groups groups.
+__global__ void __launch_bounds__(kPartThreads) pick_part_kernel(const Layer L, int rb, int min_groups) {
+    pdl_trigger();
+    const int rs = blockIdx.y, r = rb + rs, tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    Row row;
+    const bool found = find_row(L.slots, L.max_slots, r, row);
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_bin, s_k, s_c0, s_n, tot[2][kPartThreads / 32];
+    __shared__ float s_w;
+    pdl_wait();
+    if (!found) return;
+    const int cg = (row.pos + 1) >> 2, n = part_count(cg, (int)gridDim.x), p = blockIdx.x;
+    if (cg <= L.budget || cg <= min_groups || !parts_on(cg, n) || p >= n) return;
+    const uint32_t* hrow = L.hist + (size_t)rs * 256;
+    const uint32_t hv = __ldcg(hrow + tid);
+    hist[tid] = tid < kNormWord ? hv : 0u;
+    if (tid == 0) s_w = row_width(hrow);
     __syncthreads();
-    for (int i = tid; i < ns; i += kSelThreads) {
-        const uint32_t x = slb[i];
-        if ((x >> 8) == bin) atomicAdd(&sh.hist[x & 255u], 1u);
+    if (tid < 32) wave_start(hist, (uint32_t)L.budget, s_w, &s_bin, &s_k, &s_c0, &s_n);
+    __syncthreads();
+    if (s_n > (uint32_t)kWaveCap) return;   // pick takes the older gather (the same test there)
+    const uint32_t c0 = s_c0;
+    const int b0 = part_edge(cg, n, p), b1 = part_edge(cg, n, p + 1);
+    const uint16_t* row16 = reinterpret_cast<const uint16_t*>(L.scores + (size_t)rs * L.ld_scores);
+    uint32_t* slot = reinterpret_cast<uint32_t*>(L.scores + (size_t)rs * L.ld_scores) + L.ld_scores / 2 + b0 / 2;
+    const uint32_t cap = slot_cap(b0, b1);
+    const int nw = (b1 - b0 + kPartWave - 1) / kPartWave;
+    auto load = [&](int wv) {
+        const int g = b0 + wv * kPartWave + 8 * tid;
+        if (g + 8 <= b1) return __ldcg(reinterpret_cast<const uint4*>(row16 + g));
+        uint32_t q[4] = {0u, 0u, 0u, 0u};
+        for (int i = 0; i < 8 && g + i < b1; ++i) q[i >> 1] |= (uint32_t)__ldcg(row16 + g + i) << (16 * (i & 1));
+        return make_uint4(q[0], q[1], q[2], q[3]);
+    };
+    uint4 buf[kWaveIn];
+#pragma unroll
+    for (int d = 0; d < kWaveIn; ++d) buf[d] = d < nw ? load(d) : make_uint4(0u, 0u, 0u, 0u);
+    uint32_t base = 0;
+    for (int w0 = 0; w0 < nw; w0 += kWaveIn) {
+#pragma unroll
+        for (int d = 0; d < kWaveIn; ++d) {
+            const int wv = w0 + d;
+            if (wv >= nw) break;   // the same for every thread
+            const uint32_t x[4] = {buf[d].x, buf[d].y, buf[d].z, buf[d].w};
+            if (wv + kWaveIn < nw) buf[d] = load(wv + kWaveIn);
+            const int g = b0 + wv * kPartWave + 8 * tid;
+            uint32_t m = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) m |= (uint32_t)(g + i < b1 && ((x[i >> 1] >> (16 * (i & 1))) & 0xffffu) >= c0) << i;
+            const uint32_t cnt = __popc(m);
+            uint32_t incl = cnt;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const uint32_t t = __shfl_up_sync(kFull, incl, o);
+                if (lane >= o) incl += t;
+            }
+            if (lane == 31) tot[wv & 1][wp] = incl;
+            __syncthreads();
+            uint32_t before = 0, all = 0;
+#pragma unroll
+            for (int i = 0; i < kPartThreads / 32; ++i) {
+                const uint32_t t = tot[wv & 1][i];
+                before += i < wp ? t : 0u;
+                all += t;
+            }
+            uint32_t q = base + before + incl - cnt;
+            base += all;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                if ((m >> i) & 1u) {
+                    if (q < cap) slot[1 + q] = (uint32_t)(g + i - b0) << 16 | ((x[i >> 1] >> (16 * (i & 1))) & 0xffffu);
+                    ++q;
+                }
+        }
+    }
+    if (tid == 0) slot[0] = base;   // more than cap: pick sees it and takes gather_wave
+}
+
+// pick's side of the partitioned pass: the partitions' counts, their lists into S (sidx, slb) in group order, then
+// gather_wave's round 2 and compaction. Returns -1 when S cannot fit (the older gather follows, as after gather_wave),
+// -2 when the row has no partitions or one of them overflowed its slot (gather_wave follows); the histogram is
+// untouched then.
+__device__ __noinline__ int gather_parts(const uint32_t* ps, int cg, int np, uint32_t k_in, float w, int32_t* cidx,
+                                         uint16_t* uidx, uint32_t* sidx, uint16_t* slb, uint32_t* poff, SelShared& sh,
+                                         float* lf, int* nu) {
+    const int tid = threadIdx.x, lane = tid & 31;
+    const int n = part_count(cg, np);
+    if (!parts_on(cg, n)) return -2;
+    if (tid < 32) wave_start(sh.hist, k_in, w, &sh.bin, &sh.k, &sh.c_lo, &sh.cnt);
+    __syncthreads();
+    const uint32_t bin = sh.bin, k1 = sh.k, bound = sh.cnt;
+    __syncthreads();   // every thread has read them
+    if (bound > (uint32_t)kWaveCap) return -1;
+    if (tid < 32) {   // two partitions per lane: counts, overflow, offsets in S (poff[p], p = 0..64; past n: the total)
+        uint32_t c[2];
+        bool over = false;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int p = 2 * lane + j;
+            c[j] = 0;
+            if (p < n) {
+                const int e0 = part_edge(cg, n, p), e1 = part_edge(cg, n, p + 1);
+                c[j] = __ldcg(ps + e0 / 2);
+                over |= c[j] > slot_cap(e0, e1);
+            }
+        }
+        const uint32_t t = c[0] + c[1];
+        uint32_t incl = t;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const uint32_t u = __shfl_up_sync(kFull, incl, o);
+            if (lane >= o) incl += u;
+        }
+        poff[2 * lane] = incl - t;
+        poff[2 * lane + 1] = incl - t + c[0];
+        if (lane == 31) poff[2 * 32] = incl;
+        const bool any_over = __any_sync(kFull, over);
+        if (lane == 31) sh.cnt = any_over ? ~0u : incl;
     }
     __syncthreads();
-    if (tid < 32) pick_bin(sh.hist, k1, &sh.bin, &sh.k);
-    __syncthreads();
-    const uint32_t lkey = (bin << 8) | sh.bin;
-    *lf = f16_val(lkey);
-    class_bounds(lkey, w, sh);
-    const uint32_t c_lo = sh.c_lo, s_lo = sh.s_lo;
-    // thread t's S entries 8 t .. 8 t + 7 into registers: compact writes cidx (= sidx) and uidx (over slb) only after
-    // its first barrier
+    const uint32_t ns = sh.cnt;
+    __syncthreads();   // every thread has read it (gather_wave writes it again)
+    if (ns == ~0u) return -2;
+    if (ns > (uint32_t)kWaveCap) return -1;
     constexpr int P = kWaveCap / kSelThreads;
-    const int b = tid * P, n = max(0, min(P, ns - b));
-    uint32_t gi[P], lv[P];
+    uint32_t v[P];
+    int e[P];
 #pragma unroll
-    for (int j = 0; j < P; ++j) gi[j] = j < n ? sidx[b + j] : 0u, lv[j] = j < n ? slb[b + j] : 0u;
-    return compact<P>(n, [&](int j) { return cand_class(lv[j], c_lo, s_lo); }, [&](int j) { return (int)gi[j]; },
-                      cidx, uidx, sh, nu);
+    for (int j = 0; j < P; ++j) {
+        const int i = tid + j * kSelThreads;
+        v[j] = 0, e[j] = 0;
+        if (i < (int)ns) {
+            int lo = 0, hi = n;   // poff[lo] <= i < poff[hi]
+            while (hi - lo > 1) {
+                const int mid = (lo + hi) >> 1;
+                if (poff[mid] <= (uint32_t)i) lo = mid;
+                else hi = mid;
+            }
+            e[j] = part_edge(cg, n, lo);
+            v[j] = __ldcg(ps + e[j] / 2 + 1 + (i - (int)poff[lo]));
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+        const int i = tid + j * kSelThreads;
+        if (i < (int)ns) sidx[i] = (uint32_t)e[j] + (v[j] >> 16), slb[i] = (uint16_t)(v[j] & 0xffffu);
+    }
+    __syncthreads();
+    return wave_finish((int)ns, bin, k1, w, cidx, uidx, sidx, slb, sh, lf, nu);
 }
 
 // pick_kernel: CTA x for row rb + x (tile scratch row x). Candidates from the bounds, the exact scores of the
@@ -2341,12 +2584,15 @@ struct PickTail {   // after the gather: the page table, the uncertain candidate
             uint16_t uidx[kCand];       // positions in cidx of the uncertain candidates
             uint32_t usc[kSelThreads];  // their exact scores (up to kSelThreads of them)
         } a;
-        uint16_t slb[kWaveCap];
+        struct {
+            uint16_t slb[kWaveCap];
+            uint32_t poff[kPartsMax + 1];   // gather_parts: each partition's first entry in S
+        } w;
     };
 };
 
 template <bool Wave>
-__global__ void __launch_bounds__(kSelThreads) pick_kernel(const Layer L, int rb, int wave_min) {
+__global__ void __launch_bounds__(kSelThreads) pick_kernel(const Layer L, int rb, int wave_min, int parts, int part_min) {
     pdl_trigger();
     const int rs = blockIdx.x, r = rb + rs, tid = threadIdx.x;
     Row row;
@@ -2373,12 +2619,7 @@ __global__ void __launch_bounds__(kSelThreads) pick_kernel(const Layer L, int rb
     if (tid < 256) {
         const uint32_t v = __ldcg(L.hist + (size_t)rs * 256 + tid);
         sh.hist[tid] = tid < kNormWord ? v : 0u;
-        if (tid == kNormWord) {   // the row's width W, rounded up (a NaN makes every group a candidate)
-            const float* nw = reinterpret_cast<const float*>(L.hist + (size_t)rs * 256 + kNormWord);
-            const float x = __fmaf_ru(nw[1], nw[3], __fmul_ru(nw[0], nw[2]));
-            const float wv = __fmaf_ru(2.f + 0x1p-17f, x, 0x1p-96f);
-            s_w = wv == wv ? wv : INFINITY;
-        }
+        if (tid == kNormWord) s_w = row_width(L.hist + (size_t)rs * 256);   // the row's width W
     }
     __syncthreads();
     const float w = s_w;
@@ -2386,7 +2627,12 @@ __global__ void __launch_bounds__(kSelThreads) pick_kernel(const Layer L, int rb
     const uint32_t kb = (uint32_t)L.budget;
     float lf;
     int nc = -1, nu;
-    if (wave) nc = gather_wave(krow, cg, kb, w, cidx, uidx, reinterpret_cast<uint32_t*>(cidx), pt.slb, sh, &lf, &nu);
+    const bool parted = wave && parts > 0 && cg > part_min;   // pick_part_kernel ran the pass (lever 32)
+    if (parted)
+        nc = gather_parts(reinterpret_cast<const uint32_t*>(L.scores + (size_t)rs * L.ld_scores) + L.ld_scores / 2, cg,
+                          parts, kb, w, cidx, uidx, reinterpret_cast<uint32_t*>(cidx), pt.w.slb, pt.w.poff, sh, &lf, &nu);
+    if (wave && (!parted || nc == -2))
+        nc = gather_wave(krow, cg, kb, w, cidx, uidx, reinterpret_cast<uint32_t*>(cidx), pt.w.slb, sh, &lf, &nu);
     if (nc >= 0) {
     } else if (cg <= 4 * kSelThreads) nc = gather_body<4>(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
     else if (cg <= 8 * kSelThreads) nc = gather_body<8>(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
@@ -2477,6 +2723,17 @@ __device__ __forceinline__ void store_rows_u(const Layer& L, int r, int j, int l
         const int h = 8 * j + 2 * t + hh;
         const float l = hh ? L1 : L0;
         const float* gate = L.q + (size_t)r * L.ld_q + 512 * h + kDim;
+        if (L.q8) {
+            float u[16][2];
+#pragma unroll
+            for (int m = 0; m < 16; ++m) {
+                const int d = 16 * m + g;
+                u[m][0] = gate_out(acc[m][hh], l, gate[d]);
+                u[m][1] = gate_out(acc[m][2 + hh], l, gate[d + 8]);
+            }
+            store_u_q8<16>(L, r, h, 0, g, u);
+            continue;
+        }
 #pragma unroll
         for (int m = 0; m < 16; ++m) {
             const int d = 16 * m + g;
@@ -2691,6 +2948,17 @@ __device__ __forceinline__ void store_sel_u(const Layer& L, int r, int j, int w,
         const int h = 8 * j + 2 * t + hh;
         const float l = hh ? L1 : L0;
         const float* gate = L.q + (size_t)r * L.ld_q + 512 * h + kDim;
+        if (L.q8) {
+            float u[4][2];
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const int d = 64 * w + 16 * m + g;
+                u[m][0] = gate_out(acc[m][hh], l, gate[d]);
+                u[m][1] = gate_out(acc[m][2 + hh], l, gate[d + 8]);
+            }
+            store_u_q8<4>(L, r, h, 64 * w, g, u);
+            continue;
+        }
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
             const int d = 64 * w + 16 * m + g;
@@ -3086,7 +3354,22 @@ __device__ __forceinline__ void store_sel8_u(const Layer& L, int r, int j, int w
             u[2 * jj + 1] = gate_out(acc[jj][2 + hh], l, gv[2 * jj + 1]);
         }
         const size_t c = (size_t)kDim * h + d0;
-        if (L.out16) {
+        if (L.q8) {   // W8A8 o_proj: codes and scales of store_u's bf16 values (q8g.cuh); a group is lanes g 0-3 or 4-7 of one t
+            namespace q8g = kern::q8g;
+            uint32_t p[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                p[i] = (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(u[2 * i])) |
+                       (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(u[2 * i + 1])) << 16;
+            float a = fmaxf(q8g::amax4(p[0], p[1]), q8g::amax4(p[2], p[3]));
+            a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 4));
+            a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 8));
+            const float sc = q8g::scale(a);
+            if ((g & 3) == 0) L.qs8[(size_t)r * (kOut / 32) + (c >> 5)] = sc;
+            const q8g::Coder cd(sc);
+            *reinterpret_cast<uint2*>(L.q8 + (size_t)r * L.ld_q8 + q8g::byte_of((int)c)) =
+                make_uint2(q8g::codes4(cd, p[0], p[1]), q8g::codes4(cd, p[2], p[3]));
+        } else if (L.out16) {
             uint32_t p[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -3114,8 +3397,9 @@ __device__ __forceinline__ void store_sel8_u(const Layer& L, int r, int j, int w
 // Offsets: chunk z's cell offsets in s_off[z % 3], computed by threads 0..63 during chunk z - 2 (the page entry
 // loaded at the chunk's start, the position from sel one chunk before that) and stored before barrier 1: the first
 // piece that needs them (KA(z)) is loaded after QK of chunk z - 1.
+// The kernel of 2026-12-16 (v1), kept for A/B against v3 below (NIBBLER_SEL8=v1, set_sel8_form(1)): the same bits.
 template <bool A16>
-__global__ void __launch_bounds__(32 * kSplitWarps, kSel8Ctas) prompt_sel8_kernel(const Layer L) {
+__global__ void __launch_bounds__(32 * kSplitWarps, kSel8Ctas) prompt_sel8v1_kernel(const Layer L) {
     pdl_trigger();
     extern __shared__ __align__(128) uint8_t dsm[];
     __shared__ Sel8Shared sh;
@@ -3292,6 +3576,286 @@ __global__ void __launch_bounds__(32 * kSplitWarps, kSel8Ctas) prompt_sel8_kerne
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// prompt_sel8 v3 (2026-12-21, docs/LEVERS.md 31): v1's arithmetic, pieces, ring, chunks and merge order unchanged (the
+// same bits), with what ncu showed v1 waiting on or spending issue slots for (tsel 32768, A16):
+// - The decode's magic word 0x4B000000 sits in a register (M), so PRMT takes its byte selector as an immediate. With
+//   both constant ptxas put the selector in a register that the PRMT result then overwrote, one MOV per decoded V
+//   value: ~10 % of v1's instructions were MOVs.
+// - The cells' positions and page entries are loaded a whole chunk before they are used, by every warp for its own 16
+//   cells. In v1 threads 0..63 loaded a selection entry and used it at once (the kernel's largest long-scoreboard
+//   stall), and warps 0 and 1 arrived late at the softmax barrier with it (its largest barrier stall).
+// - A piece's cell offsets are read from shared memory before its copies are issued, not one by one between them.
+// - The exponent words of a chunk are copied once per CTA (warp w: its 16 cells' K and V words, one 4-byte copy per
+//   lane, with K piece A) into s.ex, not with every piece (v1: the K words with both K pieces, the V words by all four
+//   warps): 64 fewer copy requests per chunk and CTA. QK reads its K words there (its own warp's cells: the warp's
+//   own wait suffices), PV its V words (after the softmax barrier).
+constexpr uint32_t kSel8Warp3 = 3 * kSel8Codes;                   // a warp's ring: 3 slots of codes, 6,144 B
+constexpr size_t kSel8Smem3 = (size_t)kSplitWarps * kSel8Warp3;   // 24,576 B dynamic
+
+struct Sel8Shared3 {
+    float mx[kSplitWarps][8];
+    float y[kSplitWarps][8];
+    uint4 pf[kSplitWarps][32];
+    long long off[3][kChunk];    // chunk z's cell offsets (K codes) in off[z % 3]
+    long long eo[3][kChunk];     // and of the cells' K exponent words
+    uint32_t ex[3][2][kChunk];   // chunk z's K and V exponent words in ex[z % 3]
+};
+
+__device__ __forceinline__ float dec8m(uint32_t w, uint32_t sel, uint32_t M, float s, float c) {
+    return __fmaf_rn(__uint_as_float(__byte_perm(w, M, sel)), s, c);
+}
+__device__ __forceinline__ float dec8bm(const uint2& v, int k, uint32_t M, float s, float c) {
+    return dec8m(k < 4 ? v.x : v.y, 0x7540u + (uint32_t)(k & 3), M, s, c);
+}
+
+// qk8 with the K exponent words from ke (the chunk's s.ex[.][0]) and the magic word in M.
+template <int H, bool A16, class QF>
+__device__ __forceinline__ void qk8v3(const uint8_t* sp, const uint8_t* ke, const QF& f, int w, int n, int lane,
+                                      uint32_t M, uint32_t selA, uint32_t selB, float (&ah)[4], float (&al)[4]) {
+    const int g = lane >> 2, t = lane & 3;
+    float sa[2], ca[2], sb[2], cb[2];   // rows g, g + 8: groups 2 H, 2 H + 1
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        kv8_scale(ld_sh8(ke + 4 * (16 * w + g) + 2 * H + u), 16 * w + g < n, sa[u], ca[u]);
+        kv8_scale(ld_sh8(ke + 4 * (16 * w + g + 8) + 2 * H + u), 16 * w + g + 8 < n, sb[u], cb[u]);
+    }
+    const uint8_t* rp = sp + g * 128 + 4 * (t >> 1);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int o = (k ^ g) << 4, u = k >> 2;
+        const uint32_t x0 = ld_sh32(rp + o), x2 = ld_sh32(rp + o + 8);
+        const uint32_t y0 = ld_sh32(rp + 1024 + o), y2 = ld_sh32(rp + 1024 + o + 8);
+        uint32_t a[4];
+        a[0] = pack_hi(dec8m(x0, selA, M, sa[u], ca[u]), dec8m(x0, selB, M, sa[u], ca[u]));
+        a[1] = pack_hi(dec8m(y0, selA, M, sb[u], cb[u]), dec8m(y0, selB, M, sb[u], cb[u]));
+        a[2] = pack_hi(dec8m(x2, selA, M, sa[u], ca[u]), dec8m(x2, selB, M, sa[u], ca[u]));
+        a[3] = pack_hi(dec8m(y2, selA, M, sb[u], cb[u]), dec8m(y2, selB, M, sb[u], cb[u]));
+        mma_bf16(ah, a, f.h[8 * H + k][0], f.h[8 * H + k][1]);
+        if constexpr (!A16) mma_bf16(al, a, f.l[8 * H + k][0], f.l[8 * H + k][1]);
+    }
+}
+
+// pv8 with the V exponent words from ve (the chunk's s.ex[.][1], indexed by the chunk's cell) and M.
+template <int KB, bool A16>
+__device__ __forceinline__ void pv8v3(const uint8_t* sp, const uint8_t* ve, const uint4& pp, int w, int n, int lane,
+                                      uint32_t M, float (&o)[4][4]) {
+    const int g = lane >> 2, t = lane & 3;
+    uint2 v[4];
+    float s[4], c[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d = (i & 1) + 8 * (i >> 1), cl = 16 * (KB & 1) + 2 * t + d, cz = 16 * KB + 2 * t + d;
+        v[i] = ld_sh64(sp + 64 * (cl ^ ((cl >> 1) & 1)) + 8 * g);
+        kv8_scale(ld_sh8(ve + 4 * cz + w), cz < n, s[i], c[i]);
+    }
+#pragma unroll
+    for (int jj = 0; jj < 4; ++jj) {
+        uint32_t a[4];
+        a[0] = pack_hi(dec8bm(v[0], 2 * jj, M, s[0], c[0]), dec8bm(v[1], 2 * jj, M, s[1], c[1]));
+        a[1] = pack_hi(dec8bm(v[0], 2 * jj + 1, M, s[0], c[0]), dec8bm(v[1], 2 * jj + 1, M, s[1], c[1]));
+        a[2] = pack_hi(dec8bm(v[2], 2 * jj, M, s[2], c[2]), dec8bm(v[3], 2 * jj, M, s[3], c[3]));
+        a[3] = pack_hi(dec8bm(v[2], 2 * jj + 1, M, s[2], c[2]), dec8bm(v[3], 2 * jj + 1, M, s[3], c[3]));
+        mma_bf16(o[jj], a, pp.x, pp.y);
+        if constexpr (!A16) mma_bf16(o[jj], a, pp.z, pp.w);
+    }
+}
+
+// Pieces and ring as v1 (piece 4 z + k in slot (z + k) % 3, two in flight). Cell c of a chunk belongs to warp c / 16:
+// lanes l and l + 16 of that warp hold its selection entry and page entry ahead of time; lanes 0..15 write its offsets
+// into s.off / s.eo two chunks ahead (chunk z + 2 during chunk z, after QK, before the softmax barrier, as v1).
+template <bool A16>
+__global__ void __launch_bounds__(32 * kSplitWarps, kSel8Ctas) prompt_sel8_kernel(const Layer L) {
+    pdl_trigger();
+    extern __shared__ __align__(128) uint8_t dsm[];
+    __shared__ Sel8Shared3 sh;
+    const int r = blockIdx.x, j = blockIdx.y, tid = threadIdx.x, lane = tid & 31, w = tid >> 5, t = lane & 3;
+    Row row;
+    const bool found = find_row(L.slots, L.max_slots, r, row);
+    pdl_wait();
+    if (!found || row_dense(row.pos, L.budget)) return;
+    const int ncells = row_cells(row.pos, L.budget), cg = (row.pos + 1) >> 2;
+    const int nch = (ncells + kChunk - 1) / kChunk;
+    const int32_t* pages = L.pages + (size_t)row.state * L.ld_pages;
+    const int32_t* sel = L.sel + (size_t)r * kBudget;
+    // A runtime value (L.layer < 256) so that ptxas keeps the decode's magic word in a register (see above).
+    const uint32_t M = 0x4B000000u + ((uint32_t)L.layer >> 8);
+    const int cw = 16 * w + (lane & 15);   // this lane's cell of every chunk (lanes l and l + 16 alike)
+    // the cell's index in chunk zz's row order (cells past the row: the chunk's cell 0, a valid address)
+    auto cell_ci = [&](int zz) {
+        const int c0 = zz * kChunk, nn = min(kChunk, ncells - c0);
+        return c0 + (cw < nn ? cw : 0);
+    };
+    auto cell_group = [&](int ci) { return ci < kGroup * L.budget ? sel[ci >> 2] : cg; };   // sel_cell's group
+    auto put_offsets = [&](int b, int p, int page) {   // as v1's
+        const long long base = (long long)page * (long long)kPageBytes8 + (long long)L.layer * (long long)kLayerBytes8;
+        const long long ci = (long long)j * kPageTokens + (p & (kPageTokens - 1));
+        sh.off[b][cw] = base + ci * (long long)kCell8;
+        sh.eo[b][cw] = base + (long long)kLayerKe8 + ci * kKv8Exps;
+    };
+    // ahead of chunk z: p2 the position of the cell in chunk z + 2 and pg2 its page entry, g3 its group in chunk z + 3
+    int p2 = 0, pg2 = 0, g3 = 0;
+    {
+        int ci = cell_ci(0), p = kGroup * cell_group(ci) + (ci & 3);
+        if (lane < 16) put_offsets(0, p, pages[p >> 8]);
+        if (nch > 1) {
+            ci = cell_ci(1), p = kGroup * cell_group(ci) + (ci & 3);
+            if (lane < 16) put_offsets(1, p, pages[p >> 8]);
+        }
+        if (nch > 2) {
+            ci = cell_ci(2), p2 = kGroup * cell_group(ci) + (ci & 3);
+            pg2 = pages[p2 >> 8];
+        }
+        if (nch > 3) g3 = cell_group(cell_ci(3));
+    }
+    __syncthreads();
+    const uint32_t ring = smem_u32(dsm) + w * kSel8Warp3;
+    const uint8_t* ringp = dsm + w * kSel8Warp3;
+    auto issue = [&](int zz, int k, int b, int slot) {   // piece 4 zz + k (offsets, exponent words in buffer b)
+        if (zz < nch) {
+            const int nn = min(kChunk, ncells - zz * kChunk);
+            const uint32_t dst = ring + slot * kSel8Codes;
+            if (k < 2) {
+                long long o[4];
+#pragma unroll
+                for (int i0 = 0; i0 < 4; ++i0) o[i0] = sh.off[b][16 * w + (lane >> 3) + 4 * i0];
+#pragma unroll
+                for (int i0 = 0; i0 < 4; ++i0) {
+                    const int rl = (lane >> 3) + 4 * i0, cc = lane & 7;
+                    cp_async16(dst + rl * 128 + ((cc ^ (rl & 7)) << 4), L.pool + o[i0] + 128 * k + 16 * cc, 16 * w + rl < nn);
+                }
+                if (k == 0)   // the exponent words of the warp's cells: K (lanes 0..15), V (16..31)
+                    cp_async4(smem_u32(&sh.ex[b][lane >> 4][cw]),
+                              L.pool + sh.eo[b][cw] + (lane >> 4 ? (long long)(kLayerVe8 - kLayerKe8) : 0ll), cw < nn);
+            } else {
+                long long o[4];
+#pragma unroll
+                for (int i0 = 0; i0 < 4; ++i0) o[i0] = sh.off[b][32 * (k - 2) + (lane >> 2) + 8 * i0];
+#pragma unroll
+                for (int i0 = 0; i0 < 4; ++i0) {
+                    const int cl = (lane >> 2) + 8 * i0, c = lane & 3;
+                    cp_async16(dst + 64 * (cl ^ ((cl >> 1) & 1)) + 16 * c, L.pool + o[i0] + kLayerV8 + 64 * w + 16 * c,
+                               32 * (k - 2) + cl < nn);
+                }
+            }
+        }
+        cp_commit();   // a group per piece, empty ones too: wait_group<2> below always means "this piece"
+    };
+    auto arrive = [] {   // the oldest piece in flight is in its slot, for every lane of the warp
+        cp_wait<2>();
+        __syncwarp();
+    };
+    std::conditional_t<A16, QFrag16, QFrag> f;
+    if constexpr (A16) load_qfrag16(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+    else load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+    const uint32_t selA = 0x7540u + 2 * (t & 1), selB = selA + 1;
+    issue(0, 0, 0, 0);
+    issue(0, 1, 0, 1);
+    issue(0, 2, 0, 2);
+    float acc[4][4];
+#pragma unroll
+    for (int m = 0; m < 4; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
+    float M0 = -INFINITY, M1 = -INFINITY, L0 = 0.f, L1 = 0.f;
+    for (int z = 0, z0 = 0; z < nch; ++z, z0 = z0 == 2 ? 0 : z0 + 1) {
+        const int z1 = z0 == 2 ? 0 : z0 + 1, z2 = z1 == 2 ? 0 : z1 + 1;   // z % 3, (z + 1) % 3, (z + 2) % 3
+        const int c0 = z * kChunk, n = min(kChunk, ncells - c0), nt = (n + 15) >> 4;
+        const uint8_t* ex = reinterpret_cast<const uint8_t*>(&sh.ex[z0][0][0]);
+        float ah[4] = {0.f, 0.f, 0.f, 0.f}, al[4] = {0.f, 0.f, 0.f, 0.f}, s[4];
+        arrive();   // KA(z) and the exponent words of the warp's cells, slot z % 3
+        if (w < nt) qk8v3<0, A16>(ringp + z0 * kSel8Codes, ex, f, w, n, lane, M, selA, selB, ah, al);
+        __syncwarp();
+        issue(z, 3, z0, z0);   // VB(z)
+        arrive();   // KB(z), slot (z + 1) % 3
+        if (w < nt) qk8v3<1, A16>(ringp + z1 * kSel8Codes, ex, f, w, n, lane, M, selA, selB, ah, al);
+        __syncwarp();
+        issue(z + 1, 0, z1, z1);   // KA(z + 1) with its exponent words
+        if (z + 2 < nch) {   // offsets of chunk z + 2 (page entry loaded during chunk z - 1)
+            if (lane < 16) put_offsets(z2, p2, pg2);
+            p2 = 0;
+            if (z + 3 < nch) {   // chunk z + 3: position from the group loaded during chunk z - 1, page entry load
+                p2 = kGroup * g3 + (cell_ci(z + 3) & 3);
+                pg2 = pages[p2 >> 8];
+            }
+            if (z + 4 < nch) g3 = cell_group(cell_ci(z + 4));
+        }
+        const int t2 = 2 * t;
+        if (w < nt) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                s[e] = A16 ? __fmul_rn(ah[e], kLog2eScale) : __fmul_rn(__fadd_rn(ah[e], al[e]), 0.0625f);
+            float a0 = -INFINITY, a1 = -INFINITY;
+            tile_max(s, w, n, lane, a0, a1);
+            a0 = max_over_g(a0), a1 = max_over_g(a1);
+            if (lane < 4) sh.mx[w][t2] = a0, sh.mx[w][t2 + 1] = a1;
+        }
+        __syncthreads();   // maxima in; offsets of chunk z + 2 in; V exponent words of chunk z in
+        float o[4][4], m0, m1, l0, l1;
+        m0 = sh.mx[0][t2], m1 = sh.mx[0][t2 + 1];
+        for (int i = 1; i < nt; ++i) m0 = fmaxf(m0, sh.mx[i][t2]), m1 = fmaxf(m1, sh.mx[i][t2 + 1]);
+        if (w < nt) {
+            float y0, y1;
+            if constexpr (A16) {
+                uint2 p;
+                tile_exp16(s, w, n, lane, m0, m1, y0, y1, p.x, p.y);
+                reinterpret_cast<uint2*>(&sh.pf[w][0])[lane] = p;
+            } else {
+                uint32_t p[4];
+                tile_exp(s, w, n, lane, m0, m1, y0, y1, p);
+                sh.pf[w][lane] = make_uint4(p[0], p[1], p[2], p[3]);
+            }
+            if (lane < 4) sh.y[w][t2] = y0, sh.y[w][t2 + 1] = y1;
+        }
+        __syncthreads();   // tile sums and P fragments in
+        l0 = sh.y[0][t2], l1 = sh.y[0][t2 + 1];
+        for (int i = 1; i < nt; ++i) l0 = __fadd_rn(l0, sh.y[i][t2]), l1 = __fadd_rn(l1, sh.y[i][t2 + 1]);
+#pragma unroll
+        for (int m = 0; m < 4; ++m) o[m][0] = o[m][1] = o[m][2] = o[m][3] = 0.f;
+        auto pfrag = [&](int kb) {
+            if constexpr (A16) {
+                const uint2 p = reinterpret_cast<const uint2*>(&sh.pf[kb][0])[lane];
+                return make_uint4(p.x, p.y, 0u, 0u);
+            } else {
+                return sh.pf[kb][lane];
+            }
+        };
+        const uint8_t* ve = ex + kChunk * 4;
+        arrive();   // VA(z), slot (z + 2) % 3
+        {
+            const uint8_t* sp = ringp + z2 * kSel8Codes;
+            pv8v3<0, A16>(sp, ve, pfrag(0), w, n, lane, M, o);
+            if (nt > 1) pv8v3<1, A16>(sp, ve, pfrag(1), w, n, lane, M, o);
+        }
+        __syncwarp();
+        issue(z + 1, 1, z1, z2);   // KB(z + 1)
+        arrive();   // VB(z), slot z % 3
+        {
+            const uint8_t* sp = ringp + z0 * kSel8Codes;
+            if (nt > 2) pv8v3<2, A16>(sp, ve, pfrag(2), w, n, lane, M, o);
+            if (nt > 3) pv8v3<3, A16>(sp, ve, pfrag(3), w, n, lane, M, o);
+        }
+        __syncwarp();
+        issue(z + 1, 2, z1, z0);   // VA(z + 1)
+        float a0, b0, a1, b1;
+        if constexpr (A16) {
+            merge_factors16(M0, m0, a0, b0);
+            merge_factors16(M1, m1, a1, b1);
+        } else {
+            merge_factors(M0, m0, a0, b0);
+            merge_factors(M1, m1, a1, b1);
+        }
+        L0 = merge_one(L0, l0, a0, b0);
+        L1 = merge_one(L1, l1, a1, b1);
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            acc[m][0] = merge_one(acc[m][0], o[m][0], a0, b0);
+            acc[m][1] = merge_one(acc[m][1], o[m][1], a1, b1);
+            acc[m][2] = merge_one(acc[m][2], o[m][2], a0, b0);
+            acc[m][3] = merge_one(acc[m][3], o[m][3], a1, b1);
+        }
+    }
+    store_sel8_u(L, r, j, w, lane, acc, L0, L1);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // commit: CTA (slot, layer). TAIL entry q mod 4 <- rwin row of position q for the kept positions q >= pos0 of the
 // new open group; entries of positions < pos0 are already right (same group, same entry).
 __global__ void __launch_bounds__(kIdxDim) commit_kernel(const Commit C) {
@@ -3377,7 +3941,8 @@ cudaError_t big_smem() {
         for (const void* k : {(const void*)attend_kernel<false>, (const void*)prompt_dense_kernel<false>,
                               (const void*)prompt_sel_kernel<false>, (const void*)attend_kernel<true>,
                               (const void*)prompt_dense_kernel<true>, (const void*)prompt_sel_kernel<true>,
-                              (const void*)prompt_sel8_kernel<false>, (const void*)prompt_sel8_kernel<true>}) {
+                              (const void*)prompt_sel8_kernel<false>, (const void*)prompt_sel8_kernel<true>,
+                              (const void*)prompt_sel8v1_kernel<false>, (const void*)prompt_sel8v1_kernel<true>}) {
             if (r == cudaSuccess) r = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, kChunkBytes);
             if (r == cudaSuccess)   // the most shared memory: 2 CTAs of 32 KB per SM (prompt 16-20% faster, measured)
                 r = cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
@@ -3387,17 +3952,64 @@ cudaError_t big_smem() {
     return e;
 }
 
-// kv8 rows that select run prompt_sel8 unless NIBBLER_SEL8=old picks the kernel of 2026-12-09 (prompt_sel<true>):
-// both give the same bits, so one binary can A/B them and compare their dumps. Read once.
-bool sel8_old() {
-    static const bool old = [] {
+// kv8 rows that select run prompt_sel8 (v3, 2026-12-21) unless NIBBLER_SEL8=v1 picks its form of 2026-12-16 or
+// NIBBLER_SEL8=old the kernel of 2026-12-09 (prompt_sel<true>; the exact form only): all give the same bits, so one
+// binary can A/B them and compare their dumps. Read once; set_sel8_form (tests) overrides it.
+int g_sel8_form = -1;
+int sel8_form() {
+    if (g_sel8_form < 0) {
         const char* e = std::getenv("NIBBLER_SEL8");
-        return e != nullptr && std::strcmp(e, "old") == 0;
-    }();
-    return old;
+        g_sel8_form = e == nullptr ? 0 : std::strcmp(e, "v1") == 0 ? 1 : std::strcmp(e, "old") == 0 ? 2 : 0;
+    }
+    return g_sel8_form;
 }
 
 int g_wave_min = kPickWaveMin;   // set_pick_wave_min (tests)
+int g_pick_parts = -2;           // set_pick_parts: -2 not read yet, -1 the default policy, 0 off, > 0 per row
+int g_part_min = -2;             // rows of more groups take the partitioned pass: -2 not read yet
+
+// Partitions per row of pick's pass (lever 32) for a launch of `rows` rows: NIBBLER_PICK_PARTS=<n> (read once) or
+// set_pick_parts, else the policy: decode windows (forward, pick) of up to 4 rows min(64, kPickPartsCtas / rows),
+// none for more (kPickPartsLeast; the break-even depth grows with the rows, tdecode A B B A, layer time with / without:
+// 256K 1 / 2 / 4 / 8 rows 0.969 / 0.991 / 1.002 / 1.011, 512K 0.945 / 0.964 / 0.984 / 0.996, 16 rows 1.015; every
+// launch costs ~1 us per layer when no row is deep enough: 4K 1 / 4 / 8 rows 1.034 / 1.016 / 1.003);
+// prompt tiles none (256 rows: every SM already has rows of its own; tprompt 128K / 512K: 1.006-1.019 / 0.989-1.017
+// with partitions). 0: no pick_part_kernel launch, pick streams the bounds itself.
+void read_pick_parts() {
+    if (g_pick_parts == -2) {
+        const char* e = std::getenv("NIBBLER_PICK_PARTS");
+        g_pick_parts = e ? std::atoi(e) : -1;
+    }
+}
+int pick_parts(int rows, bool tile) {
+    if (g_wave_min < 0) return 0;   // the pick of 2026-12-09 has no one-pass gather
+    read_pick_parts();
+    if (g_pick_parts >= 0) return g_pick_parts < 2 ? 0 : g_pick_parts > kPartsMax ? kPartsMax : g_pick_parts;
+    const int n = kPickPartsCtas / rows;
+    return tile || n < kPickPartsLeast ? 0 : n > kPartsMax ? kPartsMax : n;
+}
+// Rows of more groups than this take the partitioned pass: NIBBLER_PICK_PARTS_MIN=<groups> (read once), else
+// kPickPartsMin; never fewer than wave_min (the one-pass gather is what gets partitioned).
+int part_min() {
+    if (g_part_min == -2) {
+        const char* e = std::getenv("NIBBLER_PICK_PARTS_MIN");
+        g_part_min = e ? std::atoi(e) : kPickPartsMin;
+    }
+    return g_part_min > g_wave_min ? g_part_min : g_wave_min;
+}
+
+// pick for rows rb .. rb + rows - 1 (tile scratch rows 0 .. rows - 1), after its partitioned pass if any
+cudaError_t launch_pick(const Layer& L, int rows, int rb, bool tile, cudaStream_t s, bool pdl) {
+    if (g_wave_min < 0) return launch(pick_kernel<false>, dim3(rows), dim3(kSelThreads), 0, s, pdl, L, rb, 0, 0, 0);
+    const int pm = part_min();
+    // no row can be deeper than the scratch rows (the engine sizes them by its context): then no launch at all
+    const int np = L.ld_scores > pm ? pick_parts(rows, tile) : 0;
+    cudaError_t e = cudaSuccess;
+    if (np > 0) e = launch(pick_part_kernel, dim3(np, rows), dim3(kPartThreads), 0, s, pdl, L, rb, pm);
+    if (e == cudaSuccess)
+        e = launch(pick_kernel<true>, dim3(rows), dim3(kSelThreads), 0, s, pdl, L, rb, g_wave_min, np, pm);
+    return e;
+}
 int g_bound_form = -1;
 
 }   // namespace
@@ -3487,9 +4099,7 @@ cudaError_t prompt(const Layer& L, int rows_cap, int tile_rows, cudaStream_t s, 
                    : bf == 1 ? bound2_kernel<2>
                              : bound_kernel,
                    dim3(nrb, ns), dim3(32 * kBdWarps), 0, s, pdl, L, t0, t0 + nt);
-        if (e == cudaSuccess)
-            e = g_wave_min >= 0 ? launch(pick_kernel<true>, dim3(nt), dim3(kSelThreads), 0, s, pdl, L, t0, g_wave_min)
-                                : launch(pick_kernel<false>, dim3(nt), dim3(kSelThreads), 0, s, pdl, L, t0, 0);
+        if (e == cudaSuccess) e = launch_pick(L, nt, t0, true, s, pdl);
     }
     if (e == cudaSuccess)
         e = launch(L.kv8 ? prompt_dense_kernel<true> : prompt_dense_kernel<false>,
@@ -3501,10 +4111,13 @@ cudaError_t prompt(const Layer& L, int rows_cap, int tile_rows, cudaStream_t s, 
 
 cudaError_t prompt_sel(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
     if (const cudaError_t e = big_smem(); e != cudaSuccess) return e;
+    const int form = sel8_form();
+    const dim3 grid(rows_cap, kKvHeads), block(32 * kSplitWarps);
     if (L.kv8 && L.a16)   // prompt_a16 (only prompt_sel8 has the A16 form; NIBBLER_SEL8=old does not apply)
-        return launch(prompt_sel8_kernel<true>, dim3(rows_cap, kKvHeads), dim3(32 * kSplitWarps), kSel8Smem, s, pdl, L);
-    if (L.kv8 && !sel8_old())
-        return launch(prompt_sel8_kernel<false>, dim3(rows_cap, kKvHeads), dim3(32 * kSplitWarps), kSel8Smem, s, pdl, L);
+        return form == 1 ? launch(prompt_sel8v1_kernel<true>, grid, block, kSel8Smem, s, pdl, L)
+                         : launch(prompt_sel8_kernel<true>, grid, block, kSel8Smem3, s, pdl, L);
+    if (L.kv8 && form == 1) return launch(prompt_sel8v1_kernel<false>, grid, block, kSel8Smem, s, pdl, L);
+    if (L.kv8 && form == 0) return launch(prompt_sel8_kernel<false>, grid, block, kSel8Smem3, s, pdl, L);
     return launch(L.kv8 ? prompt_sel_kernel<true> : prompt_sel_kernel<false>, dim3(rows_cap, kKvHeads),
                   dim3(32 * kSplitWarps), kChunkBytes / 2, s, pdl, L);
 }
@@ -3514,12 +4127,16 @@ cudaError_t bound16(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
     return launch(bound16_kernel, dim3(kB16X), dim3(32 * kB16Warps), 0, s, pdl, L);
 }
 
-cudaError_t pick(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
-    return g_wave_min >= 0 ? launch(pick_kernel<true>, dim3(rows_cap), dim3(kSelThreads), 0, s, pdl, L, 0, g_wave_min)
-                           : launch(pick_kernel<false>, dim3(rows_cap), dim3(kSelThreads), 0, s, pdl, L, 0, 0);
-}
+cudaError_t pick(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) { return launch_pick(L, rows_cap, 0, false, s, pdl); }
 
 void set_pick_wave_min(int groups) { g_wave_min = groups; }
+void set_sel8_form(int form) { g_sel8_form = form; }
+void set_pick_parts(int parts) { g_pick_parts = parts; }
+int sel8_form_now() { return sel8_form(); }
+int pick_parts_now() {
+    read_pick_parts();
+    return g_pick_parts < 0 ? -1 : g_pick_parts < 2 ? 0 : g_pick_parts;
+}
 void set_bound_form(int form) { g_bound_form = form; }
 
 cudaError_t commit(const Commit& C, cudaStream_t s, bool pdl) {

@@ -416,6 +416,36 @@ default 1024). Without `--tables-gpu` it frees 19 GiB of pinned Windows RAM; wit
 15 % slower (src/engine README "N-gram table on the SSD"). `/metrics` `engine.ngram_ssd`: pages, hits, ssd_reads,
 stage_us. `tools\start-nibbler.ps1 -NgramSsd [-NgramCacheMib N]`, settings.json `"ngramSsd": true`, `"ngramCacheMib"`.
 
+**Kernel forms of 2026-12-21, with switches back** (branch pr-offswitch): five kernel paths of that day are on by
+default and give the bits of the forms before them (docs/LEVERS.md 23, 26, 28, 31, 32). Until then only an environment
+variable could turn one off, which neither the Nibbler app nor settings.json can set. If one misbehaves on a machine,
+these turn it off:
+
+| option (settings.json) | goes back to | variable (the option wins) | the form's gain |
+|---|---|---|---|
+| `--no-k8-tma` (`"k8Tma": false`) | the K8 prompt tiles before the TMA-fed shape 6 (`kern::prod8g_tma_select`, `CoreOptions::k8_tma`) | `NIBBLER_K8_TMA=0` | reads +1 % |
+| `--no-qfuse` (`"qfuse": false`) | the quantization passes in front of out_proj / o_proj (`CoreOptions::prompt_qfuse`) | `NIBBLER_QFUSE=0` | reads +1.8-2.1 % |
+| `--hc2-level 2` (`"hc2Level": 2`) | hc2 level 2, the kernels before the tensor copies (`CoreOptions::prompt_hc2` = 2) | `NIBBLER_PROMPT_HC2=2` | reads +1.7-3.4 % |
+| `--sel8 v1` (`"sel8": "v1"`) | prompt_sel8 v1 (`qsa::set_sel8_form`, `CoreOptions::sel8`) | `NIBBLER_SEL8=v1` | 32K reads +1.7-2.8 % |
+| `--no-pick-parts` (`"pickParts": false`) | pick in one CTA per row in decode windows (`qsa::set_pick_parts(0)`, `CoreOptions::pick_parts`) | `NIBBLER_PICK_PARTS=0` | attention x 0.93-0.98 past 256K |
+
+The plain forms (`--k8-tma`, `--qfuse`, `--hc2-level 3`, `--sel8 v3`, `--pick-parts`) are on, also over a variable.
+`--hc2-level` sets the level prompt_hc2 runs at. It does nothing with `--no-prompt-hc2`. The three kernel setters are
+process-wide, and `Core::open` applies them before it captures any graph. The start report's line `kernel forms: K8
+prompt tiles on TMA on, prompt_qfuse on, hc2 level 3, prompt_sel8 v3, pick partitions on` shows what runs.
+`tools\start-nibbler.ps1` takes `-NoK8Tma -NoQfuse -Hc2Level 2 -Sel8 v1 -NoPickParts` (and the plain forms), and
+installer/linux/start-nibbler.sh passes the keys. Lever 3 and lever 6 rewrote kernels in place and have no switch.
+
+Tests: `forward_tests prompt switches` opens one engine in the server's prompt set (kv8, r16, hc2, gdnc, a16, k4x2)
+with every form on, then one engine per switch with its form off. Each engine must show its form as asked and read K8
+prompts of 4,096 and 8,192 tokens (in one call, and as 37 + rest) to the same states, the same 6 decode steps and the
+same states after. The run of 2026-12-21 passed all 56 checks, with every read equal to the all-on engine. The server
+itself, started with all five switches, logged `kernel forms: K8 prompt tiles on TMA off, prompt_qfuse off, hc2 level
+2, prompt_sel8 v1, pick partitions off`. `--k8-tma` beat `NIBBLER_K8_TMA=0`, and `NIBBLER_SEL8=v1` still acts
+without an option. Past 256K, pick's partitions are covered by `kern_qsa_tests` (`NIBBLER_AB=parts`); the 8K reads
+here only show the switch in effect. The installers' tests (tests/installer/install_w4_tests.ps1 G,
+tests/installer/linux/install_tests.sh H) cover settings.json and the command line.
+
 `--snapshots N|auto` (2026-12-19): the snapshot pool's entries, the conversation cache's resume points (74.4 MiB of
 pinned RAM each); auto (no option) is the choice it always was (32, 64 with room, fewer when short), 0 turns the
 conversation cache off. It wins over `NIBBLER_SNAPSHOTS`. settings.json `"snapshots": N`, `start-nibbler.ps1

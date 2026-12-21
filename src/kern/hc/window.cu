@@ -2,18 +2,20 @@
 // kernel (common.cuh). 48 CTAs (one per SM) of 16 warps, one grid barrier:
 //   phase 0  slices: CTA b owns octets [o0, o1) of every row: fold, R' back to R, xg = bf16(R' gain) to the
 //            workspace, sums of squares and injection partials                                      -> grid barrier
-//   phase 1  down product: CTA = 16-row tile T x K segment s, warp = chain (as the M1 kernel), B operand = the xg
-//            rows from L2; warp tree; z partials
-//   phase 2  every CTA: the four scales of every row; lo = bf16(silu(z / 4)) for this CTA's share of the (row, k)
-//            pairs; CTA j: row j's injection weights
+//   phase 1  down product: CTA = 4 16-row tiles x K segment s x 4 of the 16 chains (h, h + 4, h + 8, h + 12),
+//            warp = (tile, chain) with its W_down fragments in registers, B operand = the CTA's chunks of the xg rows
+//            staged once in shared memory (README "Down product in 4 x 4 CTAs"); the warp tree's first two levels;
+//            tagged partials per chain group
+//   phase 2  every CTA: the four scales of every row; the tree's last two levels and lo = bf16(silu(z / 4)) for this
+//            CTA's share of the (row, k) pairs; CTA j: row j's injection weights
 //   phase 3  up product (warp = quad) on all lo rows; mixed
 // After the barrier the CTAs hand z and lo on as tagged words (one 64-bit store holds the value and the launch's
 // tag, so a reader that sees the tag sees the value): a gpu-scope fence waits until every bulk copy the SM has in
 // flight has landed, 3-10 us per grid barrier while the weights stream (README "Window kernel"). The one barrier
 // left comes early, while the W_down rows are still on their way, and costs nothing.
-// Thread kPump streams the weights by TMA with a bounded number of pieces in flight and pumps inside every wait (with
-// the whole 8.5 MB requested at once, every activation load queued behind it for ~15 us; a separate producer warp
-// would cap the registers at 96).
+// Thread kPump streams the W_down rows (into L2, for the fragments) and the W_up pieces by TMA with a bounded number of pieces in flight and pumps inside every wait
+// (with the whole 8.5 MB requested at once, every activation load queued behind it for ~15 us; a separate producer
+// warp would cap the registers at 96).
 #include "src/kern/hc/common.cuh"
 
 namespace fp4::hc::detail {
@@ -21,8 +23,12 @@ namespace {
 
 constexpr int kWin = kMaxWindow;
 constexpr int kMaxQuads = 11;                             // up quads per CTA: 10 or 11
-constexpr int kRegion = kMaxQuads * 16 * kRank * 2;       // 90,112 B: W_down tile (<= 88,064), reduction, W_up tiles,
-                                                          // then lo rows 16..31
+constexpr int kRegion = kMaxQuads * 16 * kRank * 2;       // 90,112 B: staged xg chunks, reduction, W_up tiles, then
+                                                          // lo rows 16..31
+constexpr int kGroups = 4;                                // chain groups h = 0..3: chains h, h + 4, h + 8, h + 12
+constexpr int kLcMax = 11;                                // chunks of one chain group in a segment (43 / 4 rounded up)
+constexpr int kXsRow = 128;                               // one row's 64 xg values of one chunk; its 16-byte pieces
+                                                          // swizzled by the row's parity (conflict-free B loads)
 constexpr int kLoRows = 16;                               // lo rows 0..15 in their own buffer, gathered early
 constexpr int kSmLo = kRegion;                            // [16][256] bf16
 constexpr int kSmScale = kSmLo + kLoRows * kRank * 2;     // [32][4] f32 rsqrt(ms + eps)
@@ -35,14 +41,24 @@ constexpr int kBarCta = 33;                               //   CTA barrier that 
 constexpr int kNumBars = 34;
 constexpr int kSmEpoch = kSmBar + kNumBars * 8;           // int: grid barrier passed (the pump thread watches it)
 constexpr int kSmem = kSmEpoch + 16;
+constexpr int kTreeA = 8 * 4 * 2 * 32 * 16;               // tree level 1 (chains h + 8 / h + 12 onto h / h + 4), NG = 4
+constexpr int kTreeB = 4 * 4 * 2 * 32 * 16;               // tree level 2 (chain h + 4 onto h), at the region's end
 static_assert(kSmem <= 101376, "shared memory per CTA");
-static_assert(16 * kSegMax * 2 <= kRegion, "W_down tile");
+static_assert(kLcMax * kWin * kXsRow <= kRegion, "staged xg chunks");
+// The W_down rows land above the staged xg chunks, so the staging need not wait for them: E4 in 16 slots, BF16 in 8
+// (row k in slot k % 8; their data is never read, and rows k and k + 8 are never in flight together).
+constexpr int kWdOff = kRegion / 2;
+template <bool E4>
+constexpr int kWdSlotsT = E4 ? 16 : 8;
+static_assert(kLcMax * kWin * kXsRow <= kRegion / 2 && 16 * kSegMax <= kRegion / 2 && 8 * kSegMax * 2 <= kRegion / 2,
+              "xg chunks and W_down rows");
+static_assert(kTreeA + kTreeB <= kRegion, "tree buffers");
 static_assert((kWin - kLoRows) * kRank * 2 <= kRegion, "lo rows");
-static_assert(16 * kMaxQuads * 256 <= kRegion - 4 * 1024 && (kWin - kLoRows) * kRank * 2 <= kRegion - 4 * 1024,
-              "E4: the tree's level-1 buffer lies above the W_up tiles and the lo rows");
-static_assert(15 * 4 * 1024 <= kRegion, "tree buffers");
+static_assert(16 * kMaxQuads * 256 <= kRegion - kTreeB && (kWin - kLoRows) * kRank * 2 <= kRegion - kTreeB,
+              "E4: the tree's last buffer lies above the W_up tiles and the lo rows");
 
 constexpr int kInflight = 4;   // weight pieces (~5.5 KB) in flight per SM (README "Window kernel": 2 3 4 6 8 tried)
+static_assert(kInflight <= 8, "BF16: rows k and k + 8 never in flight together");
 constexpr int kItems = 32;     // 16 W_down rows, then 16 W_up pieces
 constexpr int kPump = 15 * 32; // the thread that streams the weights (warp 15: no phase 0 rows)
 constexpr int kP0Warps = 15;   // warps of phase 0
@@ -54,8 +70,9 @@ constexpr size_t kWwGen = 64;                                       // u32: wind
 constexpr size_t kWwPsq = 65536;                                    // [32 rows][48 slices] sums of squares
 constexpr size_t kWwU = kWwPsq + (size_t)kWin * kCtas * 4;          // [32][48][4] injection partials
 constexpr size_t kWwXg = kWwU + (size_t)kWin * kCtas * 16;          // [32][8192] bf16(R' gain)
-constexpr size_t kWwZ = kWwXg + (size_t)kWin * kWidth * 2;          // [6 (segment, piece)][32][256] tagged down partials
-constexpr size_t kWwLo = kWwZ + (size_t)6 * kWin * kRank * 8;       // [32][128] tagged pairs of BF16 lo values
+constexpr size_t kWwZ = kWwXg + (size_t)kWin * kWidth * 2;          // [6 (segment, piece)][4 chain groups][32][256]
+                                                                    // tagged down partials
+constexpr size_t kWwLo = kWwZ + (size_t)6 * kGroups * kWin * kRank * 8;   // [32][128] tagged pairs of BF16 lo values
 constexpr size_t kWwTimer = kWwLo + (size_t)kWin * (kRank / 2) * 8;   // [48 CTAs][16] u64 phase stamps (HC_WIN_TIMER)
 constexpr size_t kWwBytes = kWwTimer + (size_t)kCtas * 16 * 8;
 
@@ -181,25 +198,35 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
 
     pdl_trigger();
     WT(0);
-    const int T = b / kSegs, s = b % kSegs, c0 = seg_begin(s), c1 = seg_begin(s + 1);
+    // Down product: CTA = segment s x chain group H x tiles 4 TG .. 4 TG + 3; warp = (tile 4 TG + tl, chain H + 4 ci),
+    // which takes chunks c0 + ch + 16 m as in the M1 kernel. The CTA's chunks are c0 + H + 4 lc.
+    const int s = b % kSegs, H = (b / kSegs) % kGroups, TG = b / (kSegs * kGroups);
+    const int c0 = seg_begin(s), c1 = seg_begin(s + 1), nlc = (c1 - c0 - H + 3) / 4;
+    const int tl = warp >> 2, ci = warp & 3, ch = H + 4 * ci, T = 4 * TG + tl;
     const int o0 = slice_begin(b), o1 = slice_begin(b + 1);
     const int q0 = quad_begin(b), nq = quad_begin(b + 1) - q0;
     constexpr int kB = E4 ? 1 : 2;           // bytes per weight
     const uint8_t* down8 = reinterpret_cast<const uint8_t*>(a.m.down);
     const uint8_t* up8 = reinterpret_cast<const uint8_t*>(a.m.up);
-    const int seg_bytes = (c1 - c0) * 64 * kB;   // one W_down row of the segment
     const int piece = nq * 256 * kB;             // a quarter of one stream's W_up rows of this CTA
-    // ---- The weight stream (thread kPump): items 0..15 are the W_down rows (TMA into the region), 16..31 the W_up pieces
-    // (L2 prefetch, then a 16-byte TMA load of the piece's last bytes whose completion says the piece is in L2);
-    // kInflight items are in flight. Once the down product has released the region, each W_up piece goes there by
-    // TMA as soon as its prefetch has landed (an L2 hit, so no long queue forms).
+    const int seg_bytes = (c1 - c0) * 64 * kB;   // one W_down row of the segment
+    constexpr int kWdSlots = kWdSlotsT<E4>;
+    // ---- The weight stream (thread kPump): items 0..15 are W_down rows 64 TG + 16 H + k of the segment (TMA into the
+    // region: the four chain groups of a tile group load its 64 rows, a quarter each, so that every CTA finds all its
+    // fragments in L2 after the grid barrier, whose fence waits for the copies; the data in shared memory is not
+    // used), 16..31 the W_up pieces (L2 prefetch, then a 16-byte TMA load of the piece's last bytes whose completion
+    // says the piece is in L2); kInflight items are in flight. The W_down rows go first and bounded: register loads
+    // or unbounded prefetches of them queue every activation load of phase 0 behind them (README "Down product in
+    // 4 x 4 CTAs"). Once the down product has released the region, each W_up piece goes there by TMA as soon as its
+    // prefetch has landed (an L2 hit, so no long queue forms).
     auto up_src = [&](int p) {   // piece p = (stream p / 4, quarter p % 4)
         return up8 + ((size_t)(p >> 2) * kHidden + 4 * q0) * kRank * kB + (size_t)(p & 3) * piece;
     };
     auto issue = [&](int k) {
         if (k < 16) {
             mbar_expect_tx(&bars[kBarDown + k], seg_bytes);
-            tma_load(sm + k * seg_bytes, down8 + ((size_t)(16 * T + k) * kWidth + 64 * c0) * kB, seg_bytes, &bars[kBarDown + k]);
+            tma_load(sm + kWdOff + (k % kWdSlots) * seg_bytes, down8 + ((size_t)(64 * TG + 16 * H + k) * kWidth + 64 * c0) * kB, seg_bytes,
+                     &bars[kBarDown + k]);
         } else {
             const int p = k - 16;
             prefetch_l2(up_src(p), piece);
@@ -267,23 +294,14 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
     if (tid >= 64 && tid < 68) prefetch_l2(a.m.norm + (size_t)(tid - 64) * kHidden + (4 * q0 & ~7), nq * 8 + 16);
     if (tid == 68) prefetch_l2(a.m.norm + 8 * o0, (o1 - o0) * 16);
     if (inj && tid >= 72 && tid < 76) prefetch_inject<E4>(a.m.inject, tid - 72, o0, o1);
-    // E4: the exponent bytes of this lane's weights (static: before the wait), W_down rows g and g + 8 of chunks
-    // c0 + warp + 16 m, and the two W_up rows of the quad (8 bytes each).
-    uint32_t we[3][2] = {{0, 0}, {0, 0}, {0, 0}};
+    // E4: the exponent bytes of the quad's two W_up rows (8 bytes each; static: before the wait).
     uint2 eu[2] = {make_uint2(0, 0), make_uint2(0, 0)};
-    if constexpr (E4) {
-        const uint8_t* e0 = down8 + kE4Mat + (size_t)(16 * T + g) * (kWidth / 32) + (t >> 1);
-#pragma unroll
-        for (int m = 0; m < 3; ++m) {
-            const int c = c0 + warp + kWarps * m;
-            if (c < c1) we[m][0] = __ldg(e0 + 2 * c), we[m][1] = __ldg(e0 + 8 * (kWidth / 32) + 2 * c);
-        }
+    if constexpr (E4)
         if (warp < nq) {
             const size_t row = (size_t)(g >> 2) * kHidden + 4 * (q0 + warp) + (g & 3);
             eu[0] = __ldg(reinterpret_cast<const uint2*>(up8 + kE4Mat + row * (kRank / 32)));
             eu[1] = __ldg(reinterpret_cast<const uint2*>(up8 + kE4Mat + (row + 2 * (size_t)kHidden) * (kRank / 32)));
         }
-    }
     // Phase 0's static weights of this lane's octet (norm gains, injection codes): the same for every row.
     const int p0_fi = 8 * (o0 + lane);
     const bool p0_lane = lane < o1 - o0;
@@ -365,11 +383,58 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
         s_sh[i] = stream_scale(p);
     }
 
-    // ---- Phase 1: down product, warp = chain c0 + warp + 16 m, columns = rows in groups of 8. -----------------------
-    if (tid == kPump)
-        while (done < 16) pump();
-    else
-        for (int r = 0; r < 16; ++r) mbar_wait(&bars[kBarDown + r], 0);
+    // ---- Phase 1: down product, warp = (tile T, chain ch), columns = rows in groups of 8. -----------------------------
+    // The region's W_down rows have landed (they were in flight at the fence), so their barriers are passed and the
+    // region's upper half is free for the tree.
+    auto wd_landed = [&]() {
+        if (tid == kPump)
+            while (done < 16) pump();
+        else
+            for (int r = 0; r < 16; ++r) mbar_wait(&bars[kBarDown + r], 0);
+    };
+    // The CTA's chunks of every xg row into the region, once (the 4 tile warps of a chain share them): 16-byte piece pc
+    // of row j, chunk lc at (lc 32 + j) 128 + 16 (pc ^ (j & 1)).
+    {
+        const int per = W * 8, n = nlc * per;
+        for (int k = tid; k < n; k += kThreads) {
+            const int lc = k / per, r = k - lc * per, j = r >> 3, pc = r & 7;
+            cp_async16(sm + (lc * kWin + j) * kXsRow + ((pc ^ (j & 1)) << 4), xg + (size_t)j * kWidth + 64 * (c0 + H + 4 * lc) + 8 * pc);
+        }
+        cp_async_commit();
+    }
+    // This lane's W_down fragments, rows 16 T + g and + 8 of chunks c0 + ch + 16 m; E4: wd[m][0] and wd[m][2] hold the
+    // codes, we their exponent bytes. L2 hits mostly (the CTAs' W_down rows were in flight at the barrier's fence);
+    // issued after the staging copies, which would otherwise wait behind any that still go to memory.
+    uint4 wd[3][4];
+    uint32_t we[3][2] = {{0, 0}, {0, 0}, {0, 0}};
+    if constexpr (E4) {
+        const uint8_t* r0 = down8 + (size_t)(16 * T + g) * kWidth + 16 * t;
+        const uint8_t* e0 = down8 + kE4Mat + (size_t)(16 * T + g) * (kWidth / 32) + (t >> 1);
+#pragma unroll
+        for (int m = 0; m < 3; ++m) {
+            const int c = c0 + ch + kWarps * m;
+            wd[m][0] = wd[m][1] = wd[m][2] = wd[m][3] = make_uint4(0, 0, 0, 0);
+            if (c < c1) {
+                wd[m][0] = ldw(r0 + 64 * c), wd[m][2] = ldw(r0 + 8 * (size_t)kWidth + 64 * c);
+                we[m][0] = __ldg(e0 + 2 * c), we[m][1] = __ldg(e0 + 8 * (kWidth / 32) + 2 * c);
+            }
+        }
+    } else {
+        const uint16_t* r0 = a.m.down + (size_t)(16 * T + g) * kWidth + 16 * t;
+        const uint16_t* r8 = r0 + 8 * (size_t)kWidth;
+#pragma unroll
+        for (int m = 0; m < 3; ++m) {
+            const int c = c0 + ch + kWarps * m;
+            wd[m][0] = wd[m][1] = wd[m][2] = wd[m][3] = make_uint4(0, 0, 0, 0);
+            if (c < c1) {
+                wd[m][0] = ldw(r0 + 64 * c), wd[m][1] = ldw(r0 + 64 * c + 8);
+                wd[m][2] = ldw(r8 + 64 * c), wd[m][3] = ldw(r8 + 64 * c + 8);
+            }
+        }
+    }
+    cp_async_wait_all();
+    wd_landed();
+    cta_sync();
     WT(4);
     const int ng_live = (W + 7) >> 3;
     float acc[NG][2][4];
@@ -379,26 +444,19 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
         for (int p = 0; p < 2; ++p) acc[n][p][0] = acc[n][p][1] = acc[n][p][2] = acc[n][p][3] = 0.f;
 #pragma unroll
     for (int m = 0; m < 3; ++m) {
-        const int c = c0 + warp + kWarps * m;
+        const int c = c0 + ch + kWarps * m;
         if (c < c1) {
-            const uint8_t* wrow = sm + g * seg_bytes + (64 * (c - c0) + 16 * t) * kB;
-            uint4 a0, a1, b0, b1;
-            if constexpr (E4) {
-                e4_dec16(*reinterpret_cast<const uint4*>(wrow), we[m][0], a0, a1);
-                e4_dec16(*reinterpret_cast<const uint4*>(wrow + 8 * seg_bytes), we[m][1], b0, b1);
-            } else {
-                a0 = *reinterpret_cast<const uint4*>(wrow), a1 = *reinterpret_cast<const uint4*>(wrow + 16);
-                b0 = *reinterpret_cast<const uint4*>(wrow + 8 * seg_bytes);
-                b1 = *reinterpret_cast<const uint4*>(wrow + 8 * seg_bytes + 16);
-            }
+            uint4 a0 = wd[m][0], a1 = wd[m][1], b0 = wd[m][2], b1 = wd[m][3];
+            if constexpr (E4) e4_dec16(wd[m][0], we[m][0], a0, a1), e4_dec16(wd[m][2], we[m][1], b0, b1);
+            const uint8_t* xl = sm + (ci + 4 * m) * kWin * kXsRow;   // chunk c is the CTA's chunk ci + 4 m
             uint4 xv[NG][2];
 #pragma unroll
             for (int n = 0; n < NG; ++n) {
                 xv[n][0] = xv[n][1] = make_uint4(0, 0, 0, 0);
                 if (n < ng_live && 8 * n + g < W) {
-                    const uint16_t* xp = xg + (size_t)(8 * n + g) * kWidth + 64 * c + 16 * t;
-                    xv[n][0] = __ldcg(reinterpret_cast<const uint4*>(xp));
-                    xv[n][1] = __ldcg(reinterpret_cast<const uint4*>(xp + 8));
+                    const uint8_t* xp = xl + (8 * n + g) * kXsRow;
+                    xv[n][0] = *reinterpret_cast<const uint4*>(xp + (((2 * t) ^ (g & 1)) << 4));
+                    xv[n][1] = *reinterpret_cast<const uint4*>(xp + (((2 * t + 1) ^ (g & 1)) << 4));
                 }
             }
             const int p = (c >> 5) == (c0 >> 5) ? 0 : 1;
@@ -415,32 +473,38 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
         }
     }
     WT(5);
-    cta_sync();   // the W_down tile is consumed: the region holds the warp tree now
+    cta_sync();   // the staged xg chunks are consumed: the region holds the warp tree now
     {
-        // Warp partials in the fixed tree of the M1 kernel: (w + w8), then + (w4 ..), + (w2 ..), + (w1 ..). Each level
-        // has its own buffer at the region's end ([h warps][NG][2 pieces][32 lanes], level 1 last), so one CTA barrier
-        // per level suffices; level 1's buffer lies above the W_up tiles and the lo rows that take the region next.
-        float4* red = reinterpret_cast<float4*>(sm + kRegion);
-        for (int h = kWarps / 2; h >= 1; h >>= 1) {
-            float4* rh = red - (2 * h - 1) * NG * 2 * 32;
-            if (warp >= h && warp < 2 * h)
+        // The M1 kernel's tree over the 16 chains of a tile is ((c0 + c8) + (c4 + c12)) + ((c2 + c10) + (c6 + c14)) +
+        // (odd chains alike): its first two levels lie inside one chain group, P_h = (c_h + c_h+8) + (c_h+4 + c_h+12),
+        // done here; (P0 + P2) + (P1 + P3) is done in phase 2. Each level has its own buffer at the region's end
+        // ([tile][warp][NG][2 pieces][32 lanes], the last level last), so one CTA barrier per level suffices; the last
+        // level's buffer lies above the W_up tiles and the lo rows that take the region next.
+        auto add = [&](const float4* r) {
 #pragma unroll
-                for (int n = 0; n < NG; ++n)
+            for (int n = 0; n < NG; ++n)
 #pragma unroll
-                    for (int p = 0; p < 2; ++p)
-                        rh[(((warp - h) * NG + n) * 2 + p) * 32 + lane] =
-                            make_float4(acc[n][p][0], acc[n][p][1], acc[n][p][2], acc[n][p][3]);
-            cta_sync();
-            if (warp < h)
+                for (int p = 0; p < 2; ++p) {
+                    const float4 o = r[(n * 2 + p) * 32 + lane];
+                    acc[n][p][0] = __fadd_rn(acc[n][p][0], o.x), acc[n][p][1] = __fadd_rn(acc[n][p][1], o.y);
+                    acc[n][p][2] = __fadd_rn(acc[n][p][2], o.z), acc[n][p][3] = __fadd_rn(acc[n][p][3], o.w);
+                }
+        };
+        auto put = [&](float4* r) {
 #pragma unroll
-                for (int n = 0; n < NG; ++n)
+            for (int n = 0; n < NG; ++n)
 #pragma unroll
-                    for (int p = 0; p < 2; ++p) {
-                        const float4 o = rh[((warp * NG + n) * 2 + p) * 32 + lane];
-                        acc[n][p][0] = __fadd_rn(acc[n][p][0], o.x), acc[n][p][1] = __fadd_rn(acc[n][p][1], o.y);
-                        acc[n][p][2] = __fadd_rn(acc[n][p][2], o.z), acc[n][p][3] = __fadd_rn(acc[n][p][3], o.w);
-                    }
-        }
+                for (int p = 0; p < 2; ++p)
+                    r[(n * 2 + p) * 32 + lane] = make_float4(acc[n][p][0], acc[n][p][1], acc[n][p][2], acc[n][p][3]);
+        };
+        float4* lvB = reinterpret_cast<float4*>(sm + kRegion) - 4 * NG * 2 * 32;   // [tile][NG][2][32]
+        float4* lvA = lvB - 8 * NG * 2 * 32;                                         // [tile][2][NG][2][32]
+        if (ci >= 2) put(lvA + (tl * 2 + ci - 2) * NG * 2 * 32);   // chain h + 8 onto h, h + 12 onto h + 4
+        cta_sync();
+        if (ci < 2) add(lvA + (tl * 2 + ci) * NG * 2 * 32);
+        if (ci == 1) put(lvB + tl * NG * 2 * 32);                  // chain h + 4 onto h
+        cta_sync();
+        if (ci == 0) add(lvB + tl * NG * 2 * 32);
         if constexpr (!E4) cta_sync();   // BF16: the W_up tiles fill the whole region
     }
     if (tid == kPump) {   // the region may take the W_up tiles
@@ -450,13 +514,13 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
         pump();
     }
     WT(6);
-    if (warp == 0) {
+    if (ci == 0) {
         const int r = 16 * T + g;
 #pragma unroll
         for (int n = 0; n < NG; ++n)
 #pragma unroll
             for (int p = 0; p < 2; ++p) {
-                uint64_t* zs = zp + (size_t)(s * 2 + p) * kWin * kRank;
+                uint64_t* zs = zp + ((size_t)(s * 2 + p) * kGroups + H) * kWin * kRank;
                 const int j = 8 * n + 2 * t;
                 if (j < W) {
                     tag_store(zs + j * kRank + r, __float_as_uint(acc[n][p][0]), tag);
@@ -469,23 +533,32 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
             }
     }
 
-    // ---- Phase 2: lo for this CTA's share of the (row, k pair)s; row b's injection weights. ------------------------
+    // ---- Phase 2: lo for this CTA's share of the (row, k pair)s; row b's injection weights. Two threads per k (the
+    // tree's halves P0 + P2 and P1 + P3 of each (segment, piece), 12 tagged loads each), the k pair's four threads are
+    // neighbours. ---------------------------------------------------------------------------------------------------
     {
-        const int P = W * (kRank / 2), p0 = (P * b) / kCtas, p1 = (P * (b + 1)) / kCtas;
-        for (int pr = p0 + tid; pr < p1; pr += kThreads) {
-            const int j = pr / (kRank / 2), k = 2 * (pr % (kRank / 2));
-            const uint64_t* zj = zp + (size_t)j * kRank + k;
-            constexpr size_t kQ = (size_t)kWin * kRank;
-            const uint64_t* const ptr[12] = {zj,          zj + 1,          zj + kQ,     zj + kQ + 1,
-                                             zj + 2 * kQ, zj + 2 * kQ + 1, zj + 3 * kQ, zj + 3 * kQ + 1,
-                                             zj + 4 * kQ, zj + 4 * kQ + 1, zj + 5 * kQ, zj + 5 * kQ + 1};
-            uint32_t v[12];
-            tag_wait(v, ptr, tag);
-            float z0[6], z1[6];
+        const int P = W * (kRank / 2), i0 = 4 * ((P * b) / kCtas), i1 = 4 * ((P * (b + 1)) / kCtas);
+        for (int base = i0; base < i1; base += kThreads) {   // the same trip count for every thread (the shuffles)
+            const int i = base + tid, h = i & 1, j = (i >> 1) / kRank, k = (i >> 1) % kRank;
+            const bool live = i < i1;
+            float sh[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            if (live) {
+                constexpr size_t kQ = (size_t)kWin * kRank;
+                const uint64_t* zj = zp + (size_t)j * kRank + k;
+                const uint64_t* ptr[12];
 #pragma unroll
-            for (int q = 0; q < 6; ++q) z0[q] = __uint_as_float(v[2 * q]), z1[q] = __uint_as_float(v[2 * q + 1]);
-            const uint32_t pair = (uint32_t)lo_value<E4>(z0, s_sh + j * 4) | ((uint32_t)lo_value<E4>(z1, s_sh + j * 4) << 16);
-            tag_store(lo + pr, pair, tag);
+                for (int q = 0; q < 6; ++q) ptr[2 * q] = zj + (kGroups * q + h) * kQ, ptr[2 * q + 1] = zj + (kGroups * q + h + 2) * kQ;
+                uint32_t w[12];
+                tag_wait(w, ptr, tag);
+#pragma unroll
+                for (int q = 0; q < 6; ++q) sh[q] = __fadd_rn(__uint_as_float(w[2 * q]), __uint_as_float(w[2 * q + 1]));
+            }
+            float z[6];
+#pragma unroll
+            for (int q = 0; q < 6; ++q) z[q] = __fadd_rn(sh[q], __shfl_xor_sync(0xffffffffu, sh[q], 1));   // a + b == b + a
+            const uint32_t v = live ? lo_value<E4>(z, s_sh + j * 4) : 0u;
+            const uint32_t hi = __shfl_xor_sync(0xffffffffu, v, 2);
+            if (live && (i & 3) == 0) tag_store(lo + (i >> 2), v | (hi << 16), tag);
         }
     }
     WT(7);
@@ -663,3 +736,6 @@ cudaError_t window_kernel_launch(const Read& r, int ncap, cudaStream_t stream, b
 }
 
 }  // namespace fp4::hc
+
+// Bound probes (src/gpu/probe.h): this file's weight loads and bulk copies as family "hc" (probe builds only).
+FP4_PROBE_FAMILY("hc")

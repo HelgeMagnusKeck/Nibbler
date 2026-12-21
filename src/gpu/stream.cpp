@@ -13,8 +13,107 @@
 #include <cstdlib>
 
 #include "src/gpu/kernels.h"
+#ifdef NIBBLER_PROBE
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "src/gpu/probe.h"
+#endif
 
 namespace fp4::gpu {
+
+#ifdef NIBBLER_PROBE
+namespace probe {
+const void* exit_kernel_fn();   // kernels.cu
+}
+namespace {
+// Bound probes (src/gpu/probe.h, probe builds only): every instantiated graph keeps its source graph so its kernel
+// nodes can be "skipped" by name in the executable graph: the node runs probe::exit_kernel instead (one CTA that
+// triggers its dependents, waits for its predecessors and ends), so the programmatic edges keep working. (Disabling
+// the node, cudaGraphNodeSetEnabled, turns it into an empty node: its neighbours then lose their PDL overlap and the
+// round got slower, not faster.)
+struct ProbeNode {
+    cudaGraphExec_t exec;
+    cudaGraphNode_t node;
+    std::string name;
+    bool off = false;
+};
+std::mutex g_probe_mu;
+std::vector<ProbeNode> g_probe_nodes;
+
+void probe_keep(cudaGraph_t graph, cudaGraphExec_t exec) {
+    size_t n = 0;
+    if (cudaGraphGetNodes(graph, nullptr, &n) != cudaSuccess) return;
+    std::vector<cudaGraphNode_t> nodes(n);
+    if (cudaGraphGetNodes(graph, nodes.data(), &n) != cudaSuccess) return;
+    std::lock_guard<std::mutex> lock(g_probe_mu);
+    for (cudaGraphNode_t nd : nodes) {
+        cudaGraphNodeType type;
+        cudaKernelNodeParams kp{};
+        const char* name = nullptr;
+        if (cudaGraphNodeGetType(nd, &type) != cudaSuccess || type != cudaGraphNodeTypeKernel) continue;
+        if (cudaGraphKernelNodeGetParams(nd, &kp) != cudaSuccess || cudaFuncGetName(&name, kp.func) != cudaSuccess) continue;
+        g_probe_nodes.push_back({exec, nd, name ? name : "?"});
+    }
+}
+
+void probe_forget(cudaGraphExec_t exec) {
+    std::lock_guard<std::mutex> lock(g_probe_mu);
+    std::erase_if(g_probe_nodes, [&](const ProbeNode& p) { return p.exec == exec; });
+}
+
+int probe_skip(const char* patterns) {
+    std::vector<std::string> parts;
+    for (const char* p = patterns; *p;) {
+        const char* q = std::strchr(p, '|');
+        const size_t len = q ? static_cast<size_t>(q - p) : std::strlen(p);
+        if (len) parts.emplace_back(p, len);
+        p += len + (q ? 1 : 0);
+    }
+    std::lock_guard<std::mutex> lock(g_probe_mu);
+    int off = 0;
+    for (ProbeNode& p : g_probe_nodes) {
+        bool hit = false;
+        for (const std::string& s : parts) {   // an alternative "a&b" needs every '&' part in the name
+            bool all = true;
+            for (size_t q = 0; q <= s.size() && all;) {
+                size_t r = s.find('&', q);
+                if (r == std::string::npos) r = s.size();
+                all = p.name.find(s.substr(q, r - q)) != std::string::npos;
+                q = r + 1;
+            }
+            hit = hit || all;
+        }
+        if (hit != p.off) {
+            cudaKernelNodeParams kp{};
+            cudaError_t e = cudaGraphKernelNodeGetParams(p.node, &kp);   // the source node keeps the real launch
+            if (e == cudaSuccess && hit) {
+                // one cluster when the node launches clusters (its grid must stay a multiple of the cluster)
+                cudaLaunchAttributeValue cv{};
+                dim3 grid(1);
+                if (cudaGraphKernelNodeGetAttribute(p.node, cudaLaunchAttributeClusterDimension, &cv) == cudaSuccess &&
+                    cv.clusterDim.x > 0)
+                    grid = dim3(cv.clusterDim.x, std::max(1u, cv.clusterDim.y), std::max(1u, cv.clusterDim.z));
+                kp.func = const_cast<void*>(probe::exit_kernel_fn());
+                kp.gridDim = grid, kp.blockDim = dim3(32), kp.sharedMemBytes = 0;
+                kp.kernelParams = nullptr, kp.extra = nullptr;
+            }
+            if (e == cudaSuccess) e = cudaGraphExecKernelNodeSetParams(p.exec, p.node, &kp);
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "probe: kernel node update failed on %s: %s\n", p.name.c_str(), cudaGetErrorString(e));
+                return -1;
+            }
+        }
+        p.off = hit;
+        off += hit;
+    }
+    return off;
+}
+const bool g_probe_hooked = (probe::skip_hook() = &probe_skip, true);
+}  // namespace
+#endif
 
 Result<Stream> Stream::create(int priority) {
     Stream s;
@@ -76,7 +175,11 @@ Result<Graph> Graph::finish(cudaGraph_t graph, cudaStream_t stream) {
     params.uploadStream = stream;
     const size_t free_captured = g_probe.on ? cuda_free() : 0;
     if (e == cudaSuccess) e = cudaGraphInstantiateWithParams(&out.exec_, graph, &params);
-    cudaGraphDestroy(graph);
+#ifdef NIBBLER_PROBE
+    if (e == cudaSuccess) probe_keep(graph, out.exec_);   // the graph stays: its node handles name the exec's nodes
+    else
+#endif
+        cudaGraphDestroy(graph);
     if (g_probe.on) {
         if (e == cudaSuccess) (void)cudaStreamSynchronize(stream);   // the upload done
         const size_t free_after = cuda_free();
@@ -103,6 +206,9 @@ Result<Graph> Graph::finish(cudaGraph_t graph, cudaStream_t stream) {
 }
 
 Graph::~Graph() {
+#ifdef NIBBLER_PROBE
+    if (exec_) probe_forget(exec_);
+#endif
     if (exec_) cudaGraphExecDestroy(exec_);
 }
 

@@ -327,6 +327,18 @@ round), at the cost of a second kernel layout (the norm needs the whole head: a 
 Not built; the engine instead sends 64-row K8 products to the int8 tiles (products 6.97 -> ~5.0 ms at 64 rows,
 src/engine).
 
+### Decode prep: the history taps before the wait (2026-12-21, lever 6, branch pr-lv6)
+
+prep now finds its slot, loads the conv taps that lie before the slot's first row (hist and the pending rows' staged
+m: written by earlier launches; this launch's window writes hist only after its own wait, when prep has ended) and the
+gate weights (dt_bias, a_log) before `pdl_wait`; only the taps of the window's own rows (`L.m`, the product's output)
+and `flags` wait. Not the 2026-12-09 fold into the scan: two kernels as before. `kern_gdn_tests` (all) PASS, 4,160
+checks; prep + window in isolation N = 4 13.59 -> 11.51, N = 8 17.11 -> 15.52 us per layer, 4 slots x 4 39.6 -> 37.8.
+In the round (CUPTI trace, src/engine README "Zero-byte kernels: shorter chains") prep fell 350 -> 176 us per round
+and the scan rose 342 -> 486: at 1 slot both run at the byte floor (in_proj 14.2 MB + S 2.1 MB = 67.6 us per layer
+against 68.5), so the scan's S load absorbs most of it. A B C C B A with and without this change: 0.1-0.4 % of the
+round at 1 slot, -0.4 % (all lever 6 changes) also at 4 slots; kept.
+
 ## Exactness of the prompt path (design A2, A16, section 16)
 
 The design rejects the chunked WY / low-rank form ("breaks F4"): A16 makes the prompt path the token-serial scan, so a

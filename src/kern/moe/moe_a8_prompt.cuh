@@ -32,6 +32,7 @@ struct Prep {
     const uint8_t* bs[kBN];
     const uint8_t* aw[8];
     const uint8_t* as[8];
+    ExpertTile tile;   // the job's tile ({} for an empty job): read here, not from global memory at the job's start
     Job job;
 };
 constexpr int kSmem = kOffPrep + 2 * static_cast<int>(sizeof(Prep));
@@ -125,7 +126,7 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
             pp.aw[tid] = nullptr, pp.as[tid] = nullptr;
         }
         pp.bq[tid] = bq, pp.bs[tid] = bs;
-        if (tid == 0) pp.job = jb;
+        if (tid == 0) pp.job = jb, pp.tile = empty(jb) ? ExpertTile{0, 0, 0, 0} : p.qt[jb.aux >> 1];
     };
 
     // Copy plan (item q = tid + i NT): B row q / 4, chunk q % 4 (64 B per step); A tile q / 32, chunk q % 32 (512 B
@@ -398,8 +399,22 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
         if (j > 0 && tid == kNT - 32 && !empty(prev) && !(prev.aux & 1))
             asm volatile("red.release.gpu.global.add.s32 [%0], 1;" ::"l"(p.qdone + (prev.aux >> 1)) : "memory");
         const Job jb = prep[j & 1].job;
-        const ExpertTile q = empty(jb) ? ExpertTile{0, 0, 0, 0} : p.qt[jb.aux >> 1];
+        const ExpertTile q = prep[j & 1].tile;
         na = empty(jb) ? 0 : min(kNI, (q.nend - jb.n0 + 7) >> 3);
+        // k4x2: the epilogue's global reads (the scale, a down job's pairs) issued before the K loop, whose time hides
+        // their latency (lever 25: -1 to -5 % routed stage; src/kern/moe README "128-column jobs")
+        float sck = 0.f;
+        int sp[kNI][2] = {};
+        if constexpr (FORM == kK4) {
+            if (!empty(jb)) sck = down(jb) ? __fmul_rn(p.d2[q.e], p.sh) : __fmul_rn(p.g2[q.e], p.sx);
+#pragma unroll
+            for (int ni = 0; ni < kNI; ++ni)
+#pragma unroll
+                for (int pp = 0; pp < 2; ++pp) {
+                    const int c = jb.n0 + ni * 8 + 2 * t + pp;
+                    sp[ni][pp] = down(jb) && c < q.nend ? p.spair[q.base + c] : 0;
+                }
+        }
         const int nst = ksteps(jb);
         for (int st = 0; st < nst; st += kU) {
             if (st > 0) publish();
@@ -422,7 +437,7 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
                 // bytes per instruction (every sector asked for twice). Here lane (g, t) gathers rows 2 g, 2 g + 1 of
                 // column 2 t + pp from lanes (2 g mod 8, t) and the next (low halves for g < 4, high ones above) and
                 // stores them as one word: per instruction 4 columns x 32 bytes, whole sectors.
-                const float sc = FORM == kK4 ? __fmul_rn(p.d2[q.e], p.sh) : p.d2[q.e];
+                const float sc = FORM == kK4 ? sck : p.d2[q.e];
                 uint16_t* y16 = static_cast<uint16_t*>(p.y);
                 const int src = ((2 * g) & 7) * 4 + t;
                 const uint32_t sel = g < 4 ? 0x5410u : 0x7632u;
@@ -432,7 +447,8 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
                     for (int pp = 0; pp < 2; ++pp) {
                         const int c = jb.n0 + ni * 8 + 2 * t + pp;
                         const bool ok = c < q.nend;
-                        const size_t o = ok ? static_cast<size_t>(p.spair[q.base + c]) * kMoeHidden + 16 * (jb.m16_0 + w * MI) + 2 * g : 0;
+                        const int pr = FORM == kK4 ? sp[ni][pp] : ok ? p.spair[q.base + c] : 0;
+                        const size_t o = ok ? static_cast<size_t>(pr) * kMoeHidden + 16 * (jb.m16_0 + w * MI) + 2 * g : 0;
 #pragma unroll
                         for (int mi = 0; mi < MI; ++mi) {
                             const uint32_t own = static_cast<uint32_t>(to_f16(sc * cur[mi][ni][pp])) |
@@ -442,14 +458,15 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
                         }
                     }
             } else if (jb.aux & 1) {   // down: y = c_d sum, by pair
-                const float sc = FORM == kK4 ? __fmul_rn(p.d2[q.e], p.sh) : p.d2[q.e];
+                const float sc = FORM == kK4 ? sck : p.d2[q.e];
 #pragma unroll
                 for (int ni = 0; ni < kNI; ++ni)
 #pragma unroll
                     for (int pp = 0; pp < 2; ++pp) {
                         const int c = jb.n0 + ni * 8 + 2 * t + pp;
                         if (c >= q.nend) continue;
-                        const size_t o = static_cast<size_t>(p.spair[q.base + c]) * kMoeHidden + 16 * (jb.m16_0 + w * MI) + g;
+                        const int pr = FORM == kK4 ? sp[ni][pp] : p.spair[q.base + c];
+                        const size_t o = static_cast<size_t>(pr) * kMoeHidden + 16 * (jb.m16_0 + w * MI) + g;
 #pragma unroll
                         for (int mi = 0; mi < MI; ++mi) {
                             y_store(p.y, o + 16 * mi, YF, sc * cur[mi][ni][pp]);
@@ -462,7 +479,7 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
                 // by the lanes of one t (g = unit, mi = which half), so the block maxima are 3 shuffles. A lane packs
                 // its 8 nibbles of n8 tile ni (k = 4 term + 2 pp + mi) into one word, and an 8 x 8 nibble transpose
                 // among the lanes of one t gives lane g the word k = g: 8 units of one (column, term, half).
-                const float sc = __fmul_rn(p.g2[q.e], p.sx);
+                const float sc = sck;
                 const int m = jb.m16_0 >> 3;
                 const int tm = g >> 2, pc = (g >> 1) & 1, hm = g & 1;   // this lane's word after the transpose
                 const int woff = m * 64 + 16 * ((2 * w + hm) & 3) + 4 * (w >> 1) + 8 * tm;

@@ -78,6 +78,16 @@ engine::CoreOptions core_options(const Settings& s) {
     const bool tight = s.tables_gpu || (tg && std::string_view(tg) == "1");
     o.prompt_r16 = server_default(s.prompt_r16, "NIBBLER_PROMPT_R16", 1);
     o.prompt_hc2 = server_default(s.prompt_hc2, "NIBBLER_PROMPT_HC2", 1);
+    // --hc2-level: the level prompt_hc2 runs when it is on (NIBBLER_PROMPT_HC2=0 still turns it off)
+    if (s.hc2_level > 0 && o.prompt_hc2 != 0) {
+        const char* e = std::getenv("NIBBLER_PROMPT_HC2");
+        if (o.prompt_hc2 > 0 || !(e && std::string_view(e) == "0")) o.prompt_hc2 = s.hc2_level;
+    }
+    // the kernel forms of 2026-12-21 (on, the same bits): the settings turn them off; -1 leaves them to the variables
+    if (s.prompt_qfuse >= 0) o.prompt_qfuse = s.prompt_qfuse;
+    o.k8_tma = s.k8_tma;
+    o.sel8 = s.sel8;
+    o.pick_parts = s.pick_parts;
     o.prompt_gdnc = server_default(s.prompt_gdnc, "NIBBLER_PROMPT_GDNC", 1);
     if (s.prompt_k4x2 >= 0) o.prompt_k4x2 = s.prompt_k4x2;   // else NIBBLER_PROMPT_K4X2 (on by default)
     o.prompt_a16 = server_default(s.prompt_a16, "NIBBLER_PROMPT_A16", 1);   // acts only with kv8

@@ -641,37 +641,13 @@ __device__ __forceinline__ void tc_cells_store(const uint4 (&raw)[16], const int
         *reinterpret_cast<uint4*>((part ? Vs : Ks) + k * kTcS + c8) = make_uint4(h[0], h[1], h[2], h[3]);
     }
 }
-__global__ void __launch_bounds__(128) attn_tc_kernel(const Attn a, const QkPrep p) {
-    extern __shared__ __align__(16) uint8_t smt[];
-    uint16_t* Ks = reinterpret_cast<uint16_t*>(smt);   // [128 keys][kTcS] f16
-    uint16_t* Vs = Ks + kTcChunk * kTcS;                // [128 keys][kTcS] f16
-    uint16_t* Qh = Vs + kTcChunk * kTcS;                // [64 queries][kTcS] f16
-    __shared__ int ok[kTcChunk];
-    __shared__ float cs[B * 128];                       // RoPE of the slot's 8 rows
-    pdl_trigger();
-    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, gq = lane >> 2, t = lane & 3;
-    float qn[4], kn[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) qn[j] = bf(p.q_norm[lane + 32 * j]), kn[j] = bf(p.k_norm[lane + 32 * j]);
-    pdl_wait();
-    const int s = blockIdx.x, g = blockIdx.y, z = blockIdx.z;
-    if (s >= a.cnt[2]) return;
-    const DraftSlot sl = a.slots[s];
-    const Ctx cx = context<kTcChunk>(sl);
-    const bool has_ctx = z < cx.nch;
-    if (!has_ctx && z > 0) return;
-    const int kb = max(cx.j0, (cx.c0 + z) * kTcChunk), ke = has_ctx ? min(sl.pos, (cx.c0 + z + 1) * kTcChunk) : kb;
-    const uint16_t* base = a.ring_kv + size_t(sl.ring * kDraftLayers + a.layer) * RC * kCellElems;
-    const int* tags = a.ring_tag + size_t(sl.ring) * RC;
-    uint4 raw[16];
-    {
-        const int j = kb + tid;
-        ok[tid] = j < ke && tags[j % RC] == j;
-    }
-    tc_cells_load<0>(base, kb, ke, g, raw);
-    for (int i = tid; i < B * 128; i += 128) cs[i] = __ldcg(p.rope + size_t(s * B) * 128 + i);
-    __syncthreads();
-    // B5 + B6: warp w's queries qi = 16 w + u (block row qi / 8, head g * 8 + qi % 8), 8 at a time
+// The parts both tensor-core attention kernels share (attn_tc_kernel, attn_tc2_kernel): the same arithmetic in the
+// same order, so both give the same bits.
+// B5 + B6 for warp w's queries qi = 16 w + u (block row qi / 8, head g * 8 + qi % 8), 8 at a time, into Qh as f16;
+// chunk 0 also writes the f32 Q and the block's own BF16 keys and values (kv head g) for the merge.
+__device__ __forceinline__ void tc_qprep(const QkPrep& p, int s, int g, int z, const float (&qn)[4], const float (&kn)[4],
+                                         const float* cs, uint16_t* Qh) {
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
 #pragma unroll
     for (int h2 = 0; h2 < 2; ++h2) {
         float x[8][4];
@@ -712,14 +688,9 @@ __global__ void __launch_bounds__(128) attn_tc_kernel(const Attn a, const QkPrep
             p.kvb[size_t(s * B + i) * 512 + 256 + g * D + d] = to_bf(__ldcg(p.v + size_t(s * B + i) * p.ldkv + g * D + d));
         }
     }
-    if (!has_ctx) return;   // the whole CTA
-    tc_cells_store<0>(raw, ok, Ks, Vs);
-    tc_cells_load<16>(base, kb, ke, g, raw);
-    tc_cells_store<16>(raw, ok, Ks, Vs);
-    __syncwarp();
-    // Q fragments of rows r0 = 16 w + gq and r1 = r0 + 8 (query qi -> block row qi / 8, head g * 8 + qi % 8)
-    const int r0 = 16 * w + gq, r1 = r0 + 8;
-    uint32_t qa[8][4];
+}
+// Q fragments of the warp's rows r0 = 16 w + gq and r1 = r0 + 8
+__device__ __forceinline__ void tc_qfrag(const uint16_t* Qh, int r0, int r1, int t, uint32_t (&qa)[8][4]) {
 #pragma unroll
     for (int ks = 0; ks < 8; ++ks) {
         qa[ks][0] = *reinterpret_cast<const uint32_t*>(Qh + r0 * kTcS + 16 * ks + 2 * t);
@@ -727,11 +698,12 @@ __global__ void __launch_bounds__(128) attn_tc_kernel(const Attn a, const QkPrep
         qa[ks][2] = *reinterpret_cast<const uint32_t*>(Qh + r0 * kTcS + 16 * ks + 8 + 2 * t);
         qa[ks][3] = *reinterpret_cast<const uint32_t*>(Qh + r1 * kTcS + 16 * ks + 8 + 2 * t);
     }
-    __syncthreads();
-    constexpr int NT = kTcChunk / 8;
-    float sc[NT][4];
+}
+constexpr int kTcNT = kTcChunk / 8;
+// S = Q K^T over the chunk's 128 keys (Ks: [key][kTcS] f16)
+__device__ __forceinline__ void tc_scores(const uint32_t (&qa)[8][4], const uint16_t* Ks, int gq, int t, float (&sc)[kTcNT][4]) {
 #pragma unroll
-    for (int nt = 0; nt < NT; ++nt) {
+    for (int nt = 0; nt < kTcNT; ++nt) {
         sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.f;
         const uint16_t* kr = Ks + (8 * nt + gq) * kTcS + 2 * t;
 #pragma unroll
@@ -741,11 +713,15 @@ __global__ void __launch_bounds__(128) attn_tc_kernel(const Attn a, const QkPrep
             ptx::mma_f16(sc[nt], qa[ks], b);
         }
     }
+}
+// The chunk's softmax in registers: masking (tags, window, lo), scale, row max m, exp, row sum l
+__device__ __forceinline__ void tc_softmax(float (&sc)[kTcNT][4], const int* ok, const DraftSlot& sl, int kb, int r0, int r1,
+                                           int t, float& m0, float& m1, float& l0, float& l1) {
     const int low0 = max(sl.lo, sl.pos + (r0 >> 3) - (kDraftWindow - 1));
     const int low1 = max(sl.lo, sl.pos + (r1 >> 3) - (kDraftWindow - 1));
-    float m0 = -INFINITY, m1 = -INFINITY;
+    m0 = -INFINITY, m1 = -INFINITY;
 #pragma unroll
-    for (int nt = 0; nt < NT; ++nt)
+    for (int nt = 0; nt < kTcNT; ++nt)
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
             const int k = 8 * nt + 2 * t + c;
@@ -760,9 +736,9 @@ __global__ void __launch_bounds__(128) attn_tc_kernel(const Attn a, const QkPrep
         m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, o));
         m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, o));
     }
-    float l0 = 0.f, l1 = 0.f;
+    l0 = 0.f, l1 = 0.f;
 #pragma unroll
-    for (int nt = 0; nt < NT; ++nt)
+    for (int nt = 0; nt < kTcNT; ++nt)
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
             sc[nt][c] = sc[nt][c] == -INFINITY ? 0.f : expf(__fsub_rn(sc[nt][c], m0));
@@ -775,13 +751,18 @@ __global__ void __launch_bounds__(128) attn_tc_kernel(const Attn a, const QkPrep
         l0 = __fadd_rn(l0, __shfl_xor_sync(0xffffffffu, l0, o));
         l1 = __fadd_rn(l1, __shfl_xor_sync(0xffffffffu, l1, o));
     }
+}
+// O = P V (Vs: [key][kTcS] f16) and the chunk's partial result (m, l, o) of rows r0, r1 into part
+__device__ __forceinline__ void tc_pv_store(const float (&sc)[kTcNT][4], const uint16_t* Vs, const Attn& a, int s, int g,
+                                            int z, int r0, int r1, int t, float m0, float m1, float l0, float l1) {
+    const int lane = threadIdx.x & 31;
     float oc[16][4];
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) oc[nt][0] = oc[nt][1] = oc[nt][2] = oc[nt][3] = 0.f;
     // ldmatrix lanes: matrix mi = lane / 8 -> keys 16 kk + 8 (mi & 1) + lane % 8, dims 8 nt + 8 (mi >> 1)
     const int lk = 8 * ((lane >> 3) & 1) + (lane & 7), ld = 8 * (lane >> 4);
 #pragma unroll
-    for (int kk = 0; kk < NT / 2; ++kk) {
+    for (int kk = 0; kk < kTcNT / 2; ++kk) {
         const uint32_t pa[4] = {ptx::pack_f16(sc[2 * kk][0], sc[2 * kk][1]), ptx::pack_f16(sc[2 * kk][2], sc[2 * kk][3]),
                                 ptx::pack_f16(sc[2 * kk + 1][0], sc[2 * kk + 1][1]),
                                 ptx::pack_f16(sc[2 * kk + 1][2], sc[2 * kk + 1][3])};
@@ -803,6 +784,129 @@ __global__ void __launch_bounds__(128) attn_tc_kernel(const Attn a, const QkPrep
         *reinterpret_cast<float2*>(o0 + 4 + 8 * nt + 2 * t) = make_float2(oc[nt][0], oc[nt][1]);
         *reinterpret_cast<float2*>(o1 + 4 + 8 * nt + 2 * t) = make_float2(oc[nt][2], oc[nt][3]);
     }
+}
+
+__global__ void __launch_bounds__(128) attn_tc_kernel(const Attn a, const QkPrep p) {
+    extern __shared__ __align__(16) uint8_t smt[];
+    uint16_t* Ks = reinterpret_cast<uint16_t*>(smt);   // [128 keys][kTcS] f16
+    uint16_t* Vs = Ks + kTcChunk * kTcS;                // [128 keys][kTcS] f16
+    uint16_t* Qh = Vs + kTcChunk * kTcS;                // [64 queries][kTcS] f16
+    __shared__ int ok[kTcChunk];
+    __shared__ float cs[B * 128];                       // RoPE of the slot's 8 rows
+    pdl_trigger();
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, gq = lane >> 2, t = lane & 3;
+    float qn[4], kn[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) qn[j] = bf(p.q_norm[lane + 32 * j]), kn[j] = bf(p.k_norm[lane + 32 * j]);
+    pdl_wait();
+    const int s = blockIdx.x, g = blockIdx.y, z = blockIdx.z;
+    if (s >= a.cnt[2]) return;
+    const DraftSlot sl = a.slots[s];
+    const Ctx cx = context<kTcChunk>(sl);
+    const bool has_ctx = z < cx.nch;
+    if (!has_ctx && z > 0) return;
+    const int kb = max(cx.j0, (cx.c0 + z) * kTcChunk), ke = has_ctx ? min(sl.pos, (cx.c0 + z + 1) * kTcChunk) : kb;
+    const uint16_t* base = a.ring_kv + size_t(sl.ring * kDraftLayers + a.layer) * RC * kCellElems;
+    const int* tags = a.ring_tag + size_t(sl.ring) * RC;
+    uint4 raw[16];
+    {
+        const int j = kb + tid;
+        ok[tid] = j < ke && tags[j % RC] == j;
+    }
+    tc_cells_load<0>(base, kb, ke, g, raw);
+    for (int i = tid; i < B * 128; i += 128) cs[i] = __ldcg(p.rope + size_t(s * B) * 128 + i);
+    __syncthreads();
+    tc_qprep(p, s, g, z, qn, kn, cs, Qh);
+    if (!has_ctx) return;   // the whole CTA
+    tc_cells_store<0>(raw, ok, Ks, Vs);
+    tc_cells_load<16>(base, kb, ke, g, raw);
+    tc_cells_store<16>(raw, ok, Ks, Vs);
+    __syncwarp();
+    const int r0 = 16 * w + gq, r1 = r0 + 8;
+    uint32_t qa[8][4];
+    tc_qfrag(Qh, r0, r1, t, qa);
+    __syncthreads();
+    float sc[kTcNT][4], m0, m1, l0, l1;
+    tc_scores(qa, Ks, gq, t, sc);
+    tc_softmax(sc, ok, sl, kb, r0, r1, t, m0, m1, l0, l1);
+    tc_pv_store(sc, Vs, a, s, g, z, r0, r1, t, m0, m1, l0, l1);
+}
+
+// attn_tc_kernel with one key/value buffer instead of two, Q's staging inside it: 40 KB of shared memory instead of
+// 91.6, so two CTAs fit on an SM. The chunk's keys go to the buffer for S = Q K^T, then its values replace them for
+// O = P V; Q's f16 rows pass through the buffer before the keys. The same arithmetic in the same order: the same bits.
+// The values' loads are issued right after the keys are stored, so S and the softmax overlap their latency. Used from
+// 2 slots on (68+ CTAs, README "Attention with one key/value buffer"); for one slot (34 CTAs) attn_tc_kernel's
+// shorter chain is faster.
+constexpr size_t kTc2Smem = size_t(kTcChunk) * kTcS * 2;
+// 16 of a thread's pieces of one part (PART 0 keys, 1 values; piece i = tid + 128 u: key i / 16, 8 dims): raw BF16
+template <int PART>
+__device__ __forceinline__ void tc2_load(const uint16_t* base, int kb, int ke, int g, uint4 (&raw)[16]) {
+#pragma unroll
+    for (int u = 0; u < 16; ++u) {
+        const int i = threadIdx.x + 128 * u, k = i >> 4, c8 = (i & 15) * 8, j = kb + k;
+        raw[u] = make_uint4(0, 0, 0, 0);
+        if (j < ke) raw[u] = *reinterpret_cast<const uint4*>(base + size_t(j % RC) * kCellElems + PART * 256 + g * D + c8);
+    }
+}
+// ... as f16 into buf, zero where the cell's tag is not its position
+__device__ __forceinline__ void tc2_store(const uint4 (&raw)[16], const int* ok, uint16_t* buf) {
+#pragma unroll
+    for (int u = 0; u < 16; ++u) {
+        const int i = threadIdx.x + 128 * u, k = i >> 4, c8 = (i & 15) * 8;
+        const uint4 v = ok[k] ? raw[u] : make_uint4(0, 0, 0, 0);
+        const uint32_t wv[4] = {v.x, v.y, v.z, v.w};
+        uint32_t h[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) h[e] = ptx::pack_f16(__uint_as_float(wv[e] << 16), __uint_as_float(wv[e] & 0xFFFF0000u));
+        *reinterpret_cast<uint4*>(buf + k * kTcS + c8) = make_uint4(h[0], h[1], h[2], h[3]);
+    }
+}
+__global__ void __launch_bounds__(128) attn_tc2_kernel(const Attn a, const QkPrep p) {
+    extern __shared__ __align__(16) uint8_t smt[];
+    uint16_t* KV = reinterpret_cast<uint16_t*>(smt);   // [128 keys][kTcS] f16: Q's rows, then the keys, then the values
+    __shared__ int ok[kTcChunk];
+    __shared__ float cs[B * 128];                      // RoPE of the slot's 8 rows
+    pdl_trigger();
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, gq = lane >> 2, t = lane & 3;
+    float qn[4], kn[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) qn[j] = bf(p.q_norm[lane + 32 * j]), kn[j] = bf(p.k_norm[lane + 32 * j]);
+    pdl_wait();
+    const int s = blockIdx.x, g = blockIdx.y, z = blockIdx.z;
+    if (s >= a.cnt[2]) return;
+    const DraftSlot sl = a.slots[s];
+    const Ctx cx = context<kTcChunk>(sl);
+    const bool has_ctx = z < cx.nch;
+    if (!has_ctx && z > 0) return;
+    const int kb = max(cx.j0, (cx.c0 + z) * kTcChunk), ke = has_ctx ? min(sl.pos, (cx.c0 + z + 1) * kTcChunk) : kb;
+    const uint16_t* base = a.ring_kv + size_t(sl.ring * kDraftLayers + a.layer) * RC * kCellElems;
+    const int* tags = a.ring_tag + size_t(sl.ring) * RC;
+    uint4 raw[16];
+    {
+        const int j = kb + tid;
+        ok[tid] = j < ke && tags[j % RC] == j;
+    }
+    tc2_load<0>(base, kb, ke, g, raw);
+    for (int i = tid; i < B * 128; i += 128) cs[i] = __ldcg(p.rope + size_t(s * B) * 128 + i);
+    __syncthreads();
+    tc_qprep(p, s, g, z, qn, kn, cs, KV);
+    if (!has_ctx) return;   // the whole CTA
+    __syncwarp();           // a warp reads only the Q rows it wrote
+    const int r0 = 16 * w + gq, r1 = r0 + 8;
+    uint32_t qa[8][4];
+    tc_qfrag(KV, r0, r1, t, qa);
+    __syncthreads();        // every warp has its Q fragments: the keys may overwrite the rows
+    tc2_store(raw, ok, KV);
+    tc2_load<1>(base, kb, ke, g, raw);
+    __syncthreads();
+    float sc[kTcNT][4], m0, m1, l0, l1;
+    tc_scores(qa, KV, gq, t, sc);
+    tc_softmax(sc, ok, sl, kb, r0, r1, t, m0, m1, l0, l1);
+    __syncthreads();        // every warp has read the keys: the values replace them
+    tc2_store(raw, ok, KV);
+    __syncthreads();
+    tc_pv_store(sc, KV, a, s, g, z, r0, r1, t, m0, m1, l0, l1);
 }
 
 // B7, merge: one CTA per (slot, row i), warp h = head. Block keys 0..i, then the chunks in ascending order. Lane z
@@ -1112,7 +1216,7 @@ __global__ void __launch_bounds__(32) walk_kernel(const Lattice a) {
 }
 
 // ---------------------------------------------------------------------------------------------- candidate screen
-// The hot vocabulary's order (draft_screen_build): ids by their count in local code and text, most frequent first.
+// The hot vocabulary's order (draft_screen_build): ids by their count in the model's own replies, then in local text.
 constexpr int kHotOrder[] = {
 #include "src/kern/draft/hot_vocab.inc"
 };
@@ -1781,6 +1885,8 @@ cudaError_t draft_block(const DraftModel& m, const DraftRings& rings, const Draf
         if (e != cudaSuccess) return e;
         e = cudaFuncSetAttribute(attn_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kTcSmem));
         if (e != cudaSuccess) return e;
+        e = cudaFuncSetAttribute(attn_tc2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kTc2Smem));
+        if (e != cudaSuccess) return e;
         attr_set = true;
     }
     const Layout L = layout(m.scratch_slots);
@@ -1849,8 +1955,15 @@ cudaError_t draft_block(const DraftModel& m, const DraftRings& rings, const Draf
             if (m.tc_attn) {
                 cfg.gridDim = dim3(ncap, kDraftKvHeads, (kDraftWindow - 1 + kTcChunk - 1) / kTcChunk + 1);
                 cfg.blockDim = dim3(128);
-                cfg.dynamicSmemBytes = kTcSmem;
-                DCK(cudaLaunchKernelEx(&cfg, attn_tc_kernel, at_, qp));
+                // one slot: 34 CTAs, the two-buffer kernel's shorter chain; more: 68+ CTAs, two per SM (README
+                // "Attention with one key/value buffer"); both give the same bits
+                if (ncap == 1) {
+                    cfg.dynamicSmemBytes = kTcSmem;
+                    DCK(cudaLaunchKernelEx(&cfg, attn_tc_kernel, at_, qp));
+                } else {
+                    cfg.dynamicSmemBytes = kTc2Smem;
+                    DCK(cudaLaunchKernelEx(&cfg, attn_tc2_kernel, at_, qp));
+                }
             } else {
                 DCK(cudaLaunchKernelEx(&cfg, attn_chunk_kernel, at_));
             }

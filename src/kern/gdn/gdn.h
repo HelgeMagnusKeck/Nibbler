@@ -98,6 +98,12 @@ struct Layer {
     int ld_out16 = 0;
     // With out16: f16(bf16(r)) instead of bf16(r) (an NVFP4 out_proj, engine dense_w4: prod.h prod_round_rows_bh).
     bool out16_h = false;
+    // Optional (chunk mode): r as the W8A8 out_proj reads it, the int8 group codes [rows][4096] (stride ld_q8 bytes,
+    // group order) and scales [rows][128] f32 of bf16(r): prod8g_quantize's bytes for the out16 rows (src/kern/prod/
+    // q8g.cuh; docs/LEVERS.md 26). Set: r goes only there (neither out16 nor out is written).
+    int8_t* q8 = nullptr;
+    int ld_q8 = 0;
+    float* qs8 = nullptr;
     // Optional progress words (chunk mode only; README "Out product behind the scan"): [max_slots][32], the CTA of
     // slot s and value head h stores (release) at done[32 s + h] the absolute end row of the rows it has finished
     // (r written), every 64 rows, and kern::kRowsDone (0x40000000) when it is done. A row-gated out_proj

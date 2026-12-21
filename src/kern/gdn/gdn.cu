@@ -6,6 +6,8 @@
 
 #include <cstdlib>
 
+#include "src/kern/prod/q8g.cuh"
+
 namespace fp4::gdn {
 namespace {
 
@@ -424,32 +426,48 @@ __global__ void __launch_bounds__(256) prep_kernel(Layer L) {
     const int g = blockIdx.x * 8 + warp, c0 = g * 128 + lane * 4;
     float cw[4][kTaps];   // weights first: they never change
     load_conv(L.w.conv, c0, cw);
-    pdl_wait();
-    int row0 = 0, pos = -1, state = 0, flags = 0, buf = 0, pkeep = 0, prow0 = 0, palt = 1;
+    // Before the wait (README "What the engine must know"): the slot fields the host writes, and the conv taps that
+    // lie before the slot's first row: hist and the pending rows' staged m come from earlier launches, and no kernel
+    // of this launch writes them before this layer's window (the same contract as the window's S). Only the taps of
+    // this window's own rows (L.m, the product's output) and flags wait.
+    int row0 = 0, pos = -1, state = 0, buf = 0, pkeep = 0, prow0 = 0, palt = 1, ks = 0;
     for (int k = 0; k < L.max_slots; ++k) {
-        const Slot sl = L.slots[k];
-        if (row >= sl.row0 && row < sl.row0 + sl.nrows) {
-            row0 = sl.row0;
-            pos = row - sl.row0;
+        const int r0 = L.slots[k].row0, nr = L.slots[k].nrows;
+        if (row >= r0 && row < r0 + nr) {
+            const Slot& sl = L.slots[k];
+            row0 = r0;
+            pos = row - r0;
             state = sl.state;
-            flags = sl.flags;
             buf = sl.buf, pkeep = sl.pkeep, prow0 = sl.prow0, palt = sl.palt;
-            if (pos >= sl.nrows - sl.nleaf) pos = 1;   // a leaf: the conv sees row 0 and the history before it
+            if (pos >= nr - sl.nleaf) pos = 1;   // a leaf: the conv sees row 0 and the history before it
+            ks = k;
             break;
         }
     }
-    if (pos < 0) return;   // padded row
-    const float* hist = L.state_base + (size_t)state * L.state_stride + kStateS;
-    // The history before the slot's rows: the last three of (hist, the pending rows' m), as the window will shift it.
-    const float* pm = pkeep > 0 ? stage_of(L, buf ^ 1) + (size_t)prow0 * kRowFloats + kRowM : nullptr;
     float4 x[kTaps];       // x[t] = m of the token 3 - t before this one
+    if (pos >= 0) {
+        const float* hist = L.state_base + (size_t)state * L.state_stride + kStateS;
+        // The history before the slot's rows: the last three of (hist, the pending rows' m), as the window will shift it.
+        const float* pm = pkeep > 0 ? stage_of(L, buf ^ 1) + (size_t)prow0 * kRowFloats + kRowM : nullptr;
+#pragma unroll
+        for (int t = 0; t < kTaps; ++t) {
+            const int pr = pos - (kTaps - 1 - t);
+            const int e = pkeep + 3 + pr;   // pr < 0: index into (hist0, hist1, hist2, p_0, ..)
+            if (pr < 0)
+                x[t] = e < 3 ? *reinterpret_cast<const float4*>(hist + (size_t)e * kQkv + c0)
+                             : *reinterpret_cast<const float4*>(pm + (size_t)pend_off(e - 3, palt) * kRowFloats + c0);
+        }
+    }
+    const bool gate_warp = blockIdx.x == 0 && warp == 0;
+    float dt_bias = 0.f, a_log = 0.f;
+    if (gate_warp) dt_bias = bf16f(L.w.dt_bias[lane]), a_log = bf16f(L.w.a_log[lane]);
+    pdl_wait();
+    if (pos < 0) return;   // padded row
+    const int flags = L.slots[ks].flags;
 #pragma unroll
     for (int t = 0; t < kTaps; ++t) {
         const int pr = pos - (kTaps - 1 - t);
-        const int e = pkeep + 3 + pr;   // pr < 0: index into (hist0, hist1, hist2, p_0, ..)
-        x[t] = pr >= 0  ? *reinterpret_cast<const float4*>(L.m + (size_t)(pr == pos ? row : row0 + pr) * L.ld_m + c0)
-               : e < 3 ? *reinterpret_cast<const float4*>(hist + (size_t)e * kQkv + c0)
-                       : *reinterpret_cast<const float4*>(pm + (size_t)pend_off(e - 3, palt) * kRowFloats + c0);
+        if (pr >= 0) x[t] = *reinterpret_cast<const float4*>(L.m + (size_t)(pr == pos ? row : row0 + pr) * L.ld_m + c0);
     }
     float* st = stage_of(L, buf) + (size_t)row * kRowFloats;
     // The commit needs the raw m for the history; an in-place slot shifts hist from L.m itself (no copy).
@@ -464,10 +482,10 @@ __global__ void __launch_bounds__(256) prep_kernel(Layer L) {
     } else {
         *reinterpret_cast<float4*>(st + kRowV + (c0 - 4096)) = make_float4(y[0][0], y[0][1], y[0][2], y[0][3]);
     }
-    if (blockIdx.x == 0 && warp == 0) {   // gates of head h = lane
+    if (gate_warp) {   // gates of head h = lane
         const int h = lane;
-        gates(L.b[(size_t)row * L.ld_b + h], L.a[(size_t)row * L.ld_a + h], bf16f(L.w.dt_bias[h]),
-              bf16f(L.w.a_log[h]), st[kRowDec + h], st[kRowBeta + h]);
+        gates(L.b[(size_t)row * L.ld_b + h], L.a[(size_t)row * L.ld_a + h], dt_bias, a_log, st[kRowDec + h],
+              st[kRowBeta + h]);
     }
 }
 
@@ -487,8 +505,24 @@ struct Smem {
     float nw[kDim];
 };
 
+// r's values j = 4 lane .. + 3 of head h in row rw as W8A8 group codes and scales (Layer::q8): the bf16 rows out16
+// would hold, quantized as prod8g_quantize does it (q8g.cuh; a group of 32 is lanes 8 m .. 8 m + 7). Every lane of
+// the warp must call it (the amax shuffles).
+__device__ __forceinline__ void store_q8(const Layer& L, size_t rw, int h, int lane, const float (&rv)[4]) {
+    const uint32_t w0 = bf16x2(rv[0], rv[1]), w1 = bf16x2(rv[2], rv[3]);
+    float a = kern::q8g::amax4(w0, w1);
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 4));
+    const float p = kern::q8g::scale(a);
+    if ((lane & 7) == 0) L.qs8[rw * (kValue / 32) + h * (kDim / 32) + (lane >> 3)] = p;
+    const kern::q8g::Coder c(p);
+    *reinterpret_cast<uint32_t*>(L.q8 + rw * L.ld_q8 + h * kDim + kern::q8g::byte_of(4 * lane)) = kern::q8g::codes4(c, w0, w1);
+}
+
 // Gated RMS norm (spec 02 step 9) of rows r0 and r0 + 4 of stage b by one warp (both at once, so their shuffle trees
 // and sigmoids overlap; the second only if r0 + 4 < pn). Lane l owns j = 4l..4l+3; eps on the mean.
+template <bool Q8>   // Q8: chunk mode, Layer::q8 may be set (the window and commit kernels never carry its code)
 __device__ __forceinline__ void norm_rows(const float (&o)[kTile][kDim], const float (&z)[kTile][kDim], const float* nw,
                                           int r0, int pn, size_t row_a, size_t row_b, const Layer& L, int h, int lane) {
     constexpr int N = 2, kStep = 4;
@@ -521,7 +555,9 @@ __device__ __forceinline__ void norm_rows(const float (&o)[kTile][kDim], const f
         float rv[4];
 #pragma unroll
         for (int e = 0; e < 4; ++e) rv[e] = __fmul_rn(__fmul_rn(__fmul_rn(ov[k][e], inv), nw[jb + e]), sg[4 * k + e]);
-        if (L.out16 && L.out16_h)   // NVFP4 out_proj: f16(bf16(r)), as prod_round_rows_bh makes it
+        if (Q8 && L.q8)
+            store_q8(L, rw, h, lane, rv);
+        else if (L.out16 && L.out16_h)   // NVFP4 out_proj: f16(bf16(r)), as prod_round_rows_bh makes it
             *reinterpret_cast<uint2*>(L.out16 + rw * L.ld_out16 + h * kDim + jb) = make_uint2(bh2(rv[0], rv[1]), bh2(rv[2], rv[3]));
         else if (L.out16)   // the out_proj input as prod_round_rows makes it: RN to bf16 once, lo half = lower index
             *reinterpret_cast<uint2*>(L.out16 + rw * L.ld_out16 + h * kDim + jb) = make_uint2(bf16x2(rv[0], rv[1]), bf16x2(rv[2], rv[3]));
@@ -750,7 +786,7 @@ __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
                         const int pr = (t - 2 - pt) * kTile, pn = min(kTile, n - pr);
                         static_assert(kProd / 32 == 4 && kTile == 8, "norm_rows: warp pw takes rows pw and pw + 4");
                         if (pw < pn)
-                            norm_rows(sm.o[b], sm.z[b], sm.nw, pw, pn, (size_t)(row0 + srow(pr + pw)),
+                            norm_rows<MODE == kChunkMode>(sm.o[b], sm.z[b], sm.nw, pw, pn, (size_t)(row0 + srow(pr + pw)),
                                       (size_t)(row0 + srow(min(pr + pw + 4, n - 1))), L, h, lane);
                         bar_sync(kBarProd, kProd);   // o[b], z[b] read by every producer warp before the refill
                         // rows up to pr + pn have their r (every producer warp's stores are before the barrier):
@@ -1170,7 +1206,9 @@ __device__ __forceinline__ void wy_norm(const float (&o)[wy::kRun][wy::kLdV], co
         float rv[4];
 #pragma unroll
         for (int e = 0; e < 4; ++e) rv[e] = __fmul_rn(__fmul_rn(__fmul_rn(ov[k][e], inv), nw[jb + e]), sg[4 * k + e]);
-        if (L.out16 && L.out16_h)
+        if (L.q8)
+            store_q8(L, rw, h, lane, rv);
+        else if (L.out16 && L.out16_h)
             *reinterpret_cast<uint2*>(L.out16 + rw * L.ld_out16 + h * kDim + jb) = make_uint2(bh2(rv[0], rv[1]), bh2(rv[2], rv[3]));
         else if (L.out16)
             *reinterpret_cast<uint2*>(L.out16 + rw * L.ld_out16 + h * kDim + jb) = make_uint2(bf16x2(rv[0], rv[1]), bf16x2(rv[2], rv[3]));

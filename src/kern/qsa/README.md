@@ -12,6 +12,7 @@ Everything of one of the 10 full-attention layers between its input products (`q
 | `score` | 192 x 128, template R in {1,2,4,8} | per slot, rows in batches: score[g] = sum_h ReLU(iq_h . KG[g]) unscaled for every complete group; counts the top byte of each row's scores into `hist` |
 | `bound` | (tile rows / 64, 96 / that) x 256 (2 CTAs per SM) | prompt tiles: per (row, group) a lower bound lb of the score from one f16 tensor-core product (proof in qsa.cu), f16 in the tile scratch; counts lb's top byte into `hist`; the row's norms (A1, A2) and the tile's largest key norms (M1, M2) into `hist` words 252-255. Since 2026-12-17 `bound2_kernel` (one error term per row and group, section "One error term per pair"); `bound_kernel` (per head) stays for A/B (`set_bound_form(0)`). Bound form 3 (default since 2026-12-17, section "Keys once per chunk"): `kg16` (one launch per chunk, before the tiles) converts the slot's group keys to f16 with their norms into `Layer::kg16`, `bound2_kernel<3, true>` takes them by cp.async into a 3-stage mbarrier ring |
 | `pick` | selecting rows x 1024 | prompt tiles: L = the budget-th largest lb (2 radix rounds, round 1 from `hist`), candidates = groups whose upper bound U(lb) = next f16 above lb x (1 + 2^-19) + W reaches L (W from A1, A2, M1, M2); those with lb > U(L) are selected whatever their scores (sure), the others' (uncertain) exact scores (8 lanes per group, the bits of `score`) and their ranks among themselves pick the rest: the selection of `select`. Over 4,096 candidates: every group exactly, then `select`'s steps. Rows past 8,192 groups (32K positions) read their bounds once (`gather_wave`, section "Deep rows") |
+| `pick_part` | partitions x rows x 256 | decode launches of up to 4 rows, before `pick`: the one-pass gather's pass over partitions of each row past 256K positions, S's members per partition into the scratch's upper half; pick concatenates them (section "Partitioned pass in decode windows") |
 | `select` | selecting rows x 1024 | exact radix top-k (4 byte rounds, round 1 from `hist`), ties to the lower group, output ascending in `sel`. Round 1's candidates (the scores in the threshold's top-byte bin, at most 8,192) go to shared memory and rounds 2-4 count only them; more candidates: per-warp histograms over all scores as before |
 | `attend` | (rows_cap, 2 kv heads, 33 chunks) x 128, 32 KB | per chunk of 64 cells: scores x 0.0625, chunk maximum, sum, partial output (tensor cores). Dense rows of a slot in groups of 4 share one load of the cells (a warp per row); a lone row or a row that selects uses all 4 warps (split layout). One buffer holds K, then V (2 CTAs per SM) |
 | `merge` | (rows_cap, 16 heads) x 256 | the chunks by the merge recurrence in ascending order, / l, x sigmoid(gate) -> `out` |
@@ -175,6 +176,65 @@ carveout did not help (14,158 us); not kept. Whole read (`forward_tests prompt s
 within the run-to-run spread (+-5 %); decode at short context (`forward_tests speed`, position 490) +0.1 ms per
 round (0.5 %).
 
+### prompt_sel8 v3: what v1 waited on (2026-12-21, docs/LEVERS.md 31, branch pr-lv31)
+
+Where the time went (ncu `--set full` on one A16 launch of `kern_qsa_tests tsel 32768`: 4,096 selecting rows, the
+test's synthetic history; ncu clocks 2.28 GHz): v1 6.95 ms, 1.776G warp instructions (103 per cell and kv head),
+issue slots 58 % busy at 3 warps per scheduler, L2 hit rate 96 %, 0.94-1.2 TB/s of cell bytes against the 1.85 TB/s
+L2 load bound (lab/l2req). Stall cycles per issued instruction: fixed-latency dependencies 0.92, shared-memory
+results 0.83, barrier 0.43, global loads 0.43. Per SASS line: 10.5 % of the instructions were MOVs (the decode's
+PRMT had both the selector and 0x4B000000 as constants; ptxas put the selector in a register that the PRMT result
+overwrote, so one MOV per decoded V value); the largest single stall was threads 0..63 using a selection entry right
+after loading it (4.5 % of the samples), which made warps 0 and 1 late at the softmax barrier (7.6 %); a further
+~9 % sat in the copy issue, each cell offset read from shared memory just before its cp.async. In the engine
+(served set, 8,192-row chunks, CUPTI trace with lab/ktrace) prompt_sel8 takes 13.5-15.6 ms per chunk and layer at
+8K-32K: about 15 us per token of a 127 us/token 32K read (12 %), 1.67 us per row and layer for 2.13 MB, 69 % of the
+L2 bound.
+
+v3 (`prompt_sel8_kernel`, the same arithmetic, pieces, ring, chunks and merge order as v1):
+- the magic word in a register (a runtime value from `L.layer`), so PRMT takes its selector as an immediate;
+- every warp loads the selection and page entries of its own 16 cells a whole chunk before it uses them and writes
+  their offsets (v1: threads 0..63, used at once);
+- a piece's four offsets read before its four copies are issued;
+- the chunk's exponent words copied once per CTA (warp w its 16 cells' K and V words, one 4-byte copy per lane, in
+  K piece A's group) into `Sel8Shared3::ex`, read there by QK (own cells) and PV (after the softmax barrier); the
+  ring slots hold codes only.
+Registers 158 (A16) / 168 (exact), no spills, 33.5 KB of shared memory, 3 CTAs per SM as before. v1 stays for A/B:
+`NIBBLER_SEL8=v1`, `qsa::set_sel8_form(1)`.
+
+Measured:
+- ncu, same launch: 5.69 ms (-18 %), 1.532G instructions (-13.8 %), issue slots 63 % busy, barrier 0.22 and global
+  load 0.21 cycles per instruction (both halved). What is left is issue: the decode (PRMT + FFMA) is 46 % of the
+  instructions.
+- `kern_qsa_tests tsel` (now v1 and v3 in both forms, launched A B C D D C B A, 8 rounds; NIBBLER_TSEL_FORMS picks
+  the forms), v3 / v1 per round, three runs with other agents' jobs between them: 32K exact 0.837 / 0.837 / 0.859,
+  A16 0.852 / 0.853 / 0.872; 128K exact 0.948 / 0.993 / 0.957, A16 1.033 / 1.046 / 1.032. Every selecting row's u
+  of all 10 layers bit-equal between v1 and v3 in both forms (40,960 rows per context and form, every run).
+- At 128K the test's kernel waits on DRAM: L2 hit rate 66 %, ~257 GB/s from DRAM, the stalls on the pieces (KB the
+  largest) and the barrier behind them; v1 and v3 read the same L2 sectors (283.7M / 283.3M). Why A16 v3 is 3 %
+  slower there was not found (the exponent words moved to piece VB of the chunk before: no change, 1.037).
+- Engine kernel times (ktrace, served set, one 32K read per process): per 8,192-row chunk and layer v1 15.5-15.6 ms,
+  v3 13.5-14.0 ms (first chunk 10.0 -> 8.3).
+- Reads (`forward_tests prompt speed <n> ab=sel8`: four engine openings in one process, v1 v3 v3 v1; NIBBLER_STAGE2
+  = the serving list + kv8, R16, hc2, GDNC, A16; NVIDIA's checkpoint; 8,192-row chunks), before master's lever 26:
+  32K (best of 2 per opening) 4,488 / 4,417 / 4,411 / 4,491 ms: 7,299 -> 7,423 tok/s, +1.7 % (137.0 -> 134.7 us per
+  token); 128K (1 read per opening) 22,966 / 19,441 / 22,258 / 19,427 ms: mean +1.7 %, best -0.1 %, legs 15 % apart,
+  no difference visible. On master with lever 26 (the fused int8 writer in `store_sel8_u`, on; v1 and v3 share it),
+  32K after a minute's cooling: 4,207 / 4,124 / 4,173 / 4,325 ms: 7,681 -> 7,898 tok/s, +2.8 % (best +2.0 %); the run
+  before it, hot, drifted 14 % from leg to leg (4,512 / 4,694 / 5,126 / 5,156: -1.6 %) and decides nothing.
+- Tests on master with lever 26: `kern_qsa_tests prompt` and `prompt16` (kv8), `check` and `prompt` (BF16) PASS, 0
+  failed checks; `forward_tests prompt identity` with the serving list + kv8 (RadixArk's checkpoint) 57 passed, 0
+  failed.
+- Tried and dropped: an L2 prefetch (`prefetch.global.L2`) of chunk z + 2's K and V rows during chunk z: 32K +3-5 %,
+  128K +42-48 % slower.
+- Not tried: R1 c (a sign-magnitude format for a bf16x2 decode). After v3 the decode is most of the issue, but the
+  exact forms of this format cost 2.5 instructions per value and a sign-magnitude form ~2.1 (PRMT for the magnitudes,
+  one HFMA2.BF16, PRMT + LOP3 for the signs), so ~7 % of the instructions, with the format changed in prep, commit,
+  the leaves, attend, prompt_dense, both prompt_sel8 forms and the test twins. The K16 lab variant (above: 1 instead
+  of 2.5 instructions per K value) measured 4 % of the kernel at 32K and 0 at 128K.
+- lab/ktrace on the engine: only the first prompt_sel8 node of a chunk graph has timestamps (the others 0), and a
+  128K read under the tracer did not end within 150 s (twice).
+
 ## Leaves (the draft tree, M9)
 
 A leaf is a slot entry of its own (`Slot{row, 1, pos0 = p + 1, keep 0, state, anchor = 1 + row0, take 0}`, entries
@@ -243,7 +303,7 @@ fewer, round_bh 47 us per round at 1 request gone, the merge +~9 us). Same value
 `tdecode`: section "Key16" below. `time <ctx> [n ...]` sizes the pool and the score rows for deep contexts (as
 `tprompt`) and takes window sizes up to 32 rows (2026-12-17; the test's window scratch has 32 rows since then).
 
-`prompt16` and `tsel`: section "A16" above (kv8 only, NIBBLER_STAGE2=kv8).
+`prompt16`: section "A16" above, `tsel`: section "prompt_sel8 v3" above (both kv8 only, NIBBLER_STAGE2=kv8).
 
 `rope3`, `tprep`, `dump` / `cmpdump`: section "Three-axis positions" above (`all` with them: 116 checks, 2026-12-11).
 
@@ -635,6 +695,134 @@ Not done: wide rounds at long context were checked in the kernel test only (engi
 third `Core::open` in one process (an earlier `key16ab` form with 4 opens) wrote a 1-token answer from the third open
 on, with and without Key16 (so not Key16's; not investigated: the test now opens twice per process).
 
+## merge in batches of 11 chunks (2026-12-21, lever 6, branch pr-lv6)
+
+merge kept all 33 chunks' (m, l) and o in registers: 136 registers x 256 threads, one CTA per SM. A device probe
+(release time and end of every CTA, layer 3, 1 slot) showed attend ending at 10.06 us and the 128 merge CTAs starting
+between 10.59 and 13.87 us, in waves, for 1.4 us of work each. Now the chunks go in batches of `kMB = 11`, the next
+batch's loads in flight while one merges, the gate's value loaded first: 90 registers, the merge order unchanged (the
+same bits; `kern_qsa_tests` PASS, 0 failed checks). Own CUPTI trace of the round (src/engine README "Zero-byte
+kernels: shorter chains"), same session, base -> new: merge at 4 rows 113.3 -> 40.4 us per round; at 8 rows 107.8 ->
+127.0 and both attends +25 to +42 us in that pair (the new run was the hotter one, every kernel of it slower). The
+round as a whole: see the A B B A there (all lever 6 changes together).
+
+## Partitioned pass in decode windows (lever 32, 2026-12-21)
+
+The lever as planned (docs/research/basalt-0.8-attention.md R3): split pick's gather over several CTAs per row at 128K
+for the prompt. Measured, the prompt does not gain; deep decode windows of a few rows do, so that is where it runs.
+
+What: with Key16 a decode window selects through `bound16` + `pick`, and a deep row's one-pass gather (`gather_wave`,
+section "Deep rows") streams its bounds through the row's one 1,024-thread CTA: one SM per row (1M positions: 512 KB of
+bounds; pick ~50-57 us per layer at 1 row). `pick_part_kernel` (grid partitions x rows, 256 threads) now runs that
+pass over partitions of the row before `pick`: each CTA computes B, c0 and the bound from the row's histogram as
+gather_wave does (`wave_start`, shared by both), streams its groups [e_p, e_p+1) (at least 2,048, edges multiples of
+8) and writes its members of S into the free upper half of the row's scratch (the bounds use the lower half): partition
+p owns u32 words [ld/2 + e_p/2, ld/2 + e_p+1/2), its count, then (group - e_p) << 16 | lb per member in group order.
+`pick` (`gather_parts`) reads the counts, concatenates the lists into S in shared memory and continues with gather_wave's
+round 2 and compaction (`wave_finish`, shared): the same S in the same order, so the same L, candidates, classes,
+selection and u. A partition whose members outgrow its slot makes pick run gather_wave itself; S over kWaveCap makes it
+take the older gather, as before. Policy (`pick_parts`, `part_min`): decode launches (`forward`, `pick`) of up to 4
+rows (window buckets 1, 2, 4) get min(64, 96 / rows) partitions per row, for rows of more than 65,536 groups (256K
+positions); prompt tiles and wider windows none. An engine whose context cannot reach that depth (scratch rows of
+at most 65,536 groups: a context of up to 256K positions) launches nothing new; above it every such launch costs ~1 us per layer
+when no row is deep enough (the table's first two lines: ~10 us per round, under 0.1 % of a round). Test hooks: `set_pick_parts`,
+`NIBBLER_PICK_PARTS=<n>` (n partitions per row for every launch, prompt tiles too; 0 none),
+`NIBBLER_PICK_PARTS_MIN=<groups>`; `kern_qsa_tests` with `NIBBLER_AB=parts` makes tprompt's and tdecode's two graphs
+"without" and "with" (tdecode both with Key16).
+
+Measured (`kern_qsa_tests tdecode <ctx> <rows ...>`, kv8, `NIBBLER_AB=parts`, a graph of 10 layers, A B B A in one
+process, ratio of the whole layer with / without, median of 8 rounds; pick = its prefix-graph share, us per layer;
+`NIBBLER_PICK_PARTS_MIN=0` for the rows below 256K):
+
+| ctx | 1 row | 2 rows | 4 rows | 8 rows | 16 rows |
+| --- | --- | --- | --- | --- | --- |
+| 4,096 (no row deep enough: the launch alone) | 1.034 | | 1.016 | 1.003 | |
+| 32,768 (the same) | 1.022 | | 1.017 | 1.011 | |
+| 131,072 | 1.003 | 1.010 | 1.014 | 1.030 | |
+| 262,144 | 0.969 | 0.991 | 1.002 | 1.011 | |
+| 524,288 | 0.945 (pick 32.7 -> 19.6) | 0.964 (31.3 -> 21.6) | 0.984 (31.5 -> 21.6) | 0.996 (31.3 -> 23.6) | 1.015 (38.2 -> 35.2) |
+| 1,048,576 | 0.927 | 0.957 | 0.962 | 0.975 | |
+
+At 1M and 1 row, partitions per row 8 / 16 / 32 / 64 (first form, separate CTAs of 2,048+ groups): 0.948 / 0.941 /
+0.934 / 0.937; pick 56.8 -> 25.7-28.3 us. What is left of pick (~20-26 us at 512K-1M) is its fixed chain: loads, round
+2, classes, exact scores, rank, emit. With more rows the pick share still drops by ~10 us, but attend's prefix-graph
+share grows by 4-8 us (likely residency: pick's 1,024-thread CTA needs a whole SM's registers, and the partition CTAs
+spread over every SM delay it; not proven), so the gain shrinks with the rows: hence up to 4 rows and 256K.
+With the policy as built (final build, 1M, `NIBBLER_AB=parts`): 1 / 2 / 4 / 8 rows 0.929 / 0.950 / 0.967 / 0.999 (8
+rows: no partitions, the same graph).
+
+Engine (`prompt_long_tests 524288 decode=512 nolookup noread chunk=16384`, serving set with kv8, R16, GDNC, K4X2, A16,
+HC2 and Key16, NVIDIA checkpoint, DFlash drafts only, ~3 rows per round = bucket 4; `NIBBLER_PICK_PARTS=0` = off; one
+process per leg, A B B A): ms per round 17.26 / 16.69 / 16.43 / 18.28 (off / on / on / off), tok/s 100.9 / 104.3 /
+104.9 / 95.6; the same tokens in all four (hash f4e1b0ec1f7b7eeb, Key16's 512K hash above). The kernel numbers predict
+~0.04-0.1 ms per round at 4 rows; the two off legs differ by 6 % (the reads by 80.8-97.6 s), so the session does not
+resolve it: read it as "not slower, same tokens".
+
+Not kept:
+- The prompt: `tprompt 131072` with 2 / 4 / 8 partitions per row (forced), whole chunk with / without 1.010 / 1.013
+  (1.006 .. 1.019) / 1.023; `tprompt 524288` with 4: 0.993 (0.989 .. 1.017). A tile has 256 rows for 48 SMs, every SM
+  already busy with rows of its own (as section "Deep rows" expected); at 128K the pass is a small part of pick
+  (S ~1,220 per row), past 512K the bound array is DRAM-bound either way.
+- One kernel (grid rows x partitions of 1,024-thread pick CTAs, the last to arrive at a histogram word does the merge):
+  no extra launch, but slower at depth (512K: 1 / 2 / 4 rows 0.966 / 0.997 / 1.010 against 0.945 / 0.964 / 0.984).
+- 256 partition CTAs per launch instead of 96: the same at 1 row, worse with rows (256K 8 rows 1.022, 16 rows 1.015).
+
+Exactness: `kern_qsa_tests check` (BF16, kv8), `prompt` with `NIBBLER_PICK_PARTS=4 NIBBLER_PICK_WAVE_MIN=512
+NIBBLER_PICK_PARTS_MIN=0` (BF16, kv8: partitions on every row past 4,096 groups, including the planted keys at 40,001+:
+near-ties, one key, keys near f16's top, infinite f16 keys), `tdecode` (the 11 exactness cases: kv8 with the policy and
+`NIBBLER_PICK_PARTS_MIN=0`, kv8 and BF16 with 8 partitions forced), every tdecode / tprompt timing run above (selection
+and u of every row and layer, with against without): PASS, 0 differ; the final build again `check` (kv8) and `tdecode`
+(policy). The overflow fallback (slot capacity cut to 1/64
+in a test build): `tdecode` and the forced `prompt` cases PASS.
+
+## Key8: an int8 copy for the decode bounds (lever 33, 2026-12-21, dropped)
+
+The lever (docs/research/qsa-deep-select.md section 3): fewer bytes per group for the deep selection. Measured first
+where a deep decode row's time goes now (`kern_qsa_tests tdecode`, kv8, Key16, master with lever 32), us per layer:
+512K 1 / 4 / 8 rows 182.8 / 229.9 / 286.3, of it bound16 133.8 / 136.2 / 143.7, pick 21.2 / 24.2 / 33.5; 1M 1 / 4
+rows 313.2 / 367.6, bound16 262.1 / 270.5, pick 24.6 / 27.8; 560-580 candidates per row, 96-136 of them exactly
+scored. So past 512K bound16 (264 B per group from DRAM) is half to four fifths of the layer, and an exact copy with
+fewer bytes per group was the form to try. The prompt (nsys `tprompt 1048576`, kv8): bound form 3 1.81 ms and pick
+0.75 ms per 256-row tile; form 3 is tensor-pipe-bound (section "Keys once per chunk"), an exact int8 bound with f16
+queries keeps its mma count, and int8 tensor cores need int8 queries, whose exact bound leaves 2.1-4.7K candidates per
+row (the study's section 3): 256 rows x ~3K x 512 B of exact keys per tile is several times the tile's key bytes. A
+rough (non-exact) form would change the selection; it was not built.
+
+What was built (exact, in the decode path; code not kept, see below): per group 128 B of int8 codes in fragment order,
+8 f16 scales (one per 16 dims, 7 significant bits, at least 2^-14) and the two norms: 152 B per group (380 B per
+token, Key16 660). bound16 decoded the codes in registers (byte permute to the f16 1024 + b, one HFMA2 with exact
+operands: f16(code x scale) in one rounding) and ran its mma and bound2's error term unchanged with kh = the int8
+value, B2 = |k - k8| rounded up plus the f16 rounding; pick's proof is the same. Offline first (a 512K read of
+src/ text dumped with `NIBBLER_DUMP_QSA`, attention layers 0 / 4 / 8, 16-48 rows each at 128K-512K): W / L grows
+from 0.007-0.01 (f16) to 0.09-0.15, candidates per row 555-571 (f16) against 1.3-2.0K (int8 per 16, max 3.2K;
+per 32 1.5-2.8K, max 4.7K; one scale per group 2.9-8.7K, max 17K, over pick's 4,096 cap), and nearly all of them
+uncertain: each needs its exact 512-B f32 key, about 1 MB per row and layer whatever the depth.
+
+Measured (`kern_qsa_tests tdecode <ctx> <rows>`, kv8, A = Key16, B = Key8, a graph of 10 layers, A B B A in one
+process, ratio of the whole layer B / A; every run PASS, selections and u of every row and layer equal):
+
+| ctx | 1 row | 4 rows | 8 rows |
+| --- | --- | --- | --- |
+| 131,072, exact scores in pick's CTA | 1.147 | 1.143 | 1.125 |
+| 524,288, the same | 0.838 | 0.911 | 0.992 |
+| 131,072, exact scores in a kernel of their own | 0.952 | 1.070 | 1.122 |
+| 524,288, the same | 0.736 (181.6 -> 133.3 us) | 0.862 | 0.987 |
+| 1,048,576, the same | 0.699 (312.5 -> 218.6) | 2 rows 6.76, 4 rows 6.41 | |
+
+bound16 itself drops by 40-42 % (512K 134 -> 80 us, 1M 261 -> 159). The exact scores take it back with rows: at 512K
+and 8 rows pick 25 us, the exact kernel 48 us (8 rows x ~2.5K x 512 B, DRAM-bound), the final select ~9 us, together
+82 against Key16's 33. At 1M some row of a 2- or 4-row window has more than 4,096 candidates and takes pick's "all" path
+(every group scored by one CTA: ~2 ms per layer). Wide copy rounds (128 rows) would add ~128 MB of exact keys per
+layer, more than Key16's whole copy even at 1M (69 MB).
+
+Verdict: dropped. It pays only for 1-4 rows past ~300K (0.70-0.86 of the QSA layer at 512K-1M), loses at 8 rows and
+at 128K (1.07-1.12), and at 1M needs a new fallback for rows over the candidate cap. A safe form would keep both
+copies (+380 B per token in the cache), pick per launch by rows and depth, and add a global-list fallback, for an
+estimated +2 % per decode round at 512K (bucket 4: ~0.3 of ~16.4 ms) and +4-5 % at 1M, decode only. The gain is
+bounded by the exact f32 rescoring, not by the bound: a coarser copy saves bytes the candidates spend again. The diff
+(Key8 copy at commit, bound16<K8>, deferred exact kernel, two-pass gather fallback, tests with `NIBBLER_QSA_KEY8=1` /
+`NIBBLER_AB=key8`) was kept outside the repo by the lever's agent; nothing of it is in the code.
+
 ## Missing
 
 - `bound`: form 3 (section "Keys once per chunk") keeps the tensor pipe 74 % busy; the rest is the epilogue phases of
@@ -645,7 +833,8 @@ on, with and without Key16 (so not Key16's; not investigated: the test now opens
   1.6, emit 0.7 us, one 1,024-thread CTA per SM, mostly barriers and latency; two smaller CTAs per SM would overlap
   the phases but need the gather's keys in fewer registers (E doubles). At 128K the gather (17.8 us: loading the
   row's 64 KB of bounds 6.4, radix 6.0) dominates (the one-pass gather is only 2 % faster there; past 128K it pays,
-  section "Deep rows"). `bound`: tensor pipe 35 % busy at 2 CTAs per SM; at 1M it is now twice pick (1.33 vs 0.67 ms
+  section "Deep rows"; partitions over several CTAs do not help the prompt tiles, section "Partitioned pass in decode
+  windows"). `bound`: tensor pipe 35 % busy at 2 CTAs per SM; at 1M it is now twice pick (1.33 vs 0.67 ms
   per tile), both near the DRAM bandwidth with the lb array (128 MB per tile) written and read once.
 - One key with a huge norm widens W for its whole tile (M1, M2 are the tile's maxima): every group becomes a
   candidate (correct, but over 4,096 candidates each row scores every group with its own key loads, slower than the

@@ -304,7 +304,7 @@ int compare_sections(const std::vector<Section>& got, const std::vector<Section>
 // ---- prompt_r16 (hc.h Read::R16): read_chunk with BF16 streams. Logical row r takes input row r % kInRows of a case,
 // its streams rounded to BF16 (rows from kInRows on: R and y scaled by 0.75, so they differ from the first copy).
 constexpr int kR16Rows = 640;   // more than one sub-chunk of 256 and of 512 rows
-constexpr int kHc2Levels = 2;  // Read::hc2 levels checked (hc.h)
+constexpr int kHc2Levels = 3;  // Read::hc2 levels checked (hc.h)
 uint16_t host_bf16(float v) {
     const __nv_bfloat16 h = __float2bfloat16_rn(v);
     return *reinterpret_cast<const uint16_t*>(&h);
@@ -911,8 +911,16 @@ int main(int argc, char** argv) {
         // read's bit for bit (the same fold16), mixed and w are compared with it (other summation orders, approximate
         // exp2 and reciprocal in the gates: bounds 1e-3 of the row RMS and 1e-5;
         // a scale one ulp apart moves a few lo values across an f16 rounding step).
+        Out16 lv2;
         for (int lv = 1; lv <= kHc2Levels; ++lv) {
             const Out16 a2 = run16(b16, *c.m, c.src, emb_d, h, iota(kR16Rows), kR16Rows, kR16Rows, lv);
+            if (lv == 2) lv2 = a2;
+            if (lv > 2) {   // level 3 (lever 28): other kernels with level 2's arithmetic, every output bit equal
+                const bool same = a2.R == lv2.R && a2.xb == lv2.xb && a2.xh == lv2.xh &&
+                                  same_bits(a2.mixed.data(), lv2.mixed.data(), a2.mixed.size()) &&
+                                  (!inj || same_bits(a2.w.data(), lv2.w.data(), a2.w.size()));
+                ck.check(same, "%-5s hc2=%d: every output bit equals hc2=2's (R', mixed, bf16 / f16 rows, w)", c.name, lv);
+            }
             const int bad2 = differ16(run16(b16, *c.m, c.src, emb_d, h, sh, 80, 128, lv), kR16Rows, a2, sh, inj);
             size_t rbad2 = 0, xbad2 = 0;
             double worst2 = 0, wworst2 = 0;

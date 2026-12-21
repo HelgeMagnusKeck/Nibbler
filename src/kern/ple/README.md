@@ -15,7 +15,12 @@ Interface: `ple.h`. A pass is four launches, all PDL-ready, graph-capturable, no
 - Rows: `Row {id, prev1, prev2, pos, slot}`. `prev1`, `prev2` are the real ids at `pos - 1`, `pos - 2` (from the
   window, or the slot's committed `p1`, `p2`; `kEos` before the start); the kernel applies the EOS cut
   (`c2 = EOS` when `prev1` is EOS). Commit of k rows: `p2, p1 <- the last two kept ids` (host or round kernel).
-- `nrows` (device or mapped) is read after the PDL wait: one captured graph serves every window size.
+- `nrows` (device or mapped) is read at run time: one captured graph serves every window size. `mix` reads it after
+  the PDL wait; `gather` reads it, its rows (and `staged`) and does all its work BEFORE the wait (lever 6, 2026-12-21):
+  they must be host-written before the launch (the engine's round and chunk graphs copy them in their first kernel,
+  which has no early trigger), and nothing in flight may read `e` / `g`. In the decode round (CUPTI trace, src/engine
+  README "Zero-byte kernels: shorter chains") the two gather calls fell from 18.4 to 0.8 us per round; `kern_ple_tests`
+  12 checks, 0 failed.
 - Table: the 128 shards joined in numeric order, 160,003,584 rows x 128 B (19.07 GiB), `cudaHostAlloc(Mapped)`;
   row `g` is at `128 g`. Consts (`m`, `P`, `O`, `scale`) are read from the checkpoint's three I64 tensors and
   `weight_scale` (the tests check them against spec 06 4.0).

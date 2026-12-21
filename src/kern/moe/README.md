@@ -638,8 +638,9 @@ so no decode kernel exists. It takes precedence over `a8` in `moe_prompt()`.
   (`xq4_kernel`, one CTA per row); h: 576 B per slot in `s.h`. The scratch's `xq` is now sized for the larger of the
   W4A8 and k4x2 rows (2,304 instead of 2,112 B per row).
 - Kernel: `a8::expert_kernel` in form `kK4` (moe_a8_prompt.cuh; same job list, lag, `qdone` waits, 4 warps x 32 rows,
-  64-column tiles, 2 CTAs per SM, 202-204 registers, no stack, 43 KB of shared memory). The activations' block scales
-  (64 columns x 32 B per 4 steps) ride in the A scale ring's cadence. h is quantised in the gate+up epilogue inside the
+  64-column tiles, 2 CTAs per SM, 202-204 registers (246-248 since lever 25's early epilogue reads, below), no stack,
+  43 KB of shared memory). The activations' block scales (64 columns x 32 B per 4 steps) ride in the A scale ring's
+  cadence. h is quantised in the gate+up epilogue inside the
   warp: its two m16 tiles are one 16-unit block of down's K step, so the block maximum is 3 shuffles; each lane packs
   its 8 nibbles of an n8 tile (4 term + 2 pp + mi) and an 8 x 8 nibble transpose among the lanes of one t (3
   shuffles) gives every lane one 4-byte word of the row. No shared memory, no CTA barrier in the epilogue.
@@ -691,3 +692,121 @@ Gate (`NIBBLER_SCORE_FORM=prompt`, serving set without kv8, against F, cumulativ
 | k4x2 + prompt_r16 + prompt_gdnc | 0.0108 (0.0131) | 0.099 | 0.99821 | -0.0111 (-0.0078) | -0.0018 (+0.0065) | 0.41 % |
 
 k4x2 moves the K8 prompt form towards F (KLD -38 %, dNLL nearer 0), as the M-A measurement predicted.
+
+## Router in 8 bits (`router8`, docs/LEVERS.md 8, 2026-12-21, branch pr-lv8): dropped
+
+The router (256 x 2048 BF16) and the gate vector are read in every layer: 40 x 1 MiB per pass, inside `start_kernel`.
+Tried: both as one K8 matrix of 272 rows (router rows, the gate vector as row 256, 15 zero rows; `prod8_quantize`,
+one f32 scale per row, made at load over the router's own bytes), K-plan 8 as the BF16 router. Decode ran the router
+CTAs of `start_kernel` on `k8core::run` (2 steps per load, the row scale in the store), prompt chunks on the int8
+tiles (`TileCfg<kInt8, 8>`); a stage-2 group `router8` (not served), `NIBBLER_ROUTER8=1`, server `--router8`. Exact
+where it should be: integer weights times 2^-6 gave the BF16 router's bits (moe() 1,024 rows, moe_prompt 300 rows),
+moe() rows equal the row alone (n = 1..32), moe_prompt (f32, x16, n_live in a PDL graph) equals moe() per row, with
+the K8 and the BF16 shared expert: 0 values differ. The code was not kept.
+
+Why it is not kept:
+
+- **The weights do not suit one scale per row.** amax / rms of a router row: median 4.6-8.6, up to 44 (layer 39).
+  Relative weight error of int8 with a row scale: 3.4 % (layer 0), 1.2 % (10), 1.3 % (20), 1.9 % (30), 3.8 % (39);
+  int8 with a scale per 32 would be 0.6-0.8 %, E4M3 with a power-of-two scale per 32 (the Mistral fork's plan) 2.7 %
+  in every layer, no better than the row form. Router logits on random rows (layer 0): 3.4 % rel. rms error.
+- **Routing flips are not rare.** gate_run on G (34,860 positions), router8 in one layer only
+  (`NIBBLER_GATE_LAYERS`, all earlier layers identical, so these are flips on the same real hidden states): another
+  expert set at 16.1 % of the positions in layer 0, 11.1 % in layer 20, 15.8 % in layer 39 (1.4-2.0 % of the 8
+  choices: mostly one expert at the edge); another rank order at 38-46 %.
+- **It fails the gate on top of the serving set** (S = gdn, hc, head, attn_q, attn_k, attn_o, shared, moe_y,
+  dense_a8, moe_a8, dense_w4, kv8; against S, forced with S's experts; S forced with its own experts gives 0 exactly):
+  forced KLD < 2048 0.0088 (95 % 0.0101; bound 0.005), p99 0.105 (0.05), top-1 decided 0.99895 (0.999), dNLL -0.0072
+  (-0.0047); free output dNLL +0.0012 (95 % +0.0115; bound 0.01), safe steps lost 0.38 %. Alone against stage 1 it
+  passes, narrowly free: forced KLD 0.0011 (0.0013), p99 0.015, free output dNLL +0.0031 (+0.00995), safe steps lost
+  0.48 % (bound 0.5 %).
+- tools/kld (against the BF16 original, RadixArk checkpoint, serving set + kv8 with and without it): wiki mean KLD
+  0.06279 -> 0.06284, same top token 90.19 -> 89.89 %; code 0.02728 -> 0.02723, 95.91 -> 95.77 %: no change beyond
+  the noise (+-0.0013). The flips are noise around a model already 0.03-0.06 from BF16, but the gate holds S's own
+  bar.
+- **The gain is small.** `nibbler-run --profile 300` (one decode pass, W = 1, served checkpoint, A B B A B A A B):
+  MoE family 3.208 / 3.181 / 3.498 / 3.521 ms (A) against 3.108 / 3.119 / 3.130 / 3.446 (B), per pair -0.06 to -0.10
+  ms (-0.37 in one hot pair), as the byte model says (797.3 -> 777.5 MB, -0.071 ms at 280 GB/s); full pass -0.03 to
+  -0.17 ms of 10.1-11.0. On a 17 ms round that is about 0.5 %. `moe8_tests` (40 calls, K8 shared expert, A B A B):
+  us per layer N = 1 67.84 -> 67.94, 2 114.31 -> 112.65, 4 194.41 -> 191.68, 8 331.04 -> 329.95, 32 820.47 ->
+  818.95; at one row the router CTAs are not the start kernel's critical path. End to end the gain is below the
+  noise: `batch_probe same 1 8` A B B A 218.5 / 216.0 / 225.4 / 222.6 tok/s at 1, 590 / 527 / 588 / 652 at 8;
+  `batch_probe rounds` legs of the same form differed by 5-10 %.
+
+The only form left that could pass the gate is int8 with a power-of-two scale per 32 values (a quarter of the row
+form's error; decode q 2^e is exact in bf16), a new weight format for k8_core and the int8 tiles, for the same 0.5 %.
+Not worth it.
+
+### 128-column jobs (lever 25, 2026-12-21, branch pr-lv25): dropped; the epilogue reads moved before the K loop
+
+docs/research/basalt-0.8-experts.md change 3, "not tried yet" above. Built and measured, then removed (the patch is
+not kept; the description below is enough to redo it):
+
+- Form: `expert_kernel` kK4 with 2 column warps: 8 warps per CTA, warp w the rows of warp w % 4 (32 rows) and the
+  column half w / 4 (64 columns), a job 128 weight rows x 128 columns on a plan of 128-column tiles (`p_plan_kernel`
+  with bn = 128). A tile's n8 tiles split evenly between the halves (a tail tile of 64 columns or fewer keeps both
+  halves busy), each warp's epilogue stores only its own columns. Same mma order per output: the bits of 64-column
+  jobs (checked with a test mode not kept, `promptk4w`: y and the block output bit for bit equal at 1, 2, 7, 16, 33,
+  100, 257, 1,000 and 4,096 rows, layers 0 and 20, h and y set to NaN before each call). 210-211 registers, no stack;
+  one CTA per SM (two of 256 threads would need 128 registers or fewer), 4 or 6 stages (6: 88 KB of shared memory).
+- Why it does not pay: a weight stage serves twice the columns, so the bytes from L2 per step and column fall by a
+  quarter, but the SM now runs one CTA of 8 warps instead of two of 4. Every CTA barrier (every 2 K steps), a down
+  job's wait for its h and each epilogue stall all 8 warps, where the second CTA used to keep the tensor pipe busy.
+  Six stages instead of four changed nothing measurable.
+- Kernel (`kern_moe_tests speedk4`, layer 0, y f16, H4 / k4x2 64 / k4x2 128 in A B C C B A twice per run, best of
+  each; 6 runs on a GPU shared with other agents' jobs): routed stage 128 vs 64 +4.7 to +10.0 % at 4,096 rows, +7.2 to
+  +10.3 % at 8,192, +3.7 to +13.6 % at 16,384; block +1.0 to +6.8 % (one outlier +21.8 %).
+- Engine (`forward_tests prompt speed 8192 32768`, serving set + kv8, NVIDIA checkpoint, median of 3, one process per
+  leg, A B C C B A with A = 64 with the epilogue prefetch below, B = 128 with it, C = 64 as before): 8K 6,570 / 5,044 /
+  6,253, 6,890 / 6,640 / 6,961 tok/s; 32K 6,212 / 5,342 / 5,860, 6,139 / 5,743 / 6,381. 128 against C: 8K -11 %,
+  32K -8 %.
+
+Kept from it (exact, same bits): the kK4 epilogue's global reads are issued before the K loop instead of after it. The
+job's tile comes from the Prep slot (thread 0 of `prepare` copies it there with the job; all forms), and in form kK4
+the epilogue's scale (weight_scale_2 times sx or sh) and a down job's 16 pair indices per lane are loaded into
+registers at the job's start, so their latency hides behind the K loop (202-204 -> 246-248 registers, still 2 CTAs per
+SM, no stack). Measured the same day: `kern_moe_tests speedk4` with the old epilogue as the third form, interleaved in
+one process, two runs: routed stage old vs new +4.0, +1.4, +3.6, +5.7, -1.3 % (and +16.5 % once, a clock step), block
++0.4 to +4.2 % and -1.9 % once. Engine reads could not resolve it on the shared GPU that day: A against C in the A B C
+C B A above 8K +3.0 %, 32K +4.9 %; a second A B B A (old, new, new, old) 8K 6,878 / 5,997 / 4,764 / 7,079 tok/s, 32K
+5,855 / 5,918 / 6,161 / 6,779 (new -23 % / -4 %, legs swinging by 30 %). The kernel is about 21 of 140 us per token of
+a K8 read (the nsys numbers above), so the kernel numbers predict +0.2-0.8 %. Bits: 64-column jobs with and without
+the early reads equal bit for bit (the same promptk4w check, 18 row counts in layers 0 and 20).
+Tests with it (serving set + kv8): `kern_moe_tests promptk4` (rel. rms 2.08e-4 / 2.07e-4 as before), `check`,
+`prompt16`, `prompta8q` pass; `forward_tests prompt identity short` 51/51; `cache k8` (NIBBLER_PROMPT_K8_MIN=0) 58/59,
+the same output as master e333c4e, which fails the same check (fork case, branch 1: the cached read resumes 273
+tokens where the check expects a read from nothing; not this change).
+
+### Producer/consumer schedule (lever 24, 2026-12-21, branch pr-lv24): dropped after the lab
+
+The kK4 routed experts as a warp-specialised kernel was built in `lab/moetma` (docs/research/basalt-0.8-experts.md
+change 2). Producer warps fill a ring of shared-memory stages, by cp.async or bulk copies, with completion on mbarriers.
+Consumer warps only compute and release a stage with one mbarrier arrive: no CTA barrier anywhere. It ran at the real
+shapes on random layer-sized experts with forced routing, against this kernel in the same process. Nothing in the
+library was changed.
+
+- **Bits.** Every form is exact: x rows, h and y byte for byte equal to `moe_prompt`'s in all 21 checks (7 forms, 3
+  routings). The library's epilogues and K chain carry over unchanged.
+- **Speed.** Every form is slower.
+  - Routed stage at 8,192 rows, A B .. B A twice, best: library 4,385 / 4,350 / 4,661 us (uniform / speedk4-like / skewed
+    routing).
+  - Best contenders: 128 x 64 tiles with 4 consumer + 2 producer warps, 2 CTAs per SM, +18 to +23 %; 128 x 128 with
+    8 + 4 warps, 1 CTA, +17 to +26 %.
+  - Worst: one producer warp +31 to +39 %.
+- **Why.** With the copies switched off, the consumers' gate+up still takes 2.46-2.59 ms: 50 % of the tensor peak,
+  13.6 M mma per ms. This kernel already averages 12.5 M per ms over gate+up and down with every barrier, h wait and
+  y store. So the barriers and copy work this schedule removes from the computing warps are worth at most about 9 %
+  of the rate. That bound is about 1 us per token of a K8 read, for a rewrite plus a fused down: as separate kernels,
+  down alone costs 2.1-2.5 ms, mostly its 268 MB of y stores, which this kernel hides under gate+up compute.
+- **Copies.** One producer warp cannot issue the copies (copy-only gate+up 2.8 ms; 2-4 warps 2.1-2.4 ms).
+  - Bulk copies of the weights per m16 tile were slower than cp.async (6.9 against 6.4 ms), and an evict-first hint on
+    the weights slower still (7.0 ms).
+  - L2 to SM with 48 SMs is 1.82-1.88 TB/s (lab/l2req, same day). It was never the limit.
+- **Stage size.** Two-term activations make a K = 256 stage of 128 x 128 tiles 54 KB, so the lever's K = 256 stages do
+  not fit twice in 99 KB.
+- **Registers.** Nine or more warps per CTA cap a thread at 168 registers. So 256-row tiles with 64 x 64 warp tiles
+  spill.
+- **mma order.** Issuing every term-0 mma of a step before the term-1 mma (same order per output) is already what ptxas
+  does here: the variant changed 8 of 5,096 SASS lines of this kernel (248 registers either way). Not kept.
+
+Table, diagnosis and the forms tried: lab/moetma/README.md.

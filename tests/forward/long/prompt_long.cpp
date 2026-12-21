@@ -15,6 +15,7 @@
 //   key16ba        (key16ba: 1, then 0), each reading the last n and writing (src/kern/qsa README "Key16"); two such
 //                  processes make A B B A. (A third Core::open in one process wrote other tokens, with and without
 //                  Key16: something does not survive a second reopen, so no more than two.)
+//   noread         with decode=: no plain reads first (the Generator's own read only; lever 32's A B B A runs)
 //   nolookup       decode without prompt-lookup drafts (DFlash 2 only: rounds of up to 8 rows, as new text; the
 //                  repeated test text otherwise gives copy rounds of ~31 rows)
 #include <algorithm>
@@ -53,7 +54,7 @@ bool load_mix(std::vector<int32_t>& out) {
 
 int main(int argc, char** argv) {
     int reps = 1, chunk = 8192, decode = 0;
-    bool dump = false, nodraft = false, nolookup = false, key16ab = false, key16ba = false;
+    bool dump = false, nodraft = false, nolookup = false, key16ab = false, key16ba = false, noread = false;
     std::string file;
     std::vector<int> ns;
     for (int i = 1; i < argc; ++i) {
@@ -65,6 +66,7 @@ int main(int argc, char** argv) {
         else if (a == "dump") dump = true;
         else if (a == "nodraft") nodraft = true;
         else if (a == "nolookup") nolookup = true;
+        else if (a == "noread") noread = true;
         else if (a == "key16ab") key16ab = true;
         else if (a == "key16ba") key16ab = key16ba = true;
         else ns.push_back(std::atoi(a.c_str()));
@@ -175,6 +177,7 @@ int main(int argc, char** argv) {
                 core->prompt_chunk(), o.max_context, o.kv_gib);
     std::printf("prompt read through the chunk path (from position 0, reset before each read, median of %d):\n", reps);
     for (int n : ns) {
+        if (noread && decode > 0) break;
         std::vector<double> ts;
         for (int r = 0; r < reps; ++r) {
             if (!core->reset(0, &err)) return std::printf("ERROR: %s\n", err.c_str()), 1;

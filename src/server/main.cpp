@@ -220,6 +220,21 @@ void usage() {
         "                         --tables-gpu, the GPU share: a page cache holds the rows in use (the same tokens;\n"
         "                         default off)\n"
         "  --ngram-cache-mib N    with --ngram-ssd: the page cache in MiB (default 1024)\n"
+        "  Kernel forms of 2026-12-21, on by default and giving the same tokens as the forms before them; the switches\n"
+        "  below go back to those, for a machine where a new kernel misbehaves (the start log's \"kernel forms\" line\n"
+        "  says what runs; each also has an environment variable, which the option overrides):\n"
+        "  --no-k8-tma            long prompts' 8-bit dense products on the tiles before the TMA-fed ones (reads\n"
+        "                         ~1 %% slower; NIBBLER_K8_TMA=0; --k8-tma on)\n"
+        "  --no-qfuse             long prompts' GDN scan and attention write 16-bit rows that a quantization pass\n"
+        "                         reads back, instead of the 8-bit rows themselves (reads ~2 %% slower;\n"
+        "                         NIBBLER_QFUSE=0; --qfuse on)\n"
+        "  --hc2-level N          with --prompt-hc2: its kernels' level, 3 (default) or 2, the kernels before the\n"
+        "                         tensor copies (reads ~2-3 %% slower; NIBBLER_PROMPT_HC2=2)\n"
+        "  --sel8 v3|v1           long prompts' 8-bit attention: v3 (default) or v1, the kernel before it (reads\n"
+        "                         ~2-3 %% slower at 32K; NIBBLER_SEL8=v1)\n"
+        "  --no-pick-parts        writing beyond 256K tokens of context picks the attended groups in one block per\n"
+        "                         row instead of several (~3-7 %% slower attention there; NIBBLER_PICK_PARTS=0;\n"
+        "                         --pick-parts on)\n"
         "  --build-info TEXT      /props build_info (\"basalt-compatible nibbler <version>\": llmtop reads /metrics then)\n"
         "  --late-system-as-user  system messages after the first become user turns (Basalt's choice)\n"
         "  --answer-room N        tokens of a thinking request's cap kept for the answer (-1 Basalt's rule, 0 off)\n"
@@ -278,6 +293,12 @@ int main(int argc, char** argv) {
     double prompt_slice_ms = -1;   // --prompt-slice-ms: -1 = the engine's default (0 or NIBBLER_PROMPT_SLICE_MS)
     bool ngram_ssd = false;
     int ngram_cache_mib = 1024;
+    // The kernel forms of 2026-12-21 (on by default, the same tokens): 1 the flag, 0 its --no- form, -1 the default
+    int k8_tma = -1;            // --k8-tma, --no-k8-tma
+    int qfuse = -1;             // --qfuse, --no-qfuse
+    int hc2_level = -1;         // --hc2-level 2|3
+    int sel8 = -1;              // --sel8 v3|v1: 0 v3, 1 v1
+    int pick_parts = -1;        // --pick-parts, --no-pick-parts
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const bool has = i + 1 < argc;
@@ -323,6 +344,28 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-slice-ms" && has) prompt_slice_ms = std::clamp(std::atof(next().c_str()), 0.0, 60000.0);
         else if (a == "--ngram-ssd") ngram_ssd = true;
         else if (a == "--ngram-cache-mib" && has) ngram_cache_mib = std::atoi(next().c_str());
+        else if (a == "--k8-tma") k8_tma = 1;
+        else if (a == "--no-k8-tma") k8_tma = 0;
+        else if (a == "--qfuse") qfuse = 1;
+        else if (a == "--no-qfuse") qfuse = 0;
+        else if (a == "--hc2-level" && has) {
+            const std::string v = next();
+            if (v != "2" && v != "3") {
+                std::fprintf(stderr, "nibbler: --hc2-level must be 2 or 3, not %s\n", v.c_str());
+                return 2;
+            }
+            hc2_level = std::atoi(v.c_str());
+        }
+        else if (a == "--sel8" && has) {
+            const std::string v = next();
+            if (v != "v3" && v != "v1") {
+                std::fprintf(stderr, "nibbler: --sel8 must be v3 or v1, not %s\n", v.c_str());
+                return 2;
+            }
+            sel8 = v == "v1" ? 1 : 0;
+        }
+        else if (a == "--pick-parts") pick_parts = 1;
+        else if (a == "--no-pick-parts") pick_parts = 0;
         else if (a == "--build-info" && has) cfg.build_info = next();
         else if (a == "--late-system-as-user") cfg.late_system_as_user = true;
         else if (a == "--answer-room" && has) cfg.answer_room = std::atoi(next().c_str());
@@ -351,7 +394,8 @@ int main(int argc, char** argv) {
     // The engine's options are read above and have no user in this build (GCC warns about each otherwise).
     (void)kv_gib, (void)prompt_chunk, (void)kv8, (void)prompt_r16, (void)prompt_hc2, (void)prompt_gdnc, (void)prompt_k4x2;
     (void)prompt_a16, (void)copy_wide, (void)host_cache_gib, (void)qsa_key16, (void)prompt_k8_min, (void)snap_stride;
-    (void)tables_gpu, (void)snapshots, (void)prompt_slice_ms;
+    (void)tables_gpu, (void)snapshots, (void)prompt_slice_ms, (void)k8_tma, (void)qfuse, (void)hc2_level, (void)sel8;
+    (void)pick_parts;
 #endif
     if (no_w4) mf.w4_file.clear();   // --no-w4 wins: the start log names no side file
 
@@ -399,6 +443,11 @@ int main(int argc, char** argv) {
         es.snapshots = snapshots;
         es.ngram_ssd = ngram_ssd;
         es.ngram_cache_mib = ngram_cache_mib;
+        es.k8_tma = k8_tma;
+        es.prompt_qfuse = qfuse;
+        es.hc2_level = hc2_level;
+        es.sel8 = sel8;
+        es.pick_parts = pick_parts;
         return es;
     };
 #endif

@@ -11,8 +11,10 @@
 //   forward_tests cache k8             prompt_k8 on: the conversations and the fork twice, each pass with a new
 //                    cache: every cached request gives the same tokens, state and cached count as in the first pass
 //                    (prefixes written by the K8 prompt chunks and reused: deterministic); in pass 1 every request
-//                    with nothing to resume equals the fresh read without the cache (the cache's snapshot points
-//                    must not change the form of any row).
+//                    with nothing to resume (the turns 1) equals the fresh read without the cache (the cache's
+//                    snapshot points must not change the form of any row). The fork's branches both resume the
+//                    system prompt agent/01 left in the cache. Run it with NIBBLER_PROMPT_K8_MIN=0: by default these
+//                    short reads run NVFP4 chunks, the windows' bits, and K8 is not exercised.
 //   forward_tests cache speed          time to the first token of turn 2 of a long conversation (chat/14, 11,761
 //                    tokens) with and without the cache.
 //   forward_tests parallel [identity]  4 different chat prompts at once give the same tokens as each alone (greedy,
@@ -21,6 +23,9 @@
 //                    parts between rounds); one request cancelled while the others go on.
 //   forward_tests parallel speed [N ..] [nodraft]   total tok/s with N requests at once (default 1 2 4 8).
 //   forward_tests parallel interleave  a writer's longest gap between two rounds while an 8K-token prompt is read.
+//   forward_tests parallel interleave tokens=T [chunk=C] [far=F] [forms=R,..]   T-token reads beside a writer, one per
+//                    part chunk R (0: the layout's own, -1: the read alone; set_part_chunk): read speed, state, and the
+//                    writer's gaps up to position F (default kPartFarPos) and beyond (docs/LEVERS.md 29).
 //   forward_tests prompt small         prompt read time of 16..256 tokens: chunk path vs 32-row windows (the
 //                    chunk/window threshold of BatchConfig::window_prompt_max and the Generator).
 #include "src/model/devdirs.h"
@@ -59,6 +64,7 @@ struct CoreSetup {
     int snapshots = 0;
     bool hooks = true;
     int prompt_k8 = -1;   // CoreOptions::prompt_k8 (-1: NIBBLER_PROMPT_K8, default on with dense_w4)
+    int prompt_chunk = 0; // CoreOptions::prompt_chunk (0: the core's default)
 };
 
 std::unique_ptr<engine::Core> open_core(const CoreSetup& cs) {
@@ -72,6 +78,7 @@ std::unique_ptr<engine::Core> open_core(const CoreSetup& cs) {
     o.multi_draft = cs.slots > 1;
     o.verbose = false;
     o.prompt_k8 = cs.prompt_k8;
+    if (cs.prompt_chunk > 0) o.prompt_chunk = cs.prompt_chunk;
     std::string err;
     engine::Core::pin_launch_thread();
     const auto t = Clock::now();
@@ -104,6 +111,8 @@ struct Job {
     engine::GenConfig cfg;
     int add_after_steps = 0;         // added to the batch after this many steps
     int cancel_after_rounds = -1;    // cancelled after this many rounds of tokens
+    int cancel_when_done = -1;       // cancelled once this job is done
+    std::vector<std::pair<int, double>>* progress = nullptr;   // (position, ms since the start) per progress call
 };
 
 // Runs the jobs through one Batch until all are done.
@@ -127,7 +136,12 @@ bool run_batch(engine::Core& core, engine::ConvCache* cache, std::vector<Job>& j
             out[i].done = d;
             finished[i] = true;
         };
-        r.cancelled = [&, i] { return jobs[i].cancel_after_rounds >= 0 && rounds[i] >= jobs[i].cancel_after_rounds; };
+        r.cancelled = [&, i] {
+            return (jobs[i].cancel_after_rounds >= 0 && rounds[i] >= jobs[i].cancel_after_rounds) ||
+                   (jobs[i].cancel_when_done >= 0 && finished[static_cast<size_t>(jobs[i].cancel_when_done)]);
+        };
+        if (jobs[i].progress)
+            r.progress = [&, i](int read, int, int) { jobs[i].progress->push_back({read, ms_since(t0)}); };
         if (fingerprints)
             r.prompt_read = [&, i](int slot) {
                 std::string e;
@@ -242,7 +256,7 @@ int run_cache_identity(bool k8) {
         if (k8 && pass == 0) {
             pass1.push_back(c);
             if (expect_min_cached == 0) {
-                // nothing to resume (turn 1, branch 1): the cached read only adds snapshot points, which cut the read
+                // nothing to resume (turn 1): the cached read only adds snapshot points, which cut the read
                 // into pieces; the form of every row must not follow them (batch.cpp start_read): the same bits as
                 // the fresh read without the cache (pr-k8fix: the last few tokens went through windows)
                 const bool same = f0.tokens == c.tokens && f0.have_fp && c.have_fp && f0.fp == c.fp;
@@ -300,7 +314,12 @@ int run_cache_identity(bool k8) {
             reply = c.tokens;
         }
     }
-    // fork: two conversations from one system prompt (agent/01's two system turns), different user messages
+    // fork: two conversations from one system prompt (agent/01's two system turns), different user messages. Both
+    // resume the system prompt: agent/01's turns above left a snapshot at its end (point 1), and since issue #6
+    // (deae63f) a full pool evicts chat/03's branched older versions before the agent conversations, so it is still
+    // there. Branch 1 is therefore no read from nothing: with K8 for short reads (NIBBLER_PROMPT_K8_MIN=0) its 22-token
+    // rest goes through windows where a fresh read takes all 295 tokens through K8 chunks (one form per request, from
+    // its prompt and cached prefix), other bits by design; it is checked against pass 1 like the later turns.
     {
         std::printf("fork from one system prompt:\n");
         std::vector<int32_t> sys;
@@ -315,7 +334,7 @@ int run_cache_identity(bool k8) {
             p.insert(p.end(), tail.begin(), tail.end());
             Outcome f, c;
             if (!fresh(p, 24, f) || !cached(p, 24, c)) return 1;
-            compare(std::format("branch {}", k + 1).c_str(), f, c, k == 0 ? 0 : static_cast<int>(sys.size()) - 1);
+            compare(std::format("branch {}", k + 1).c_str(), f, c, static_cast<int>(sys.size()) - 1);
         }
     }
     }   // passes
@@ -598,7 +617,114 @@ int run_parallel_speed(const std::vector<std::string>& args) {
     return 0;
 }
 
-int run_parallel_interleave() {
+// The long form (docs/LEVERS.md 29, src/engine README "Bigger chunks in thinner parts"): reads of `tokens` tokens
+// (chat/14's prompt repeated), each beside a greedy writer without drafts that is cancelled when the read is done; per
+// read the speed and the writer's gaps up to position `far_pos` and beyond it (the far guard's region). `forms` lists
+// the part chunk of each read in turn (Core::set_part_chunk; 0: the layout's own, NIBBLER_PART_LAYERS /
+// NIBBLER_PART_FAR), so one process compares layouts A B B A; prompt_chunk from `chunk=`.
+int run_parallel_interleave_long(int tokens, int chunk, int far_pos, const std::vector<int>& forms) {
+    Golden doc;
+    if (!load_golden("chat/14_document_12000", doc)) return 1;
+    auto ws = code_set();
+    if (ws.empty()) return 1;
+    const int ctx = (tokens + 4096 + 255) / 256 * 256;
+    CoreSetup cs{2, ctx, 0.25 + (tokens + 8192) / 49345.0, 0, true};   // room for BF16 pages; kv8 needs about half
+    cs.prompt_chunk = chunk;
+    auto core = open_core(cs);
+    if (!core) return 1;
+    std::vector<int32_t> big;
+    big.reserve(static_cast<size_t>(tokens));
+    while (static_cast<int>(big.size()) < tokens)
+        big.insert(big.end(), doc.prompt.begin(),
+                   doc.prompt.begin() + std::min<ptrdiff_t>(std::ssize(doc.prompt), tokens - std::ssize(big)));
+    bool ok = true;
+    engine::Fingerprint first{};
+    bool have_first = false;
+    for (const int form : forms) {
+        const bool alone = form < 0;   // -1: the read alone, no writer (whole chunks)
+        core->set_part_chunk(std::max(form, 0));
+        std::vector<std::pair<int, double>> prog;
+        std::vector<Job> js;
+        if (!alone) {
+            js.push_back({ws[1].prompt, greedy(1 << 20)});
+            js[0].cfg.draft = js[0].cfg.dflash = false;
+            js[0].cancel_when_done = 1;
+        }
+        js.push_back({big, greedy(1), alone ? 0 : 4});
+        js.back().progress = &prog;
+        const size_t ri = js.size() - 1;
+        std::vector<Outcome> o;
+        engine::BatchConfig bc;
+        double wall = 0;
+        if (!run_batch(*core, nullptr, js, o, bc, true, &wall)) return 1;
+        // the state after the read: the layouts cut the read's chunks at other places, which changes bits only with
+        // prompt_gdnc (its chunked scan rounds by the cut)
+        const engine::Fingerprint& fp = o[ri].fp;
+        const bool same = have_first && fp.gdn == first.gdn && fp.tail == first.tail && fp.kv == first.kv;
+        if (!have_first && o[ri].have_fp) first = fp, have_first = true;
+        // the read's start (its first progress call) and the time it passed far_pos (interpolated between chunk ends)
+        if (prog.size() < 2) return std::printf("ERROR: no progress\n"), 1;
+        const double t_start = prog.front().second, t_end = prog.back().second;
+        const int p_start = prog.front().first, p_end = prog.back().first;
+        double t_far = t_end;
+        const int f = std::clamp(far_pos, p_start, p_end);
+        for (size_t i = 1; i < prog.size(); ++i)
+            if (prog[i].first >= f) {
+                const auto [p0, t0] = prog[i - 1];
+                const auto [p1, t1] = prog[i];
+                t_far = p1 == p0 ? t1 : t0 + (t1 - t0) * (f - p0) / double(p1 - p0);
+                break;
+            }
+        struct Gaps { int n = 0; double sum = 0, max = 0; };
+        Gaps near_g, far_g;
+        static const std::vector<double> none;
+        const std::vector<double>& ra = alone ? none : o[0].round_at;
+        for (size_t i = 1; i < ra.size(); ++i) {
+            if (ra[i - 1] < t_start || ra[i] > t_end) continue;
+            Gaps& g = ra[i] <= t_far ? near_g : far_g;
+            const double d = ra[i] - ra[i - 1];
+            ++g.n, g.sum += d, g.max = std::max(g.max, d);
+        }
+        const double last_w = ra.empty() ? 0 : ra.back();
+        std::printf("part chunk %s: read of %d tokens (prompt_chunk %d)%s: %.0f ms (%.0f tok/s); state gdn %016llx kv %016llx%s\n",
+                    alone ? "-" : form ? std::to_string(form).c_str() : "layout", tokens, core->prompt_chunk(),
+                    alone ? " alone" : " beside a writer", t_end - t_start, (p_end - p_start) / ((t_end - t_start) / 1000),
+                    static_cast<unsigned long long>(fp.gdn), static_cast<unsigned long long>(fp.kv),
+                    same ? " (= the first read's)" : "");
+        if (alone) continue;
+        std::printf("  up to %d: %.0f ms (%.0f tok/s); writer %d rounds, mean gap %.2f ms, longest %.1f ms\n", f,
+                    t_far - t_start, (f - p_start) / std::max(1e-9, (t_far - t_start) / 1000), near_g.n,
+                    near_g.n ? near_g.sum / near_g.n : 0.0, near_g.max);
+        if (p_end > f)
+            std::printf("  beyond %d: %.0f ms (%.0f tok/s); writer %d rounds, mean gap %.2f ms, longest %.1f ms\n", f,
+                        t_end - t_far, (p_end - f) / std::max(1e-9, (t_end - t_far) / 1000), far_g.n,
+                        far_g.n ? far_g.sum / far_g.n : 0.0, far_g.max);
+        std::printf("  writer: %zu tokens, its last round at %.0f ms (read done at %.0f ms)\n", o[0].tokens.size(), last_w,
+                    t_end);
+        if (last_w < t_end - 500) std::printf("  the writer ended before the read\n"), ok = false;
+    }
+    core->set_part_chunk(0);
+    std::printf("RESULT %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+int run_parallel_interleave(const std::vector<std::string>& args) {
+    int tokens = 0, chunk = 0, far_pos = engine::kPartFarPos;
+    std::vector<int> forms;
+    for (const std::string& a : args) {
+        if (a.starts_with("tokens=")) tokens = std::atoi(a.c_str() + 7);
+        else if (a.starts_with("chunk=")) chunk = std::atoi(a.c_str() + 6);
+        else if (a.starts_with("far=")) far_pos = std::atoi(a.c_str() + 4);
+        else if (a.starts_with("forms="))
+            for (size_t p = 6; p <= a.size();) {
+                size_t q = a.find(',', p);
+                if (q == std::string::npos) q = a.size();
+                forms.push_back(std::atoi(a.substr(p, q - p).c_str()));
+                p = q + 1;
+            }
+    }
+    if (forms.empty()) forms.push_back(0);
+    if (tokens > 0) return run_parallel_interleave_long(tokens, chunk, far_pos, forms);
     Golden doc, w;
     if (!load_golden("chat/14_document_12000", doc) || !load_golden("chat/03_code_python", w)) return 1;
     auto core = open_core({2, 16384, 1.5, 0, false});
@@ -690,7 +816,7 @@ int run_cache(std::vector<std::string> args) {
 
 int run_parallel(std::vector<std::string> args) {
     if (!args.empty() && args[0] == "speed") return run_parallel_speed(std::vector<std::string>(args.begin() + 1, args.end()));
-    if (!args.empty() && args[0] == "interleave") return run_parallel_interleave();
+    if (!args.empty() && args[0] == "interleave") return run_parallel_interleave(std::vector<std::string>(args.begin() + 1, args.end()));
     if (!args.empty() && args[0] == "rounds") return run_parallel_rounds(std::vector<std::string>(args.begin() + 1, args.end()));
     return run_parallel_identity();
 }
