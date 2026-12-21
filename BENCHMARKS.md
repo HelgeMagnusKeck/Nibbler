@@ -66,78 +66,37 @@ Nibbler, the 15 writing tests, the higher of two runs     (█ = 20 tok/s)
   release package as installed from its zip, by `tools/appbench.py`. 0.4.11 adds faster prompt kernels; writing runs
   as in 0.4.2, within the run-to-run noise (the two 0.4.11 runs differ by up to 11 % on a test).
 
-## Nibbler 0.4.11: prefill
+## Prefill
 
 Prefill is reading the prompt before the first token is written: an agent's whole conversation, a file, a long
-document. Server 0.4.11 (faster prompt kernels), two runs: run 1 by the Nibbler App 0.3.8, run 2 of the release
-package by [`tools/appbench.py`](tools/appbench.py). The chart shows the higher of the two at each length; the column
-on the right has both.
+document. Server 0.4.11, the best run: the release package by [`tools/appbench.py`](tools/appbench.py) (the Nibbler
+App's tests by script).
 
 ```
-Nibbler 0.4.11, prefill: reading a prompt of source code, the higher of two runs    (█ = 200 tok/s)
-                                                                     run 1 / run 2
-  4K tokens    ██████████████████████████████████████████ 8,490      8,357 / 8,490
-  8K tokens    █████████████████████████████████████████████ 9,040   8,072 / 9,040
-  16K tokens   ██████████████████████████████████████████████ 9,170  8,229 / 9,170
-  32K tokens   █████████████████████████████████████████████ 9,090   8,878 / 9,090
-  64K tokens   ████████████████████████████████████████████ 8,858    8,858 / 8,196
-  128K tokens  ████████████████████████████████████████████ 8,862    8,233 / 8,862
-  192K tokens  ███████████████████████████████████████████ 8,566     7,814 / 8,566
-  256K tokens  █████████████████████████████████████████ 8,287       7,308 / 8,287
-  512K tokens  ████████████████████████████████████ 7,283            6,856 / 7,283
-  1M tokens    ███████████████████████████████ 6,214                 5,942 / 6,214
+Prefill: reading a prompt of source code     (█ = 200 tok/s)
+  4K tokens    ██████████████████████████████████████████ 8,490
+  8K tokens    █████████████████████████████████████████████ 9,040
+  16K tokens   ██████████████████████████████████████████████ 9,170
+  32K tokens   █████████████████████████████████████████████ 9,090
+  64K tokens   █████████████████████████████████████████ 8,196
+  128K tokens  ████████████████████████████████████████████ 8,862
+  192K tokens  ███████████████████████████████████████████ 8,566
+  256K tokens  █████████████████████████████████████████ 8,287
+  512K tokens  ████████████████████████████████████ 7,283
+  1M tokens    ███████████████████████████████ 6,214
 ```
 
-- **Mean of the 10 reads: 8,320** (run 2; run 1: 7,855). Each mean is one run's own. Fastest test and peak:
-  **9,170** on the 16K prompt (run 2; run 1's fastest test 8,878 on the 32K prompt, its peak 9,042 inside the 64K
-  read, which the app shows as the prefill peak). A 1M-token prompt (982,088 tokens) is read in 158.1 s, 6,214
-  tokens a second (run 1: 165.3 s, 5,942).
+- **Mean of the 10 reads: 8,320.** Fastest: **9,170** on the 16K prompt. A 1M-token prompt (982,088 tokens) is read
+  in 158.1 s, 6,214 tokens a second.
 - **Settings:** 1M context, 8 slots, the server defaults: the 8-bit conversation cache (kv8), the 8-bit prompt path
   with the options that passed the quality gate (16-bit streams, the faster hyper-connection kernels, the chunked GDN
   scan, the two-term 4-bit experts, 16-bit attention), wide copy rounds at 128, Key16, a snapshot every 8,192 tokens.
-- **Against 0.4.3** (below): run 2 is 11.6 % faster in the mean (8,320 against 7,454; run 1: 5.4 %), and the higher
-  of the two runs is 7.6 to 20.9 % faster at every length. Elsewhere on this page each length takes the higher of the
-  0.4.11 runs: 64K from run 1, the rest from run 2.
-
-## Nibbler 0.4.3: prefill
-
-Prefill is reading the prompt before the first token is written: an agent's whole conversation, a file, a long
-document. Server 0.4.3 (0.4.2 plus `--prompt-hc2`, the faster hyper-connection kernels for prompt chunks, an option
-new in 0.4.3), the user's run of the Nibbler App's benchmark.
-
-```
-Nibbler 0.4.3, prefill: reading a prompt of source code     (█ = 200 tok/s)
-  4K tokens    ███████████████████████████████████████ 7,889
-  8K tokens    █████████████████████████████████████████ 8,246
-  16K tokens   ██████████████████████████████████████████ 8,382
-  32K tokens   █████████████████████████████████████████ 8,298
-  64K tokens   █████████████████████████████████████████ 8,139
-  128K tokens  ██████████████████████████████████████ 7,614
-  192K tokens  ████████████████████████████████████ 7,179
-  256K tokens  ██████████████████████████████████ 6,852
-  512K tokens  ████████████████████████████████ 6,359
-  1M tokens    ████████████████████████████ 5,582
-```
-
-- **Mean of the 10 reads: 7,454.** Fastest: **8,382** on the 16K prompt. A 1M-token prompt (982,090 tokens) is read
-  in 176.0 s, 5,582 tokens a second.
-- **Settings:** 1M context, 8 slots, the 8-bit conversation cache (kv8), the 8-bit prompt path for every prompt
-  (chunks of 16,384 tokens) with its options (16-bit streams, the faster hyper-connection kernels, the chunked GDN
-  scan, the two-term 4-bit experts, 16-bit attention), wide copy rounds at 128, Key16, a snapshot every 8,192 tokens.
-  Since 0.4.9 all of these but the 16K chunks and the 8-bit path for prompts under 4,096 tokens are the server's
-  defaults.
-- **Against 0.4.2** (the same settings with 4 slots and without the
-  faster hyper-connection kernels: 7,688 / 8,020 / 8,047 / 7,867 / 7,783 / 7,247 / 6,618 / 6,242 / 5,875 / 5,093,
-  mean 7,048; the 1M prompt in 192.9 s): 2.6 to 9.8 % faster, 5.8 % in the mean. The new kernels alone are worth 2.5
-  to 4.6 % (8K to 128K prompts, both forms in one session in the order off, on, on, off); the rest is the difference
-  between two sessions.
 
 ## Nibbler 0.4.2 and 0.4.11: several requests at once
 
 The C# new-code request sent 1, 2, 4 and 8 times at the same moment, as an agent with helpers sends them. The user's
-runs of the Nibbler App's benchmark: server 0.4.2 with the prefill settings of 0.4.3 above without the faster
-hyper-connection kernels (they change reading only), and server 0.4.11 with the settings of its prefill runs, the
-higher of its two runs at each count (all from run 2, the release package's). The chart shows the higher of 0.4.2
+runs of the Nibbler App's benchmark: server 0.4.2 with 1M context, 8 slots, the 8-bit conversation cache and every prompt on the 8-bit path, and
+server 0.4.11 with the settings of its prefill run above (the release package's). The chart shows the higher of 0.4.2
 and 0.4.11 at each count; the column on the right has both.
 
 ```
@@ -179,7 +138,7 @@ Nibbler 0.4.2, the 6 prose tests, run 2 (the better of 2 runs)    (█ = 10 tok/
 - **The answers differ from run to run** (sampled at temperature 1), so their lengths do too. Three earlier runs
   with the same server were within 6 % of the two runs' means on every test but one, where the rewrite ran on to its
   limit (1,200 tokens, 270 tok/s).
-- **Server 0.4.11,** with the settings of its prefill runs, three runs: mean of the 6 speeds 171.3 and 174.4 with
+- **Server 0.4.11,** with the settings of its prefill run, three runs: mean of the 6 speeds 171.3 and 174.4 with
   `tools/prosebench.py`, and 179.4 with the same tests in `tools/appbench.py` (the release package's run). The 174.4
   run: story 132.4, essay 142.5, explanation 142.1, letter 154.4, rewrite 341.0, translation 134.0. The 179.4 run:
   story 134.7 (it reached its limit, 1,200 tokens), essay 146.4, explanation 149.2, letter 158.4, rewrite 349.4,
@@ -301,8 +260,7 @@ Prose, each test                          (█ = 5 tok/s)
 
 ### Prefill (reading the prompt)
 
-Nibbler's numbers are the higher of its runs above at each length, all of 0.4.11 (64K from its run 1, the rest from
-run 2).
+Nibbler RTX Spark's numbers are 0.4.11's best run above.
 
 ```
 Prefill: reading a prompt of source code  (█ = 200 tok/s)
@@ -329,7 +287,7 @@ Prefill: reading a prompt of source code  (█ = 200 tok/s)
   64K
     llama.cpp          ████████████ 2,498
     Basalt             ███████████████████████████████████████ 7,764
-    Nibbler RTX Spark  ████████████████████████████████████████████ 8,858
+    Nibbler RTX Spark  █████████████████████████████████████████ 8,196
     Nibbler DGX Spark  ████████████████████████████████ 6,416
   128K
     llama.cpp          ███████████ 2,279
@@ -393,7 +351,7 @@ an agent's helper sees. Nibbler RTX Spark's 2, 4 and 8 at once are 0.4.11's run 
   fast as llama.cpp.
 - **Prose:** Nibbler 179 tok/s on average over the 6 tests, Basalt 103, llama.cpp 48: 1.6 to 1.9 times Basalt's speed
   and 3.4 to 4.6 times llama.cpp's in every test.
-- **Prefill:** Nibbler reads faster than Basalt at all ten lengths: by 8 to 14 % at 4K, 8K and 64K, by 21 to 26 % at
+- **Prefill:** Nibbler reads faster than Basalt at all ten lengths: by 6 to 12 % at 4K, 8K and 64K, by 21 to 26 % at
   16K, 32K and from 128K to 256K, by 33 % at 512K and by 53 % at 1M (6,214 against 4,051 tokens a second). They were
   measured in different sessions, and a few percent is what a session changes. Both read about three times as fast
   as llama.cpp or more; llama.cpp cannot hold a 1M-token prompt here.
