@@ -433,6 +433,9 @@ void ApiServer::Impl::metrics_route(net::Response& res) {
     j.kv_int("snapshots_thinned", c.snapshots_thinned).kv_int("snapshots_dropped", c.snapshots_dropped);
     j.kv_int("divergences", c.divergences).kv_int("divergence_tokens_lost", c.divergence_tokens_lost);
     j.kv_int("divergence_last_at", c.divergence_last_at).kv_int("divergence_last_ideal", c.divergence_last_ideal).end_obj();
+    if (st.ngram_ssd)
+        j.key("ngram_ssd").obj().kv_int("pages", static_cast<int64_t>(st.ngram_pages)).kv_int("hits", static_cast<int64_t>(st.ngram_hits))
+            .kv_int("ssd_reads", static_cast<int64_t>(st.ngram_reads)).kv_int("stage_us", static_cast<int64_t>(st.ngram_us)).end_obj();
     j.key("vision").raw(vision.stats_json()).end_obj();
     send_json(res, 200, metrics.json(engine_json));
 }
