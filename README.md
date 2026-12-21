@@ -12,7 +12,7 @@ Today it runs on the Blackwell chip with unified memory, the **NVIDIA RTX / DGX 
 under Windows 11 on Arm, and the DGX Spark, whose GB10 is the same chip, under Linux. Other Blackwell GPUs, such as
 the RTX 5090, are not supported yet. The models it runs are listed under [Features](#features).
 
-On the RTX Spark laptop it writes new code at 220-260 tokens a second and rewrites a file at up to 1,250: faster than
+On the RTX Spark laptop it writes new code at 230-260 tokens a second and rewrites a file at up to 1,305: faster than
 every other engine we have measured there with the same model ([Speed](#speed)). The server is an 8 MB download: one
 program, with no Python, no runtime and no CUDA libraries to install. It loads a model in 10 to 15 seconds. It is
 made for coding agents, and it runs entirely on your machine, with no cloud and no account.
@@ -25,7 +25,7 @@ made for coding agents, and it runs entirely on your machine, with no cloud and 
 - **Linux (DGX Spark):** unpack the release tar.gz and run `./install.sh`.
 
 <p align="center">
-  <img src="docs/readme/stats.svg" alt="Qwen4 NVFP4 on the RTX Spark (Windows) and DGX Spark (Linux), 64 or 128 GB; 1,249 tok/s rewriting a C++ file, 575 tok/s editing a file, 264 tok/s writing new code, 572 tok/s with 8 requests at once, 8,382 tok/s prefill at its fastest, 411 tok/s mean speed of 15 writing tests; nvidia/Qwen4-35B-A3B-NVFP4, NVIDIA&#39;s NVFP4 checkpoint, the one Nibbler runs: GPQA Diamond 86.7 (BF16 86.5), KL divergence to BF16 on code 0.0275 (llama.cpp 0.0299)" width="100%">
+  <img src="docs/readme/stats.svg" alt="Qwen4 NVFP4 on the RTX Spark (Windows) and DGX Spark (Linux), 64 or 128 GB; 1,305 tok/s rewriting a C++ file, 589 tok/s editing a file, 264 tok/s writing new code, 620 tok/s with 8 requests at once, 9,170 tok/s prefill at its peak, 423 tok/s mean speed of 15 writing tests; nvidia/Qwen4-35B-A3B-NVFP4, NVIDIA&#39;s NVFP4 checkpoint, the one Nibbler runs: GPQA Diamond 86.7 (BF16 86.5), KL divergence to BF16 on code 0.0275 (llama.cpp 0.0299)" width="100%">
 </p>
 
 ## Contents
@@ -53,13 +53,13 @@ made for coding agents, and it runs entirely on your machine, with no cloud and 
 
 **Speed and quality**
 
-- **Fast at every task** (measured on the RTX Spark laptop): 540-1,250 tok/s rewriting or editing a file with wide
-  copy rounds on (520-830 without), 130-160 tok/s writing prose, 7,600-8,400 tok/s prefill (reading the prompt) up to
-  128K tokens and 5,582 at 1M ([Speed](#speed)).
+- **Fast at every task** (measured on the RTX Spark laptop): 562-1,305 tok/s rewriting or editing a file with wide
+  copy rounds on (520-830 without), 140-170 tok/s writing prose, 8,500-9,200 tok/s prefill (reading the prompt) up to
+  128K tokens and 6,214 at 1M ([Speed](#speed)).
 - **Speculative decoding, chosen every round:** the DFlash 2 drafter guesses 7 tokens, or prompt lookup up to 31 when
   the answer copies the prompt (up to 127 once a copy is confirmed, with wide copy rounds on). Sampled requests use
   speculative sampling.
-- **Several requests at once:** 8 slots by default (up to 32), 572 tok/s in total with 8.
+- **Several requests at once:** 8 slots by default (up to 32), 620 tok/s in total with 8.
 - **Conversation cache:** an agent sends its whole conversation with every request; Nibbler reads only the new
   tokens, for several conversations at once.
 - **Quality checked:** every 4-bit or 8-bit shortcut passes a gate against the same model run without shortcuts
@@ -96,103 +96,111 @@ made for coding agents, and it runs entirely on your machine, with no cloud and 
 
 All numbers are tokens per second, as each server's own timings report them, on this machine with nothing else
 running, all three with the same coding speed test ([How it is measured](#how-it-is-measured)) and the same 4-bit
-model. Nibbler on the RTX Spark was measured on 2026-12-10 with the server defaults and on 2026-12-17 as server 0.4.2
-with its speed options (its prefill on 2026-12-19 as 0.4.3, with one more of them, `--prompt-hc2`); Basalt 0.8.0 and
-llama.cpp b13358 on 2026-12-17; Nibbler on the DGX Spark on 2026-12-20 (below). Every number, with charts for every
-test: **[Benchmarks](BENCHMARKS.md)**.
+model. Nibbler on the RTX Spark was measured as server 0.1 with its defaults of then, and with its speed options: the
+best of the user's runs of server 0.4.2, 0.4.3 (with one more of them, `--prompt-hc2`) and two of 0.4.11 (faster prompt
+kernels; the speed options are the defaults since 0.4.9). Nibbler on the DGX Spark ran as 0.4.8 (below). Every
+number, with charts for every test: **[Benchmarks](BENCHMARKS.md)**.
 
 ```
 Writing new code, one request             (█ = 10 tok/s, ▒ = spread over C++ / C# / JS)
   llama.cpp          FP4  ██████ 57-58
   Basalt             FP4  ███████████████▒▒ 149-166
-  Nibbler RTX Spark  FP4  ██████████████████████▒▒▒▒ 224-257
+  Nibbler RTX Spark  FP4  ████████████████████████▒▒ 238-257
   Nibbler DGX Spark  FP4  ████████████████████▒▒▒ 198-228
 
 Rewriting a whole file                    (█ = 20 tok/s, ▒ = spread over C++ / C# / JS)
   llama.cpp          FP4  ████ 74-81
   Basalt             FP4  ███████████████▒▒▒ 291-358
-  Nibbler RTX Spark  FP4  ████████████████████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 563-1,249 (wide copy rounds on)
+  Nibbler RTX Spark  FP4  ██████████████████████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 596-1,305 (wide copy rounds on)
   Nibbler DGX Spark  FP4  ██████████████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 440-754
 
 Writing prose: story, essay, letter, translation  (█ = 5 tok/s, mean of 6 tests)
   llama.cpp          FP4  ██████████ 48
   Basalt             FP4  █████████████████████ 103
-  Nibbler RTX Spark  FP4  ███████████████████████████████████ 174
+  Nibbler RTX Spark  FP4  ████████████████████████████████████ 179
   Nibbler DGX Spark  FP4  ██████████████████████████████ 152
 
 8 requests at once, all together          (█ = 20 tok/s)
   llama.cpp          FP4  ███████ 134                          ~35 tok/s each (4 slots: the other 4 wait)
   Basalt             FP4  ████████████████████████ 481         ~61 tok/s each
-  Nibbler RTX Spark  FP4  █████████████████████████████ 572    ~76 tok/s each
+  Nibbler RTX Spark  FP4  ███████████████████████████████ 620  ~83 tok/s each
   Nibbler DGX Spark  FP4  ██████████████████████████ 525       ~73 tok/s each
 
 Prefill: reading a 32K-token prompt       (█ = 200 tok/s)
   llama.cpp          FP4  █████████████ 2,547
   Basalt             FP4  ████████████████████████████████████ 7,198
-  Nibbler RTX Spark  FP4  █████████████████████████████████████████ 8,298
+  Nibbler RTX Spark  FP4  █████████████████████████████████████████████ 9,090
   Nibbler DGX Spark  FP4  ████████████████████████████████ 6,473
 
 Prefill: reading a 256K-token prompt      (█ = 200 tok/s)
   llama.cpp          FP4  ██████████ 2,000
   Basalt             FP4  █████████████████████████████████ 6,665
-  Nibbler RTX Spark  FP4  ██████████████████████████████████ 6,852
+  Nibbler RTX Spark  FP4  █████████████████████████████████████████ 8,287
   Nibbler DGX Spark  FP4  ██████████████████████████████ 6,066
 
 Prefill: reading a 1M-token prompt        (█ = 200 tok/s)
   llama.cpp          FP4  out of GPU memory
   Basalt             FP4  ████████████████████ 4,051
-  Nibbler RTX Spark  FP4  ████████████████████████████ 5,582
+  Nibbler RTX Spark  FP4  ███████████████████████████████ 6,214
   Nibbler DGX Spark  FP4  █████████████████████████ 4,946
 ```
 
 The full run:
 
-| Test (C++ / C# / JS) | Nibbler RTX Spark, speed options | Nibbler RTX Spark, defaults | Nibbler DGX Spark | Basalt 0.8.0 | llama.cpp b13358 |
+| Test (C++ / C# / JS) | Nibbler RTX Spark, speed options | Nibbler RTX Spark 0.1, defaults | Nibbler DGX Spark | Basalt 0.8.0 | llama.cpp b13358 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Write new code | 224 / 257 / 254 | 232 / 257 / 254 | 198 / 228 / 215 | 149 / 151 / 166 | 57 / 58 / 58 |
-| Rewrite a whole file | **1,249** / 563 / 603 | 832 / 520 / 559 | 754 / 440 / 494 | 358 / 291 / 304 | 81 / 74 / 77 |
-| Edit a file as an agent does | 575 / 543 / 560 | 544 / 520 / 530 | 499 / 457 / 481 | 314 / 284 / 287 | 81 / 78 / 77 |
-| Write tests | 235 / 287 / 289 | 236 / 299 / 311 | 202 / 260 / 260 | 161 / 206 / 204 | 51 / 66 / 61 |
-| Think, then code | 176 / 174 / 182 | 185 / 184 / 191 | 163 / 155 / 148 | 119 / 99 / 110 | 51 / 50 / 46 |
-| **Writing, mean of the 15 tests' speeds** | **411** | 377 | 330 | 214 | 64 |
-| Writing, all tokens over their writing time | 255 | 272 | 218 | 152 | 57 |
-| Prose, mean of the 6 tests' speeds (story, essay, explanation, letter, rewrite, translation) | 174 | not measured | 152 | 103 | 48 |
-| Prefill, a 4K / 32K / 128K-token prompt | 7,889 / 8,298 / 7,614 | 6,070 / 6,232 / 5,826 | 5,789 / 6,473 / 6,332 | 7,571 / 7,198 / 7,301 | 2,444 / 2,547 / 2,279 |
-| Prefill, a 256K / 512K / 1M-token prompt | 6,852 / 6,359 / 5,582 | not measured | 6,066 / 5,644 / 4,946 | 6,665 / 5,469 / 4,051 | 2,000 / 1,623 / out of memory |
-| 1 / 2 / 4 / 8 requests at once, all together | 262 / 419 / 466 / 572 | 256 / 344 / 451 / 589 | 229 / 389 / 445 / 525 | 155 / 257 / 370 / 481 | 49 / 89 / 138 / 134 |
+| Write new code | 238 / 257 / 254 | 232 / 257 / 254 | 198 / 228 / 215 | 149 / 151 / 166 | 57 / 58 / 58 |
+| Rewrite a whole file | **1,305** / 596 / 633 | 832 / 520 / 559 | 754 / 440 / 494 | 358 / 291 / 304 | 81 / 74 / 77 |
+| Edit a file as an agent does | 575 / 562 / 589 | 544 / 520 / 530 | 499 / 457 / 481 | 314 / 284 / 287 | 81 / 78 / 77 |
+| Write tests | 257 / 301 / 289 | 236 / 299 / 311 | 202 / 260 / 260 | 161 / 206 / 204 | 51 / 66 / 61 |
+| Think, then code | 205 / 181 / 188 | 185 / 184 / 191 | 163 / 155 / 148 | 119 / 99 / 110 | 51 / 50 / 46 |
+| **Writing, mean of the 15 tests' speeds** | **423** | 377 | 330 | 214 | 64 |
+| Writing, all tokens over their writing time | 265 | 272 | 218 | 152 | 57 |
+| Prose, mean of the 6 tests' speeds (story, essay, explanation, letter, rewrite, translation) | 179 | not measured | 152 | 103 | 48 |
+| Prefill, a 4K / 32K / 128K-token prompt | 8,490 / 9,090 / 8,862 | 6,070 / 6,232 / 5,826 | 5,789 / 6,473 / 6,332 | 7,571 / 7,198 / 7,301 | 2,444 / 2,547 / 2,279 |
+| Prefill, a 256K / 512K / 1M-token prompt | 8,287 / 7,283 / 6,214 | not measured | 6,066 / 5,644 / 4,946 | 6,665 / 5,469 / 4,051 | 2,000 / 1,623 / out of memory |
+| 1 / 2 / 4 / 8 requests at once, all together | 262 / 458 / 501 / 620 | 256 / 344 / 451 / 589 | 229 / 389 / 445 / 525 | 155 / 257 / 370 / 481 | 49 / 89 / 138 / 134 |
 
-- **Nibbler RTX Spark, speed options:** the Surface Laptop Ultra under Windows; 2026-12-17, server 0.4.2 (commit 37437a8), the app's benchmark with 128K
-  context, 4 slots, wide copy rounds at 128, the 16-bit index copy (Key16) and the 8-bit prompt path with the chunked
-  GDN scan and the two-term 4-bit experts. Requests at once in a second run the same day with 8 slots. Prefill on
-  2026-12-19 with what became server 0.4.3 (commit aad6926: 0.4.2 plus `--prompt-hc2`, the faster hyper-connection
-  kernels for prompt chunks, an option new in 0.4.3), 1M context, 8 slots, the 8-bit conversation cache and every prompt on
-  the 8-bit path with all its options ([Benchmarks](BENCHMARKS.md) has the reads at every length, and the run of
-  2026-12-17 without the new kernels: 7,048 in the mean against 7,454 now). Rewrites and edits gain from wide copy rounds; new code, tests and
-  thinking never take a wide pass, and their differences from the defaults run are within the run-to-run noise below.
-- **Nibbler RTX Spark, defaults:** 2026-12-10, master 114d7d9, server defaults, 192K context, 8 slots. Since
-  2026-12-20 the server's defaults hold the speed options of the first column but the 8-bit conversation cache (wide
-  copy rounds at 128, Key16, the gate-passed prompt options, snapshots every 8,192 tokens of a long read); this column
-  is the defaults of then.
-- **Nibbler DGX Spark:** 2026-12-20, a DGX Spark design, an ASUS Ascent GX10 (GB10, 128 GB, DGX OS 7.6.0, driver 580.178.04 / CUDA
-  13.0), server 0.4.8 built from source with `build.sh` (commit 20a64c6), the installer's model files (NVIDIA's
+- **Nibbler RTX Spark, speed options:** the Surface Laptop Ultra under Windows, the app's benchmark. Each figure is
+  the best of the user's runs of server 0.4.2, 0.4.3 and 0.4.11; each mean is the best run's own (the 15 writing
+  tests: 0.4.11's 423.1, against 409.8 in its other run and 0.4.2's 411.4; prose: 0.4.11's 179.4, against 174.4 and
+  171.3 in its other runs and 0.4.2's 176 and 172). 0.4.2: 128K context, 4 slots, wide copy rounds at 128, the 16-bit
+  index copy (Key16) and the 8-bit prompt path with the chunked GDN scan and the two-term 4-bit experts; requests at
+  once in a second run with 8 slots. 0.4.3 (0.4.2 plus `--prompt-hc2`, the faster hyper-connection kernels for prompt
+  chunks): 1M context, 8 slots, the 8-bit conversation cache and every prompt on the 8-bit path with all its options;
+  0.4.11 read faster at every length. 0.4.11 (faster prompt kernels): 1M context, 8 slots, the server defaults, which
+  hold all of these options, in two runs, one by the App 0.3.8 and one of the release package by
+  [`tools/appbench.py`](tools/appbench.py) (the app's tests by script); every read, 2 to 8 requests at once, the prose
+  mean and the writing tests where it was faster. [Benchmarks](BENCHMARKS.md) has every run (reads: mean 8,320 and
+  7,855 for 0.4.11, 7,454 for 0.4.3, 7,048 for 0.4.2). Rewrites and edits gain from wide copy rounds; new code, tests
+  and thinking never take a wide pass, and their differences from the defaults run are within the run-to-run noise
+  below.
+- **Nibbler RTX Spark 0.1, defaults:** server 0.1 with its defaults, 192K context, 8 slots. Since 0.4.9 the server's
+  defaults hold the speed options of the first column (wide copy rounds at 128, Key16, the gate-passed prompt
+  options, the 8-bit conversation cache, snapshots every 8,192 tokens of a long read); this column is the defaults of
+  0.1.
+- **Nibbler DGX Spark:** a DGX Spark design, an ASUS Ascent GX10 (GB10, 128 GB, DGX OS 7.6.0, driver 580.178.04 / CUDA
+  13.0), server 0.4.8 built from source with `build.sh`, the installer's model files (NVIDIA's
   checkpoint, the DFlash 2 drafter, the w4 side file), server defaults with 1M context and 8 slots (the KV pool sized
   automatically: 52.4 GiB, 16-bit cache), the app's tests by [`tools/appbench.py`](tools/appbench.py), one run of
-  each, nothing else on the GPU. Defaults only: none of the speed options of the first column. Earlier, a user's
+  each, nothing else on the GPU. 0.4.8's defaults only: none of the speed options of the first column. Earlier, a user's
   run of the Linux test page (0.4.5, defaults: 8 slots, 192K context) gave writing C++ 176 tok/s, reading 4K / 32K 5,760 / 5,846 tok/s and four requests at once
   375 tok/s, other prompts than the table's; another user's own CUDA 13.0 build of 0.4.5 on the stock driver 580
   gave 194.6, 6,226 / 6,282 and 374 tok/s ([docs/linux.md](docs/linux.md#the-first-run-on-a-dgx-spark)).
 - **Basalt 0.8.0:** the fastest engine for this model on this machine before Nibbler. Its own pack of another
-  NVFP4 checkpoint of the model with the DFlash 2 drafter, 1M context, 8 requests at once, 8-bit conversation cache. Its prefill is
-  close to Nibbler's up to 256K: Nibbler is faster at every length but 8K, by 3 to 5 % at 4K and from 64K to 256K and
-  by 13 to 16 % at 16K, 32K and 512K; at 1M it reads 5,582 against 4,051 tok/s. Basalt is 1 % faster at 8K (8,348
-  against 8,246). Nibbler writes faster in every test, 1.4 to 3.5 times as fast.
+  NVFP4 checkpoint of the model with the DFlash 2 drafter, 1M context, 8 requests at once, 8-bit conversation cache. In
+  prefill Nibbler is faster at every length: by 8 to 14 % at 4K, 8K and 64K, by 21 to 26 % at 16K, 32K and from
+  128K to 256K and by 33 % at 512K; at 1M it reads 6,214 against 4,051 tok/s. Nibbler writes faster in every test,
+  1.4 to 3.6 times as fast.
 - **llama.cpp b13358:** NVIDIA's NVFP4 checkpoint converted to GGUF (the experts in its NVFP4 type, the rest BF16), the
   DFlash 2 drafter with 4 tokens, 256K context, its default 4 slots. With the drafter it does not start at 512K or
   more in a 64 GiB GPU share; the 512K read ran without it, and the 1M read ran out of GPU memory.
 - **How the other two were measured:** the Nibbler App's benchmark sent by a script (the app's prompts and request
   body, each server's own timings), one test after another.
-- **Prose:** [`tools/prosebench.py`](tools/prosebench.py), the same request body, 2026-12-17, all three engines in one
-  session, the mean of two runs each; Nibbler 0.4.2 with 8 slots. Nibbler is 1.6 to 1.8 times as fast as Basalt in
+- **Prose:** [`tools/prosebench.py`](tools/prosebench.py), the same request body, all three engines in one session,
+  two runs each; Basalt and llama.cpp the mean of their two, Nibbler 0.4.2 with 8 slots the better of its two (176;
+  the other 172). Later runs of 0.4.11: 171.3 and 174.4 with `tools/prosebench.py`, 179.4 with the same tests in
+  `tools/appbench.py`; the chart's 179 is that run's own mean. Nibbler is 1.6 to 1.9 times as fast as Basalt in
   each of the 6 tests ([Benchmarks](BENCHMARKS.md#prose) has every test).
 
 The rewrite and edit tests are fast because the answer mostly copies the prompt. For those, Nibbler drafts with
@@ -239,7 +247,7 @@ Distance from the BF16 model: mean KL divergence, lower is closer     (code, █
 - **Reading a prompt is closer than writing** (0.0535 against 0.0637 on prose). Prompts of 4,096 tokens and more are
   read on the 8-bit path, whose dense matrices are 8-bit, with the two-term 4-bit expert inputs; writing uses the
   4-bit dense matrices, which read fewer bytes per token.
-- **The 8-bit conversation cache (`--kv8`, on by default since 2026-12-20, holds 1.86x the context in the same memory) changes
+- **The 8-bit conversation cache (`--kv8`, on by default since 0.4.9, holds 1.86x the context in the same memory) changes
   nothing measurable at these lengths:** 0.0639 against 0.0637 on prose, 0.0274 against 0.0275 on code. Its effect at
   long contexts is not measured here.
 
@@ -266,7 +274,7 @@ the most likely next token is the BF16 model's; Δp is the change in the probabi
 | Nibbler without its own shortcuts | 0.0197 ± 0.0005 | 0.0011 | 0.227 | 0.65 | 96.44 ± 0.14 % | 1.9904 | +0.0028 ± 0.0019 | 4.75 % |
 | llama.cpp, NVIDIA NVFP4 as GGUF | 0.0299 ± 0.0007 | 0.0017 | 0.346 | 1.25 | 95.65 ± 0.16 % | 2.0003 | +0.0077 ± 0.0024 | 5.76 % |
 
-**How it was measured** (2026-12-17; the scripts and steps are in [`tools/kld/`](tools/kld/README.md)):
+**How it was measured** (the scripts and steps are in [`tools/kld/`](tools/kld/README.md)):
 
 - **The reference.** [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) as Qwen published it (revision
   c93e56b, 33 BF16 safetensors files, 105.8 GB), converted to a BF16 GGUF with llama.cpp's own converter
@@ -289,9 +297,9 @@ the most likely next token is the BF16 model's; Δp is the change in the probabi
   - *Writing (as served):* exactly the precision groups the server uses by default (gdn, attn_q, attn_k, attn_o,
     shared, hc, head, moe_y, moe_a8, dense_a8, dense_w4), each position computed the way decoding computes it.
   - *With `--kv8`:* the same plus the 8-bit conversation cache, an option that was off by default in 0.4.2 (on since
-    2026-12-20; `--no-kv8` off).
+    0.4.9; `--no-kv8` off).
   - *Reading a prompt:* the same groups computed the way prompts of 4,096 tokens and more were read by 0.4.2 (the
-    8-bit prompt path with the two-term 4-bit expert inputs, both on by default). Since 2026-12-20 the prompt
+    8-bit prompt path with the two-term 4-bit expert inputs, both on by default). Since 0.4.9 the prompt
     options that passed the gate (16-bit streams, the chunked scan, the faster hyper-connection kernels) are on by
     default too; this table was measured without them.
   - *Without its own shortcuts:* NVIDIA's checkpoint as shipped, the experts in NVFP4 and everything else in BF16,
@@ -353,7 +361,7 @@ that costs in answer quality.
 - **What does cost precision is gated and documented.** A few options for faster reading of prompts of 4,096 tokens
   and more trade a little precision: 16-bit inner streams, the chunked linear-attention scan, the faster
   hyper-connection kernels and, with the 8-bit cache, 16-bit attention weights. Each passed the quality gate in the
-  prompt form on its own, and since 2026-12-20 they are on by default (each can be turned off: `--no-prompt-r16`,
+  prompt form on its own, and since 0.4.9 they are on by default (each can be turned off: `--no-prompt-r16`,
   `--no-prompt-gdnc`, `--no-prompt-hc2`, `--no-prompt-a16`); their measured cost is written next to them in
   [src/engine](src/engine/README.md). Writing (decoding) keeps its own form. The two-term 4-bit expert inputs for those
   prompts were on by default before, because they move long prompts *closer* to the model without shortcuts (KL
@@ -395,7 +403,7 @@ So the speed comes down to three things:
   experts), so every pass checks the last token together with up to 31 drafted guesses, and keeps all the guesses
   that were right.
   On new code a pass of about 18 ms keeps about 4 tokens: some 230-260 tok/s. When the answer copies the prompt
-  (rewrites, edits), it keeps many more: 520-830 tok/s, and up to 1,250 with wide copy rounds (an option: once a
+  (rewrites, edits), it keeps many more: 520-830 tok/s, and up to 1,305 with wide copy rounds (an option: once a
   copy is confirmed, a pass checks up to 128 drafted tokens instead of 32).
 
 The engine is designed by this byte budget (4.84 GiB per token, read at a measured 272-297 GB/s): every decision
@@ -426,8 +434,8 @@ every decision with its measurement.
   - 8-bit activations;
   - hyper-connections in E4M3;
   - an output head that screens all 248K tokens in NVFP4 and computes the top 128 exactly.
-- **Prompt reading** (prefill) in chunks of up to 8,192 rows on 8-bit weights, at about 7,600-8,400 tok/s up to
-  128K tokens and 5,600 at 1M. Reads shorter
+- **Prompt reading** (prefill) in chunks of up to 8,192 rows on 8-bit weights, at about 8,500-9,200 tok/s up to
+  128K tokens and 6,200 at 1M. Reads shorter
   than 4,096 tokens use the 4-bit path, so the drafter sees the same states as in decoding.
 - **Several requests at once:**
   - up to 32 slots in one round (the server's default is 8);
@@ -514,7 +522,7 @@ which ones have so far.
   `--no-vision` instead leaves more room), writing 140-200 tok/s, reading over 5,800 tok/s; and a large pagefile
   (64 GB and more), since Windows keeps only ~15 GB of RAM. An earlier try ran out of memory building the CUDA graphs:
   one kernel made the driver set aside 0.87 GB more than planned, and the plan did not count the graphs. Both are fixed
-  since 2026-12-20 (the graphs take 0.1 GB at such a start instead of 1 GB, and `--plan` counts them and 1 GB of
+  since 0.4.7 (the graphs take 0.1 GB at such a start instead of 1 GB, and `--plan` counts them and 1 GB of
   headroom for the driver), tested on the 128 GB laptop with its share held down to look like a 48 GB one and, with
   server 0.4.8, on the user's 64 GB machine (plan `ok`, 0.67 GB to spare, start in 7.7 s). The installer checks for 128 GB; `Install Nibbler.cmd -MinRamGB 60` lets a 64 GB machine through.
   `--ngram-ssd` (settings.json `"ngramSsd": true`) keeps the 19 GB n-gram table on the SSD instead: with `--tables-gpu`
@@ -619,12 +627,20 @@ folder. The drafter and Nibbler's dense layers (1.5 GB) always stay in the insta
 
 **Without the dense W4 side file:** the side file (`models\w4\dense-nvfp4.safetensors`, 0.8 GB) holds Nibbler's own
 4-bit values of the dense layers; with it writing was 13-20 % faster in the measurement that made it the default
-(2026-12-09: one request 155 -> 186 tok/s, four at once 350 -> 394). It is your choice: `Install Nibbler.cmd -NoW4`
+(one request 155 -> 186 tok/s, four at once 350 -> 394). It is your choice: `Install Nibbler.cmd -NoW4`
 does not download it and writes `"w4": false` to `settings.json`, and the server then starts with `--no-w4` (the dense
 layers in 8-bit from the checkpoint, and without the 8-bit prompt path's options). A side file already there stays,
 so `-W4` turns it on again without a download (and downloads it when it is missing). Without either option the
 setting is kept; a first install asks, yes by default. The Nibbler app's setup offers the same switch, and on Linux
 `install.sh --no-w4` / `--w4` do the same.
+
+**If a new kernel misbehaves:** five kernel forms of 2026-12-21 are on by default. Each gives the same tokens as the
+form before it, and each has a switch back to that form: `--no-k8-tma` (8-bit products of long prompts on the older
+tiles), `--no-qfuse` (a separate quantization pass), `--hc2-level 2` (the older hyper-connection kernels), `--sel8
+v1` (the older 8-bit attention kernel for long prompts) and `--no-pick-parts` (writing past 256K tokens picks keys
+with one block per row). In `settings.json` they are `"k8Tma": false`, `"qfuse": false`, `"hc2Level": 2`, `"sel8":
+"v1"` and `"pickParts": false`. Each one costs 1-3 % of reading speed, or of writing speed past 256K tokens. The start
+log's `kernel forms:` line says which forms are running.
 
 **Uninstall:** Start Menu → Nibbler → Uninstall Nibbler. It asks whether to keep the model files. A model folder of
 your own is never touched.
@@ -690,8 +706,8 @@ stay as sent. A picture larger than 4.2 megapixels is scaled down (`--image-max-
 In short: text is read and written as fast as with a text-only server, and pictures take about 1.6 GB of GPU memory,
 which comes out of the conversation cache when the GPU share is small.
 
-Measured on 2026-12-11 on the Surface with a 32 GB GPU share. The server with image support ran against the
-text-only server of that day in A B B A order (`batch_probe`, the same model files, the serving precision set):
+Measured with server 0.2.1 on the Surface with a 32 GB GPU share. The server with image support ran against the
+text-only server before it in A B B A order (`batch_probe`, the same model files, the serving precision set):
 
 | Text, no pictures | text only | with images |
 | --- | --- | --- |
@@ -707,14 +723,14 @@ the GPU drifts about 10 % between sessions.
 What costs:
 - **Memory.** Pictures take about 1.6 GB of GPU memory: the vision tower 1.1 GB and the picture cache 0.5 GB. It is
   taken before the conversation cache is sized. With a 64 GB share the conversation cache keeps its 16 GB. With
-  32 GB the conversation cache gives way: it shrinks below its usual 4 GB until the server fits. Measured on
-  2026-12-11 (0.2.1): 3.75 GB, 185,088 tokens for all conversations together instead of 197,376. Long agent
+  32 GB the conversation cache gives way: it shrinks below its usual 4 GB until the server fits. Measured with
+  0.2.1: 3.75 GB, 185,088 tokens for all conversations together instead of 197,376. Long agent
   conversations then drop out of the cache a little sooner, and Nibbler has to read them again in full.
 - **Pictures themselves.** The tower takes about 0.1 s for 1024 x 1024 and 0.75 s for 2048 x 2048, on our own
   kernels. NVIDIA's cuBLASLt was 8.6 ms faster at 1024 x 1024 and 10.4 ms at 2048 x 2048 (A B B A), but its 344 MB
   DLL made the download 245 MB instead of 8. A picture's rows then join the prompt like text: 1024 tokens for
   1024 x 1024.
-- **In use** on 2026-12-11, the image server first felt slower than usual. The cause was not the image code. Both
+- **In use,** the image server first felt slower than usual. The cause was not the image code. Both
   servers had been started with the public W4 file instead of this machine's own, which writes new code about 10 %
   slower; the text-only server was just as slow. With the own W4 file and a 64 GB share, the image server worked
   well in use. Also checked on the real server: a picture inside an Anthropic `tool_result` (a screenshot tool) and

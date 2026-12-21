@@ -348,6 +348,17 @@ struct Settings {
                                     // engine's default (off unless NIBBLER_TABLES_GPU=1)
     bool ngram_ssd = false;         // the PLE n-gram table stays on the SSD (engine::CoreOptions::ngram_ssd)
     int32_t ngram_cache_mib = 1024; // its page cache
+    // The kernel forms of 2026-12-21 (docs/LEVERS.md 23, 26, 28, 31, 32): on by default and bit-identical to the forms
+    // before them; these turn them off on a machine where one misbehaves (the option wins over the variable)
+    int32_t k8_tma = -1;            // the K8 prompt tiles on TMA (CoreOptions::k8_tma): 1 on, 0 off, -1: on unless
+                                    // NIBBLER_K8_TMA=0
+    int32_t prompt_qfuse = -1;      // the GDN scan / attention write the int8 rows themselves (CoreOptions::
+                                    // prompt_qfuse): 1 on, 0 off, -1: on unless NIBBLER_QFUSE=0
+    int32_t hc2_level = -1;         // with prompt_hc2: its kernels' level (2: before lever 28, 3: now); -1: the
+                                    // engine's (3, or NIBBLER_PROMPT_HC2=<level>)
+    int32_t sel8 = -1;              // prompt_sel8's form (CoreOptions::sel8): 0 v3, 1 v1; -1: NIBBLER_SEL8, else v3
+    int32_t pick_parts = -1;        // pick's partitioned pass in deep decode windows (CoreOptions::pick_parts): 1 on,
+                                    // 0 off, -1: NIBBLER_PICK_PARTS, else on
 };
 
 // The model view (GET /api/routes, src/server/README.md "Model view"): per token a decode round ran through the model,

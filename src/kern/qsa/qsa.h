@@ -161,6 +161,12 @@ struct Layer {
     uint16_t* out16 = nullptr;
     int ld_out16 = 0;
     bool out16_h = false;   // with out16: f16(bf16(u)) (an NVFP4 o_proj, engine dense_w4: prod.h prod_round_rows_bh)
+    // Optional, prompt() only: u as the W8A8 o_proj reads it, the int8 group codes [rows][4096] (stride ld_q8 bytes,
+    // group order) and scales [rows][128] f32 of bf16(u): prod8g_quantize's bytes for the out16 rows (src/kern/prod/
+    // q8g.cuh; docs/LEVERS.md 26). Set: u goes only there (neither out16 nor out is written).
+    int8_t* q8 = nullptr;
+    int ld_q8 = 0;
+    float* qs8 = nullptr;
     // KV format (A19): false = BF16 pages (stage 1), true = int8 pages (kv8, page_bytes(true)); the same for every
     // layer, every kernel and the leaves.
     bool kv8 = false;
@@ -250,6 +256,14 @@ cudaError_t pick(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
 // kPickWaveMin: 8,192 groups (32K positions); at 8K-32K the one-pass gather is 0-2 % slower (tprompt, 2026-12-16).
 void set_pick_wave_min(int groups);
 inline constexpr int kPickWaveMin = 8192;
+// pick's one-pass gather over partitions of the row (lever 32): before pick, a decode launch (forward, pick) of up to
+// 4 rows runs pick_part_kernel with min(64, kPickPartsCtas / rows) partitions per row of more than kPickPartsMin groups
+// (256K positions), each of at least 2,048 groups; prompt tiles and wider windows none. The same selection bits. Test hook /
+// NIBBLER_PICK_PARTS=<n> (read once): n partitions per row for every launch that follows (prompt tiles too), 0 or 1
+// none; -1 the default policy again. NIBBLER_PICK_PARTS_MIN=<groups> (read once) instead of kPickPartsMin.
+void set_pick_parts(int parts);
+inline constexpr int kPickPartsCtas = 96;
+inline constexpr int kPickPartsMin = 65536;
 // bound's form for the prompt() launches that follow (test hook; the engine takes the default or NIBBLER_BOUND_FORM).
 // All forms select the same groups bit for bit (pick's proof needs only lb <= s <= U(lb)); 1-3 give the same bounds.
 //   3 (default, 2026-12-17): kg16_kernel converts the slot's group keys to f16 with their norms once per chunk into
@@ -259,6 +273,14 @@ inline constexpr int kPickWaveMin = 8192;
 //   0: bound_kernel, the per-head error terms of 2026-12-09.
 // Without a call, NIBBLER_BOUND_FORM=<0..3> decides (read once), else kBoundFormDefault.
 void set_bound_form(int form);
+// prompt_sel8's form for the prompt() / prompt_sel() launches that follow (test hook; graphs keep the form they were
+// captured with): 0 v3 (default, 2026-12-21), 1 v1 (2026-12-16), 2 the kv8 prompt_sel of 2026-12-09 (exact form
+// only; A16 rows then run v3). All give the same bits. Without a call NIBBLER_SEL8=v1|old decides (read once).
+void set_sel8_form(int form);
+// The forms the next launches take (the engine's start report): sel8_form_now 0 v3, 1 v1, 2 old; pick_parts_now -1
+// the default policy, 0 off, n > 1 partitions per row for every launch. Each reads its variable first if no call set it.
+int sel8_form_now();
+int pick_parts_now();
 int bound_form();   // the form prompt() launches now (the engine allocates Layer::kg16 only for form 3)
 inline constexpr int kBoundFormDefault = 3;
 

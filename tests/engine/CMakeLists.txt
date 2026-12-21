@@ -73,3 +73,11 @@ target_compile_definitions(engine_ngram_ssd_tests PRIVATE FP4_REPO_DIR="${CMAKE_
 # (src/engine/snap_victim.h, ConvCache::alloc_snap; lever 35): the ranks, the entry each idle conversation keeps, what
 # is never taken, and a model of the cache's bookkeeping with 12 agents on 32 entries. CPU only, no model.
 add_executable(engine_snapvictim_tests snapvictim_tests.cpp)
+
+# engine_reopen_tests: engines opened after the first in one process (src/engine/README "Reopened engines") - the
+# server's retry after a start out of memory (NIBBLER_TEST_OPEN_OOM=graphs|arena makes the first start fail) and a
+# plain second Engine::open read 8,192 / 4,096 / 1,000 tokens and write 8 greedy tokens with the first engine's tokens,
+# logprobs and alternatives, bit for bit. Loads the model: run through tools\gpu.ps1.
+add_executable(engine_reopen_tests reopen_tests.cpp)
+target_link_libraries(engine_reopen_tests PRIVATE fp4_engine fp4_text)
+target_compile_definitions(engine_reopen_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")

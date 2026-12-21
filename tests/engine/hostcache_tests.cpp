@@ -13,6 +13,11 @@
 //                    conversations go before whole conversations (src/engine/snap_victim.h, lever 35); every later
 //                    turn resumes at its previous turn's header or later and gives the same tokens and state as the
 //                    conversation alone; only older versions of conversations (branched) are evicted whole.
+//   engine_hostcache_tests key16        Key16 on (CoreOptions::qsa_key16): a conversation of ~8K tokens, so that the
+//                    decode selection picks 512 of ~2,000 groups, comes back from the host tier into other page ids
+//                    (the free list hands them back in reverse); turn 2's tokens and state must equal those resumed
+//                    from the GPU pool (src/engine/README "Host writes and stream order (audit)": the Key16 copy of
+//                    the index keys sits beside the pool, by page id, and must travel with its page).
 //   engine_hostcache_tests speed N      a conversation of ~N prompt tokens, resumed after eviction: time to the first
 //                    token from a cold read (= a re-read) and from the host tier alone; beside a writer from the GPU
 //                    pool, from the host tier and read again; the writer's speed and longest gap meanwhile.
@@ -145,8 +150,10 @@ int run_copy() {
 
 // ------------------------------------------------------------------------------------------------ model runs
 
-std::unique_ptr<engine::Core> open_core(int slots, int ctx, double kv_gib, int snapshots, double host_gib, bool hooks) {
+std::unique_ptr<engine::Core> open_core(int slots, int ctx, double kv_gib, int snapshots, double host_gib, bool hooks,
+                                        int key16 = -1) {
     engine::CoreOptions o;
+    o.qsa_key16 = key16;
     o.slots = slots;
     o.max_context = ctx;
     o.kv_gib = kv_gib;
@@ -724,12 +731,72 @@ int run_speed(int n) {
 
 }  // namespace
 
+// ------------------------------------------------------------------------------------------------ key16
+
+int run_key16() {
+    text::Tokenizer tok;
+    std::string err;
+    if (!tok.load(::fp4::model::dev_model_dir(), &err)) return std::printf("ERROR: tokenizer: %s\n", err.c_str()), 1;
+    // ~8K tokens: a source file of this repository and a question about it
+    std::string src;
+    if (!read_file(std::string(FP4_REPO_DIR) + "/src/engine/cache.cpp", src)) return std::printf("ERROR: cannot read cache.cpp\n"), 1;
+    std::vector<int32_t> prompt, body;
+    tok.encode_with_special("<|im_start|>user\nHere is a C++ file:\n\n", prompt);
+    tok.encode_with_special(src, body);
+    if (body.size() > 7800) body.resize(7800);
+    prompt.insert(prompt.end(), body.begin(), body.end());
+    std::vector<int32_t> tail;
+    tok.encode_with_special("\n\nWhat does ConvCache::prepare do? Answer briefly.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                            tail);
+    prompt.insert(prompt.end(), tail.begin(), tail.end());
+    auto core = open_core(1, 16384, 1.0, 12, 1.5, true, 1);
+    if (!core) return 1;
+    if (core->host_blocks() == 0) return std::printf("ERROR: no host tier\n"), 1;
+    std::printf("prompt %zu tokens (%zu groups: the decode selection keeps 512)\n", prompt.size(), prompt.size() / 4);
+    Checks ck;
+    bool ok = true;
+    Outcome g[2], h[2];
+    for (int pass = 0; pass < 2 && ok; ++pass) {
+        const bool host = pass == 1;
+        engine::ConvCache cache(*core);
+        cache.set_host(host);
+        Outcome* o = host ? h : g;
+        o[0] = run_one(*core, &cache, prompt, 48, &ok);
+        const std::vector<int32_t> p2 = next_turn(tok, prompt, o[0].tokens, kUserTurns[1]);
+        if (host && !cache.evict_all_to_host(&err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
+        o[1] = run_one(*core, &cache, p2, 192, &ok);
+        if (host) print_stats(cache);
+        if (host) {
+            const engine::ConvCache::Stats st = cache.stats();
+            ck.expect(st.host_restores == 1, "%lld restores from the host tier, expected 1", static_cast<long long>(st.host_restores));
+        }
+        cache.make_room(1 << 30);
+    }
+    if (!ok) return 1;
+    for (int t = 0; t < 2; ++t) {
+        size_t eq = 0;
+        while (eq < g[t].tokens.size() && eq < h[t].tokens.size() && g[t].tokens[eq] == h[t].tokens[eq]) ++eq;
+        const bool tok_ok = g[t].tokens == h[t].tokens, fp_ok = g[t].have_fp && h[t].have_fp && g[t].fp == h[t].fp;
+        std::printf("  turn %d%s: prompt %d, cached %d (GPU %d), %zu tokens %s (the first %zu equal), state %s\n", t + 1,
+                    t ? " from the host tier" : "", h[t].done.prompt_tokens, h[t].done.cached, g[t].done.cached,
+                    h[t].tokens.size(), tok_ok ? "equal" : "DIFFER", eq, fp_ok ? "equal" : "DIFFERS");
+        ck.expect(tok_ok, "turn %d: tokens differ from the GPU pool's (the first %zu equal)", t + 1, eq);
+        ck.expect(fp_ok, "turn %d: state after the prompt read differs from the GPU pool's", t + 1);
+        ck.expect(g[t].done.cached == h[t].done.cached, "turn %d: %d tokens cached, GPU pool %d", t + 1, h[t].done.cached,
+                  g[t].done.cached);
+    }
+    ck.expect(h[1].done.cached > 0, "turn 2 took nothing from the cache");
+    std::printf("%d checks passed, %d failed\nRESULT %s\n", ck.passed, ck.failed, ck.failed ? "FAIL" : "PASS");
+    return ck.failed ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
     if (mode == "copy") return run_copy();
     if (mode == "identity") return run_identity();
     if (mode == "evict") return run_evict();
+    if (mode == "key16") return run_key16();
     if (mode == "speed" && argc > 2) return run_speed(std::atoi(argv[2]));
-    std::printf("usage: engine_hostcache_tests copy | identity | evict | speed <prompt tokens>\n");
+    std::printf("usage: engine_hostcache_tests copy | identity | evict | key16 | speed <prompt tokens>\n");
     return 1;
 }

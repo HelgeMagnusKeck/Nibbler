@@ -480,16 +480,23 @@ __device__ __forceinline__ void topk_body(const float* lg, int n, int* idx, floa
     __shared__ int wsum[kPairWarps], wexp[kPairWarps];
     const int t = threadIdx.x, lane = t & 31, r = t >> 5;
     for (int i = t; i < kPairWarps * kMoeExperts; i += blockDim.x) (&cw[0][0])[i] = 0;
+    const bool frozen = FP4_PROBE(::fp4::gpu::probe::kFreeze);
     for (int row = r; row < n; row += blockDim.x >> 5) {
         int ek;
         float wk;
         route_row<CG>(lg + row * kMoeLogitsLd, lane, force ? force + row * kMoeTopK : nullptr, ek, wk);
+        // bound probe "freeze" (src/gpu/probe.h; constant false outside probe builds): the experts of the last round
+        // without a probe, so broken numbers upstream cannot change how many experts a round reads
+        if (frozen && lane < kMoeTopK) {
+            ek = route ? route[static_cast<size_t>(row) * route_ld + lane] : idx[row * kMoeTopK + lane];
+            wk = 0.125f;
+        }
         if (lane < kMoeTopK) {
             idx[row * kMoeTopK + lane] = ek;
             wts[row * kMoeTopK + lane] = wk;
             sidx[row * kMoeTopK + lane] = ek;
             // the route copy (MoeLayer::route): one byte more per (row, rank), nothing waits on it
-            if (route) route[static_cast<size_t>(row) * route_ld + lane] = static_cast<uint8_t>(ek);
+            if (route && !frozen) route[static_cast<size_t>(row) * route_ld + lane] = static_cast<uint8_t>(ek);
         }
     }
     __syncthreads();
@@ -1564,3 +1571,6 @@ void moe_interleave_gate_up(const uint8_t* gate, const uint8_t* up, size_t row_b
 }
 
 }  // namespace fp4::kern
+
+// Bound probes (src/gpu/probe.h): this file's weight loads and product loops as family "moe" (probe builds only).
+FP4_PROBE_FAMILY("moe")

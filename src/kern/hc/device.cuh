@@ -8,6 +8,8 @@
 
 #include <cstdint>
 
+#include "src/gpu/probe.cuh"
+
 namespace fp4::kdev {
 
 // PDL: trigger first (lets the next kernel launch its CTAs), wait before the first read of earlier kernels' output.
@@ -46,6 +48,13 @@ __device__ __forceinline__ void grid_sync(unsigned* word) { grid_wait(word, grid
 
 // Weights: 16 bytes, read once, not kept in L1 (lab/stream: equal to .cs, 10% better than plain .nc on small calls).
 __device__ __forceinline__ uint4 ldw(const void* p) {
+#ifdef NIBBLER_PROBE
+    if (FP4_PROBE(::fp4::gpu::probe::kNoLoad)) {   // no memory access; values vary with the address (no ties)
+        const uint32_t h = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p) >> 4) * 0x9E3779B1u;
+        return make_uint4(h & 0x3F3F3F3Fu, (h ^ 0x2a13350bu) & 0x3F3F3F3Fu, (h * 3u) & 0x3F3F3F3Fu, (h ^ 0x21093a15u) & 0x3F3F3F3Fu);
+    }
+    if (FP4_PROBE(::fp4::gpu::probe::kL2W)) p = ::fp4::gpu::probe::l2w(p);
+#endif
     uint4 r;
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
@@ -83,6 +92,9 @@ __device__ __forceinline__ uint4 ldw_hint(const void* p, uint64_t pol) {
 // Asks the TMA unit to bring `bytes` (multiple of 16, 16-byte aligned) into L2. Fire and forget: the SM's own
 // request queue stays free for the loads the kernel waits on.
 __device__ __forceinline__ void prefetch_l2(const void* p, uint32_t bytes) {
+#ifdef NIBBLER_PROBE
+    if (FP4_PROBE(::fp4::gpu::probe::kL2W)) p = ::fp4::gpu::probe::l2w(p);
+#endif
     asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(p), "r"(bytes) : "memory");
 }
 
@@ -110,6 +122,9 @@ __device__ __forceinline__ void mbar_wait(uint64_t* bar, uint32_t parity) {
 // (__cuda_syscall_cp_async_bulk_unicast): that routine's stack made the driver grow every thread's local memory to
 // 13,408 bytes the first time a window kernel ran, 870 MiB of the share for the 16-row round (issue #4, 2026-12-20).
 __device__ __forceinline__ void tma_load(void* smem, const void* gmem, uint32_t bytes, uint64_t* bar) {
+#ifdef NIBBLER_PROBE
+    if (FP4_PROBE(::fp4::gpu::probe::kL2W)) gmem = ::fp4::gpu::probe::l2w(gmem);
+#endif
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(
                      smem_addr(smem)),
                  "l"(gmem), "r"(bytes), "r"(smem_addr(bar))

@@ -384,7 +384,8 @@ code) and copies them back when a request matches them best.
   pool would have given: the same restart point, the same takeover or fork, the same bits.
 - Memory: `host_cache_gib` GiB of pinned mapped RAM, taken at start (the memory plan counts it with the snapshot pool),
   in blocks of one KV page (kv8 2.85 MiB = 256 tokens, BF16 5.31 MiB). 1 GiB holds 91,929 kv8 tokens or 49,345 BF16
-  tokens of KV; a snapshot takes 27 kv8 blocks (15 BF16). A 47K-token kv8 conversation with 4 snapshots takes 0.87 GB,
+  tokens of KV (with Key16 each block also holds its page's 0.16 MiB Key16 copy: 5.6 % fewer kv8 blocks; section
+  "Host writes and stream order (audit)"); a snapshot takes 27 kv8 blocks (15 BF16). A 47K-token kv8 conversation with 4 snapshots takes 0.87 GB,
   120K tokens 1.73 GB; a restore copies its pages and the snapshots up to the restart point (47K: 0.71-0.96 GB).
   LRU inside the tier too (a conversation evicted from the GPU pool is the newest there). The server pins ~23 GiB
   of Windows RAM already (n-gram table, embedding, snapshot pool); with a 64 GB GPU share Windows keeps ~64 GB, so
@@ -1596,6 +1597,48 @@ the chunk size: one CTA per row). No memory. Measured (src/kern/qsa README "A16"
 interleaved, other agents' jobs between) 32K median 5,087 -> 5,014 ms (-1.4 %, mean -2.1 %), 128K no difference
 visible through the heat noise (19.8-23.2 s); gate in prompt form passes forced and free.
 
+### A wavefront over (row block, layer): does not pay (2026-12-21, lever 34, branch pr-lv34, no code)
+
+The idea (docs/research/basalt-0.8-pipeline.md 4.7): split a chunk into row blocks and run block b + 1 at layer l
+beside block b at layer l + 1, so the latency-bound kernels of one block (the GDN scan above all) overlap the
+other block's tensor work. Legal and exact, but large: a second set of chunk buffers, per-layer QSA commits, events
+between two streams. Bounded first from traces; the bound is below 1 %, so nothing was built.
+
+Traces: lab/ktrace on `forward_tests prompt speed`, the served prompt set (NIBBLER_STAGE2 = the serving list + kv8,
+R16, hc2, GDNC, A16, Key16), NVIDIA's checkpoint, 8,192-row chunks. Note on the tool: with its forced flush every
+250 ms, 100,748 of 126,183 records of a prompt trace came back with zero times (CUPTI hands over unfinished records
+of a running graph, and a chunk graph runs ~1 s); a copy that calls `cuptiActivityFlushAll(0)` (finished buffers only)
+gave every record. Exclusive time below: each moment of a chunk counted once, for the earliest-started running kernel.
+
+- 15 chunks of 8,192 rows (8K and 32K reads, 11,279 kernels each), 976-1,075 ms each: **the GPU is idle 0.00 ms
+  inside the chunk graphs.** Shares: routed experts 17.2 %, K8 tiles 16.5 % (+ the gated out_proj 2.2 %),
+  `prompt_sel8` 12.3 %, GDN scan (`wy_kernel`) 9.4 %, hc reads 22.4 % (down 8.2, up 6.9, prep2 6.1, lo 1.2),
+  shared expert 8.8 %, the rest under 1.5 % each.
+- The scan is not leaving SMs idle: it runs 32 CTAs (95 KB of shared memory each, so nothing else fits beside them
+  on their SMs), and the gated out_proj fills the other 16 SMs from the scan's start until 0.75 ms after its end
+  (per layer 4.05 ms against the scan's 3.33). Another block's tensor work would only take those SMs from out_proj.
+- The tensor kernels (experts 96 CTAs of 128 threads, K8 / shared / dense tiles 48 persistent CTAs) and the hc
+  kernels (48 CTAs, 70-83 KB of shared memory in down) each fill every SM with stage buffers, so a second stream's
+  kernels cannot sit beside them; they only get the tails. A second stream inside the hc read was measured slower
+  (prep of the next sub-chunk beside down / lo / up, 2026-12-09, "Prompt reading, where the time goes").
+- What the wavefront could hide is the per-layer serial tail of a chunk, a cost per chunk independent of its rows.
+  Second trace, one process, `prompt speed 4096 8192 16384 8192 4096 16384 reps=3 chunk=16384` (the order averages
+  the heat): chunk spans 512-520 / 550-556 ms (4,096 rows), 1,000-1,019 / 1,079-1,082 (8,192), 2,160-2,174 (16,384).
+  Per class, 2 T(4,096) - T(8,192) = 24.2 ms per chunk: experts +40.6 (their weight stream, once per chunk),
+  attention -25 (the rows of the longer read see more context), K8 tiles +6.2, shared +2.9, dense +1.4, router +1.4,
+  the rest -1 to +0.4. T(16,384) - 2 T(8,192): experts +1.4, quantizers +3.0, everything else negative (attention
+  -45, the rest 1-4 % slower per row at the sustained clock). So at 8,192 rows the serial tails are 5-12 ms per
+  chunk (0.5-1.2 %), and the wavefront could hide only part of that, because the other block's kernels cannot sit
+  beside these ones.
+- The form itself costs: two 4,096-row blocks per 8,192 chunk pay the experts' weight stream twice (2.3 % per chunk
+  in the trace above; the 8,192 bucket measured +3-4.5 % over 4,096-row chunks in 2026-12-09); two 8,192-row blocks need the 16,384 bucket's
+  scratch (+1.5 GiB), and the trace shows that bucket itself gains nothing over 8,192 (the experts' stream has paid
+  for itself by then).
+
+Verdict: dropped. Bound under 1 % (0.5-1.2 % of serial tails, only part of it hideable), against a 2.3 % loss at
+4,096-row blocks, or 1.5 GiB more memory at 8,192-row blocks. Not built, so there is no A B B A. What is left in a
+chunk's time sits inside the kernels (hc, the tile loops, `prompt_sel8`), which levers 23-28 and 31 work on.
+
 ## Several slots, M8 (2026-12-08, this Surface, through tools\gpu.ps1)
 
 Total tok/s, 256 greedy coding tokens per request (`forward_tests parallel speed 1 2 4 8 code`; 16:
@@ -1623,7 +1666,7 @@ rows = 63.5 ms for 16 x 2.04 tokens (0.51 tok/ms); 16 x 4 rows about 63.5 + 32 x
 
 16 slots fit with the server's sizes (KV 4 GiB, 524,288 context, 32 snapshots; the draft scratch grows to 187.7 MB).
 
-### Bigger chunks in thinner parts (2026-12-16, built in 09588c7 / readgap8; interleave measured, far guard not)
+### Bigger chunks in thinner parts (2026-12-16, built in 09588c7 / readgap8; layouts and far guard measured 2026-12-21)
 
 A read beside decoding slots used to take 4,096-row chunks in 10 parts of 4 layers, so it paid a chunk's fixed cost
 F (~40-50 ms: one weight pass and the per-layer serial tails) per 4,096 rows instead of per 8,192 (or 16,384). Now a
@@ -1642,8 +1685,8 @@ changes no bit (A1), and no chunk buffer is shared with the windows.
 - Single-layer parts near the end of a long context: an attention layer's scores and selection grow with the
   context per row, and one attention layer of 16,384 rows at ~128K positions is estimated at ~120 ms against
   ~90-95 ms for today's 4-layer part. A chunk whose end would lie beyond `kPartFarPos` (65,536; `NIBBLER_PART_FAR`,
-  0: never) takes the next smaller bucket instead (8,192 x 2, whose part graphs exist anyway). An unmeasured guard:
-  measure the writers' gap of a read beyond 64K with and without it, drop it if it does not pay.
+  0: never) takes the next smaller bucket instead (8,192 x 2, whose part graphs exist anyway). Measured below
+  (docs/LEVERS.md 29): the read is as fast either way, the writers' longest gap beyond 64K a third shorter; kept.
 - Cost: part graphs for every bucket up to the part chunk. Against before: + the 8,192 bucket's nodes once more
   (~12,000, ~0.13 s capture by the pr-chunk numbers), + ~23,000 for a 16,384 bucket (~0.25 s, est.), - a few dozen
   nodes in the small buckets (4 parts instead of 10). No scratch: parts use the chunk's buffers. Graph memory of
@@ -1651,8 +1694,48 @@ changes no bit (A1), and no chunk buffer is shared with the windows.
 - The last part (l1 = 40) runs the QSA commit (and layer 39's dead-end skip); the part holding layer 0 runs the PLE
   (and its branch): `record_chunk(rows, l0, l1)` is unchanged, the parts only choose other layer ranges.
 - Measured (readgap8, docs/research/basalt-0.8-plan.md): `forward_tests parallel identity` PASS 22; `parallel
-  interleave` with 8,192 rows 1,453 ms (new layout) against 1,471 ms (old), the writers' gaps the same. Still to
-  run: 1 and 2 layers with a 16,384 bucket, A B B A, and a read beyond 64K beside a writer for the far guard.
+  interleave` with 8,192 rows 1,453 ms (new layout) against 1,471 ms (old), the writers' gaps the same.
+
+**Measured with a 16,384 bucket and beyond 64K (2026-12-21, docs/LEVERS.md 29, branch pr-lv29).** `forward_tests
+parallel interleave tokens=T chunk=16384 forms=R,..` reads chat/14's prompt repeated to T tokens beside a greedy
+writer without drafts (cancelled when the read ends), once per part chunk R in turn within one process
+(`Core::set_part_chunk`, measurement only: R rows per chunk read in parts, the far guard off; 0 the layout's own
+choice, -1 the read alone), and prints the read's speed up to position 65,536 and beyond, the writer's gaps there,
+and the state after the read. The server's prompt set (NIBBLER_STAGE2 = the serving list + kv8, R16, hc2, GDNC, A16,
+Key16), NVIDIA's checkpoint. Every layout runs 40 parts per 16,384 rows, so the writer gets the same number of rounds
+per row read in each and the read times compare directly.
+- Separate processes per layout (one run each, A B C C B A and X Y Z Z Y X) were useless: the same layout read
+  4,091 to 6,483 tok/s in different processes (other agents' GPU jobs and heat between them). Only reads of one
+  process are compared below.
+- 48K reads (all below the guard), ms, A B C C B A in one process, then B A A B in another:
+
+  | part chunk (layers per part) | process 1 | mean | process 2 | mean | writer's longest gap | mean gap |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | 16,384 (1) | 7,202 / 7,825 | 7,514 | 8,284 / 8,313 | 8,299 | 119-128 ms | 60-69 ms |
+  | 8,192 (2) | 7,383 / 7,856 | 7,620 | 8,055 / 8,555 | 8,305 | 88-107 ms | 62-72 ms |
+  | 4,096 (4, before 2026-12-16) | 7,996 / 8,110 | 8,053 | - | - | 84-86 ms | 67-68 ms |
+
+  1 layer against 2: +1.4 % in process 1, +0.1 % in process 2 (+0.7 % over the four reads each), within the noise;
+  the 1-layer parts' longest gap is about 30 % longer. Against the old 4,096 x 4 parts (process 1) a read beside a
+  writer is 7.2 % faster with 1-layer and 5.7 % faster with 2-layer parts (the estimate above: +4-5 % / +2.5-3 %).
+- 128K reads, the guard on (`forms=0`: 16,384 x 1 up to 64K, then 8,192 x 2) and off (`forms=16384`), A B in one
+  process and B A in the next. Up to 64K both run the same layout: 12,022 / 11,913 ms and 10,328 / 10,204 ms. Beyond
+  64K: on 11,844 / 11,030 ms, off 12,400 / 10,538 ms, sums 22,874 against 22,938 (-0.3 %, nothing): each process's
+  second read lost ~5 % beyond 64K against its first (heat), so the two pairs disagree in sign and cancel. The
+  writer's longest gap beyond 64K: on 97 / 91 ms, off 145 / 125 ms; the mean gap the same (73.9 / 68.8 against 77.5 /
+  65.8 ms). An 80K read: beyond 64K on 2,811 ms, longest gap 89 ms; off 2,769 ms, 126 ms.
+- Bits: the read's state (GDN and KV fingerprints) is the same for the read alone (whole 16,384-row chunks) and the
+  guard on and off (80K), the guard on and off (128K) and part chunks 8,192 and 16,384 (48K), with GDNC on: cuts at
+  multiples of 8,192 changed nothing here (the cut dependence GDNC documents shows at snapshot points, which lie
+  anywhere). So the layouts and the guard are exact scheduling choices.
+- Verdict: the layout gives what the section above estimated, and more (+7.2 % / +5.7 % against 4,096 x 4).
+  Nothing changes: 1 layer at 16,384 (2 at 8,192, the server's default chunk, where the guard
+  never acts) stays the default, and the far guard stays: it costs no reading speed and keeps the writers' longest
+  stall beyond 64K under 100 ms. The 1-layer parts' longest gap (~120 ms) is there from the start of the read, not
+  only far out, so the guard's premise (attention parts that grow with the context) is only part of it. 2-layer parts
+  at a 16,384 bucket (`NIBBLER_PART_LAYERS=2`) read as fast with a quarter shorter longest gaps and without the
+  16,384 bucket's part graphs; not made the default: it changes no tokens per second, and its start-up and graph
+  memory saving is unmeasured.
 
 ### Several slots, batch-tp (32 slots)
 
@@ -1993,6 +2076,102 @@ Not kept: an L2 prefetch of out_proj's weights by GDN prep (bulk prefetches hold
 per-line prefetches queue ahead of its loads: prep lost more than out_proj gained), and the start kernel with
 several CTAs per SM.
 
+### Zero-byte kernels: shorter chains (2026-12-21, lever 6, branch pr-lv6)
+
+Profile first. nsys 2026.5.2 crashes every program that loads the model (also with `--trace=none`), so the round was
+traced with a CUPTI injection DLL (lab/ktrace). `batch_probe same 1 tokens=512` with the served stage set (note: without
+`NIBBLER_STAGE2` batch_probe runs a non-serving set with 25 ms rounds; set
+`NIBBLER_STAGE2=gdn,hc,head,attn_q,attn_k,attn_o,shared,moe_y,dense_a8,moe_a8,dense_w4,kv8 NIBBLER_QSA_KEY16=1`):
+601 kernels, span 16.2 ms. Exclusive time per round of the kernels that read few bytes (end minus the latest end before
+it): GDN scan 328-342 us and prep 350 (both 8x4 and 8x8 rows), QSA attend 214-226, merge 221, prep 55, pick 21,
+bound16 9; drafter attn_tc 90, hot_select 40, conv_addnorm 19, conv 14; head tau 68 (two calls), head prep 34,
+rescore 59; accept 18, PLE gather 18, mix 18, copy 6.7.
+
+GDN is at its byte floor at 1 slot: in_proj 14.2 MB plus S read and written (2.1 MB) is 67.6 us per layer at 280 GB/s
+against 68.5 measured, so prep's "zero-byte" time is the window's S load seen from the other side. The drafter's
+kernels (draft.cu, hot_select) were left to lever 7, which owns that file.
+
+Changes, all with the same bits:
+
+| kernel | change | per round, base -> new (same session) |
+| --- | --- | --- |
+| `copy_kernel` | each thread loads its up to 16 mapped words into registers first, then stores: one mapped round trip per 4,096 words instead of per 256 | 6.8 -> 1.7 us |
+| `accept_kernel` | tried: the AcceptSlot copy into shared memory (unrolled register loads) before `pdl_wait` (`ctl_gpu->acc` is written by `copy_kernel` only, which has no early trigger) | 18.1 -> 19.2 us: no gain, not kept |
+| PLE `gather` | all of it before the wait (src/kern/ple README) | 18.4 -> 0.8 us |
+| head `tau` | 32 ids per thread in the gather, bitonic sort instead of the rank pass (src/kern/head README) | 67.6 -> 55.8 us |
+| QSA `merge` | chunks in batches of 11: 136 -> 90 registers, merge CTAs no longer in waves (src/kern/qsa README) | 221 -> 167 us (4-row call -73, 8-row call +19 in a hotter run) |
+| GDN `prep` | slot search, conv taps from hist / pending staged m and the gate weights before the wait (src/kern/gdn README) | prep 350 -> 176, scan 342 -> 486: net -31 us |
+
+The round, A B C C B A inside one gpu.ps1 lock (`batch_probe same N tokens=512`, served stage set, nvidia checkpoint;
+A = HEAD ca0a8a8 built clean, B = all changes, C = all but GDN prep), wall ms / rounds:
+
+| at once | A | B (all) | C (no GDN prep) | B vs A |
+| --- | --- | --- | --- | ---: |
+| 1, run 1 (base copied from the worktree's first build) | 16.10 16.01 15.98 16.01 | 15.88 15.86 15.95 15.86 | 15.95 15.96 15.93 15.93 | -0.87 % |
+| 1, run 2 (clean base) | 16.06 15.98 15.98 15.97 | (17.46) 15.97 15.85 15.87 | (17.79) 16.01 15.95 15.93 | -0.63 % |
+| 4 (clean base) | 26.37 26.30 | 26.20 26.25 | 26.23 26.25 | -0.42 % |
+
+(17.46 and 17.79: the first B and C of run 2, while another task compiled; left out of the means.) A first A B B A
+(copied base) gave -0.64 %. GDN prep is 0.1-0.4 % of it and not slower at 4 slots (the prep fold of 2026-12-09 was).
+
+Verdict: kept, about +0.6 % at 1 slot and +0.4 % at 4 slots, below the +1-2 % estimated: the time of the zero-byte
+kernels mostly sits beside other work under PDL, so shortening one kernel's chain moves its end less than its own
+exclusive time suggests (prep's saving reappears in the scan, merge's in attend). Not done: QSA attend's old-chunk K
+loads before the wait and a V prefetch (est. 1.5-2 us per layer, ~0.1 % each).
+
+B and C above still held the accept change (taken out afterwards). Identity (served stage set with kv8 and dense_w4,
+`NIBBLER_QSA_KEY16=1`, RadixArk checkpoint), all passed: `forward_tests window` 17,968 checks, `drafted m5` 4 (golden
+greedy prefix 439/439), `prompt identity short` 51, `cache` 43, `parallel` 22, `spec_tests` 61, `batch_probe identity`
+(16 / 8 / 5 at once equal to alone), `kern_gdn_tests` 4,160, `kern_qsa_tests` 0 failed, `kern_head2_tests check` and
+`approx`, `kern_ple_tests` 12.
+
+### PDL edges in wide graphs: do not pay (2026-12-21, lever 61, branch pr-lv61, no code kept)
+
+Slipstream (docs/LEVERS.md, Slipstream section) keeps ordinary edges in graphs wider than 64 columns, because blocks
+waiting under PDL take room from the kernel before them: +1.8 % at 32 streams on a 5090. Our graphs are PDL in every
+kernel, the trigger at the start (src/kern/prod README). Tried on the wide copy rounds (64 / 128 rows) and the prompt
+chunks (64-16,384 rows), with lever 59's idea (trigger after the wait) as a third form.
+- How (built, measured, taken out again): no kernel changed. After `cudaStreamEndCapture`, `gpu::Graph::finish`
+  rewrote the captured graph's edges (`cudaGraphGetEdges`, `cudaGraphRemoveDependencies`, `cudaGraphAddDependencies`,
+  about 50 lines): **plain** = every programmatic edge made an ordinary one (`pdl_trigger` / `pdl_wait` are no-ops
+  then); **late** = the programmatic edges kept plus an ordinary edge from each programmatic grandparent, so a kernel's
+  blocks launch only once its predecessor's own wait has returned: the same as every kernel triggering after its wait,
+  at most two kernels in flight. Switches `NIBBLER_PDL_WIDE=<rows>` (decode windows of more rows), `NIBBLER_PDL_CHUNK=<rows>`
+  (prompt chunks), `NIBBLER_PDL_FORM=plain|late`; `Core::profile` timed one window in all three forms in turn (15-60
+  launches each, medians), `forward_tests prompt speed ... ab=pdl` opened the engine off / on / on / off.
+- Decode windows, one slot (`engine_wide_tests profile approx`, copy/01's reply), change against PDL:
+
+  | rows | stage set | plain | late |
+  | ---: | --- | ---: | ---: |
+  | 8 | core default (2 runs) | +3.0 / +4.0 % | -1.0 / -0.4 % |
+  | 8 | serving + Key16 (2 runs) | +4.1 / +4.0 % | +0.7 / +0.7 % |
+  | 16 | core default / serving | +5.6, +5.5 / +2.3, +1.0 % | +1.3, +1.1 / +1.0, -0.2 % |
+  | 32 | core default / serving | +2.5, +2.7 / +0.5, +0.9 % | +1.2, +1.1 / -0.2, -0.0 % |
+  | 64 | core default / serving | -0.1, -0.9 / -1.4, -0.2 % | -0.3, -1.2 / -0.9, -0.7 % |
+  | 128 | core default / serving | +0.6, +0.7 / -0.5, -0.3 % | +0.7, +0.9 / +0.1, -0.1 % |
+
+  (Serving set: `NIBBLER_STAGE2=gdn,hc,head,attn_q,attn_k,attn_o,shared,moe_y,dense_a8,moe_a8,dense_w4,kv8`,
+  `NIBBLER_QSA_KEY16=1`; PDL itself 17.4 / 22.8 / 30.2 / 47.4 / 63.2 ms at 8 / 16 / 32 / 64 / 128 rows.) PDL is worth
+  1-5 % up to 32 rows; at 64 and 128 rows plain and late are within -1.4..+0.9 %, about the spread between two
+  timings of the same graph (1-2 %). The best case, late at 64 rows (-0.8 % mean), applied to the 64-row rounds of a
+  rewrite (a fraction of its time) is under 0.3 % of the request. There is no 64-row window for several slots (8 at
+  once runs at most 32 rows, kMaxWindow), so nothing there either.
+- Prompt reads (`forward_tests prompt speed 4096 32768 chunk=16384 ab=pdl`, serving set with kv8, R16, HC2, GDNC,
+  A16, K4X2; mean of the openings, on / off): **plain** 4K 7,734 / 8,097 tok/s (**-4.5 %**), 32K 7,708 / 7,859
+  (**-1.9 %**); **late** 4K 8,320 / 8,254 (+0.8 %), 32K 7,811 / 7,818 (-0.1 %). A chunk's products and expert tiles
+  fill the 48 SMs many times over, but PDL still hides each kernel's launch and ramp; the late form gives back what
+  plain loses and gains nothing over PDL.
+- Exactness: `engine_wide_tests single` 22 / 22 with the wide graphs plain (`NIBBLER_PDL_WIDE=32`), with every window
+  graph late, and with every prompt chunk late; with both window and chunk graphs late, 22 / 22 once and 21 / 22
+  once: copy/02 (T 0.7) ended with the same tokens and the same TAIL, KV and rings but another GDN state than its
+  narrow twin. Extra edges only add order, so this looks like an existing timing-dependent difference that the other
+  timing showed (1 of 4 late runs; the PDL build passed its one run that session): a lead for lever 48 (race hunting),
+  not chased here.
+- Verdict: **dropped**. Wide graphs gain nothing measurable from ordinary edges (Slipstream's 170 SMs and 32 streams
+  are another shape), prompt chunks lose 2-5 % with them, and triggering after the wait (late) is at best noise at
+  8-128 rows and in prompt chunks: lever 59's whole-graph version answered no. The patch (Edges forms, the profile and
+  `ab=pdl`) was not kept; it is in fp4-ref\research\2026-12-21-lever61\lv61-edge-forms.patch (403 lines).
+
 ## Snapshot inside the chunk (2026-12-16, built in 09588c7; measured only together with step 1, readgap4)
 
 A single long user message has its snapshot point (the end of the user turn) ~3 tokens before the prompt's end. Cut
@@ -2240,6 +2419,299 @@ between legs, so the legs drift by up to 40 %), tok/s:
   prompt chunks on kv8 pages only (kv8 is off)`; KV pool 15.53 GiB + Key16 copy 0.47 GiB = 766,208 tokens (789,504
   before); snapshot pool 96 x 77.2 MiB = 7.24 GiB pinned; `engine: snap_stride 8192`.
 
+## Weights written behind the engine's back (2026-12-21, bug fix, branch pr-kvdet)
+
+The symptom (found by lever 26, src/kern/prod README "Found on the way"): `forward_tests prompt qfuse` opens three
+engines one after the other in one process, and after a K8 read the KV and TAIL fingerprints of the second and third
+engine sometimes differed from the first one's, while the GDN states, the PLE ring and the drafter ring matched. The 6
+decode steps after the read then gave other logits: a real difference in what the model writes, not padding bytes.
+
+What it was. A dump of the slot's pages showed that only layer 39's group keys differed (and their Key16 copies). K
+and V cells matched. The group keys were NaN in all 1,024 groups of a 4,096-token read. The raw index keys (crwin,
+TAIL) were garbage in every row: the index q/k product of layer 39 had gone wrong. With a copy of the product's
+inputs taken inside the graph right after it (temporary instrumentation), its f16 rows matched engine 1's. Its codes
+matched too. All 81,920 bytes of its E4M3 scales did not: they still held the matrix's BF16 bytes. After the read
+they were right. `w4_side` wrote the NVFP4 codes and scales with plain `cudaMemcpy`. That runs on the legacy stream,
+which the engine's streams (`cudaStreamNonBlocking`) do not wait for. From pageable memory it may return before its
+DMA has landed. On Windows (WDDM queues the work), the last such copy of the start, the scales of the last matrix
+converted (layer 39's index q/k), stayed queued. It landed only when something synchronised the legacy stream: in the
+tests the next blocking `cudaMemcpy`, seconds and whole prompt reads later. In the first engine of a process, some
+start-time call flushed it in time (never seen wrong in about 12 runs). In every later engine of the process, the
+first read (sometimes the first two) ran with the wrong scales. Reproduced every time with `prompt kvdet new 4096 new
+4096` (a temporary mode): the second engine's first read gave KV e5e06f31... instead of a904b545...; its second read
+was right again.
+
+The ruled-out list, measured on the way: `NIBBLER_DEAD_TAIL=0`, `NIBBLER_SCRATCH_SHARE=0`, `NIBBLER_PROMPT_HC2=0`, no
+PDL edge into the product, and the product run twice did not change it (bad weights give the same garbage every
+time). Index q/k as BF16 (`NIBBLER_W4_SKIP=...,attn_ik`) or the shared expert as NVFP4 hid it, because the last
+`w4_side` copy was then another matrix's or landed in time. Poisoning the arena with 0xFF at start did not make engine
+1 fail, so it was no uninitialised read.
+
+The fix (exact; start only, no speed path): `w4_side` copies with `cudaMemcpyAsync` on the engine's stream and waits
+for it. The gate tools' weight edits (`NIBBLER_GATE_NULL`, `NIBBLER_GATE_FAKEQ`) do the same: the same race, and in
+FAKEQ the K8 quantisation on the engine's stream read the edited rows. `init()` ends what the start queued on the legacy
+stream with one `cudaDeviceSynchronize()` before the graphs are captured: layout's `cudaMemset` of the row-gate words,
+the MoE counters, the hc / PLE workspaces and the drafter's words, and hess_init's.
+
+Who could see it in serving: a second `Core::open` in the server process. Engine.cpp retries the open with smaller
+pools after running out of memory. The prompt reads and the decode rounds that read layer 39's index keys (NVFP4 in
+both) would then run with BF16 bytes as scales until the copy landed. A normal start opens the engine once. That case
+was never seen wrong, but it was safe only by luck.
+
+Tests (served form: the serving stage set + kv8, Key16, prompt_k8 / r16 / hc2 / gdnc / a16): `prompt qfuse 4096 8192`
+now requires all three engines to give the same bits (the test used to accept either pass engine): 18/18 three times
+in a row, "the two pass engines differed in 0 of 6 reads" each time (before: 1-2 of 6 every run). `prompt identity
+short long` 57/57 (gdnc off), `cache` 43/43, `parallel` 22/22. The Linux build (`build.sh`) compiles.
+
+## Reopened engines (2026-12-21, test, branch pr-reopen)
+
+Why: the bug above showed that a second engine in one process can differ from the first, and the serving path that
+opens one had never been run. Where the server process closes and opens an engine:
+
+- engine.cpp `RealEngine::run`: a start that fails with an out-of-memory (memplan.h `memory_failure`: "out of memory"
+  or a failed placement check) after the memory plan, with an auto KV pool or auto snapshots, is tried again with
+  half of them, at most `kMemoryRetries` (2) times. The failure can come before the weights (the arena, the load's
+  pinned tables) or after all of them are written and converted (the placement check, a graph capture). This is the
+  only one.
+- Nothing else in the server: main.cpp opens one `Engine` and keeps it until the process ends; there is no unload,
+  load or settings route. Engine::plan / Core::plan (`--plan`) make no CUDA context. The App's settings changes and
+  its model switch (Qwen / Mistral 5 Nano) stop the server process and start a new one (Nibbler-App
+  src/server/ServerProcess.cpp), so every such engine is the first of its process.
+
+The test hook: `NIBBLER_TEST_OPEN_OOM=arena|graphs` (core.cpp `test_open_oom`) makes the next start fail with an
+out-of-memory just before the arena or at the first graph capture (all weights written; through the real `graph_fail`
+message) and clears the variable, so engine.cpp's retry opens the next engine as it would on a full share. Serving
+pays one getenv per start.
+
+`engine_reopen_tests [graphs] [arena] [plain]` (tests/engine, 18 checks, 52 s for all legs): a first engine reads
+8,192 and 4,096 tokens (8-bit prompt path) and 1,000 (below prompt_k8_min) cold, each with 8 greedy tokens and their
+logprobs and top 20 alternatives; then the same through the retry after a start failed at the graphs, after one failed
+at the arena, and in a plain second `Engine::open` (an unload and load, if there were one). All must equal the first
+engine bit for bit (FNV digest of tokens, logprobs, alternatives).
+
+Results (served form: the serving stage set + kv8, Key16, prompt_k8 / r16 / hc2 / gdnc / a16; NVIDIA's checkpoint):
+master 557a24b + the hook: 18/18 PASS, the same three digests (2ea9a8c2..., 76f657ec..., aaa3cb4e...) in all four
+engines; the retry printed "the start ran out of memory ...; starting again with ... 16 snapshots (was 32)" both times.
+With the core.cpp part of d0c630f reverted (temporarily, not kept): 12/18, FAIL. Every engine after the first read
+both 8-bit prompts wrong (6e33693c..., 5bf24dfe... in all three later engines), the 1,000-token read was right again.
+The test would have caught the bug on the serving path itself. After the restore: 18/18 again; `prompt identity
+short` 51/51 (gdnc off), `parallel identity` 22/22, `cache identity` 43/43 (RadixArk checkpoint, served form); the Linux
+build (`build.sh reopen all`) compiles.
+
+Other state that outlives an engine in the process, looked at for this: no `__device__` variables but a probe's sink,
+one `__constant__` table (fixed values). Host statics are kernel attributes and occupancy caches (valid as long as the
+context lives; nothing calls `cudaDeviceReset`), env switches read once (the same environment), and the start's
+ballast (`NIBBLER_DEV_SHARE_FREE_GIB`, kept on purpose). A failed start frees its arena, streams, graphs and fork
+events by their destructors. Small leaks on a failed start, not fixed (tools and one event, no effect on bits): the
+host tier's `host_main` event (destroyed only in `~Core`), and the `NIBBLER_W4_HESS` and `NIBBLER_DUMP_QSA` buffers
+(`cudaMalloc` without a free; development tools only, also after a normal close).
+
+## Host writes and stream order (audit) (2026-12-21, branch pr-copyaudit)
+
+After the w4_side bug above, every place in the server that writes device or mapped memory was checked for the same
+kind of bug: a write that a non-blocking stream or a captured graph reads with nothing to order the two (an event, a
+sync, or the same stream). Checked at start-up and at run time (restores, host tier, n-gram staging, images, page
+tables, slot reset). The rules behind the verdicts:
+- The engine's streams (`gpu::Stream`, `stream`, `ple_side`, `copy_stream`, the vision tower's) are
+  `cudaStreamNonBlocking`. Plain `cudaMemcpy` / `cudaMemset` / `cudaMemcpyToSymbol` run on the legacy stream, which
+  never waits for them, and they never wait for it. `cudaMemset` on device memory returns before it runs. A pageable
+  host-to-device `cudaMemcpy` may return before its DMA has landed. A device-to-host `cudaMemcpy` waits for the copy
+  but not for kernels on the engine's streams.
+- Every engine launch (`launch()`: windows, prompt chunks and parts, ring commit, flush, score) waits for the done word
+  before it returns. The done kernel's `pdl_wait` comes after every earlier node of the graph. So whenever the launch
+  thread writes the mapped control block, the page table, the history, the n-gram staging or the score buffers, no
+  graph is running, and the next graph is launched after the writes (the fence in `launch()`). There is no second host
+  thread that writes them.
+
+| Site | Verdict | Why |
+|---|---|---|
+| `Arena::create` `cudaMemset` of the block (gpu/arena.cpp) | safe | `cudaDeviceSynchronize` right after it |
+| `Device` ballast `cudaMemset` (gpu/device.cpp, development switch) | safe | `cudaDeviceSynchronize` right after it |
+| loader: conversions into device and mapped regions, read ring, piece tables (load/loader.cpp) | safe | one stream; a ring buffer and its table are reused only after their event; `cudaStreamSynchronize` before the D2H copies of the scalars and constants |
+| `layout()`: `cudaMemset` of the MoE prompt counters, PLE / hc workspaces, row-gate words, drafter words (core.cpp) | safe, made stream-ordered | covered by init's `cudaDeviceSynchronize` before the first capture, and nothing on the stream touched these buffers before it; now `cudaMemsetAsync` on the engine's stream, so it no longer depends on that sync |
+| `kern::moe_scratch` `cudaMemset` of start_cnt (kern/moe/moe.cu) | safe (kept) | the arena is already zero, and init's `cudaDeviceSynchronize` comes before any launch; an API without a stream (tests use it too) |
+| `hess_init`, `NIBBLER_DUMP_QSA` `cudaMemset` (development switches) | safe, made stream-ordered | as layout's |
+| `draft_screen_build` / `draft_compress` / `nvfp4_compress` (kern/draft/draft.cu) | safe | all on the engine's stream, each matrix synced before its scratch is reused; the ids' H2D copy is synced before `describe_layers` reads `dmodel.hot` with a D2H `cudaMemcpy` |
+| `relayout()`: scale2 H2D, expert / shared re-layout in the KV pool (core.cpp, engine/kernels.cu) | safe | one stream, synced per layer (`s2` and the scratch are reused) |
+| `convert_stage2`: K8 / NVFP4 / hc E4M3 / head2 conversions, KV pool scratch | safe | one stream; RTN rows read with D2H `cudaMemcpy` after `stream.sync()` |
+| `w4_side`, `NIBBLER_GATE_NULL` / `GATE_FAKEQ` | fixed before (section above) | on the stream, then synced |
+| `do_reset`: GDN state memset, drafter ring tags (`cudaMemsetAsync` on the stream), `extra_host` count | safe | stream order before the next graph; the host word is written with no graph running |
+| `fill()` / `job_fill_chunk()` / `job_ring()` / `flush()`: control blocks, page table, history, leaves, `extra_add` | safe | the done-word rule above |
+| `job_fill_chunk` image rows into `emb_x` (`cudaMemcpyAsync` D2D on the stream) | safe | before the chunk's graph on the same stream; the tower's rows are complete (`GpuTower::encode` syncs its own stream) and the request's `owner` keeps the block until the request is done |
+| `--ngram-ssd` staging (`stage_w` / `stage_c`, mapped, written by `NgramSsd::prepare`) | safe | the done-word rule; windows read `stage_w`, chunks `stage_c` |
+| snapshots: `snap_copy` (save, staged save), `do_resume` (state, rings, copy-on-write page and its Key16 block, page table, history) | safe | on the stream, `stream.sync()` before they return |
+| host tier: `host_pages` / `host_snap` on `copy_stream` | safe | each batch waits for an event on the main stream (`host_order`); pages and entries copied out stay in `drains_` until their fence, and a restored conversation exists only after its fence (`host_done`), so neither stream touches the other's memory too early |
+| host tier with Key16 | **bug, fixed** | the Key16 copy of a page's index keys (`ikey16`, one block per page id beside the pool) did not travel with its page; see below |
+| test hooks: `read_logits_row`, `last_experts`, `draft_q`, `cut_taps`, `draft_lattice` (D2H `cudaMemcpy`) | safe | after the done word of the round that wrote them; `save_state` / `restore_state` / `logits_hash` / `fingerprint` / `step_debug` sync the stream |
+| `hess_dump`, QSA dump (D2H `cudaMemcpy`) | safe | `cudaStreamSynchronize` first |
+| `do_profile` | safe | every timed launch waits for its event; synced at the end |
+| vision tower: weights through two pinned buffers, workspace memset, per-image tables, patches, output (vision/tower.cpp, server/gpu_tower.cpp) | safe | one stream; a stage buffer is refilled only after its event; synced at the end of load and of each encode |
+| a failed `Core::open` (engine.cpp retries with smaller pools after an out-of-memory) | **made safe** | the stream sync lived in `~Core`, which a failed open never reaches: `~Impl` freed the arena with start-up work possibly queued on the stream (in practice `cudaFree` waits for the device, so no failure was seen). The syncs (stream, `ple_side`, `copy_stream`) now run in `~Impl` |
+
+### Host tier and Key16: restored pages selected from another page's keys (bug, fixed)
+
+Key16 (on in the server by default) keeps an f16 copy of the group keys in its own array beside the KV pool, one block
+per page id. The decode selection's bounds are computed from it. The host tier (`--host-cache-gib`, off by default)
+copied only the KV pages. A conversation coming back gets fresh page ids (`take_pages`; the free list even hands the
+drained ones back in reverse order), so after a restore the decode rounds read the Key16 blocks of whatever had used
+those ids before. Below 2,048 tokens it cannot show: the selection keeps all groups. Above that the bounds are
+wrong, and Key16's promise (the same 512 groups as score + select) breaks.
+
+Fix (exact; no speed path): each host block has room for its page's Key16 block too (behind the blocks, inside
+`host_cache_gib`: kv8 2.85 + 0.16 MiB per block, 5.6 % fewer blocks). `host_pages` adds one more piece per run of
+pages to the same `cudaMemcpyBatchAsync` call (ikey16 <-> the blocks' copies). Snapshot blocks leave theirs unused.
+
+Test: `engine_hostcache_tests key16` (new): Key16 on, a 7,748-token conversation (1,937 groups); turn 2 comes back
+from the host tier and must equal the GPU pool's resume (tokens, state fingerprint, cached count). Before the fix
+(the old copy path, a temporary switch since removed): 6/8, turn 2's 25-token read through windows already gives
+another state, and its 192 tokens part after 15. After the fix: 8/8, 192 of 192 tokens equal, state equal.
+
+Tests after the audit (served form: the serving stage set + kv8, Key16, prompt_k8 / r16 / hc2 / gdnc / a16;
+RadixArk's checkpoint): `prompt qfuse 4096 8192` 18/18 ("the two pass engines differed in 0 of 6 reads"),
+`parallel identity` 22/22, `cache identity` 43/43, `prompt identity short` 51/51 and `cache k8`
+(`NIBBLER_PROMPT_K8_MIN=0`) 58/58 with gdnc off. With gdnc on these two give 33/51 and 56/58. That is the design:
+gdnc's reads depend on where they are cut, see "GDN scan in chunked form" and the prompt_r16 notes. Also
+`engine_hostcache_tests identity` 57/57, `evict` 34/34 and `key16` 8/8. Windows and Linux (`build.sh`) build. No
+speed path changed: the start-up memsets are start-only, and a host-tier copy moves 5.6 % more bytes.
+
+## Bound probes: what each part of a decode round could ever give (2026-12-21, lever 62 first half, branch pr-lv62b)
+
+The question: how much of a served decode round (1 request; 8 at once) is weight bytes, how much compute, how much
+the zero-byte kernel chains, launch gaps and the host? Answered by deliberately broken builds that make one part free
+and time the round: output is garbage, the time is an upper bound on what any lever on that part can give.
+
+- **Probe build**: `NIBBLER_CMAKE_ARGS=-DCMAKE_PROJECT_INCLUDE=<tree>/src/gpu/probe.cmake build.cmd <name> all` defines
+  `NIBBLER_PROBE`. Only then do the switches exist (src/gpu/probe.h, probe.cuh, src/gpu README "Bound probes"); the
+  served build compiles none of it (`FP4_PROBE(b)` is the constant false, the rest is `#ifdef`). A probe build is
+  1.4-1.6 % slower with every probe off (one mode word per kernel family read in every load helper), so A and B
+  always both run in the probe build.
+- **Probes** (`batch_probe rounds ... probes=P/P..`, each probe A B B A A B B A against none, medians of the four legs'
+  medians, after two warm-up legs; `base=P` runs in both legs): `<family>.l2w` maps every weight address into an
+  8 MiB buffer of random bytes (4 MiB window plus a page; 4 KiB pages kept, page number hashed), so the loads are the
+  same instructions but hit L2: the weights' DRAM bytes are free. `.noload`: the weight loads return constants (no L2
+  either). `.nomath`: the product loops skip decode, activation loads and mma, weight loads kept. `skip:<kernels>`:
+  the graph's kernel nodes swapped for an empty PDL kernel (trigger + wait; the cluster shape kept) through
+  `cudaGraphExecKernelNodeSetParams`: the kernel's work is gone, its boundary stays. (`cudaGraphNodeSetEnabled` was
+  tried first: a disabled node also drops the PDL overlap across it, and made rounds slower.) Families: `prod` (the
+  NVFP4 products; `@0-999` = grids under 1,000 CTAs = the layers' dense products, `@1000-` the head and drafter
+  screens), `moe` (`@500-` the routed experts, `@0-499` MoE start and shared down), `k8` (K8 products: GDN out_proj,
+  o_proj of layers 11 / 15 / 19), `hc`, `rows` (drafter products).
+- **Garbage feeds back, so two things are held fixed in every leg** (`base=moe.freeze,skip:head2_cu&full_kernel|
+  head2_cu&collect`): garbage hidden states collapse the routing onto a few experts (k8.l2w looked +38 % and hc.l2w
+  +27 % faster from that alone), so `moe.freeze` routes every token to the experts of the last unprobed round (the
+  route copy, weights 1/8); the head's exact fallback and its collect pass explode on tied garbage logits, so both are
+  skipped. Against no base this costs 1.0 % (1 slot) and 1.4 % (8 slots), within the spread. Distinct experts per
+  layer under freeze: 29.6 at 1 x 6 rows (2,095 MB of routed weights per round), 52.9 at 8 x 4 (3,744 MB). Random
+  weight bytes are masked to 0x3F (a scale byte with bit 7 indexes past the MoE table: illegal address).
+- Served settings: nvidia checkpoint, `NIBBLER_STAGE2=gdn,hc,head,attn_q,attn_k,attn_o,shared,moe_y,dense_a8,
+  moe_a8,dense_w4,kv8`, `NIBBLER_QSA_KEY16=1`, `NIBBLER_COPY_WIDE=128`; rounds with the drafter block, 1 slot x 6 rows
+  and 8 slots x 4 rows (the rows a served round has: 5.1 rows per slot-round at 1, 3.3 at 8).
+
+**If X were free** (A ms = the round as built, B ms = with X free; gain = A / B - 1; one gpu.ps1 session per table,
+the 8-slot rows marked * are from a second session that repeated the noisy ones; the first session's values in
+brackets):
+
+| X free | 1 slot: A -> B ms | gain | saved | 8 slots: A -> B ms | gain | saved |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| every weight byte (all.l2w) | 17.43 -> 8.68 | +100.9 % | 8.75 ms (50 %) | 34.72 -> 26.55 | +30.8 % | 8.18 ms (24 %) |
+| every weight load, L2 too (all.noload) | 17.46 -> 7.07 | +147 % | 10.39 ms (60 %) | 34.49 -> 24.38 | +41.5 % | 10.11 ms (29 %) |
+| weight bytes and the products' maths (all.l2w+nomath) | 17.46 -> 6.57 | +165.9 % | 10.89 ms (62 %) | 34.55 -> 20.44 * | +69.0 % (+69.6) | 14.11 ms (41 %) |
+| routed expert bytes (moe.l2w@500-) | 17.46 -> 12.72 | +37.2 % | 4.73 ms (27 %) | 34.58 -> 28.98 | +19.3 % | 5.60 ms (16 %) |
+| head + drafter screen bytes (prod.l2w@1000-) | 17.45 -> 16.32 | +6.9 % | 1.13 ms | 34.19 -> 33.87 * | +0.9 % (-5.0, noisy) | 0.32 ms |
+| dense layer product bytes, NVFP4 (prod.l2w@0-999) | 17.43 -> 16.48 | +5.7 % | 0.95 ms | 34.14 -> 33.59 * | +1.6 % (+0.7) | 0.54 ms |
+| drafter product bytes (rows.l2w) | 17.46 -> 17.26 | +1.1 % | 0.20 ms | 34.56 -> 34.38 * | +0.5 % (-0.0) | 0.18 ms |
+| K8 product bytes (k8.l2w) | 17.43 -> 17.26 | +1.0 % | 0.17 ms | 35.74 -> 35.56 | +0.5 % | 0.18 ms |
+| hc weight bytes (hc.l2w) | 17.49 -> 17.37 | +0.7 % | 0.12 ms | 35.79 -> 35.67 | +0.3 % | 0.12 ms |
+| MoE start + shared down bytes (moe.l2w@0-499) | 17.46 -> 17.45 | +0.0 % | 0 | 34.72 -> 34.77 | -0.1 % | 0 |
+| maths of every product (all.nomath) | 17.52 -> 17.09 | +2.5 % | 0.43 ms | 34.21 -> 33.05 * | +3.5 % (+4.1) | 1.16 ms |
+| routed maths (moe.nomath@500-) | 17.46 -> 17.29 | +0.9 % | 0.16 ms | 35.35 -> 34.29 | +3.1 % | 1.06 ms |
+| dense layer maths (prod.nomath@0-999) | 17.47 -> 17.24 | +1.3 % | 0.23 ms | 35.33 -> 35.13 | +0.6 % | 0.20 ms |
+| screen maths (prod.nomath@1000-) | 17.45 -> 17.54 | -0.5 % | 0 | 34.19 -> 34.23 * | -0.1 % (+7.3, noisy) | 0 |
+| K8 maths (k8.nomath) | 17.44 -> 17.42 | +0.1 % | 0 | 34.22 -> 33.95 * | +0.8 % (-0.9, noisy) | 0.27 ms |
+| GDN scan, whole kernel (skip) | 17.47 -> 16.85 | +3.7 % | 0.63 ms | 34.11 -> 28.34 * | +20.4 % (+17.3) | 5.77 ms (17 %) |
+| GDN prep (skip) | 17.49 -> 17.43 | +0.4 % | 0.06 ms | 34.53 -> 33.91 * | +1.9 % (+4.0, noisy) | 0.63 ms |
+| QSA, every kernel (skip) | 17.44 -> 17.19 | +1.4 % | 0.25 ms | 34.18 -> 33.73 * | +1.3 % (+0.8) | 0.45 ms |
+| drafter block kernels (skip draft_cu) | 17.52 -> 17.38 | +0.8 % | 0.14 ms | 34.20 -> 33.68 * | +1.6 % (+1.5) | 0.52 ms |
+| the zero-byte kernels together (skip: GDN prep, QSA prep / bound16 / pick / merge / commit, head prep / tau / chunkmax / rescore / rank / chunk / select, draft_cu, K8 quantize, accept, leaf ring, tap rows, PLE) | 17.44 -> 17.13 | +1.8 % | 0.31 ms | 34.18 -> 34.15 * | +0.1 % (+1.3) | 0.03-0.45 ms |
+| the host between rounds | 0.006-0.008 ms per round | | 0.04 % | 0.008-0.010 ms | | 0.03 % |
+
+The host row is measured without probes too: `batch_probe same 1 tokens=512` on the served build (199.0 tok/s,
+15.4 ms per round-step) waits for the GPU for all but 0.013 ms of a step (0.1 %), `same 8 tokens=256` (525.5 tok/s)
+all but 0.030 ms (0.1 %). The 0.65-0.73 ms between rounds in the trace below is the tracer's own cost.
+
+Skipping MoE start (`skip:start_kernel`) is not a usable probe: the routing it computes decides the experts' job
+list (+5.5 % at 1, -10.9 % at 8). Its bound comes from the trace: 3.6 % / 4.2 % of the round.
+
+**Where the round's time goes** (one ktrace trace on the served build, lab/ktrace, `same 1 tokens=512` and
+`same 8 tokens=256`; time = each kernel's end minus the latest end before it, so overlap under PDL is counted once;
+bytes from the tensor sizes, the routed ones from the distinct experts, "est." where activations or state dominate;
+GB/s = bytes over that exclusive time, so above 272 means loads started under the previous kernel):
+
+| class | 1 slot us | share | MB | GB/s | 8 slots us | share | MB | GB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| routed experts | 6,402 | 39.9 % | 2,076 | 324 | 13,678 | 41.8 % | 3,746 | 274 |
+| dense NVFP4 products | 2,420 | 15.1 % | 574 | 237 | 3,396 | 10.4 % | 574 | 169 |
+| hc (reads and small kernels) | 1,963 | 12.2 % | 354 | 180 | 3,036 | 9.3 % | 354 | 117 |
+| K8 products (out_proj, o_proj) | 1,079 | 6.7 % | 252 | 234 | 1,245 | 3.8 % | 252 | 202 |
+| head screen | 1,064 | 6.6 % | 286 | 269 | 1,188 | 3.6 % | 286 | 241 |
+| MoE start (router, top-k, shared gate+up) | 578 | 3.6 % | ~108 est. | 187 | 1,376 | 4.2 % | ~108 est. | 78 |
+| drafter block | 554 | 3.5 % | ~155 est. | 280 | 2,077 | 6.4 % | ~303 est. | 146 |
+| drafter hot screen | 553 | 3.4 % | 148 | 268 | - | (not split out) | | |
+| GDN scan (state in and out) | 496 | 3.1 % | 126 est. | 254 | 4,403 | 13.5 % | 1,008 est. | 229 |
+| drafter small kernels | 270 | 1.7 % | | | 738 | 2.3 % | | |
+| QSA | 261 | 1.6 % | | | 550 | 1.7 % | | |
+| shared down | 153 | 1.0 % | 33 | 216 | 264 | 0.8 % | 33 | 125 |
+| head small kernels + accept | 102 | 0.6 % | | | 197 | 0.6 % | | |
+| GDN prep | 67 | 0.4 % | | | 414 | 1.3 % | | |
+| K8 quantize, other | 71 | 0.4 % | | | 137 | 0.4 % | | |
+| round (span) | 16,030 | | ~4,100 | | 32,700 | | ~6,700 | |
+
+(Traced rounds run a few % slower; 601 kernels per round at 1 slot, 608 at 8.)
+
+**What it says**
+
+- **Weight bytes are half of a round at 1 slot, a quarter at 8.** Routed experts are most of it (27 % / 16 % of the
+  round), then the head and drafter screens (6.5 % at 1 slot) and the layers' NVFP4 dense products (5.4 %). The
+  routed kernels already run at the memory bound (324 GB/s counted exclusively at 1 slot, 274 at 8): only fewer
+  routed bytes pay there, not better kernels.
+- **The small products' bytes are already hidden.** K8 products, hc, MoE start, shared down and the drafter's rows
+  load their weights before their PDL wait, under the kernel before them: making those bytes free gives 0-1.1 %, though
+  the trace shows them at 4-7 % of the round. Fewer bytes there buy nothing while they stay hidden. Caveat for all
+  rows: each bound holds with everything else as built; making the kernel in front faster (GDN scan, say) would
+  expose bytes that hide under it today, so the rows do not add up (the parts of all.l2w sum to 42 % of its 50 %).
+- **Compute is small**: every product's maths together 2.5 % at 1 slot, 3.5-4.1 % at 8 (routed 3.1 % of it).
+- **What stays when no product reads or computes anything**: 6.6 ms (38 %) at 1 slot, 20.4 ms (60 %) at 8. Named
+  parts: the GDN scan (0.63 ms / 5.77 ms: at 8 slots the largest single item after the routed bytes, the 63 MB of
+  state per slot moved in and out each round), QSA 0.25 / 0.45, the drafter block 0.14 / 0.52, the zero-byte chains
+  0.31 / up to 0.45. The rest, about 5 ms at 1 slot and 13 ms at 8, is the fixed time of ~600 kernels (fill, drain,
+  the boundary itself, latency chains on activations: about 8 us per kernel at 1 slot) and activation-side work
+  that scales with rows (hc at 32 rows reads at 117 GB/s, MoE start at 78). Only fewer, fatter kernels reach that.
+- **Zero-byte chains and launch gaps are small**: all zero-byte kernels emptied 1.8 % at 1 slot, 0.1-1.3 % at 8 (with
+  their boundaries kept); the host between rounds 0.1 %. Lever 6 (0.4-0.6 %) took the part of it that was easy.
+
+**Bounds on the open levers** (docs/LEVERS.md; "bound 62" in their Expected gain cells):
+
+| lever | what bounds it | at most, 1 slot / 8 slots |
+| --- | --- | --- |
+| 14 GDN state in f16 | half of the GDN scan + prep skip (the state bytes halve) | ~2 % / ~11 % (est. 1 % / 3-5 %: room at 8) |
+| 15 K8 rows staged | K8 maths (activation re-reads are in it) + K8 bytes | ~1 % / ~1 % (est. 1-2 %) |
+| 16 MoE start on 16-bit rows | its weights 0 %; the kernel's whole trace time | 0 % bytes; ~3.6 % / ~4.2 % time |
+| 17 routed grids | routed maths; the bytes already at the memory bound | ~1 % / ~3 % |
+| 18 round tail leftovers | drafter block skip + drafter rows bytes + head chunk / select (in the zero-byte set) | ~2 % / ~2 % |
+| 19 PLE gather | in the zero-byte set; trace 18 us -> 0.8 us after lever 6 | ~0.1 % / ~0.2 % |
+| 53 rotated 4-bit for the K8 matrices | all K8 and shared-expert bytes free give 1.0 % / 0.5 %; 4 bits halves them | ~0.5-1 % / ~0.5 % (est. +4-7 % / +3 %) |
+| 57 GDN state in groups of 16 | the whole GDN scan + prep; 2 -> 1.25 state passes is 3/8 of it | ~1.5 % / ~8 % (whole scan 4 % / 22 %) |
+| 59 PDL trigger audit | not bounded directly: whatever a later trigger frees is inside the 38 % / 60 % that stays without bytes and maths; the probes show the small kernels' early loads are what hides their bytes | - |
+| 60 paced warm stream | the dense bytes free (NVFP4 layer products + K8 + hc) | ~7 % / ~2.5 % |
+| 61 ordinary edges in wide graphs | not probed (rounds of more than 32 rows only; dropped by its own run) | - |
+
+Not bounded here: the head screen's bytes (6.5 % at 1 slot) belong to the head levers, the routed bytes (27 % / 16 %)
+to fewer or smaller experts.
+
+Identity (the served build with the probe code compiled out, RadixArk checkpoint, served stage set, Key16):
+`forward_tests window` 17,968 checks passed, `drafted m5` 4 (golden greedy prefix 439/439), `batch_probe identity`
+16 / 8 / 5 at once equal to alone.
+
 ## Tests (`tests/forward`)
 
 - `ref`, `golden`, `greedy` as in M1. `window [short|long|pair]`: every W in 1..32 and every k against the 1-row path
@@ -2248,15 +2720,30 @@ between legs, so the legs drift by up to 40 %), tok/s:
   chunked prompt of 1, 100, 2,051, 4,096, 11,738 tokens (also split at odd positions) == 32-row windows: states and
   6 following decode steps bit-identical. `prompt speed [n ..]`, `speed [reps]`: the tables above.
 - M6 (`m6_tests.cpp`):
-  - `cache [identity]` (41 checks): turns 2 and 3 of agent/01, agent/07 and chat/03, a fork from one system prompt
+  - `cache [identity]` (43 checks): turns 2 and 3 of agent/01, agent/07 and chat/03, a fork from one system prompt
     and eviction (13 conversations in a pool of 12 snapshots), each with and without the cache. Tokens and the
     state fingerprint (GDN, TAIL, KV, PLE ring, DFlash ring) must be equal bit for bit, and the cached tokens as
     expected.
+  - `cache k8` (58 checks; run with `NIBBLER_PROMPT_K8_MIN=0`, else these short reads run NVFP4 chunks and K8 is
+    not exercised): the conversations and the fork twice under prompt_k8, each pass with a new cache; pass 2 equals
+    pass 1 (tokens, state, cached count), and in pass 1 the turns 1 (nothing to resume) equal the fresh read without
+    the cache.
+  - The fork's branch 1 resumes too (2026-12-21, branch pr-cachefork): agent/01's turns leave a snapshot at the end of
+    its system prompt, and since issue #6 (deae63f, branched conversations evicted first) the pool evicts chat/03's
+    older versions instead of the agent conversations, so branch 1 finds the 273-token system prompt (80824e1, before:
+    cached 0; deae63f and later: 273). Under `NIBBLER_PROMPT_K8_MIN=0` its 22-token rest then reads through windows
+    where the fresh read takes all 295 tokens through K8 chunks: other bits by design (one form per request, from its
+    prompt and cached prefix; see prompt_k8). `cache k8` still expected branch 1 to read from nothing and compared it
+    with the fresh read: 58/59 from deae63f on (59/59 with the default K8_MIN, where both forms give the same bits).
+    The cache was right (`cache identity`, prompt_k8 off: branch 1 cached 273, tokens and state equal to the fresh
+    read); the test now expects both branches to resume the system prompt and checks branch 1 against pass 1 like
+    the later turns (59 -> 58 checks: the fresh comparison of branch 1 is gone; `cache identity` keeps its 43).
   - `cache speed`: the chat/14 TTFT above.
   - `parallel [identity]` (22 checks): 4 different chat prompts at once == each alone (tokens and states); greedy
     and sampled mixed; 2 requests arriving while 4 decode; one cancelled after 5 rounds.
   - `parallel speed [n ..] [nodraft] [code] [tokens=T] [rows=R]`, `parallel rounds [reps]`, `parallel interleave`,
-    `prompt small`: the tables above.
+    `parallel interleave tokens=T [chunk=C] [far=F] [forms=R,..]` (long reads beside a writer per part chunk, with the
+    state after each read; "Bigger chunks in thinner parts"), `prompt small`: the tables above.
 - M8 (`think_tests.cpp`), the server's think cases on the real engine:
   - `think [batch]` (92 checks, 17 s): wrap-up at a budget of 60 (greedy, sampled T 0.7, drafting off == on),
     a 60-id forced run (long wrap-up + call opening, split over rounds), an end token inside the thinking (a turn
@@ -2279,6 +2766,9 @@ between legs, so the legs drift by up to 40 %), tok/s:
 - Prediction field: `engine_predict_tests [lookup] [engine] [wide]` (tests/engine, 12 checks, 20 s): the same tokens
   with and without `RequestSpec::prediction` (greedy, sampled with a fixed seed under `NIBBLER_SPEC=match`), the
   side text's lookup rules, the cache keeps the real tokens; see "Prediction field".
+- Reopened engines: `engine_reopen_tests [graphs] [arena] [plain]` (tests/engine, 18 checks, 52 s):
+  engines opened after the first in one process, through the server's own retry after a start out of memory
+  (`NIBBLER_TEST_OPEN_OOM`), equal the first engine bit for bit; see "Reopened engines".
 
 ## Limits
 

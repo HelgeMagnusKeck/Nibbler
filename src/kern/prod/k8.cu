@@ -3,6 +3,7 @@
 // bf16 (tests), and the load-time quantization of BF16 rows.
 #include "src/kern/prod/k8.h"
 #include "src/kern/prod/k8_core.cuh"
+#include "src/kern/prod/q8g.cuh"
 #include "src/kern/prod/prod_core.cuh"
 #include "src/kern/prod/tile_core.cuh"
 
@@ -367,14 +368,7 @@ cudaError_t tiles8g_s(const K8Matrix& m, const int8_t* q, int ldq, const float* 
     return tiles8g<C, 2, 4, 2, 4, 6>(m, q, ldq, xs, y, ldy, ncap, n_live, st, pdl, gate);
 }
 
-__device__ __forceinline__ float pow2_at_least(float v) {   // smallest 2^e >= v (v > 0), as the gate's emulation
-    const uint32_t b = __float_as_uint(v);
-    if (b >= 0x00800000u && b < 0x7f000000u)   // normal, 2^e below 2^127: the next exponent unless a power of two
-        return b & 0x007fffffu ? __uint_as_float((b & 0x7f800000u) + 0x00800000u) : v;
-    int ex;
-    const float f = frexpf(v, &ex);   // v = f 2^ex, f in [0.5, 1)
-    return ldexpf(1.f, f == 0.5f ? ex - 1 : ex);
-}
+using q8g::pow2_at_least;   // q8g.cuh: the arithmetic shared with the producers that write codes themselves
 
 // One 256-value step of a row in groups of 32 (lanes 4 m .. 4 m + 3 hold group m): p = pow2_at_least(amax / 127) into
 // sj[m] (0 for an all-zero group), the codes in group order into qj. Steps are independent of each other, so a warp
@@ -388,27 +382,10 @@ __device__ __forceinline__ void quant_g32_step(const uint4& vj, int lane, int8_t
     for (int i = 0; i < 4; ++i) a = fmaxf(a, fmaxf(fabsf(lo(w[i])), fabsf(hi(w[i]))));
     a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
     a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
-    const float p = a > 0.f ? pow2_at_least(__fdiv_rn(a, 127.0f)) : 0.f;
+    const float p = q8g::scale(a);
     if ((lane & 3) == 0) sj[lane >> 2] = p;
-    // f / p = f (1 / p), the same rounding of the same exact quotient (1 / p is a power of two, exact while p
-    // is normal): a multiplication per value; p = 0 or subnormal (amax < 2^-119) divides
-    auto pack = [&](auto&& quot) {
-        auto c = [&](float f) -> uint32_t {
-            return static_cast<uint32_t>(max(-127, min(127, __float2int_rn(quot(f))))) & 0xffu;
-        };
-        uint32_t o[2];
-#pragma unroll
-        for (int h = 0; h < 2; ++h)
-            o[h] = c(lo(w[2 * h])) | c(hi(w[2 * h])) << 8 | c(lo(w[2 * h + 1])) << 16 | c(hi(w[2 * h + 1])) << 24;
-        return make_uint2(o[0], o[1]);
-    };
-    uint2 out;
-    if (p >= 1.17549435e-38f) {
-        const float inv = __frcp_rn(p);
-        out = pack([&](float f) { return __fmul_rn(f, inv); });
-    } else {
-        out = pack([&](float f) { return p > 0.f ? __fdiv_rn(f, p) : 0.f; });
-    }
+    const q8g::Coder c(p);
+    const uint2 out = make_uint2(q8g::codes4(c, w[0], w[1]), q8g::codes4(c, w[2], w[3]));
     // natural k = j 256 + 8 lane: step j 4 + lane / 8, group i = (lane / 4) % 2, t = lane % 4 -> 16 t + 8 i
     *reinterpret_cast<uint2*>(qj + (lane >> 3) * 64 + 16 * (lane & 3) + 8 * ((lane >> 2) & 1)) = out;
 }
@@ -800,7 +777,11 @@ cudaError_t prod8a8_rows(const K8Matrix& m, const int8_t* q, int ldq, const floa
 }
 
 // W8A8 groups. Default tiles (k8_tests a8g, README "W8A8 groups"): see prod8g_default_shape.
-int prod8g_default_shape(const K8Matrix& m, int ncap) { return m.M >= 512 && m.chains <= 4 && ncap >= 1024 ? 4 : 1; }
+// 6 (k8tma.cu, lab/k8tma: 7-16 % faster than shape 4 on in_proj and out_proj at 4,096-16,384 rows) for 2 chains.
+int prod8g_default_shape(const K8Matrix& m, int ncap) {
+    if (m.M >= 512 && m.chains == 2 && ncap >= 1024 && prod8g_tma_enabled()) return 6;
+    return m.M >= 512 && m.chains <= 4 && ncap >= 1024 ? 4 : 1;
+}
 
 cudaError_t prod8g(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
                    const int* n_live, cudaStream_t stream, bool pdl, int row0, Prod8Launch L) {
@@ -825,7 +806,7 @@ cudaError_t prod8g(const K8Matrix& m, const int8_t* q, int ldq, const float* xs,
 cudaError_t prod8g_rows(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
                         const int* n_live, cudaStream_t stream, bool pdl, Prod8RowsLaunch L, const RowGate* gate) {
     if (!valid(m) || !q || !xs || !y || ncap < 1 || ldq < m.K || ldq % 16 || ldy < m.M) return cudaErrorInvalidValue;
-    if (L.shape < 0 || L.shape > 5) return cudaErrorInvalidValue;
+    if (L.shape < 0 || L.shape > 6) return cudaErrorInvalidValue;
     if (gate && (ncap <= std::max(L.loop_rows, prodcore::kMaxRows) || !gate->done || !gate->exits || gate->nwords < 1))
         return cudaErrorInvalidValue;   // the gate needs the tiles
     if (ncap <= prodcore::kMaxRows) return prod8g(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl);
@@ -837,7 +818,12 @@ cudaError_t prod8g_rows(const K8Matrix& m, const int8_t* q, int ldq, const float
         }
         return cudaSuccess;
     }
-    const int shape = L.shape ? L.shape : prod8g_default_shape(m, ncap);
+    int shape = L.shape ? L.shape : prod8g_default_shape(m, ncap);
+    if (shape == 6) {   // TMA tiles: no gate (its rows wait for a writer), 2 chains, aligned operands
+        if (!gate && prod8g_tma_ok(m, ncap, q, ldq, xs))
+            return prod8g_tma_rows(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl);
+        shape = m.M >= 512 && m.chains <= 4 && ncap >= 1024 ? 4 : 1;
+    }
     switch (m.chains) {
     case 1: return tiles8g_s<1>(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl, shape, gate);
     case 2: return tiles8g_s<2>(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl, shape, gate);
@@ -853,3 +839,6 @@ cudaError_t prod8_quantize(const uint16_t* bf16, int M, int K, uint8_t* w8, floa
 }
 
 }  // namespace fp4::kern
+
+// Bound probes (src/gpu/probe.h): this file's weight loads and product loops as family "k8" (probe builds only).
+FP4_PROBE_FAMILY("k8")

@@ -387,47 +387,49 @@ __global__ void __launch_bounds__(128) dec_kernel(const MoeJob* jobs, const int*
                 for (int k = 0; k < 4; ++k) wn[k] = ptx::ldw(wp + (4 * g4 + 4 + k) * 512);
                 swn = ptx::ldw(sp + (g4 + 1) * 256);
             }
-            uint4 bv[4][NI];
-            uint32_t sb[4][NI];
+            if (!FP4_PROBE(::fp4::gpu::probe::kNoMath)) {   // bound probe (src/gpu/probe.h): loads kept, maths skipped
+                uint4 bv[4][NI];
+                uint32_t sb[4][NI];
 #pragma unroll
-            for (int k = 0; k < 4; ++k)
+                for (int k = 0; k < 4; ++k)
 #pragma unroll
-                for (int ni = 0; ni < NI; ++ni) {
-                    const int st = 4 * g4 + k;
-                    bv[k][ni] = brow[ni] ? *reinterpret_cast<const uint4*>(brow[ni] + st * 64) : make_uint4(0u, 0u, 0u, 0u);
-                    if constexpr (I8)   // bytes: column 2t half steps 0, 1; column 2t + 1 half steps 0, 1
-                        sb[k][ni] = (hsc[ni][0] ? *reinterpret_cast<const uint16_t*>(hsc[ni][0] + 2 * st) : 0u) |
-                                    (hsc[ni][1] ? static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(hsc[ni][1] + 2 * st)) << 16 : 0u);
-                    else
-                        sb[k][ni] = bsr[ni] ? *reinterpret_cast<const uint16_t*>(bsr[ni] + 2 * st) : 0x7f7fu;
-                }
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const uint32_t s4 = k == 0 ? sw4.x : k == 1 ? sw4.y : k == 2 ? sw4.z : sw4.w;
-                if constexpr (I8) {
-                    uint32_t A0[4], A1[4];
-                    float e[4];
-                    tc_i8(wv[k], s4, lut, A0, A1, e);
-#pragma unroll
-                    for (int ni = 0; ni < NI; ++ni) {   // the mma first, then their scaling (as the prompt kernel)
-                        uint32_t d0[4], d1[4];
-                        mma_i8(d0, A0[0], A0[1], A0[2], A0[3], bv[k][ni].x, bv[k][ni].y);
-                        mma_i8(d1, A1[0], A1[1], A1[2], A1[3], bv[k][ni].z, bv[k][ni].w);
-                        acc_i8(cur[ni], d0, e[0], e[1], sbyte(sb[k][ni], 0), sbyte(sb[k][ni], 2));
-                        acc_i8(cur[ni], d1, e[2], e[3], sbyte(sb[k][ni], 1), sbyte(sb[k][ni], 3));
+                    for (int ni = 0; ni < NI; ++ni) {
+                        const int st = 4 * g4 + k;
+                        bv[k][ni] = brow[ni] ? *reinterpret_cast<const uint4*>(brow[ni] + st * 64) : make_uint4(0u, 0u, 0u, 0u);
+                        if constexpr (I8)   // bytes: column 2t half steps 0, 1; column 2t + 1 half steps 0, 1
+                            sb[k][ni] = (hsc[ni][0] ? *reinterpret_cast<const uint16_t*>(hsc[ni][0] + 2 * st) : 0u) |
+                                        (hsc[ni][1] ? static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(hsc[ni][1] + 2 * st)) << 16 : 0u);
+                        else
+                            sb[k][ni] = bsr[ni] ? *reinterpret_cast<const uint16_t*>(bsr[ni] + 2 * st) : 0x7f7fu;
                     }
-                    continue;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t s4 = k == 0 ? sw4.x : k == 1 ? sw4.y : k == 2 ? sw4.z : sw4.w;
+                    if constexpr (I8) {
+                        uint32_t A0[4], A1[4];
+                        float e[4];
+                        tc_i8(wv[k], s4, lut, A0, A1, e);
+#pragma unroll
+                        for (int ni = 0; ni < NI; ++ni) {   // the mma first, then their scaling (as the prompt kernel)
+                            uint32_t d0[4], d1[4];
+                            mma_i8(d0, A0[0], A0[1], A0[2], A0[3], bv[k][ni].x, bv[k][ni].y);
+                            mma_i8(d1, A1[0], A1[1], A1[2], A1[3], bv[k][ni].z, bv[k][ni].w);
+                            acc_i8(cur[ni], d0, e[0], e[1], sbyte(sb[k][ni], 0), sbyte(sb[k][ni], 2));
+                            acc_i8(cur[ni], d1, e[2], e[3], sbyte(sb[k][ni], 1), sbyte(sb[k][ni], 3));
+                        }
+                        continue;
+                    }
+                    uint32_t r01, r23, sa, A0[4], A1[4];
+                    wscale(s4, t, r01, r23, sa);
+                    tc8(wv[k].x, lut[r01 & 0xffu], A0[0], A0[2]);
+                    tc8(wv[k].y, lut[r23 & 0xffu], A0[1], A0[3]);
+                    tc8(wv[k].z, lut[r01 >> 8], A1[0], A1[2]);
+                    tc8(wv[k].w, lut[r23 >> 8], A1[1], A1[3]);
+#pragma unroll
+                    for (int ni = 0; ni < NI; ++ni) mma8<0, 0>(cur[ni], A0[0], A0[1], A0[2], A0[3], bv[k][ni].x, bv[k][ni].y, sa, sb[k][ni]);
+#pragma unroll
+                    for (int ni = 0; ni < NI; ++ni) mma8<1, 1>(cur[ni], A1[0], A1[1], A1[2], A1[3], bv[k][ni].z, bv[k][ni].w, sa, sb[k][ni]);
                 }
-                uint32_t r01, r23, sa, A0[4], A1[4];
-                wscale(s4, t, r01, r23, sa);
-                tc8(wv[k].x, lut[r01 & 0xffu], A0[0], A0[2]);
-                tc8(wv[k].y, lut[r23 & 0xffu], A0[1], A0[3]);
-                tc8(wv[k].z, lut[r01 >> 8], A1[0], A1[2]);
-                tc8(wv[k].w, lut[r23 >> 8], A1[1], A1[3]);
-#pragma unroll
-                for (int ni = 0; ni < NI; ++ni) mma8<0, 0>(cur[ni], A0[0], A0[1], A0[2], A0[3], bv[k][ni].x, bv[k][ni].y, sa, sb[k][ni]);
-#pragma unroll
-                for (int ni = 0; ni < NI; ++ni) mma8<1, 1>(cur[ni], A1[0], A1[1], A1[2], A1[3], bv[k][ni].z, bv[k][ni].w, sa, sb[k][ni]);
             }
 #pragma unroll
             for (int k = 0; k < 4; ++k) wv[k] = wn[k];

@@ -10,7 +10,8 @@
 // pass-1 screen (high plane, its eps) on the same rows. Also: how far a held-out row lies from the span of the other
 // half of the rows (would a low-rank split of x tighten the bound?). Result and conclusion: README "Lighter screen".
 //   head2_study      (8 s on the CPU; reads lm_head from the checkpoint and H64.npy)
-//   head2_study approx [rows.f32 [stride]]   the approximate screen (no bound): recall of the top C, mass lost
+//   head2_study approx [rows.f32 [stride]]   the approximate screen (no bound): recall of the top C, mass lost, for
+//     the NVFP4 copy and 3- and 2-bit copies (README "Approximate head", "Screen in 2 or 3 bits"; 11,654 rows ~30 min)
 #include "src/kern/head/head2.h"
 #include "tests/kern/prod/kt.h"
 
@@ -103,13 +104,48 @@ struct Stat {
     }
 };
 
+// Uniform symmetric b-bit copy of a group of g (README "Approximate head", lever 4): levels (k - (L - 1) / 2) d,
+// k = 0..L - 1, L = 2^b; d least SSE over a sweep of 64, rounded to the scale's format: g = 32 an f16 per group, g = 16
+// an E4M3 per group times one f32 scale2b = amax / (((L - 1) / 2) * 448) (as NVFP4 stores its scales).
+float e4m3_round(float t) {
+    int b0 = int(std::lower_bound(g_e4.begin(), g_e4.end(), t) - g_e4.begin());
+    if (b0 > 0x7E) b0 = 0x7E;
+    else if (b0 > 0 && t - g_e4[b0 - 1] <= g_e4[b0] - t) --b0;
+    return g_e4[b0];
+}
+// wt (optional): per-value weights of the squared error (activation-aware: the mean x_i^2 of real rows)
+void qb_block(const float* x, int bits, int g, float scale2b, float* q, const float* wt = nullptr) {
+    const int L = 1 << bits;
+    const float half = 0.5f * (L - 1);
+    float a = 0.f;
+    for (int j = 0; j < g; ++j) a = std::fmax(a, std::fabs(x[j]));
+    float bd = 0.f, be = INFINITY;
+    for (int s = 0; a > 0.f && s < 64; ++s) {
+        const float t = a / half * (0.25f + 0.75f * s / 63.f);
+        const float d = g == 32 ? kt::f16_round(t) : e4m3_round(t / scale2b) * scale2b;
+        if (!(d > 0.f)) continue;
+        float err = 0.f;
+        for (int j = 0; j < g; ++j) {
+            const int k = std::max(0, std::min(L - 1, int(std::floor(x[j] / d + half + 0.5f))));
+            const float dd = x[j] - (k - half) * d;
+            err += (wt ? wt[j] : 1.f) * dd * dd;
+        }
+        if (err < be) be = err, bd = d;
+    }
+    for (int j = 0; j < g; ++j) {
+        const int k = bd > 0.f ? std::max(0, std::min(L - 1, int(std::floor(x[j] / bd + half + 0.5f)))) : 0;
+        q[j] = bd > 0.f ? (k - half) * bd : 0.f;
+    }
+}
+
 // ---- head2_study approx [rows.f32 [stride]]: the APPROXIMATE screen (README "Approximate head"). No bound: per row
-// the C ids with the largest NVFP4 score y_v (value desc, id asc) are rescored exactly; the result differs from today
-// only if an id of the exact top-K is not among them. Rows: the 34 real h of spec 07, plus optionally f32 rows
-// [n][2048] from a file (every stride-th), all rounded to f16 as head2 does. For C = 32, 64, 128, 256: rows whose
-// exact argmax / exact top-20 lies among the C, and the probability mass lost: of the full softmax (T = 1) outside
-// the C, and of the default sampler (T = 1, top-k 20, top-p 0.95): total-variation distance between the sampler on
-// the C (their exact values) and on the exact row.
+// the C ids with the largest screen score y_v (value desc, id asc) are rescored exactly; the result differs from the
+// exact head only if an id of the exact top-K is not among them. Rows: the 34 real h of spec 07, plus optionally f32
+// rows [n][2048] from a file (every stride-th), all rounded to f16 as head2 does. Screen copies (all in one pass):
+// NVFP4 (served, 4.5 bits per weight), 3-bit and 2-bit uniform per 32 (f16 scale) or per 16 (E4M3 scale), 3.5 / 2.5
+// bits per weight. Per copy and C: rows whose exact argmax / exact top-20 lies among the C, and the probability mass
+// lost: of the full softmax (T = 1) outside the C, and of the default sampler (T = 1, top-k 20, top-p 0.95): total-
+// variation distance between the sampler on the C (their exact values) and on the exact row.
 int approx_main(int argc, char** argv) {
     std::vector<uint16_t> W;
     {
@@ -144,10 +180,35 @@ int approx_main(int argc, char** argv) {
     float amax = 0.f;
     for (uint16_t b : W) amax = std::fmax(amax, std::fabs(kt::bf16_to_f(b)));
     const float scale2 = amax / (6.f * 448.f);
-    // per id: the two-plane codes (int16) and scale; the NVFP4 copy as f16 values / scale2 (exact: e2m1 x e4m3)
+    // calibration from the 34 real rows of spec 07 only (held out from the gate rows): wx[i] = mean x_i^2 (the
+    // activation-aware weights of the error), S = the 64 dims of largest wx (kept as exact values in the "o64" forms:
+    // 64 B per id more as int8)
+    std::vector<float> wx(H, 0.f);
+    for (int j = 0; j < R; ++j)
+        for (int i = 0; i < H; ++i) wx[i] += x[size_t(j) * H + i] * x[size_t(j) * H + i] / R;
+    std::vector<char> inS(H, 0);
+    {
+        std::vector<int> ord(H);
+        for (int i = 0; i < H; ++i) ord[i] = i;
+        std::sort(ord.begin(), ord.end(), [&](int a, int b) { return wx[a] > wx[b]; });
+        double top = 0, all = 0;
+        for (int i = 0; i < H; ++i) all += wx[ord[i]], top += i < 64 ? wx[ord[i]] : 0.0;
+        for (int i = 0; i < 64; ++i) inS[ord[i]] = 1;
+        std::printf("INFO the 64 largest dims of the 34 real rows hold %.1f %% of sum x^2\n", 100.0 * top / all);
+    }
+    constexpr int NF = 7;
+    const char* fname[NF] = {"NVFP4 g16 (4.5 b/w)", "3-bit g16 (3.5 b/w)", "2-bit g16 (2.5 b/w)", "2-bit g16 + o64",
+                             "2-bit g16 aw (error weighted by x^2)", "2-bit g16 aw + o64", "3-bit g16 aw"};
+    const int fbits[NF] = {4, 3, 2, 2, 2, 2, 3}, fg[NF] = {16, 16, 16, 16, 16, 16, 16};
+    const bool fo[NF] = {false, false, false, true, false, true, false}, faw[NF] = {false, false, false, false, true, true, true};
+    // per id: the two-plane codes (int16) and scale; each screen copy as f16 values / scale2 (exact enough: the
+    // copies' values are a few significant bits times a scale)
     std::vector<int16_t> qc(size_t(V) * H);
     std::vector<float> qs(V);
-    std::vector<uint16_t> fq(size_t(V) * H);
+    std::vector<uint16_t> fq[NF];
+    for (auto& f : fq) f.resize(size_t(V) * H);
+    std::vector<double> enorm[NF];
+    for (auto& e : enorm) e.resize(V);
     kt::parallel_for(V / 16, [&](int T) {
         std::vector<float> w(H), s(H);
         for (int r16 = 0; r16 < 16; ++r16) {
@@ -160,23 +221,43 @@ int approx_main(int argc, char** argv) {
                 qc[size_t(v) * H + i] = int16_t(256 * (hi[i] - 128) + (lo[i] - 128));
                 w[i] = kt::bf16_to_f(W[size_t(v) * H + i]);
             }
-            for (int b = 0; b < H; b += 16) nvfp4_block(&w[b], scale2, &s[b]);
-            for (int i = 0; i < H; ++i) fq[size_t(v) * H + i] = kt::f_to_f16(s[i] / scale2);
+            for (int f = 0; f < NF; ++f) {
+                if (f == 0)
+                    for (int b = 0; b < H; b += 16) nvfp4_block(&w[b], scale2, &s[b]);
+                else {
+                    const float s2b = amax / (0.5f * ((1 << fbits[f]) - 1) * 448.f);
+                    for (int b = 0; b < H; b += fg[f]) qb_block(&w[b], fbits[f], fg[f], s2b, &s[b], faw[f] ? &wx[b] : nullptr);
+                }
+                if (fo[f])
+                    for (int i = 0; i < H; ++i) s[i] = inS[i] ? w[i] : s[i];
+                double e2 = 0;
+                for (int i = 0; i < H; ++i) {
+                    fq[f][size_t(v) * H + i] = kt::f_to_f16(s[i] / scale2);
+                    const double e = double(w[i]) - s[i];
+                    e2 += e * e;
+                }
+                enorm[f][v] = std::sqrt(e2);
+            }
         }
     });
     W.clear();
     W.shrink_to_fit();
-    const int Cs[] = {32, 64, 128, 256};
-    constexpr int NCs = 4, KT = 20;
+    for (int f = 0; f < NF; ++f) {
+        std::vector<double> e = enorm[f];
+        std::sort(e.begin(), e.end());
+        std::printf("INFO %s: ||w - s||_2 per id median %.4g p99 %.4g max %.4g\n", fname[f], e[V / 2], e[V * 99 / 100], e[V - 1]);
+    }
+    const int Cs[] = {64, 128, 256, 480, 1024};
+    constexpr int NCs = 5, KT = 20;
     struct Acc {
         long long arg = 0, t20 = 0, miss20 = 0;
         double mass = 0, mass_max = 0, tv = 0, tv_max = 0;
         std::vector<double> masses;
-    } acc[NCs];
-    std::vector<int> rank_arg;   // rank of the exact argmax in the screen's order
-    std::vector<int> rank_20;    // the largest rank among the exact top-20
-    constexpr int B = 32;        // rows per batch
-    std::vector<float> z(size_t(B) * V), y(size_t(B) * V);
+    } acc[NF][NCs];
+    std::vector<int> rank_arg[NF];   // rank of the exact argmax in the screen's order
+    std::vector<int> rank_20[NF];    // the largest rank among the exact top-20
+    constexpr int B = 16;            // rows per batch
+    std::vector<float> z(size_t(B) * V), y(size_t(NF) * B * V);
     std::vector<float> xt(size_t(H) * B), lut(65536);
     for (int u = 0; u < 65536; ++u) lut[u] = kt::f16_to_f(uint16_t(u));
     for (int r0 = 0; r0 < NR; r0 += B) {
@@ -187,26 +268,36 @@ int approx_main(int argc, char** argv) {
         kt::parallel_for(V / 16, [&](int T) {
             for (int r16 = 0; r16 < 16; ++r16) {
                 const int v = T * 16 + r16;
-                double zz[B] = {}, yy[B] = {};
+                double zz[B] = {}, yy[NF][B] = {};
                 const int16_t* qr = &qc[size_t(v) * H];
-                const uint16_t* fr = &fq[size_t(v) * H];
                 for (int i = 0; i < H; ++i) {
-                    const double qi = qr[i], fi = lut[fr[i]];
+                    const double qi = qr[i];
                     const float* xc = &xt[size_t(i) * B];
-                    for (int j = 0; j < B; ++j) zz[j] += qi * xc[j], yy[j] += fi * xc[j];
+                    for (int j = 0; j < B; ++j) zz[j] += qi * xc[j];
                 }
-                for (int j = 0; j < nb; ++j)
-                    z[size_t(j) * V + v] = float(zz[j] * qs[v]), y[size_t(j) * V + v] = float(yy[j] * scale2);
+                for (int f = 0; f < NF; ++f) {
+                    const uint16_t* fr = &fq[f][size_t(v) * H];
+                    for (int i = 0; i < H; ++i) {
+                        const double fi = lut[fr[i]];
+                        const float* xc = &xt[size_t(i) * B];
+                        for (int j = 0; j < B; ++j) yy[f][j] += fi * xc[j];
+                    }
+                }
+                for (int j = 0; j < nb; ++j) {
+                    z[size_t(j) * V + v] = float(zz[j] * qs[v]);
+                    for (int f = 0; f < NF; ++f) y[(size_t(f) * B + j) * V + v] = float(yy[f][j] * scale2);
+                }
             }
         });
         struct RowRes {
             int rank_arg = 0, rank20 = 0, argin[NCs] = {}, miss[NCs] = {};
             double mass[NCs] = {}, tv[NCs] = {};
         };
-        std::vector<RowRes> res(nb);
-        kt::parallel_for(nb, [&](int j) {
+        std::vector<RowRes> res(size_t(NF) * nb);
+        kt::parallel_for(NF * nb, [&](int jf) {
+            const int j = jf % nb, f = jf / nb;
             const float* zr = &z[size_t(j) * V];
-            const float* yr = &y[size_t(j) * V];
+            const float* yr = &y[(size_t(f) * B + j) * V];
             auto by = [](const float* a) { return [a](int p, int q) { return a[p] > a[q] || (a[p] == a[q] && p < q); }; };
             std::vector<int> iy(V), iz;
             for (int v = 0; v < V; ++v) iy[v] = v;
@@ -234,7 +325,7 @@ int approx_main(int argc, char** argv) {
                 return out;
             };
             const auto pe = sampler(std::vector<int>(iz.begin(), iz.begin() + KT));
-            RowRes& o = res[j];
+            RowRes& o = res[jf];
             o.rank_arg = rk[iz[0]];
             for (int i = 0; i < KT; ++i) o.rank20 = std::max(o.rank20, rk[iz[i]]);
             for (int c = 0; c < NCs; ++c) {
@@ -248,46 +339,52 @@ int approx_main(int argc, char** argv) {
                 double tv = 0;
                 for (const auto& e : pe) {
                     double q = 0;
-                    for (const auto& f : pa) q = f.first == e.first ? f.second : q;
+                    for (const auto& g : pa) q = g.first == e.first ? g.second : q;
                     tv += std::fabs(e.second - q);
                 }
-                for (const auto& f : pa) {
+                for (const auto& g : pa) {
                     bool found = false;
-                    for (const auto& e : pe) found = found || e.first == f.first;
-                    if (!found) tv += f.second;
+                    for (const auto& e : pe) found = found || e.first == g.first;
+                    if (!found) tv += g.second;
                 }
                 o.tv[c] = 0.5 * tv;
                 o.argin[c] = o.rank_arg < C;
                 for (int i = 0; i < KT; ++i) o.miss[c] += rk[iz[i]] >= C;
             }
         });
-        for (const RowRes& o : res) {
-            rank_arg.push_back(o.rank_arg), rank_20.push_back(o.rank20);
-            for (int c = 0; c < NCs; ++c) {
-                acc[c].arg += o.argin[c], acc[c].t20 += o.miss[c] == 0, acc[c].miss20 += o.miss[c];
-                acc[c].mass += o.mass[c], acc[c].mass_max = std::max(acc[c].mass_max, o.mass[c]), acc[c].masses.push_back(o.mass[c]);
-                acc[c].tv += o.tv[c], acc[c].tv_max = std::max(acc[c].tv_max, o.tv[c]);
+        for (int f = 0; f < NF; ++f)
+            for (int j = 0; j < nb; ++j) {
+                const RowRes& o = res[size_t(f) * nb + j];
+                rank_arg[f].push_back(o.rank_arg), rank_20[f].push_back(o.rank20);
+                for (int c = 0; c < NCs; ++c) {
+                    Acc& a = acc[f][c];
+                    a.arg += o.argin[c], a.t20 += o.miss[c] == 0, a.miss20 += o.miss[c];
+                    a.mass += o.mass[c], a.mass_max = std::max(a.mass_max, o.mass[c]), a.masses.push_back(o.mass[c]);
+                    a.tv += o.tv[c], a.tv_max = std::max(a.tv_max, o.tv[c]);
+                }
             }
-        }
         std::fprintf(stderr, "\r%d / %d rows", r0 + nb, NR);
     }
     std::fprintf(stderr, "\n");
-    std::printf("C     argmax in C        exact top-20 all in C   top-20 ids missed  softmax mass outside C: mean / p99 / max"
-                "   sampler TV (T1 k20 p.95): mean / max\n");
-    for (int c = 0; c < NCs; ++c) {
-        std::vector<double> m = acc[c].masses;
-        std::sort(m.begin(), m.end());
-        std::printf("%-4d  %6lld / %-6d %7.4f %%  %6lld / %-6d %7.3f %%  %8lld         %.3e / %.3e / %.3e        %.3e / %.3e\n",
-                    Cs[c], acc[c].arg, NR, 100.0 * acc[c].arg / NR, acc[c].t20, NR, 100.0 * acc[c].t20 / NR, acc[c].miss20,
-                    acc[c].mass / NR, m[std::min<size_t>(m.size() - 1, m.size() * 99 / 100)], acc[c].mass_max, acc[c].tv / NR,
-                    acc[c].tv_max);
-    }
-    std::sort(rank_arg.begin(), rank_arg.end()), std::sort(rank_20.begin(), rank_20.end());
     auto q = [](const std::vector<int>& v, double p) { return v[std::min<size_t>(v.size() - 1, size_t(v.size() * p))]; };
-    std::printf("rank of the exact argmax in the NVFP4 order: median %d p99 %d p99.9 %d max %d\n", q(rank_arg, .5), q(rank_arg, .99),
-                q(rank_arg, .999), rank_arg.back());
-    std::printf("largest rank of the exact top-20:            median %d p99 %d p99.9 %d max %d\n", q(rank_20, .5), q(rank_20, .99),
-                q(rank_20, .999), rank_20.back());
+    for (int f = 0; f < NF; ++f) {
+        std::printf("== %s\n", fname[f]);
+        std::printf("C     argmax in C        exact top-20 all in C   top-20 ids missed  softmax mass outside C: mean / p99 / max"
+                    "   sampler TV (T1 k20 p.95): mean / max\n");
+        for (int c = 0; c < NCs; ++c) {
+            const Acc& a = acc[f][c];
+            std::vector<double> m = a.masses;
+            std::sort(m.begin(), m.end());
+            std::printf("%-4d  %6lld / %-6d %7.4f %%  %6lld / %-6d %7.3f %%  %8lld         %.3e / %.3e / %.3e        %.3e / %.3e\n",
+                        Cs[c], a.arg, NR, 100.0 * a.arg / NR, a.t20, NR, 100.0 * a.t20 / NR, a.miss20, a.mass / NR,
+                        m[std::min<size_t>(m.size() - 1, m.size() * 99 / 100)], a.mass_max, a.tv / NR, a.tv_max);
+        }
+        std::sort(rank_arg[f].begin(), rank_arg[f].end()), std::sort(rank_20[f].begin(), rank_20[f].end());
+        std::printf("rank of the exact argmax in the screen order: median %d p99 %d p99.9 %d max %d\n", q(rank_arg[f], .5),
+                    q(rank_arg[f], .99), q(rank_arg[f], .999), rank_arg[f].back());
+        std::printf("largest rank of the exact top-20:             median %d p99 %d p99.9 %d max %d\n", q(rank_20[f], .5),
+                    q(rank_20[f], .99), q(rank_20[f], .999), rank_20[f].back());
+    }
     return 0;
 }
 }  // namespace

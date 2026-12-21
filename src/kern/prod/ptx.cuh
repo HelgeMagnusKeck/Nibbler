@@ -4,6 +4,8 @@
 #pragma once
 #include <cstdint>
 
+#include "src/gpu/probe.cuh"
+
 namespace fp4::kern::ptx {
 
 // D = A(16x16) * B(16x8) + D, f32 accumulate. a: rows g / g+8, K 2t..2t+1 (a0, a1) and 8+2t..9+2t (a2, a3);
@@ -53,6 +55,13 @@ __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
 
 // Weight stream: 16 bytes read once, kept out of L1 so the activations stay there (lab/stream "Loads").
 __device__ __forceinline__ uint4 ldw(const void* p) {
+#ifdef NIBBLER_PROBE
+    if (FP4_PROBE(::fp4::gpu::probe::kNoLoad)) {   // no memory access; values vary with the address (no ties)
+        const uint32_t h = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p) >> 4) * 0x9E3779B1u;
+        return make_uint4(h & 0x3F3F3F3Fu, (h ^ 0x2a13350bu) & 0x3F3F3F3Fu, (h * 3u) & 0x3F3F3F3Fu, (h ^ 0x21093a15u) & 0x3F3F3F3Fu);
+    }
+    if (FP4_PROBE(::fp4::gpu::probe::kL2W)) p = ::fp4::gpu::probe::l2w(p);
+#endif
     uint4 r;
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)

@@ -206,6 +206,26 @@ try {
     . ([scriptblock]::Create($fn.Extent.Text))
     Expect (Has (Get-PlanArguments ([ordered]@{ ctx = 196608; slots = 8; w4 = $false }) 'C:\m') ' --no-w4') 'w4 false gives --plan --no-w4'
     Expect (-not (Has (Get-PlanArguments ([ordered]@{ ctx = 196608; slots = 8 }) 'C:\m') '--no-w4')) 'absent: no --no-w4'
+
+    # ---- G: the kernel forms' switches (2026-12-21) ----------------------------------------------------------------
+    Write-Host 'G: the kernel forms'' switches in settings.json and on the command line'
+    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly')
+    Expect ($s.Code -eq 0 -and -not ($s.Text -match '--(no-)?(k8-tma|qfuse|pick-parts)|--hc2-level|--sel8')) "absent: none of them, the server's defaults: $($s.Text)"
+    $j = Settings $A
+    foreach ($kv in @(@('k8Tma', $false), @('qfuse', $false), @('hc2Level', 2), @('sel8', 'v1'), @('pickParts', $false))) {
+        $j | Add-Member -NotePropertyName $kv[0] -NotePropertyValue $kv[1] -Force
+    }
+    [IO.File]::WriteAllText((Join-Path $A 'settings.json'), ($j | ConvertTo-Json))
+    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly')
+    Expect ($s.Code -eq 0 -and (Has $s.Text ' --no-k8-tma --no-qfuse --hc2-level 2 --sel8 v1 --no-pick-parts ')) "false / 2 / v1 turn them off, in the Linux script's order: $($s.Text)"
+    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-K8Tma', '-Qfuse', '-Hc2Level', '3', '-Sel8', 'v3', '-PickParts')
+    Expect ($s.Code -eq 0 -and (Has $s.Text ' --k8-tma --qfuse --hc2-level 3 --sel8 v3 --pick-parts ')) "the command line wins over settings.json: $($s.Text)"
+    foreach ($kv in @(@('k8Tma', $true), @('qfuse', $true), @('hc2Level', 3), @('sel8', 'v3'), @('pickParts', $true))) {
+        $j | Add-Member -NotePropertyName $kv[0] -NotePropertyValue $kv[1] -Force
+    }
+    [IO.File]::WriteAllText((Join-Path $A 'settings.json'), ($j | ConvertTo-Json))
+    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-NoK8Tma', '-NoPickParts')
+    Expect ($s.Code -eq 0 -and (Has $s.Text ' --no-k8-tma --qfuse --hc2-level 3 --sel8 v3 --no-pick-parts ')) "true says on; -NoK8Tma / -NoPickParts win over true: $($s.Text)"
 } finally {
     $listener.Stop(); $server.Dispose()
 }

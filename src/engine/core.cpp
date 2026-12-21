@@ -259,7 +259,9 @@ kern::ProdMatrix bf16_matrix(const void* w, int M, int K) {
 }
 
 // NIBBLER_DRAFT_VOCAB=N: the drafter screens only N hot ids (src/kern/draft README "Hot vocabulary"); 0: all ids;
-// unset: kDraftVocabDefault (2026-12-09: 128K keeps code AL unchanged and covers other languages better than 96K).
+// unset: kDraftVocabDefault (2026-12-09: 128K keeps code AL unchanged and covers other languages better than 96K;
+// 2026-12-21, with the order from the model's own output, 96K still showed no round time gain that paid for its lost
+// drafts: src/kern/draft README "Hot ids from the model's own output").
 constexpr int kDraftVocabDefault = 131072;
 constexpr int kHeadApproxDefault = 128;
 int draft_vocab_env() {
@@ -306,12 +308,27 @@ struct ForkEvents {
     }
 };
 
+// Test only (tests/engine reopen_tests, README "Reopened engines"): NIBBLER_TEST_OPEN_OOM=arena|graphs makes the next
+// start fail there with an out-of-memory, as a full share would, and clears the variable, so the server's retry
+// (engine.cpp) opens a second engine in the process. One getenv per start; unset, nothing changes.
+bool test_open_oom(std::string_view at) {
+    const char* e = std::getenv("NIBBLER_TEST_OPEN_OOM");
+    if (!e || at != e) return false;
+#ifdef _WIN32
+    _putenv_s("NIBBLER_TEST_OPEN_OOM", "");
+#else
+    unsetenv("NIBBLER_TEST_OPEN_OOM");
+#endif
+    return true;
+}
+
 }  // namespace
 
 // The longest a prompt chunk's graph may take before the engine calls it hung (Impl::launch).
 constexpr double kChunkTimeoutMs = 120000.0;
 
 struct Core::Impl {
+    ~Impl();
     CoreOptions opt;
     gpu::DeviceInfo dev;
     std::unique_ptr<gpu::Arena> arena;
@@ -440,6 +457,9 @@ struct Core::Impl {
     // per 32 values (k8.h prod8g, the default: QS / cqs [rows][128]); NIBBLER_A8_GROUP=row: one scale per row
     // (prod8a8, QS / cqs [2 rows]).
     bool a8 = false, a8_out = true, a8_gate = true, a8_shared = false, a8g = true;
+    // prompt_qfuse (CoreOptions::prompt_qfuse, docs/LEVERS.md 26): with a8g, gdn::chunk / chunk_wy and qsa::prompt write
+    // out_proj's / o_proj's input as cq8 / cqs themselves (gdn::Layer::q8, qsa::Layer::q8), no quantization pass
+    bool qfuse = true, qfuse_gdn = true, qfuse_attn = true;   // NIBBLER_QFUSE=gdn / attn: only that producer (tests)
     int8_t *Q8 = nullptr, *cq8 = nullptr;
     float *QS = nullptr, *cqs = nullptr;
     float *ple_K = nullptr, *ple_V = nullptr, *ring = nullptr;
@@ -603,6 +623,7 @@ struct Core::Impl {
     // chunk read in parts, the position beyond which single-layer parts fall back to the next smaller bucket
     int part_l[kChunkBucketCount]{}, part_n[kChunkBucketCount]{};
     int part_rows = 0, part_far = kPartFarPos;
+    int part_force = 0;   // Core::set_part_chunk (measurement only): 0, or the part chunk's rows
     gpu::Graph g_flush;                       // the lazy GDN commit's flush: 30 window kernels on FlushControl
     // wide copy rounds (CoreOptions::wide, core.h kMaxWide): one-slot decode windows of 64 / 128 rows, without and with
     // the drafter block for that slot
@@ -642,9 +663,11 @@ struct Core::Impl {
     std::vector<SnapshotInfo> snap_info;
 
     // host tier (CoreOptions::host_cache_gib; README "Host tier"): host_n blocks of page_b bytes in pinned mapped
-    // Windows RAM, copies on copy_stream after host_main (the main stream's work so far), fences as events in order
+    // Windows RAM (with Key16 each block's copy of the ikey16 block too, behind them), copies on copy_stream after
+    // host_main (the main stream's work so far), fences as events in order
     double host_gib = 0;
     uint8_t* host_pool = nullptr;
+    uint8_t* host_k16 = nullptr;              // Key16: each block's copy of its page's ikey16 block (host_n x kK16Page)
     int host_n = 0;
     gpu::Stream copy_stream;
     cudaEvent_t host_main = nullptr;
@@ -882,8 +905,11 @@ Result<load::LoadPlan> Core::Impl::configure() {
         r16_asked = e && std::string_view(e) == "1";
     }
     prompt_r16 = prompt_k8 && r16_asked;
-    if (opt.prompt_hc2 >= 0) hc2_asked = opt.prompt_hc2 > 0 ? hc::kHc2Level : 0;
-    else if (const char* e = std::getenv("NIBBLER_PROMPT_HC2"); e && *e) {
+    if (opt.prompt_hc2 >= 0) {   // 1: kHc2Level; 2..kHc2Level: that level (the server's --hc2-level)
+        if (opt.prompt_hc2 > hc::kHc2Level)
+            return fail("prompt_hc2: level {} (0, 1, or a level up to {})", opt.prompt_hc2, hc::kHc2Level);
+        hc2_asked = opt.prompt_hc2 == 1 ? hc::kHc2Level : opt.prompt_hc2;
+    } else if (const char* e = std::getenv("NIBBLER_PROMPT_HC2"); e && *e) {
         const int lvl = std::atoi(e);
         if (lvl < 0 || lvl > hc::kHc2Level) return fail("NIBBLER_PROMPT_HC2: {} (0, 1, or a level up to {})", e, hc::kHc2Level);
         hc2_asked = lvl == 1 ? hc::kHc2Level : lvl;
@@ -906,6 +932,21 @@ Result<load::LoadPlan> Core::Impl::configure() {
     // the shared expert on W8A8 too (src/kern/moe): +1.5 % per MoE block in prompt chunks, +2-3 us per layer in
     // decode rounds of 1-4 rows (two more small kernels), so off unless NIBBLER_A8_SHARED=1 (src/kern/prod README)
     if (const char* e = std::getenv("NIBBLER_A8_GROUP"); e && std::string_view(e) == "row") a8g = false;
+    if (const char* e = std::getenv("NIBBLER_QFUSE"); e && *e) {   // (gdn / attn also apply with CoreOptions::prompt_qfuse)
+        const std::string_view qv(e);
+        if (qv != "0" && qv != "1" && qv != "gdn" && qv != "attn") return fail("NIBBLER_QFUSE: {} (0, 1, gdn, attn)", e);
+        qfuse = qv != "0", qfuse_gdn = qv != "attn", qfuse_attn = qv != "gdn";
+    }
+    if (opt.prompt_qfuse >= 0) qfuse = opt.prompt_qfuse > 0;
+    qfuse = qfuse && a8 && a8g && a8_out;
+    // The kernel forms of lever 23, 31 and 32 (CoreOptions::k8_tma, sel8, pick_parts): process-wide, set before any
+    // graph is captured; -1 leaves each to its variable
+    if (opt.k8_tma >= 0) kern::prod8g_tma_select(opt.k8_tma);
+    if (opt.sel8 >= 0) {
+        if (opt.sel8 > 1) return fail("sel8: form {} (0 v3, 1 v1)", opt.sel8);
+        qsa::set_sel8_form(opt.sel8);
+    }
+    if (opt.pick_parts >= 0) qsa::set_pick_parts(opt.pick_parts ? -1 : 0);
     // (the shared expert's W8A8 has the row form only)
     if (const char* e = std::getenv("NIBBLER_A8_SHARED"); e && std::string_view(e) == "1") a8_shared = a8 && !a8g;
     // y as f16 halves the routed y of the MoE prompt scratch (256 MiB at 8,192 rows). The gate's stage-1 runs
@@ -1084,6 +1125,7 @@ Result<void> Core::Impl::init() {
     step("plan");
     const size_t weights = plan->device_bytes();
     const size_t mine = block_mine;
+    if (test_open_oom("arena")) return fail("out of memory (NIBBLER_TEST_OPEN_OOM=arena, a test)");
     auto a = gpu::Arena::create(weights + mine + (16ull << 20));
     if (!a) return std::unexpected(a.error());   // its messages are for people (the share too small): no prefix
     arena = std::move(*a);
@@ -1122,10 +1164,16 @@ Result<void> Core::Impl::init() {
         qdump_rows = opt.max_context / 64;
         for (float*& qd : qdump) {
             FP4_CUDA(cudaMalloc(reinterpret_cast<void**>(&qd), static_cast<size_t>(qdump_rows) * 512 * 4));
-            FP4_CUDA(cudaMemset(qd, 0, static_cast<size_t>(qdump_rows) * 512 * 4));
+            FP4_CUDA(cudaMemsetAsync(qd, 0, static_cast<size_t>(qdump_rows) * 512 * 4, stream.get()));
         }
         std::fprintf(stderr, "NIBBLER_DUMP_QSA: index queries of every 64th position, layers 0, 4, 8, dump to %s\n", e);
     }
+
+    // What the start queued on the legacy stream (kern::moe_scratch's cudaMemset of its arrival counter; layout's and
+    // hess_init's zeroing runs on the engine's stream since the audit) and on the engine's stream: done before the
+    // graphs are captured. The engine's streams are non-blocking and never wait for the legacy stream (README "Weights
+    // written behind the engine's back", "Host writes and stream order (audit)").
+    FP4_CUDA(cudaDeviceSynchronize());
 
     // the chunks' PLE gather branch (README "PLE gather beside layer 0"): a stream and two events the captures fork
     // and join through; the graphs hold only the edges
@@ -1172,6 +1220,8 @@ Result<void> Core::Impl::init() {
 
     // graphs (design F3): one per bucket and form, built and uploaded once
     const auto tg = Clock::now();
+    if (test_open_oom("graphs"))
+        return graph_fail("capturing the 1-row round", Error{"out of memory (NIBBLER_TEST_OPEN_OOM=graphs, a test)"});
     size_t nodes_body = 0, nodes_full = 0, nodes_draft = 0, nodes_chunk = 0;
     for (int b = 0; b < kBucketCount; ++b) {
         auto g = gpu::Graph::capture(stream.get(), [&] { return record(kBuckets[b], true, false, kAll); });
@@ -1331,6 +1381,15 @@ Result<void> Core::Impl::init() {
                                           "windows and shorter reads keep the layers' form\n",
                                           k8_min, score_k8 ? "too (NIBBLER_SCORE_FORM=prompt)" : "keeps the layers' form")
                             : std::string("prompt_k4x2: off, it runs in the K8 prompt chunks only and prompt_k8 is off\n");
+    // The kernel forms of 2026-12-21 that the server's switches turn off (the same bits either way, docs/LEVERS.md 23,
+    // 26, 28, 31, 32): what this start runs, so a log says which forms a misbehaving machine had
+    {
+        const int sf = qsa::sel8_form_now(), pp = qsa::pick_parts_now();
+        report += std::format("kernel forms: K8 prompt tiles on TMA {}, prompt_qfuse {}, hc2 level {}, prompt_sel8 {}, "
+                              "pick partitions {}\n",
+                              kern::prod8g_tma_enabled() ? "on" : "off", qfuse ? "on" : "off", hc2,
+                              sf == 0 ? "v3" : sf == 1 ? "v1" : "old", pp < 0 ? "on" : pp == 0 ? "off" : std::format("{} per row", pp));
+    }
     std::string parts_note;
     if (have_parts) {
         const int pb = chunk_bucket_index(part_rows, part_rows);
@@ -1368,9 +1427,10 @@ Result<void> Core::Impl::init() {
                                 pool.why, sys.share / kGiB, sys.share_used / kGiB, sys.ram_total / kGiB, sys.ram_free / kGiB);
 #endif
     if (host_n)
-        report += std::format("host tier: {} blocks = {} tokens ({:.2f} GiB pinned Windows RAM), a snapshot takes {} blocks\n",
-                              host_n, static_cast<int64_t>(host_n) * 256, host_n * double(page_b) / kGiB,
-                              (snap_bytes + page_b - 1) / page_b);
+        report += std::format("host tier: {} blocks = {} tokens ({:.2f} GiB pinned Windows RAM{}), a snapshot takes {} blocks\n",
+                              host_n, static_cast<int64_t>(host_n) * 256,
+                              host_n * double(page_b + (host_k16 ? qsa::kK16Page : 0)) / kGiB,
+                              host_k16 ? ", with each page's Key16 copy" : "", (snap_bytes + page_b - 1) / page_b);
     if (chunk_cap)
         report += share_bytes ? std::format("prompt scratch: one shared region of {:.1f} MiB for {} rows (projections, attention, "
                                             "MoE, PLE value, tap and image rows; {:.1f} MiB less than apart; "
@@ -1690,16 +1750,18 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
     cple_K = cproj;   // PLE's K [rows][8192] fits the projection buffer (layer 0's PLE runs after its block)
     if (chunk_cap) {
         moe_ps = kern::moe_prompt_scratch(moe_pbase, chunk_cap, moe_yfmt);
-        FP4_CUDA(cudaMemset(moe_ps.cnt, 0, kern::kMoeExperts * 4));   // the x16 form of moe_prompt starts from zero counters
+        // the x16 form of moe_prompt starts from zero counters (on the engine's stream like every start-time write:
+        // README "Host writes and stream order (audit)")
+        FP4_CUDA(cudaMemsetAsync(moe_ps.cnt, 0, kern::kMoeExperts * 4, stream.get()));
         if (a8_shared) {
             const size_t C = static_cast<size_t>(chunk_cap);
             moe_ps.a8x = cq8, moe_ps.a8xs = cqs;
             moe_ps.a8h = cq8 + C * kH, moe_ps.a8hs = cqs + C;
         }
     }
-    FP4_CUDA(cudaMemset(ple_work, 0, ple::workspace_bytes()));
-    FP4_CUDA(cudaMemset(hc_work, 0, hc::workspace_bytes()));
-    if (cgate) FP4_CUDA(cudaMemset(cgate, 0, 30 * 64 * 4));   // the row gate's words start at zero (prod.h RowGate)
+    FP4_CUDA(cudaMemsetAsync(ple_work, 0, ple::workspace_bytes(), stream.get()));
+    FP4_CUDA(cudaMemsetAsync(hc_work, 0, hc::workspace_bytes(), stream.get()));
+    if (cgate) FP4_CUDA(cudaMemsetAsync(cgate, 0, 30 * 64 * 4, stream.get()));   // the row gate's words start at zero (prod.h RowGate)
     gdn_gate = opt.gdn_gate > 0;
     if (opt.gdn_gate < 0) {
         const char* e = std::getenv("NIBBLER_GDN_GATE");
@@ -1752,9 +1814,9 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         dout_altq_host = reinterpret_cast<float*>(dout_alt_host + kWS * kA);
         dout_altq_dev = reinterpret_cast<float*>(dout_alt_dev + kWS * kA);
         std::memset(dout_ids_host, 0, kWS * (kDraftCount + kA) * 8);
-        FP4_CUDA(cudaMemset(ring_end, 0, static_cast<size_t>(S) * 4));
-        FP4_CUDA(cudaMemset(dslot, 0, kWS * 16));
-        FP4_CUDA(cudaMemset(qtab, 0, static_cast<size_t>(S) * sizeof(kern::DraftQ)));
+        FP4_CUDA(cudaMemsetAsync(ring_end, 0, static_cast<size_t>(S) * 4, stream.get()));
+        FP4_CUDA(cudaMemsetAsync(dslot, 0, kWS * 16, stream.get()));
+        FP4_CUDA(cudaMemsetAsync(qtab, 0, static_cast<size_t>(S) * sizeof(kern::DraftQ), stream.get()));
         if (const char* e = std::getenv("NIBBLER_SPEC_Q"); e && std::string_view(e) == "head") spec_src = 1;
         if (const char* e = std::getenv("NIBBLER_SPEC_QT"); e && std::atof(e) > 0) spec_qtemp = static_cast<float>(std::atof(e));
     }
@@ -1768,11 +1830,16 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         }
     }
     if (host_gib > 0) {   // host tier (README "Host tier"): blocks of one KV page, a copy stream, events
-        host_n = static_cast<int>(std::min(host_gib * kGiB / static_cast<double>(page_b), 2.0e9));
+        // Key16: the copy of the index keys (ikey16, one block per page id beside the pool) goes out and back with its
+        // page; a page restored into another id would otherwise be selected from that id's old copy (README "Host
+        // writes and stream order (audit)"). The blocks' copies sit behind the blocks, inside host_cache_gib.
+        const size_t blk = page_b + (ikey16 ? qsa::kK16Page : 0);
+        host_n = static_cast<int>(std::min(host_gib * kGiB / static_cast<double>(blk), 2.0e9));
         if (host_n > 0) {
-            auto mh = arena->mapped(static_cast<size_t>(host_n) * page_b, "mapped: host tier (conversation cache)");
+            auto mh = arena->mapped(static_cast<size_t>(host_n) * blk, "mapped: host tier (conversation cache)");
             if (!mh) return std::unexpected(mh.error());
             host_pool = static_cast<uint8_t*>(mh->host);
+            if (ikey16) host_k16 = host_pool + static_cast<size_t>(host_n) * page_b;
             auto cs = gpu::Stream::create(0);   // the lowest priority: copies give way to the rounds' kernels
             if (!cs) return std::unexpected(cs.error());
             copy_stream = std::move(*cs);
@@ -2418,8 +2485,13 @@ Result<bool> Core::Impl::w4_side(const kern::ProdMatrix& m, const std::vector<W4
     std::vector<uint8_t> cf(codes.size()), sf(scales.size());
     kern::prod_nvfp4_layout(codes.data(), scales.data(), M, K, cf.data(), sf.data());
     uint8_t* dst = static_cast<uint8_t*>(const_cast<void*>(m.w));
-    FP4_CUDA(cudaMemcpy(dst, cf.data(), cf.size(), cudaMemcpyHostToDevice));
-    FP4_CUDA(cudaMemcpy(dst + cf.size(), sf.data(), sf.size(), cudaMemcpyHostToDevice));
+    // On the engine's stream, then waited for: a plain cudaMemcpy runs on the legacy stream, which the engine's
+    // non-blocking streams do not wait for, and from pageable memory it may return before its DMA has landed. It was
+    // seen (2026-12-21, README "Weights written behind the engine's back") to land only after a second engine of one
+    // process had read whole prompts with BF16 bytes still in the scales of the last matrix converted here.
+    FP4_CUDA(cudaMemcpyAsync(dst, cf.data(), cf.size(), cudaMemcpyHostToDevice, stream.get()));
+    FP4_CUDA(cudaMemcpyAsync(dst + cf.size(), sf.data(), sf.size(), cudaMemcpyHostToDevice, stream.get()));
+    FP4_TRY(stream.sync());
     *out = kern::ProdMatrix{kern::WFmt::nvfp4, M, K, kern::prod_chains(kern::WFmt::nvfp4, M, K), dst, dst + cf.size(), s2};
     return true;
 }
@@ -2461,11 +2533,11 @@ Result<void> Core::Impl::hess_init() {
     for (Hess& h : hess) {
         const size_t b = static_cast<size_t>(h.K) * h.K * 4;
         FP4_CUDA(cudaMalloc(reinterpret_cast<void**>(&h.H), b));
-        FP4_CUDA(cudaMemset(h.H, 0, b));
+        FP4_CUDA(cudaMemsetAsync(h.H, 0, b, stream.get()));
         total += b;
     }
     FP4_CUDA(cudaMalloc(reinterpret_cast<void**>(&hess_n), hess.size() * 8));
-    FP4_CUDA(cudaMemset(hess_n, 0, hess.size() * 8));
+    FP4_CUDA(cudaMemsetAsync(hess_n, 0, hess.size() * 8, stream.get()));
     std::fprintf(stderr, "NIBBLER_W4_HESS: %zu input Hessians, %.2f GB, dump to %s\n", hess.size(), total / 1e9, e);
     return {};
 }
@@ -2564,7 +2636,8 @@ Result<void> Core::Impl::convert_stage2() {
         auto* w0 = static_cast<uint16_t*>(const_cast<void*>(gdn[layer].fused ? gdn[layer].in.w : gdn[layer].a.w)) + off;
         FP4_CUDA(cudaMemcpy(&u1, w0, 2, cudaMemcpyDeviceToHost));
         u1 ^= 1;
-        FP4_CUDA(cudaMemcpy(w0, &u1, 2, cudaMemcpyHostToDevice));
+        FP4_CUDA(cudaMemcpyAsync(w0, &u1, 2, cudaMemcpyHostToDevice, cs));   // on the engine's stream (w4_side)
+        FP4_TRY(stream.sync());
         stage2g = 0, w4 = false;
         null_weight = true;
     }
@@ -2604,8 +2677,8 @@ Result<void> Core::Impl::convert_stage2() {
                     }
                 }
             }
-            FP4_CUDA(cudaMemcpy(p, buf.data(), buf.size() * 2, cudaMemcpyHostToDevice));
-            return {};
+            FP4_CUDA(cudaMemcpyAsync(p, buf.data(), buf.size() * 2, cudaMemcpyHostToDevice, cs));   // the engine's stream (w4_side)
+            return stream.sync();
         };
         for (const GdnLayer& g : gdn) {
             if (has("gdn.ab")) {
@@ -3229,6 +3302,9 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
     // BF16 matrices holding MXFP8 values on the K0 tiles. No row gate behind the scan (the rows are rounded first).
     const bool dfake = score && pk8 && (dfa || dfw);
     const bool dfake8 = dfake && !dfw;   // the K8 products too (mx8, i8g32); with dfw the K8 ones (gdn out_proj) stay D2
+    // prompt_qfuse: the scan / the attention write out_proj's / o_proj's int8 group rows into cq8 / cqs themselves
+    // (the bytes quant8 would make of their bf16 rows; no bf16 rows then, so not while hacc or the gate emulation read them)
+    const bool qf = qfuse && !dfake8 && hess.empty();
     const uint16_t* dfx = dfa ? dq16 : cx16;
     auto fake_rows = [&](int K) -> Result<void> {
         if (!dfa) return {};
@@ -3349,11 +3425,13 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             const bool o4 = nvfp4(g.out, g.out8);   // prompt_k8: out8 (K8) instead of the NVFP4 out
             const kern::K8Matrix& go8 = o4 ? no8 : g.out8;
             const bool out8 = go8.w && a8 && a8_out;
+            const bool gq8 = out8 && qf && qfuse_gdn;   // the scan writes cq8 / cqs (gdn::Layer::q8)
             // (dense_w4: the NVFP4 tiles behind the gate, prod_rows_gated, on the f16 rows the scan writes)
             const bool gated = gdn_gate && !dfake8 && (!out8 || a8_gate) && rows > (go8.w ? std::max(opt.k8_loop_rows, 32) : 32);
             gdn::Layer Lc = g.Lc;
             if (gated) Lc.done = gw;
             Lc.out16_h = Lc.out16_h && o4;   // the K8 out reads bf16 rows
+            if (gq8) Lc.q8 = cq8, Lc.ld_q8 = g.out8.K, Lc.qs8 = cqs;
             // prompt_gdnc: the chunked (WY) form on tensor cores, same Layer, same outputs, other arithmetic; only in
             // the K8 chunks (pk8: reads of prompt_k8_min tokens and more, score mode with NIBBLER_SCORE_FORM=prompt),
             // so short reads keep the windows' bits: a short read in another form changes the text written after it,
@@ -3363,6 +3441,11 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             const kern::RowGate rg{gw, gdn::kHeads, gw + gdn::kHeads};
             if (o4 && !gated) {
                 FP4_TRY(prod4o(g.out, cY, kH));
+            } else if (gq8) {   // behind the scan's own row gate when gated: its rows are the codes
+                cq8x = false;
+                FP4_TRY(gpu::check(kern::prod8g_rows(g.out8, cq8, g.out8.K, cqs, cY, kH, rows, nlive, s, true,
+                                                     kern::Prod8RowsLaunch{opt.k8_loop_rows}, gated ? &rg : nullptr),
+                                   "prod8g_rows (out_proj, q8)"));
             } else if (out8 && gated) {
                 const kern::RowGate qg{gw + 40, 16, gw + 56};
                 FP4_TRY(gpu::check((a8g ? kern::prod8g_quantize_gated : kern::prod8a8_quantize_gated)(
@@ -3410,12 +3493,19 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             qsa::Layer Lc = a.Lc;
             Lc.out16_h = Lc.out16_h && o4;     // the K8 o_proj reads bf16 rows
             Lc.a16 = a16 && pk8;               // prompt_a16: only the K8 chunks (as prompt_gdnc), kv8 pages only
+            const bool aq8 = qf && qfuse_attn && !o4 && a.o8.w;   // the attention writes cq8 / cqs (qsa::Layer::q8)
+            if (aq8) Lc.q8 = cq8, Lc.ld_q8 = a.o8.K, Lc.qs8 = cqs;
             FP4_CUDA(qsa::prompt(Lc, rows, std::min(ctile, rows), s));   // u as bf16 rows into cx16 (out16)
             for (int qi = 0; qi < kQdumpLayers; ++qi)
                 if (qdump[qi] && !score && qsa_index[l] == kQdumpLayer[qi])
                     FP4_CUDA(dump_iq(Lc.iq, nlive, rows, &cctl_gpu->qslot[0].pos0, qdump[qi], qdump_rows, s));
             if (o4) FP4_TRY(prod4o(a.o, cY, kH));
-            else if (a.o8.w && a8 && a8_out) FP4_TRY(prod8o(a.o8, cY, kH));
+            else if (aq8) {
+                cq8x = false;
+                FP4_TRY(gpu::check(kern::prod8g_rows(a.o8, cq8, a.o8.K, cqs, cY, kH, rows, nlive, s, true,
+                                                     kern::Prod8RowsLaunch{opt.k8_loop_rows}, nullptr),
+                                   "prod8g_rows (o_proj, q8)"));
+            } else if (a.o8.w && a8 && a8_out) FP4_TRY(prod8o(a.o8, cY, kH));
             else if (a.o8.w && dfake8) FP4_TRY(prod8d(a.o8, cY, kH));
             else if (a.o8.w) {
                 FP4_TRY(gpu::check(kern::prod8_rows(a.o8, cx16, a.o8.K, cY, kH, rows, nlive, s, true, nullptr,
@@ -3978,6 +4068,7 @@ Result<void> Core::Impl::job_ring() {
 // or the next smaller bucket when part_rows runs single-layer parts and the chunk would end beyond part_far.
 int Core::Impl::job_part_cap() const {
     int b = chunk_bucket_index(part_rows, part_rows);
+    if (part_force > 0) return kChunkBuckets[chunk_bucket_index(std::min(part_force, part_rows), part_rows)];
     if (b > 0 && part_far > 0 && part_l[b] == 1 && slot[job.slot].pos + part_rows > part_far) --b;
     return kChunkBuckets[b];
 }
@@ -4210,6 +4301,11 @@ Result<void> Core::Impl::host_pages(std::span<const int> pages, std::span<const 
         uint8_t* pg = kv_pool + static_cast<size_t>(pages[i]) * page_b;
         uint8_t* bl = host_pool + static_cast<size_t>(blocks[i]) * page_b;
         host_dst.push_back(put ? bl : pg), host_src.push_back(put ? pg : bl), host_len.push_back((j - i) * page_b);
+        if (host_k16) {   // Key16: the pages' copies of the index keys travel with them
+            uint8_t* pk = ikey16 + static_cast<size_t>(pages[i]) * qsa::kK16Page;
+            uint8_t* bk = host_k16 + static_cast<size_t>(blocks[i]) * qsa::kK16Page;
+            host_dst.push_back(put ? bk : pk), host_src.push_back(put ? pk : bk), host_len.push_back((j - i) * qsa::kK16Page);
+        }
         i = j;
     }
     return host_batch();
@@ -4415,16 +4511,23 @@ Result<void> Core::Impl::do_fingerprint(int s, Fingerprint* out) {
 
 // ------------------------------------------------------------------------------------------------ Core
 
-Core::Core(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
-Core::~Core() {
-    if (impl_ && impl_->stream.get()) cudaStreamSynchronize(impl_->stream.get());
-    if (impl_ && impl_->copy_stream.get()) {   // host tier: copies in flight end before their memory goes
-        cudaStreamSynchronize(impl_->copy_stream.get());
-        for (auto& f : impl_->host_fences) cudaEventDestroy(f.second);
-        for (cudaEvent_t e : impl_->host_spare) cudaEventDestroy(e);
-        if (impl_->host_main) cudaEventDestroy(impl_->host_main);
+// Here rather than in ~Core: an open that fails (Core::open, and engine.cpp's retry with smaller pools after an
+// out-of-memory) ends through this destructor alone, with start-up work possibly still queued on the stream (load
+// conversions, stage-2 copies, graph uploads). It ends before the arena and the mapped memory it writes are freed
+// (README "Host writes and stream order (audit)").
+Core::Impl::~Impl() {
+    if (stream.get()) cudaStreamSynchronize(stream.get());
+    if (ple_side.get()) cudaStreamSynchronize(ple_side.get());
+    if (copy_stream.get()) {   // host tier: copies in flight end before their memory goes
+        cudaStreamSynchronize(copy_stream.get());
+        for (auto& f : host_fences) cudaEventDestroy(f.second);
+        for (cudaEvent_t e : host_spare) cudaEventDestroy(e);
+        if (host_main) cudaEventDestroy(host_main);
     }
 }
+
+Core::Core(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Core::~Core() = default;
 
 std::unique_ptr<Core> Core::open(const CoreOptions& options, std::string* error, OpenInfo* info) {
     auto impl = std::make_unique<Impl>();
@@ -4602,6 +4705,7 @@ unsigned Core::stage2() const { return impl_->stage2g; }
 bool Core::prompt_k8() const { return impl_->prompt_k8; }
 bool Core::prompt_r16() const { return impl_->prompt_r16; }
 int Core::prompt_hc2() const { return impl_->hc2; }
+bool Core::prompt_qfuse() const { return impl_->qfuse; }
 int Core::prompt_k8_min() const { return impl_->prompt_k8 ? impl_->k8_min : 0; }
 bool Core::ngram_on() const { return impl_->ngram != nullptr; }
 void Core::ngram_totals(uint64_t* requested, uint64_t* hit, uint64_t* reads, uint64_t* wait_us) const {
@@ -4718,6 +4822,7 @@ bool Core::prompt_run(int parts, int* read, bool* finished, std::string* error) 
 void Core::prompt_abort() { impl_->job.slot = -1; }
 int Core::prompt_slot() const { return impl_->job.slot; }
 bool Core::prompt_mid_chunk() const { return impl_->job.slot >= 0 && impl_->job.part != 0; }
+void Core::set_part_chunk(int rows) { impl_->part_force = rows; }
 
 int Core::kv_free_pages() const { return static_cast<int>(impl_->free_pages.size()); }
 std::span<const int> Core::slot_pages(int slot) const {

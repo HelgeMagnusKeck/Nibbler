@@ -20,7 +20,9 @@
 # --no-qsa-key16; the server's default is on for all six since 2026-12-20), promptK8Min, copyWide and snapStride (0:
 # off; absent: the server's 128 rows and 8,192 tokens), promptSliceMs, hostCacheGib, tablesGpu (experimental, for 64 GB
 # machines), ngramSsd (true: --ngram-ssd, the n-gram table on the SSD) and ngramCacheMib (MiB, with ngramSsd), snapshots (entries; absent: auto), w4 (false: --no-w4, the dense W4 side file is not read; absent or true:
-# it is used). A key that is absent leaves the server's default.
+# it is used), and the kernel forms of 2026-12-21, on by default: k8Tma, qfuse and pickParts (false: --no-k8-tma,
+# --no-qfuse, --no-pick-parts), hc2Level (2: --hc2-level 2), sel8 ("v1": --sel8 v1). A key that is absent leaves the
+# server's default.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -111,6 +113,14 @@ k8min = number(s.get('promptK8Min'), int)
 if k8min is not None and k8min >= 0: a += ['--prompt-k8-min', k8min]
 host_cache = number(s.get('hostCacheGib'), float)
 if host_cache and host_cache > 0: a += ['--host-cache-gib', text(host_cache)]
+# the kernel forms of 2026-12-21 (on by default, the same tokens): false / 2 / "v1" go back to the forms before them
+switch('k8Tma', '--k8-tma')
+switch('qfuse', '--qfuse')
+hc2_level = number(s.get('hc2Level'), int)
+if hc2_level in (2, 3): a += ['--hc2-level', hc2_level]
+elif hc2_level: notes.append('Note: hc2Level %s is not 2 or 3; the server\'s default is used.' % hc2_level)
+if s.get('sel8') in ('v3', 'v1'): a += ['--sel8', s['sel8']]
+switch('pickParts', '--pick-parts')
 # the fake engine takes only the tokenizer's folder (the checkpoint's: the model folder when there is one); the real
 # one the models root (qwen4-nvfp4, dflash2, w4)
 if fake:
