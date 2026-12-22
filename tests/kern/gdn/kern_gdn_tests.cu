@@ -2,7 +2,9 @@
 // real weights of layers 0 and 1), bit-identity of windows, commits and prompt chunks with single-row decoding (design
 // A2, A16), a CPU twin of the step (bit for bit), then us per layer and state GB/s for windows and us per token for
 // prompt chunks. Exit 0 only if every check passed.
-//   kern_gdn_tests [check] [wy] [speed] [prof N] [prompt C] [data dir]     (no section named: check + wy + speed)
+//   kern_gdn_tests [check] [wy] [speed] [log] [wide] [prof N] [prompt C] [data dir]   (no section: check + wy + speed)
+//   log: after the checks, only the decode-round timing with and without the log (also part of speed).
+//   wide: after the checks, only the timing of wide copy rounds, 64 and 128 rows (also part of speed).
 //   wy: the chunked form chunk_wy against chunk() and FP64 (tolerances, printed errors), then its prompt timing.
 //   prompt C: only the prompt timing for chunks of C rows (prep + window and chunk), no checks: for Nsight Compute.
 //   prof N: one slot of N rows, prep + window + commit (or chunk with N < 0), twice, no checks: for Nsight Compute.
@@ -16,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -157,9 +160,12 @@ struct Bench {
     uint16_t *d_conv, *d_alog, *d_dtb, *d_norm;
     float *d_m, *d_z, *d_b, *d_a;          // real inputs, row t = token t
     float *d_mx, *d_zx, *d_bx, *d_ax;      // a window's inputs (real rows, then rejected rows from other tokens)
-    float *d_state, *d_stage, *d_stage_b, *d_qs, *d_out, *d_out2, *d_odbg;
+    float *d_state, *d_stage, *d_stage_b, *d_qs, *d_out, *d_out2, *d_odbg, *d_log;
     Slot* d_slots;
     static constexpr int kStates = 8, kMaxSlots = 5;
+    static constexpr int kLogCap = 48;   // log rows per state index (README "Log"): section 8 lets nlog + pkeep reach it
+    bool use_log = false;                // Layer::log set (section 8); off, the kernels never see a log
+    int s16 = 0;                         // Layer::s16 (section 8's 16-bit run; the state blocks keep kStateFloats apart)
 
     explicit Bench(const Fixture& f) : fx(f), T(f.T) {
         CK(cudaStreamCreate(&st));
@@ -191,12 +197,13 @@ struct Bench {
         d_out2 = dalloc<float>((size_t)T * kValue);
         d_odbg = dalloc<float>((size_t)T * kValue);
         d_slots = dalloc<Slot>(kMaxSlots);
+        d_log = dalloc<float>((size_t)kStates * kLogCap * kLogFloats);
     }
     ~Bench() {
         for (void* p : {(void*)d_conv, (void*)d_alog, (void*)d_dtb, (void*)d_norm, (void*)d_m, (void*)d_z, (void*)d_b,
                         (void*)d_a, (void*)d_mx, (void*)d_zx, (void*)d_bx, (void*)d_ax, (void*)d_state,
                         (void*)d_stage, (void*)d_stage_b, (void*)d_qs, (void*)d_out, (void*)d_out2, (void*)d_odbg,
-                        (void*)d_slots})
+                        (void*)d_slots, (void*)d_log})
             cudaFree(p);
         cudaStreamDestroy(st);
     }
@@ -221,6 +228,8 @@ struct Bench {
         L.o_debug = d_odbg;
         L.slots = d_slots;
         L.max_slots = nslots;
+        if (use_log) L.log = d_log, L.log_stride = (size_t)kLogCap * kLogFloats;
+        L.s16 = s16;
         return L;
     }
     // One round: prep, window, commit for the given slot table.
@@ -597,6 +606,170 @@ bool check(const Fixture& fx, bool verbose) {
             std::printf("  layer %d: lazy commit, %d window pairs (replay before own rows, in place, flush entries, a "
                         "taken leaf, two slots): rows and states bit-identical to single-row decoding\n",
                         fx.layer, combos);
+    }
+    // 8. The log (README "Log"): runs of drafted windows on one slot whose kept rows go to the log while nlog + pkeep
+    // < Tl (lput) and are stored into S otherwise, as the engine does it. Every row equals single-row decoding; after
+    // each window the state block holds S of the last store and the current hist (an append), or the state after
+    // every committed row (a store, an in-place row); a flush entry at the end (log and pending rows, or log rows
+    // only) leaves the state of single steps. Also: a taken leaf through the log, two slots (one a flush entry with a
+    // log), and the 16-bit state (s16, against its own single-row run).
+    {
+        B.use_log = true;
+        struct Round {
+            int W, k;
+            bool rej;
+        };
+        auto lazy = [](int row0, int nrows, int state, int flags, int nleaf, int buf, int pk, int prow0, int palt, int nlog,
+                       int lput) {
+            Slot s{row0, nrows, state, flags, 0, nleaf, 0};
+            s.buf = buf, s.pkeep = pk, s.prow0 = prow0, s.palt = palt, s.nlog = nlog, s.lput = lput;
+            return s;
+        };
+        // the single-row reference: saved / out_seq for f32, the same run with s16 for the 16-bit form
+        std::vector<std::vector<float>> saved16(T + 1);
+        std::vector<float> out_seq16;
+        {
+            B.s16 = kS16Bf16;
+            B.set_state(0, std::vector<float>(kStateFloats, 0.f));
+            saved16[0] = B.get_state(0);
+            for (int t = 0; t < T; ++t) {
+                B.round({Slot{t, 1, 0, kInPlace, 1, {}}}, false, B.d_out);
+                saved16[t + 1] = B.get_state(0);
+            }
+            out_seq16 = down(B.d_out, (size_t)T * RV);
+            B.s16 = 0;
+        }
+        int runs = 0, windows = 0;
+        // S part and hist part of a state block in the format s16
+        auto same_s = [](const std::vector<float>& a, const std::vector<float>& b, int s16) {
+            return same_bits(a.data(), b.data(), s16 ? kStateS / 2 : kStateS);
+        };
+        auto same_h = [](const std::vector<float>& a, const std::vector<float>& b, int s16) {
+            return same_bits(a.data() + hist_offset(s16), b.data() + hist_offset(s16), 3 * (size_t)kQkv);
+        };
+        auto run = [&](int Tl, const std::vector<Round>& rs, bool inplace1, int s16, bool flush_log_only) {
+            const auto& ref = s16 ? saved16 : saved;
+            const auto& oref = s16 ? out_seq16 : out_seq;
+            B.s16 = s16;
+            int pos = t0, spos = t0, nlog = 0, pk = 0, prow0 = 0, r = 0;
+            B.set_state(1, ref[t0]);
+            for (const Round& rd : rs) {
+                const int W = rd.W, k = std::min(rd.k, rd.W);
+                if (pos + W > T) break;
+                B.copy_rows(pos, pos, W);
+                const bool rej = rd.rej && k < W;
+                if (rej) B.copy_rows(pos + k, (pos + k + 29) % (T - W), W - k);
+                const bool inpl = W == 1 && inplace1 && k == 1;
+                const bool put = !inpl && nlog + pk < Tl;
+                CK(cudaMemset(B.d_out2, 0xff, (size_t)T * RV * 4));
+                B.lazy_round({lazy(pos, W, 1, inpl ? kInPlace : 0, 0, r & 1, pk, prow0, 1, nlog, put)}, true, B.d_out2);
+                const int nreal = rej ? k : W;
+                expect(same_bits(down(B.d_out2 + (size_t)pos * RV, (size_t)nreal * RV).data(), oref.data() + (size_t)pos * RV,
+                                 (size_t)nreal * RV),
+                       "layer %d log Tl=%d s16=%d round %d (W=%d nlog=%d pk=%d put=%d): rows differ", fx.layer, Tl, s16, r, W,
+                       nlog, pk, put);
+                const std::vector<float> st = B.get_state(1);
+                if (inpl) {
+                    expect(same_s(st, ref[pos + 1], s16) && same_h(st, ref[pos + 1], s16),
+                           "layer %d log Tl=%d s16=%d round %d: state after the in-place row differs", fx.layer, Tl, s16, r);
+                    spos = pos + 1, nlog = 0;
+                } else if (put) {
+                    expect(same_s(st, ref[spos], s16) && same_h(st, ref[pos], s16),
+                           "layer %d log Tl=%d s16=%d round %d (nlog=%d pk=%d): an append changed S or left hist behind",
+                           fx.layer, Tl, s16, r, nlog, pk);
+                    nlog += pk;
+                } else {
+                    expect(same_s(st, ref[pos], s16) && same_h(st, ref[pos], s16),
+                           "layer %d log Tl=%d s16=%d round %d (nlog=%d pk=%d): state after the store differs", fx.layer, Tl,
+                           s16, r, nlog, pk);
+                    spos = pos, nlog = 0;
+                }
+                if (inpl) pk = 0, pos += 1;
+                else pk = k, prow0 = pos, pos += k;
+                ++r, ++windows;
+            }
+            if (flush_log_only && pk > 0 && nlog + pk < Tl) {   // the pending rows to the log by a flush entry, then
+                B.lazy_round({lazy(0, 0, 1, 0, 0, r & 1, pk, prow0, 1, nlog, 1)}, true, B.d_out2);   // log rows only
+                nlog += pk, pk = 0, ++r;
+                const std::vector<float> st = B.get_state(1);
+                expect(same_s(st, ref[spos], s16) && same_h(st, ref[pos], s16),
+                       "layer %d log Tl=%d s16=%d: a flush entry's append changed S or left hist behind", fx.layer, Tl, s16);
+            }
+            B.lazy_round({lazy(0, 0, 1, 0, 0, r & 1, pk, prow0, 1, nlog, 0)}, true, B.d_out2);
+            const std::vector<float> st = B.get_state(1);
+            expect(same_s(st, ref[pos], s16) && same_h(st, ref[pos], s16),
+                   "layer %d log Tl=%d s16=%d: state after the flush (nlog=%d pk=%d) differs", fx.layer, Tl, s16, nlog, pk);
+            B.s16 = 0;
+            ++runs;
+        };
+        const std::vector<Round> p1 = {{5, 3, true},  {4, 4, false}, {8, 2, true}, {3, 1, false}, {9, 6, true},
+                                       {2, 2, false}, {6, 5, true},  {1, 1, false}, {7, 3, false}, {4, 0, false},
+                                       {5, 5, false}, {1, 1, false}, {1, 1, false}, {3, 2, true}, {2, 1, false}};
+        const std::vector<Round> p2 = {{1, 1, false}, {1, 1, false}, {1, 0, false}, {1, 1, false}, {17, 12, true},
+                                       {1, 1, false}, {12, 9, false}, {1, 1, false}, {1, 1, false}, {2, 0, false}};
+        for (int Tl : {1, 4, 8, 16, 33, Bench::kLogCap})
+            for (bool inplace1 : {false, true}) {
+                run(Tl, p1, inplace1, 0, false);
+                run(Tl, p2, inplace1, 0, Tl > 8);
+            }
+        run(16, p1, false, kS16Bf16, false);
+        run(16, p2, true, kS16Bf16, true);
+        // A taken leaf through the log: A (rows [t0, other x (nchain - 1), other leaf, leaf = token t0 + 1], keep 2,
+        // the leaf taken: palt = nchain + 1), B appends A's two rows to the log and keeps 4 of its own, a flush entry
+        // replays the log (row t0, the leaf) and B's four rows.
+        for (int nchain : {2, 4, 8}) {
+            const int W1 = nchain + 2;
+            B.copy_rows(t0, t0, 1);
+            B.copy_rows(t0 + 1, 70, nchain);
+            B.copy_rows(t0 + nchain + 1, t0 + 1, 1);
+            B.set_state(1, saved[t0]);
+            B.lazy_round({lazy(t0, W1, 1, 0, 2, 0, 0, 0, 1, 0, 1)}, true, B.d_out2);
+            const int t1 = t0 + 2;
+            B.copy_rows(t1, t1, 4);
+            CK(cudaMemset(B.d_out2, 0xff, (size_t)T * RV * 4));
+            B.lazy_round({lazy(t1, 4, 1, 0, 0, 1, 2, t0, nchain + 1, 0, 1)}, true, B.d_out2);
+            expect(same_bits(down(B.d_out2 + (size_t)t1 * RV, 4 * RV).data(), out_seq.data() + (size_t)t1 * RV, 4 * RV),
+                   "layer %d log leaves nchain=%d: window B rows differ", fx.layer, nchain);
+            std::vector<float> st = B.get_state(1);
+            expect(same_s(st, saved[t0], 0) && same_h(st, saved[t1], 0),
+                   "layer %d log leaves nchain=%d: B's append changed S or left hist behind", fx.layer, nchain);
+            B.lazy_round({lazy(0, 0, 1, 0, 0, 0, 4, t1, 1, 2, 0)}, true, B.d_out2);
+            st = B.get_state(1);
+            expect(same_s(st, saved[t1 + 4], 0) && same_h(st, saved[t1 + 4], 0),
+                   "layer %d log leaves nchain=%d: state after the flush differs", fx.layer, nchain);
+            ++runs;
+        }
+        // Two slots: A holds both (slot 1: 6 rows keep 3 at t0; slot 2: 5 rows keep 5 at 60), B holds slot 1's next 3
+        // rows appending A's 3 to its log, and slot 2's rows to its log by a flush entry; C: slot 1's next 2 rows,
+        // storing (log 3 + pending 3), and slot 2 flushed from its log alone.
+        {
+            B.copy_rows(0, 0, T);
+            B.set_state(1, saved[t0]);
+            B.set_state(2, saved[60]);
+            B.lazy_round({lazy(t0, 6, 1, 0, 0, 0, 0, 0, 1, 0, 1), lazy(60, 5, 2, 0, 0, 0, 0, 0, 1, 0, 1)}, true, B.d_out2);
+            CK(cudaMemset(B.d_out2, 0xff, (size_t)T * RV * 4));
+            B.lazy_round({lazy(t0 + 3, 3, 1, 0, 0, 1, 3, t0, 1, 0, 1), lazy(0, 0, 2, 0, 0, 1, 5, 60, 1, 0, 1)}, true, B.d_out2);
+            expect(same_bits(down(B.d_out2 + (size_t)(t0 + 3) * RV, 3 * RV).data(), out_seq.data() + (size_t)(t0 + 3) * RV, 3 * RV),
+                   "layer %d log two slots: B's rows differ", fx.layer);
+            std::vector<float> s1 = B.get_state(1), s2 = B.get_state(2);
+            expect(same_s(s1, saved[t0], 0) && same_h(s1, saved[t0 + 3], 0) && same_s(s2, saved[60], 0) &&
+                       same_h(s2, saved[65], 0),
+                   "layer %d log two slots: the appends changed S or left hist behind", fx.layer);
+            CK(cudaMemset(B.d_out2, 0xff, (size_t)T * RV * 4));
+            B.lazy_round({lazy(t0 + 6, 2, 1, 0, 0, 0, 3, t0 + 3, 1, 3, 0), lazy(0, 0, 2, 0, 0, 0, 0, 0, 1, 5, 0)}, true, B.d_out2);
+            expect(same_bits(down(B.d_out2 + (size_t)(t0 + 6) * RV, 2 * RV).data(), out_seq.data() + (size_t)(t0 + 6) * RV, 2 * RV),
+                   "layer %d log two slots: C's rows differ", fx.layer);
+            s1 = B.get_state(1), s2 = B.get_state(2);
+            expect(same_bits(s1.data(), saved[t0 + 6].data(), kStateFloats) && same_bits(s2.data(), saved[65].data(), kStateFloats),
+                   "layer %d log two slots: states after C differ", fx.layer);
+            ++runs;
+        }
+        B.use_log = false;
+        if (verbose)
+            std::printf("  layer %d: the log, %d runs (%d windows; Tl 1..%d, in-place rows, cancelled windows, flush entries "
+                        "with and without pending rows, a taken leaf, two slots, s16): rows and states bit-identical to "
+                        "single-row decoding\n",
+                        fx.layer, runs, windows, Bench::kLogCap);
     }
     const long long nf = g_fails - fails0;
     std::printf("check layer %d: %lld checks, %lld failed\n", fx.layer, g_checks - checks0, nf);
@@ -989,6 +1162,220 @@ void speed(const Fixture& fx, int N, int slots, bool pdl_graph = true) {
     CK(cudaStreamDestroy(st));
 }
 
+// Decode rounds as the engine runs them (README "Log"): `slots` slots of N rows each, every round keeps K rows per slot,
+// so every window replays the previous round's K rows (lazy commit) and, with a log of threshold Tl, the log rows
+// before them, storing S only when nlog + K >= Tl (Tl = 0: no log, S stored every round; N = 1 then runs in place).
+// prep + window of 30 layers per round, one graph per round of the steady cycle (buffer parity x log fill), the cycle
+// launched again and again; us per layer and round (best of a few runs of the whole cycle sequence).
+void speed_log(const Fixture& fx, int N, int K, int slots, const std::vector<int>& tls) {
+    constexpr int NL = 30, kCap = 64;
+    const int rows = N * slots;
+    cudaStream_t st;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    uint16_t* d_conv = dalloc<uint16_t>(fx.conv.size());
+    uint16_t* d_alog = dalloc<uint16_t>(kHeads);
+    uint16_t* d_dtb = dalloc<uint16_t>(kHeads);
+    uint16_t* d_norm = dalloc<uint16_t>(kDim);
+    up(d_conv, fx.conv);
+    up(d_alog, fx.a_log);
+    up(d_dtb, fx.dt_bias);
+    up(d_norm, fx.norm);
+    float* d_m = dalloc<float>((size_t)rows * kQkv);
+    float* d_z = dalloc<float>((size_t)rows * kValue);
+    float* d_ba = dalloc<float>((size_t)rows * 64);
+    CK(cudaMemcpy(d_m, fx.m.data(), (size_t)rows * kQkv * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_z, fx.z.data(), (size_t)rows * kValue * 4, cudaMemcpyHostToDevice));
+    std::vector<float> ba((size_t)rows * 64);
+    for (int r = 0; r < rows; ++r)
+        for (int h = 0; h < kHeads; ++h) {
+            ba[(size_t)r * 64 + h] = fx.b[(size_t)r * kHeads + h];
+            ba[(size_t)r * 64 + 32 + h] = fx.a[(size_t)r * kHeads + h];
+        }
+    up(d_ba, ba);
+    float* d_states = dalloc<float>((size_t)slots * NL * kStateFloats);
+    std::vector<float> s0(kStateFloats);   // realistic magnitudes: the reference state after T tokens
+    for (size_t i = 0; i < kStateS; ++i) s0[i] = (float)fx.S[i];
+    for (size_t i = 0; i < 3 * (size_t)kQkv; ++i) s0[kStateS + i] = (float)fx.hist[i];
+    float* d_stage = dalloc<float>((size_t)2 * NL * rows * kRowFloats);
+    float* d_log = dalloc<float>((size_t)NL * slots * kCap * kLogFloats);
+    float* d_qs = dalloc<float>((size_t)rows * 2048);
+    float* d_out = dalloc<float>((size_t)rows * kValue);
+    std::printf("RESULT gdn log N=%d K=%d slots=%d |", N, K, slots);
+    for (int Tl : tls) {
+        // the steady cycle: (nlog, lput) per round until the log is empty again, twice (buffer parity)
+        std::vector<std::pair<int, int>> cyc;
+        if (Tl <= 0) {
+            cyc = {{0, 0}, {0, 0}};
+        } else {
+            int nlog = 0;
+            do {
+                const int put = nlog + K < Tl;
+                cyc.push_back({nlog, put});
+                nlog = put ? nlog + K : 0;
+            } while (nlog != 0);
+            const size_t p = cyc.size();
+            for (size_t i = 0; i < p; ++i) cyc.push_back(cyc[i]);
+        }
+        const int R = (int)cyc.size();
+        const bool inpl = Tl <= 0 && N == 1;
+        Slot* d_tabs = dalloc<Slot>((size_t)R * slots);
+        std::vector<Slot> tabs;
+        for (int r = 0; r < R; ++r)
+            for (int s = 0; s < slots; ++s) {
+                Slot sl{s * N, N, s, inpl ? kInPlace : 0, N, 0, 0};
+                sl.buf = r & 1, sl.pkeep = inpl ? 0 : K, sl.prow0 = s * N, sl.palt = 1;
+                sl.nlog = cyc[(size_t)r].first, sl.lput = cyc[(size_t)r].second;
+                tabs.push_back(sl);
+            }
+        up(d_tabs, tabs);
+        for (int i = 0; i < slots * NL; ++i)
+            CK(cudaMemcpy(d_states + (size_t)i * kStateFloats, s0.data(), kStateBytes, cudaMemcpyHostToDevice));
+        std::vector<cudaGraphExec_t> gs;
+        for (int r = 0; r < R; ++r) {
+            cudaGraph_t g;
+            cudaGraphExec_t ge;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            for (int l = 0; l < NL; ++l) {
+                Layer L{};
+                L.w = {d_conv, d_alog, d_dtb, d_norm};
+                L.m = d_m, L.ld_m = kQkv, L.z = d_z, L.ld_z = kValue;
+                L.b = d_ba, L.ld_b = 64, L.a = d_ba + 32, L.ld_a = 64;
+                L.state_base = d_states + (size_t)l * kStateFloats;   // slot-major: [slot][layer]
+                L.state_stride = (size_t)NL * kStateFloats;
+                L.stage = d_stage + (size_t)l * rows * kRowFloats;
+                L.stage_b = d_stage + (size_t)(NL + l) * rows * kRowFloats;
+                L.qs = d_qs, L.out = d_out, L.ld_out = kValue;
+                L.slots = d_tabs + (size_t)r * slots, L.max_slots = slots;
+                if (Tl > 0) L.log = d_log + (size_t)l * slots * kCap * kLogFloats, L.log_stride = (size_t)kCap * kLogFloats;
+                CK(prep(L, rows, st));
+                CK(window(L, st));
+            }
+            CK(cudaStreamEndCapture(st, &g));
+            CK(cudaGraphInstantiate(&ge, g, 0));
+            CK(cudaGraphDestroy(g));
+            gs.push_back(ge);
+        }
+        const int reps = std::max(1, 48 / R);   // ~48 rounds per timed run
+        const Timing t = time_us([&] {
+            for (int k = 0; k < reps; ++k)
+                for (cudaGraphExec_t g : gs) CK(cudaGraphLaunch(g, st));
+        }, st, 8);
+        CK(cudaGetLastError());
+        int stores = 0, replayed = 0;
+        for (const auto& c : cyc) stores += !c.second, replayed += c.first + (inpl ? 0 : K);
+        std::printf(" Tl=%d %6.2f us (stores %.2f, replays %.1f rows) |", Tl, t.best_us / NL / (reps * R),
+                    (double)stores / R, (double)replayed / R);
+        for (cudaGraphExec_t g : gs) CK(cudaGraphExecDestroy(g));
+        cudaFree(d_tabs);
+    }
+    std::printf("\n");
+    std::fflush(stdout);
+    for (void* p : {(void*)d_conv, (void*)d_alog, (void*)d_dtb, (void*)d_norm, (void*)d_m, (void*)d_z, (void*)d_ba,
+                    (void*)d_states, (void*)d_stage, (void*)d_log, (void*)d_qs, (void*)d_out})
+        cudaFree(p);
+    CK(cudaStreamDestroy(st));
+}
+
+// Wide copy rounds (README "Wide decode windows"; the fixture has only 96 rows, so speed() stops at 32): one slot of N
+// rows (the fixture's rows repeated) whose window first replays the previous round's K kept rows (lazy commit, S
+// stored: no log, a wide round keeps more rows than the log holds), 30 layers per round, the two buffer parities as
+// two graphs launched in turn. prep + window, the window alone and prep alone, `reps` runs each in turn; us per layer
+// and round, the median of the runs' best.
+void speed_wide(const Fixture& fx, int N, int K, int reps) {
+    constexpr int NL = 30;
+    const int rows = N;
+    cudaStream_t st;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    uint16_t* d_conv = dalloc<uint16_t>(fx.conv.size());
+    uint16_t* d_alog = dalloc<uint16_t>(kHeads);
+    uint16_t* d_dtb = dalloc<uint16_t>(kHeads);
+    uint16_t* d_norm = dalloc<uint16_t>(kDim);
+    up(d_conv, fx.conv);
+    up(d_alog, fx.a_log);
+    up(d_dtb, fx.dt_bias);
+    up(d_norm, fx.norm);
+    std::vector<float> m((size_t)rows * kQkv), z((size_t)rows * kValue), ba((size_t)rows * 64);
+    for (int r = 0; r < rows; ++r) {
+        const int src = r % fx.T;
+        std::memcpy(&m[(size_t)r * kQkv], &fx.m[(size_t)src * kQkv], kQkv * 4);
+        std::memcpy(&z[(size_t)r * kValue], &fx.z[(size_t)src * kValue], kValue * 4);
+        for (int h = 0; h < kHeads; ++h) {
+            ba[(size_t)r * 64 + h] = fx.b[(size_t)src * kHeads + h];
+            ba[(size_t)r * 64 + 32 + h] = fx.a[(size_t)src * kHeads + h];
+        }
+    }
+    float* d_m = dalloc<float>(m.size());
+    float* d_z = dalloc<float>(z.size());
+    float* d_ba = dalloc<float>(ba.size());
+    up(d_m, m);
+    up(d_z, z);
+    up(d_ba, ba);
+    float* d_states = dalloc<float>((size_t)NL * kStateFloats);
+    {
+        std::vector<float> s0(kStateFloats);
+        for (size_t i = 0; i < kStateS; ++i) s0[i] = (float)fx.S[i];
+        for (size_t i = 0; i < 3 * (size_t)kQkv; ++i) s0[kStateS + i] = (float)fx.hist[i];
+        for (int l = 0; l < NL; ++l)
+            CK(cudaMemcpy(d_states + (size_t)l * kStateFloats, s0.data(), kStateBytes, cudaMemcpyHostToDevice));
+    }
+    float* d_stage = dalloc<float>((size_t)2 * NL * rows * kRowFloats);
+    float* d_qs = dalloc<float>((size_t)rows * 2048);
+    float* d_out = dalloc<float>((size_t)rows * kValue);
+    Slot* d_tabs = dalloc<Slot>(2);   // the slot table of each buffer parity
+    {
+        std::vector<Slot> tabs(2, Slot{0, N, 0, 0, N, 0, 0});
+        for (int r = 0; r < 2; ++r) tabs[(size_t)r].buf = r, tabs[(size_t)r].pkeep = K, tabs[(size_t)r].palt = 1;
+        up(d_tabs, tabs);
+    }
+    // graphs [parity][0 prep + window, 1 window alone, 2 prep alone]
+    cudaGraphExec_t gs[2][3];
+    for (int r = 0; r < 2; ++r)
+        for (int alone = 0; alone < 3; ++alone) {
+            cudaGraph_t g;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            for (int l = 0; l < NL; ++l) {
+                Layer L{};
+                L.w = {d_conv, d_alog, d_dtb, d_norm};
+                L.m = d_m, L.ld_m = kQkv, L.z = d_z, L.ld_z = kValue;
+                L.b = d_ba, L.ld_b = 64, L.a = d_ba + 32, L.ld_a = 64;
+                L.state_base = d_states + (size_t)l * kStateFloats, L.state_stride = (size_t)NL * kStateFloats;
+                L.stage = d_stage + (size_t)l * rows * kRowFloats;
+                L.stage_b = d_stage + (size_t)(NL + l) * rows * kRowFloats;
+                L.qs = d_qs, L.out = d_out, L.ld_out = kValue;
+                L.slots = d_tabs + r, L.max_slots = 1;
+                if (alone != 1) CK(prep(L, rows, st));
+                if (alone != 2) CK(window(L, st));
+            }
+            CK(cudaStreamEndCapture(st, &g));
+            CK(cudaGraphInstantiate(&gs[r][alone], g, 0));
+            CK(cudaGraphDestroy(g));
+        }
+    constexpr int kRounds = 8;   // rounds per timed launch sequence (both parities)
+    std::vector<double> best[3];
+    for (int rep = 0; rep < reps; ++rep)
+        for (int alone = 0; alone < 3; ++alone) {
+            const Timing t = time_us([&] {
+                for (int k = 0; k < kRounds; ++k) CK(cudaGraphLaunch(gs[k & 1][alone], st));
+            }, st, 5);
+            best[alone].push_back(t.best_us / NL / kRounds);
+        }
+    CK(cudaGetLastError());
+    auto med = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    std::printf("RESULT gdn wide N=%d K=%d (us per layer and round) | prep + window %6.2f | window alone %6.2f | prep alone "
+                "%6.2f\n",
+                N, K, med(best[0]), med(best[1]), med(best[2]));
+    std::fflush(stdout);
+    for (int r = 0; r < 2; ++r)
+        for (int alone = 0; alone < 3; ++alone) CK(cudaGraphExecDestroy(gs[r][alone]));
+    for (void* p : {(void*)d_conv, (void*)d_alog, (void*)d_dtb, (void*)d_norm, (void*)d_m, (void*)d_z, (void*)d_ba,
+                    (void*)d_states, (void*)d_stage, (void*)d_qs, (void*)d_out, (void*)d_tabs})
+        cudaFree(p);
+    CK(cudaStreamDestroy(st));
+}
+
 // Prompt speed: one slot reads a chunk of C rows (the fixture's rows repeated), NL layers (layer-0 weights, own states)
 // in one graph with PDL: (a) prep + in-place window, the path before chunk(); (b) chunk(); then the chunked form
 // chunk_wy (one f16 half, hi + lo). Best of a few launches.
@@ -1141,18 +1528,20 @@ void measure_ceiling() {
 }   // namespace
 
 int main(int argc, char** argv) {
-    bool do_check = false, do_speed = false, do_wy = false;
+    bool do_check = false, do_speed = false, do_wy = false, do_log = false, do_wide = false;
     int prof_rows = 0, prompt_rows = 0;
     std::string dir = std::string(FP4_REPO_DIR) + "/tests/kern/gdn/data";
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "check")) do_check = true;
         else if (!std::strcmp(argv[i], "speed")) do_speed = true;
         else if (!std::strcmp(argv[i], "wy")) do_wy = true;
+        else if (!std::strcmp(argv[i], "log")) do_log = true;
+        else if (!std::strcmp(argv[i], "wide")) do_wide = true;
         else if (!std::strcmp(argv[i], "prof") && i + 1 < argc) prof_rows = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "prompt") && i + 1 < argc) prompt_rows = std::atoi(argv[++i]);
         else dir = argv[i];
     }
-    if (!do_check && !do_speed && !do_wy) do_check = do_speed = do_wy = true;
+    if (!do_check && !do_speed && !do_wy && !do_log && !do_wide) do_check = do_speed = do_wy = true;
     Fixture fx[2];
     for (int l = 0; l < 2; ++l) {
         const std::string p = dir + "/gdn_L" + std::to_string(l) + ".bin";
@@ -1179,7 +1568,7 @@ int main(int argc, char** argv) {
     }
     // Correctness first, always: speed numbers of kernels that are not proven are not printed.
     bool ok = true;
-    if (do_check || do_speed)   // speed numbers only after the exactness checks
+    if (do_check || do_speed || do_log || do_wide)   // speed numbers only after the exactness checks
         for (int l = 0; l < 2; ++l) ok = check(fx[l], true) && ok;
     if (do_wy)
         for (int l = 0; l < 2; ++l) ok = check_wy(fx[l]) && ok;
@@ -1187,6 +1576,16 @@ int main(int argc, char** argv) {
         std::printf("FAILED: %lld of %lld checks\n", g_fails, g_checks);
         return 1;
     }
+    if (do_speed || do_log) {
+        // decode rounds with the log (README "Log"): the rows a served round has (1 slot ~5 rows keeping ~4, 8 slots
+        // ~3-4 rows keeping ~3) and one-row rounds; Tl 0 = no log, the form before it
+        const std::vector<int> tls = {0, 8, 16, 24, 32};
+        for (auto [N, K, S] : {std::tuple{1, 1, 1}, std::tuple{6, 4, 1}, std::tuple{8, 6, 1}, std::tuple{1, 1, 4},
+                               std::tuple{4, 3, 4}, std::tuple{1, 1, 8}, std::tuple{4, 3, 8}})
+            speed_log(fx[0], N, K, S, tls);
+    }
+    if (do_speed || do_wide)   // wide copy rounds (README "Wide decode windows"): fresh, and replaying all rows kept
+        for (auto [N, K] : {std::pair{64, 64}, std::pair{128, 0}, std::pair{128, 128}}) speed_wide(fx[0], N, K, 3);
     if (do_speed) {
         measure_ceiling();
         for (int N : {1, 4, 8, 16, 32}) speed(fx[0], N, 1);

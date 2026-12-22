@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "src/kern/prod/ptx.cuh"
+#include "src/kern/prod/sc5.h"
 
 namespace fp4::kern::prodcore {
 
@@ -28,11 +29,13 @@ constexpr int kMaxWarps = 8;    // per CTA (__launch_bounds__(256))
 
 // Where one 16-row tile's weights are. BF16: w = row 0 of the tile, row stride 2 K bytes, `rows` valid rows (the
 // last tile of a matrix with M % 16 != 0 has fewer; the others are never read). NVFP4: w = the tile's codes
-// (K/64 steps of 512 bytes), s = its scales (K/256 blocks of 256 bytes), see README "NVFP4 fragment order".
+// (K/64 steps of 512 bytes), s = its scales (K/256 blocks of 256 bytes), see README "NVFP4 fragment order". With a
+// policy's kSc5 (sc5.h, the routed experts' scale codes): s = the tile's coded scales, o = the matrix's escape table.
 struct TileRef {
     const uint8_t* w;
     const uint8_t* s;
     int rows;
+    const uint8_t* o = nullptr;
 };
 
 __device__ __forceinline__ TileRef tile_bf16(const void* w, int M, int K, int tile) {
@@ -42,6 +45,13 @@ __device__ __forceinline__ TileRef tile_bf16(const void* w, int M, int K, int ti
 __device__ __forceinline__ TileRef tile_nvfp4(const void* codes, const void* scales, int K, int tile) {
     return {static_cast<const uint8_t*>(codes) + static_cast<size_t>(tile) * (K >> 6) * 512,
             static_cast<const uint8_t*>(scales) + static_cast<size_t>(tile) * (K >> 8) * 256, 16};
+}
+
+// Policies with kSc5 keep the NVFP4 scales as sc5 codes (TileRef).
+template <class P>
+__host__ __device__ constexpr bool policy_sc5() {
+    if constexpr (requires { P::kSc5; }) return P::kSc5;
+    else return false;
 }
 
 // A unit is what one warp loads at once: G steps (64 values of K each) of one tile, for its rows g and g+8.
@@ -134,6 +144,7 @@ cudaError_t with_rb(int chains, int groups, bool one_per_sm, F&& f) {
 //   void ready()                            called once after pdl_wait(): read per-step values (row counts ...)
 //   int items() const                       number of tiles
 //   TileRef tile(int item) const
+//   static constexpr bool kSc5              (optional) NVFP4 scales as sc5 codes: TileRef s / o = sc5.h's tile, ovf
 //   int ncols(int item) const               columns 0..ncols-1 may have rows; n8 tiles beyond are skipped
 //   const XT* xrow(int item, int col) const input row of column col (64-byte aligned K run), nullptr = no row
 //   void store(int item, int col, int r, float v_r, float v_r8) const
@@ -162,6 +173,7 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
     const int items = pol.items();
     if (group >= items) return;
     const int total = ((items - 1 - group) / groups + 1) * U;
+    constexpr bool SC5 = FMT == kNVFP4 && policy_sc5<P>();
 
     auto load = [&](Unit<FMT, G>& u, const TileRef& tr, int j) {
         const int s = s0 + j * G;
@@ -182,9 +194,14 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
             const uint8_t* c = tr.w + (static_cast<size_t>(s) * 32 + lane) * 16;
 #pragma unroll
             for (int jj = 0; jj < G; ++jj) u.w[jj] = ptx::ldw(c + 512 * jj);
-            const uint8_t* sc = tr.s + (static_cast<size_t>(s >> 2) * 16 + g * 2 + (t >> 1)) * 16;
+            if constexpr (SC5) {   // the coded quads; expanded in work(), once they have arrived
 #pragma unroll
-            for (int h = 0; h < G / 4; ++h) u.w[G + h] = ptx::ldw(sc + 256 * h);
+                for (int h = 0; h < G / 4; ++h) u.w[G + h] = sc5::load(tr.s, K, (s >> 2) + h, g, t);
+            } else {
+                const uint8_t* sc = tr.s + (static_cast<size_t>(s >> 2) * 16 + g * 2 + (t >> 1)) * 16;
+#pragma unroll
+                for (int h = 0; h < G / 4; ++h) u.w[G + h] = ptx::ldw(sc + 256 * h);
+            }
         }
     };
 
@@ -196,19 +213,51 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
     const XT* xp[NT];
     int ncol = 0;   // live columns of the current tile (warp-uniform)
 
-    auto work = [&](const Unit<FMT, G>& u, int item, int j) {
+    // The quads' K3 scale words of unit u: as loaded, or decoded from their sc5 codes. An escaped tile (warp-uniform,
+    // rare) loads its raw words here, a dependent load; the next unit of the same tile (nxt, in flight) is reloaded raw
+    // at once (nraw), so a tile waits once per two units (the experts' K-plans give U <= 2: once). The common path
+    // reads no extra byte.
+    bool nraw = false;
+    auto scales = [&](const Unit<FMT, G>& u, Unit<FMT, G>& nxt, const TileRef& tr, int j,
+                      uint4 (&sq)[FMT == kNVFP4 ? G / 4 : 1]) {
+        const bool raw = nraw;
+        nraw = false;
+#pragma unroll
+        for (int h = 0; h < G / 4; ++h) {
+            const uint4 c = u.w[G + h];
+            if (raw) {
+                sq[h] = c;
+            } else if (sc5::escaped(c)) {
+                const int q = ((s0 + j * G) >> 2) + h;
+                sq[h] = ptx::ldw(sc5::raw(tr.o, c, K, q, g, t));
+                if (j + 1 < U) nxt.w[G + h] = ptx::ldw(sc5::raw(tr.o, c, K, q + G / 4, g, t)), nraw = true;
+            } else {
+                sq[h] = sc5::expand(c);
+            }
+        }
+    };
+
+    auto work = [&](const Unit<FMT, G>& u, Unit<FMT, G>& nxt, const TileRef& tr, int item, int j) {
         if (j == 0) {
             ncol = pol.ncols(item);
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) xp[nt] = pol.xrow(item, 8 * nt + g);
         }
+        uint4 sq[FMT == kNVFP4 ? G / 4 : 1];
+        if constexpr (SC5) {
+            scales(u, nxt, tr, j, sq);
+        } else if constexpr (FMT == kNVFP4) {
+#pragma unroll
+            for (int h = 0; h < G / 4; ++h) sq[h] = u.w[G + h];
+        }
+        (void)tr, (void)nxt, (void)scales;
         sfor<G>([&](auto J) {
             constexpr int jj = decltype(J)::value;
             const size_t k0 = static_cast<size_t>(s0 + j * G + jj) * 64;
             if constexpr (FMT == kNVFP4) {
                 // lane (g, t): a0/a1 = rows g/g+8, values 8t..8t+7 of the step (block t/2); a2/a3 = values
                 // 32+8t..32+8t+7 (block 2+t/2). The scale word is {g blk t/2, g blk 2+t/2, g+8 blk t/2, g+8 blk 2+t/2}.
-                const uint32_t s4 = comp<jj % 4>(u.w[G + jj / 4]);
+                const uint32_t s4 = comp<jj % 4>(sq[jj / 4]);
                 const uint32_t c01 = ptx::e4m3x2_to_f16x2(s4), c23 = ptx::e4m3x2_to_f16x2(s4 >> 16);
                 const uint32_t sc[4] = {__byte_perm(c01, 0, 0x1010), __byte_perm(c23, 0, 0x1010),
                                         __byte_perm(c01, 0, 0x3232), __byte_perm(c23, 0, 0x3232)};
@@ -320,7 +369,7 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
             pol.ready();
             waited = true;
         }
-        if (!FP4_PROBE(::fp4::gpu::probe::kNoMath)) work(A, group + ka * groups, ja);
+        if (!FP4_PROBE(::fp4::gpu::probe::kNoMath)) work(A, B, tra, group + ka * groups, ja);
         if (ja == U - 1) finish(group + ka * groups, ka);
         if (!more) break;
         ++u;
@@ -330,7 +379,7 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
             if (ja == U) ja = 0, ++ka, tra = pol.tile(group + ka * groups);
             load(A, tra, ja);
         }
-        if (!FP4_PROBE(::fp4::gpu::probe::kNoMath)) work(B, group + kb * groups, jb);
+        if (!FP4_PROBE(::fp4::gpu::probe::kNoMath)) work(B, A, trb, group + kb * groups, jb);
         if (jb == U - 1) finish(group + kb * groups, kb);
         if (!more2) break;
         ++u;

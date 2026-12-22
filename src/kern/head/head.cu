@@ -76,7 +76,7 @@ __global__ void __launch_bounds__(kThreads) chunk_kernel(const float* logits, in
     ptx::pdl_wait();
     const int n = n_live ? min(ncap, *n_live) : ncap;
     const int row = blockIdx.x / kHeadChunks, c = blockIdx.x % kHeadChunks, t = threadIdx.x;
-    if (row >= n || (on && !on[row])) return;
+    if (row >= n || (on && on[row] != 1)) return;
     __shared__ float sbv[2][4], ssum[4];
     __shared__ int sbi[2][4];
     const float4* p = reinterpret_cast<const float4*>(logits + static_cast<size_t>(row) * ldl + c * kHeadChunk);
@@ -121,7 +121,7 @@ __global__ void __launch_bounds__(kSelThreads) select_kernel(const int* n_live, 
     ptx::pdl_wait();
     const int n = n_live ? min(ncap, *n_live) : ncap;
     const int row = blockIdx.x, c = threadIdx.x;
-    if (row >= n || (on && !on[row])) return;
+    if (row >= n || (on && on[row] != 1)) return;
     __shared__ float cm[kHeadChunks];
     __shared__ int qual[kHeadChunks];
     __shared__ float cand_v[kCap];

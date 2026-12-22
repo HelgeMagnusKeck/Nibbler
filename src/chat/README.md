@@ -19,7 +19,7 @@ Tests: `tests/chat` (target `chat_tests`). Build: `build.cmd chat src/json+src/t
 | `Encoder(tok, EncoderOptions)` | One per server; thread-safe. Precomputes the ids of the fixed parts of the format. Options: `default_effort` (high), `late_system_as_user` (false), `cache_bytes` (256 MB), `cache_min_bytes` (256). |
 | `encode(request, prompt, &error, EncodeOptions)` | `request` is the root object of the body. Fills `prompt`; `false` with one sentence for an HTTP 400 in `error`. `EncodeOptions`: `want_text` (also fill `Prompt::text`), `add_generation_prompt` (true). |
 | `Prompt` | `ids`; `turns` (message index or `kServerTurn` / `kGenerationPrompt`, role, `token_begin`/`token_end`); `segments` (token and byte range, `special`); `media` (image/video parts: message, part, index of the pad token, the part as sent); `tools` (`ToolSpec`: name and function object, views into the request); `text`; `effort`, `thinking()`; `preserve_thinking`; `tool_choice`, `forced_tool`; `cached_bytes`. Reuse one `Prompt` per connection: its scratch makes later encodes allocation-free. |
-| `Encoder::forced_opening(name)` | For `tool_choice` required (one tool) or named: `"<tool_call>\n<function=NAME>\n"`, which the server feeds to the model and to the parser (`encode_with_special`). An empty name gives `"<tool_call>\n<function="`. |
+| `Encoder::forced_opening(name)` | For `tool_choice` required (one tool) or named: `"<tool_call>\n<function=NAME>\n"`, which the server feeds to the model and to the parser (`encode_with_special`). An empty name gives `"<tool_call>\n<function="`. Required among several tools (`forced_tool` empty) opens with `"<tool_call>\n<function"` and the model writes the name, held to the offered names by `CallNames` (below). |
 | `cache_stats()`, `clear_cache()` | The segment cache: hits, misses, entries, bytes, evictions. |
 
 `src/chat/media.h` (images and video, docs/spec/16 section 2.2 and 3.4; the server calls it after `encode`):
@@ -28,6 +28,14 @@ Tests: `tests/chat` (target `chat_tests`). Build: `build.cmd chat src/json+src/t
 |---|---|
 | `MediaShape` | One per `Prompt::media` entry, in order: `groups` (1 for an image; a video's frame groups), the merged grid `gh` x `gw` (patches / 2 each way), `stamps` (a video's `"<t.t seconds>"` per group, from src/media `timestamp_text`; empty for an image). |
 | `expand_media(prompt, shapes, tok, spans, &error)` | Widens the prompt in place: an image's one `<\|image_pad\|>` becomes `gh*gw` of them; a video's `<\|vision_start\|><\|video_pad\|><\|vision_end\|>` becomes, per group, `stamp <\|vision_start\|>` + `gh*gw` `<\|video_pad\|>` + `<\|vision_end\|>` (the checkpoint's processor nests the group markers inside the outer ones; the replacement is tokenized with special tokens as one string, as its processor does). `spans` gets one `MediaSpan` per image or video group (`cell` = index of its first pad, `gh`, `gw`, `media`, `group`), ascending. `segments` and `turns` move with the ids; the widened marker stays one special segment; `media[k].token` becomes the first pad of the part. `text` and byte offsets keep the marker form. `false` with one sentence in `error` (prompt unchanged) for: a shape count unlike `media`, a pad that is not one `<\|vision_start\|> pad <\|vision_end\|>` (e.g. a prompt widened before), an empty grid, an image with more than one group, a video whose stamps are not one per group or a stamp holding vision tokens, a part of more than 2^24 rows (a video's groups together), or more than 2^31 ids. |
+
+`src/chat/call_names.h` (GitHub issue #16; the engine side is src/engine README "Call names"):
+
+| What | Meaning |
+|---|---|
+| `TokenIndex(tok)` | The base tokens sorted by their bytes, so every set of tokens that begin with the same bytes is one range (`narrow`). One per server, built on first use (46-97 ms), read-only after. |
+| `CallNames::build(index, names)` | The automaton for `"=" + name + ">"` over token ids: per state the allowed ids (ascending) and the state each leads to (`next`: >= 0, `kDone` when the text has reached a name's `">"`, `kDead` outside the names). A token is allowed when its bytes stay on the way to some name, or reach a name's `">"` and go on with anything (`">\n"` is one token). Empty names, names with `>` or a line break (the parser could not read them back) and repeats are left out; false when none is left. At most `kMaxIds` (2,048, the head's candidate list) ids per state: a state with more keeps the tokens inside the names first, then those ending at `">"`, then the shortest running past it. |
+| `allowed(state)`, `next(state, id)`, `states()`, `names()`, `largest()` | State 0 is the text right after the opening. `next` is a binary search in the state's ids. |
 
 `src/chat/parser.h`:
 
@@ -284,7 +292,7 @@ busy on the machine (2026-12-08):
 
 ## Tests
 
-`build\chat\bin\chat_tests.exe [model dir] [goldens] [cases] [parser] [speed] [media]`, about 2.5 s (the model
+`build\chat\bin\chat_tests.exe [model dir] [goldens] [cases] [parser] [speed] [media] [names]`, about 2.7 s (the model
 dir is `D:\Nibbler\RadixArk-Qwen4-35B-A3B-NVFP4` since 2026-12-11):
 
 - **goldens** (`tests/golden/basalt`): all 35 chat-format requests (chat 14, score 4, copy 4, agent 13) encode to
@@ -318,10 +326,21 @@ dir is `D:\Nibbler\RadixArk-Qwen4-35B-A3B-NVFP4` since 2026-12-11):
   `<2.6 seconds>` beside an image (the nested markers, each stamp's ids equal to the stamp tokenized alone);
   7 refusals that leave the prompt as it was; a prompt without media unchanged. Cost: 20 images of 4,096 rows
   (82,307 ids) widened in 0.2-0.3 ms.
+- **names** (`call_names_tests.cpp`, 2026-12-22, 76 checks): six tool names (`zq_lookup_city_weather`, `xx_fetch`, `read_file`, `read`,
+  `run_command`, `größe_ä`) plus three left out (one with `>`, an empty one, a repeat). In every state, every
+  id of the vocabulary is checked against a plain rule (its bytes on the way to a name, or ending a name's `">"`):
+  allowed exactly when the rule says so, with the state the rule gives (sound and complete). Each name as the
+  tokenizer spells it walks to `kDone`; 4,000 random walks through allowed ids all end in an offered name and reach
+  every name; `"=read"` goes on with `">"` and with `"_"`; `"=write_file"` and end tokens are refused. 61 states,
+  1,361 allowed ids in all, the largest state 203, state 0 allows 7. Build: 6 names 0.29-0.35 ms; 128 long names
+  (`mcp__workspace_server__read_resource_N` and the like) 0.8-1.3 ms, 194 states, the largest 206 ids.
 
 `fp4_json` and `fp4_text` were used unchanged; no defect was found in them.
 
 ## Open points
+
+- `CallNames` holds the name only for a forced call among several tools; `tool_choice` auto, the arguments and
+  `response_format` stay free (no grammar).
 
 - Only the OpenAI chat request shape is read here; the Anthropic Messages and OpenAI Responses dialects are mapped
   onto it by the server (src/server dialects.cpp, images included).

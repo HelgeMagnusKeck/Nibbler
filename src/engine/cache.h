@@ -41,6 +41,9 @@ public:
     // prefix) before that conversation's end, what fp4::cache_divergence says, with resume = the match's position;
     // counted in Stats either way. Untouched otherwise.
     Match find(std::span<const int32_t> ids, int limit, std::string_view salt = {}, CacheDivergence* div = nullptr) const;
+    // The restart position find() would give now, or a host-tier conversation's if later (lever 55: the batch ranks
+    // waiting reads by the tokens they have left). No stats, no copies; 0 without a match or with the cache off.
+    int restart_estimate(std::span<const int32_t> ids, int limit, std::string_view salt = {}) const;
 
     // Token ids here (find, open, close) are the ones the cache matches: image and video cells hold their media keys
     // (mrope.h media_key), so only the same media in the same cells match; Core::resume gets the pad ids back.

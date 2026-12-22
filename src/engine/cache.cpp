@@ -78,6 +78,20 @@ ConvCache::Match ConvCache::find(std::span<const int32_t> ids, int limit, std::s
     return best;
 }
 
+int ConvCache::restart_estimate(std::span<const int32_t> ids, int limit, std::string_view salt) const {
+    if (!enabled()) return 0;
+    const Match g = find_gpu(ids, limit, salt);
+    int pos = g.conv >= 0 ? g.pos : 0;
+    if (host_on_)
+        for (const HostConv& v : host_) {
+            if (!v.used || v.salt != salt) continue;
+            const int upto = std::min(common_prefix(ids, v.tokens), limit);
+            for (const HostSnap& s : v.snaps)
+                if (s.pos <= upto) pos = std::max(pos, s.pos);
+        }
+    return pos;
+}
+
 ConvCache::Match ConvCache::find_gpu(std::span<const int32_t> ids, int limit, std::string_view salt, int* parent,
                                      int* parent_lcp) const {
     Match best;

@@ -1,7 +1,8 @@
 // Gated DeltaNet kernels (spec 02, design A2): everything of a linear-attention layer between its input products
 // (in_proj_qkv / z / b / a, done by the prod family) and out_proj (prod again). Window form: the window never writes
 // the recurrent state for its own rows; the kept rows are replayed with the same step (by the next window of the slot,
-// the lazy commit, or by commit()), so every row's bits equal single-row decoding.
+// the lazy commit, or by commit()), so every row's bits equal single-row decoding. With a log, the kept rows of
+// several windows are replayed again by each next window and S is stored only now and then (README "Log").
 #pragma once
 
 #include <cuda_runtime.h>
@@ -24,6 +25,12 @@ inline constexpr int kTaps = 4;
 inline constexpr size_t kStateS = (size_t)kHeads * kDim * kDim;            // 524,288 floats
 inline constexpr size_t kStateFloats = kStateS + 3 * (size_t)kQkv;        // 548,864 floats
 inline constexpr size_t kStateBytes = kStateFloats * 4;                   // 2,195,456 B; 30 layers 65,863,680 B
+// 16-bit state (CoreOptions::gdn16, Ultra mode; Layer::s16 != 0): S kept in 16 bits, S16[h][i][j] packed in the first
+// kStateS / 2 floats, hist (f32) right after it. The step still runs in f32 registers; S is rounded once per store.
+inline constexpr size_t kStateFloats16 = kStateS / 2 + 3 * (size_t)kQkv;  // 286,720 floats = 1,146,880 B
+inline constexpr size_t state_floats(int s16) { return s16 ? kStateFloats16 : kStateFloats; }
+inline constexpr size_t hist_offset(int s16) { return s16 ? kStateS / 2 : kStateS; }
+inline constexpr int kS16Bf16 = 1, kS16F16 = 2;
 
 // One staged window row of one layer, f32 (kept until the commit): kn [16][128], v [32][128], dec [32], beta [32],
 // m [8192] (raw in_proj_qkv row, for the history).
@@ -33,6 +40,9 @@ inline constexpr int kRowDec = kRowV + kValue;             // 6144
 inline constexpr int kRowBeta = kRowDec + kHeads;          // 6176
 inline constexpr int kRowM = kRowBeta + kHeads;            // 6208
 inline constexpr int kRowFloats = kRowM + kQkv;            // 14,400 floats = 57,600 B per row and layer
+// One row of a slot's log (README "Log", docs/LEVERS.md 57): kn, v, dec, beta at the staged row's offsets, without m
+// (the window shifts hist at once, so a log row is never needed for the history). 24,832 B per row and layer.
+inline constexpr int kLogFloats = kRowM;
 
 // One slot's rows in a window. Rows of a slot are consecutive window rows. The table lives in device or mapped
 // memory and is read by the kernels, so one captured graph serves every round (F3).
@@ -62,8 +72,16 @@ struct Slot {
     // Layer::snap (a conversation snapshot taken inside a prompt chunk, src/engine README "Snapshot inside the
     // chunk"); 0 = none. The other kernels ignore it.
     int32_t snap;
+    // The log (window mode with Layer::log; README "Log"; host-written, read before the wait). The state block holds S
+    // as it was before the slot's nlog log rows; the window replays them first, then the pending rows. lput = 1: it
+    // then appends the pending rows to the log (log rows nlog .. nlog + pkeep - 1) and does not store S; lput = 0: it
+    // stores S after every replayed row as before (the log is empty afterwards). An in-place slot stores S at its end
+    // anyway (lput must be 0). nlog = 0, lput = 0 is the form before the log.
+    int32_t nlog;
+    int32_t lput;
+    int32_t pad[2];
 };
-static_assert(sizeof(Slot) == 48);
+static_assert(sizeof(Slot) == 64);
 inline constexpr int kMaxLeaves = 2;
 inline constexpr int32_t kInPlace = 1;
 
@@ -113,6 +131,13 @@ struct Layer {
     // stores S after row k - 1 and the hist of the three rows before row k here (the same bits a chunk that ended
     // after row k - 1 leaves in the state). nullptr: Slot::snap is ignored.
     float* snap = nullptr;
+    // CoreOptions::gdn16 (Ultra mode): the format of S in the state blocks and in snap: 0 f32, kS16Bf16, kS16F16 (RN
+    // on store). The block layout follows it (state_floats, hist_offset); state_stride: a multiple of state_floats(s16).
+    int s16 = 0;
+    // Optional (window mode; README "Log"): the slots' logs, state index k's at log + k * log_stride, its row r at
+    // + r * kLogFloats (as many rows as the host lets Slot::nlog + pkeep grow to). nullptr: nlog and lput are ignored.
+    float* log = nullptr;
+    size_t log_stride = 0;
 };
 
 // Launches. All kernels are graph-capturable, allocate nothing, use PDL (launch_dependents at the start, wait before
@@ -124,6 +149,8 @@ struct Layer {
 // window: per slot, loads S once, replays the slot's pending rows (Slot::pkeep, the lazy commit) and writes S and
 //         hist for them, then runs the step for its own rows in order, writes r = gated RMS norm of o. Writes S and
 //         hist for its own rows only for kInPlace slots. A slot with nrows = 0 and pkeep > 0 only commits (a flush).
+//         With Layer::log (README "Log"): the slot's nlog log rows are replayed before the pending rows, and with
+//         Slot::lput the pending rows go to the log instead of S being stored (nrows = 0 and nlog > 0 also flushes).
 //         Contract: S is read, and the pending rows are replayed and S written, before griddepcontrol.wait, so no
 //         kernel that reads or writes this layer's S may be in flight in the same graph launch (true for A10 rounds: S
 //         is touched once per round, by the window; prompt sub-graphs touch each layer once).

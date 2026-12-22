@@ -1,6 +1,7 @@
 // chat_tests: the chat encoder and the reply parser against Basalt's captured requests and replies, generated
-// conversations, round trips, hostile model output and speed. Prints what it checked; exit 0 if everything passed.
-//   chat_tests [model dir] [goldens] [cases] [parser] [speed] [media]      (no section named: all of them)
+// conversations, round trips, hostile model output, speed and the name constraint of a forced tool call
+// (call_names_tests.cpp). Prints what it checked; exit 0 if everything passed.
+//   chat_tests [model dir] [goldens] [cases] [parser] [speed] [media] [names]   (no section named: all of them)
 #include "src/model/devdirs.h"
 #include <cstdio>
 #include <cstring>
@@ -56,12 +57,12 @@ int main(int argc, char** argv) {
     using namespace fp4;
     using namespace fp4::chat::test;
     std::string model = ::fp4::model::dev_model_dir();
-    bool sections[5] = {};
+    bool sections[6] = {};
     bool any = false;
-    const char* names[5] = {"goldens", "cases", "parser", "speed", "media"};
+    const char* names[6] = {"goldens", "cases", "parser", "speed", "media", "names"};
     for (int a = 1; a < argc; ++a) {
         bool known = false;
-        for (int s = 0; s < 5; ++s)
+        for (int s = 0; s < 6; ++s)
             if (std::strcmp(argv[a], names[s]) == 0) sections[s] = known = any = true;
         if (!known) model = argv[a];
     }
@@ -80,6 +81,7 @@ int main(int argc, char** argv) {
     if (sections[2]) test_parser(tok);
     if (sections[3]) test_speed(tok, repo);
     if (sections[4]) test_media(tok);
+    if (sections[5]) test_call_names(tok);
     std::printf("%lld checks, %lld failed, %.1f s\n", g_tally.checks, g_tally.fails, now_s() - t0);
     std::printf("%s\n", g_tally.fails == 0 ? "PASS" : "FAIL");
     return g_tally.fails == 0 ? 0 : 1;

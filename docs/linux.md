@@ -70,7 +70,8 @@ again (`--verify` hashes them again).
 | --- | --- |
 | `--target <folder>` | install somewhere else |
 | `--source <folder>` | take the model files from a folder instead of downloading them. They are found by file name, in subfolders and behind symbolic links (a Hugging Face cache), and checked by SHA-256; what the folder lacks is downloaded. `--link` makes hard links instead of copies when the folder is on the same file system |
-| `--model-dir <folder>` | keep the checkpoint (43.7 GB of the 45) in a folder of your own. Files it holds are checked and used where they are, nothing is copied; missing ones are downloaded into it; a copy in the install folder is removed. Nothing else in the folder is deleted, and a folder with other `*.safetensors` files is refused, because the server would load them too. Kept in `settings.json` (`"modelDir"`). `--no-model-dir` goes back to the install folder |
+| `--model-dir <folder>` | keep the checkpoint (43.7 GB of the 45) in a folder of your own. Files it holds are checked and used where they are, nothing is copied; missing ones are downloaded into it; a copy in the install folder is removed. A file there that is not right is never deleted or overwritten: the installer names it, says where the right one is and ends incomplete. Nothing else in the folder is deleted, and a folder with other `*.safetensors` files is refused, because the server would load them too. Kept in `settings.json` (`"modelDir"`). `--no-model-dir` goes back to the install folder |
+| `--replace-model-files` | replace a wrong file in the model folder too, as in the install folder: the right one is downloaded beside it as `<file>.part` and renamed over it only once it is complete and checked |
 | `--no-w4`, `--w4` | without the dense W4 side file (`models/w4/dense-nvfp4.safetensors`, 0.8 GB): it is not downloaded, `settings.json` says `"w4": false`, and the server starts with `--no-w4` (the dense matrices in 8-bit from the checkpoint; on the laptop writing was 13-20 % faster with the file, 2026-12-09). A side file already there stays where it is. `--w4` turns it on again and downloads it if it is missing or wrong (`"w4": true`). Without either the setting is kept (absent: on); an interactive install asks once while it is not set and the file is not there |
 | `--port <n>` | the server's port, kept in `settings.json` |
 | `--autostart`, `--no-autostart` | enable or disable the service without being asked |
@@ -106,6 +107,22 @@ address, and the dashboard line names it.
 the top of `start-nibbler.sh` lists. `start-nibbler.sh` turns them into the server's options exactly as
 `start-nibbler.ps1` does; `start-nibbler.sh --print-only` shows the command line. Options for `nibbler` itself can
 follow `--`: `start-nibbler.sh -- --kv8`. Settings apply at the next start.
+
+**Ultra mode, block verification, the copy corpus and the expert scale codes** (2026-12-22): five more keys, as on
+Windows; all but `sc5` off by default. Options after `--` win over them for one start:
+`start-nibbler.sh -- --no-ultra`.
+
+| Key | Option | What it does |
+| --- | --- | --- |
+| `ultra` | `--ultra` | Ultra mode: speed levers that change the written text a little (lossy). A drafted token the exact test refused is still kept when it is among the model's 3 most likely with at least a tenth of the best one's probability, for greedy and for sampled requests; never at end, think or tool-call tokens. Also turns on `gdn16`. On the laptop: new code +6 % at one request, +11-13 % at four and eight. The start log's `engine: ultra mode:` line says what runs; `--ultra-accept K,A` and `--ultra-accept-sampled K,A` (after `--`) tune the two acceptances |
+| `gdn16` | `--gdn16` | the linear attention layers' state in 16 bits: 31.5 MB less per slot and per snapshot (8 slots and 128 snapshots: about 4.2 GB less, mostly pinned memory, which on a DGX Spark comes out of the same 128 GB); the text changes slightly. `false` (`--no-gdn16`) keeps 32 bits under Ultra mode |
+| `blockVerify` | `--block-verify` | sampled requests (temperature > 0) check a drafted block as a whole instead of token by token: the same distribution of text (exact), at least as many drafts kept on average; no memory. `false`: `--no-block-verify` |
+| `copyCorpusMib` | `--copy-corpus N` | N MiB of RAM (1..4096; 64 hold about 4M tokens) that keep what earlier requests read new and wrote, as drafts for later ones: a retried request, or a file a subagent wrote and the parent writes again, comes faster; the same tokens. A request's speed then shows whether another user's text continued the same way, so it stays off on a server that others use; requests with a `cache_salt` neither add to it nor read from it. `0` or absent: off (nothing is passed). The start log's `engine: copy corpus` line says what runs |
+| `sc5` | `--no-sc5` when `false` | on by default: the routed experts' 8-bit block scales are re-coded at start as 5-bit codes, the same tokens with about 4 % fewer expert bytes per round. `false` keeps them as loaded; `true` passes `--sc5`. The start log's `expert scales:` line says what runs |
+
+The other changes of that day (prompt reads shortest first, copies across line-numbered file views, a refitted
+round-cost table, two faster kernels) need no setting. All of it was built and tested in WSL; none of it has run on a
+DGX Spark yet.
 
 **The service.** `start-nibbler.sh --service` runs `systemctl --user start nibbler.service` and waits until the
 server answers. The service starts `start-nibbler.sh`, which reads `settings.json` and replaces itself with
@@ -278,7 +295,9 @@ tools/release/package.sh            # <build root>/release/Nibbler-<version>-lin
 - the program needs a shared library other than glibc's, `libcurl.so.4` and the driver's `libcuda.so.1`, or has a
   library search path of its own;
 - the program or a text file holds a private string (the user names, the home folder, the host name, git's e-mail
-  address and its domain, the machine's network addresses, all taken from the machine when the script runs);
+  address and its domain, the machine's network addresses, all taken from the machine when the script runs). A host
+  name that is also a word of the program's sources (a machine named `spark`, or after one of the server's options)
+  would be found in every package: it is left out of the scan, and the script says so;
 - the packaged program with `--fake` does not answer `/health`, or does not end with exit code 0 on SIGTERM.
 
 ## Developing on the Windows laptop: WSL 2

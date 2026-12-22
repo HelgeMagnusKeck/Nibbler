@@ -2,6 +2,7 @@
 // generating routes of the four families). Not part of the component's interface.
 #pragma once
 
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -9,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "src/chat/call_names.h"
 #include "src/chat/chat.h"
 #include "src/net/http.h"
 #include "src/server/dialects.h"
@@ -47,6 +49,12 @@ struct ApiServer::Impl {
 
     std::mutex active_mu;
     std::unordered_map<SlotId, ActiveRequest> active;
+
+    // The vocabulary sorted by bytes, for a forced call's name constraint (src/chat/call_names.h, README "Call
+    // names"): built by the first request that forces a call among several tools (about 50 ms, 1 MB), then read-only.
+    std::once_flag names_once;
+    std::unique_ptr<chat::TokenIndex> names_index;
+    const chat::TokenIndex& token_index();
 
     void routes();
     void dispatch(net::Request& req, net::Response& res);

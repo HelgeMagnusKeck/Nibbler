@@ -5,6 +5,7 @@
 // same mma chain in pass 1, the rescoring and the full pass), so a row's results never depend on n or the others.
 #include "src/kern/head/head2.h"
 #include "src/kern/prod/prod_core.cuh"
+#include "src/kern/prod/rows_core.cuh"
 
 #include <cuda_fp16.h>
 
@@ -32,7 +33,7 @@ struct Scr {
     uint2* cstat;    // [R][kChunks] {max lo, max up} as ordered integers (enc), atomically by pass 1
     float* tau;      // [R]
     int* cnt;        // [R] candidates collected (may exceed M)
-    int* need;       // [R] the row runs the full pass
+    int* need;       // [R] 0 screened, 1 the row runs the full pass, 2 masked (kHead2Masked: the candidates are given)
     int* ctr;        // tiles claimed by pass 1 beyond the first per warp
     int* cand;       // [R][M]
     float* candz;    // [R][M]
@@ -162,10 +163,12 @@ __device__ __forceinline__ void tile_chain(const uint8_t* rg, const uint8_t* rg8
 __device__ __forceinline__ float value_a(float s, float ph) { return __fmul_rn(s, __fmul_rn(256.f, ph)); }
 __device__ __forceinline__ float value_z(float s, float ph, float pl) { return __fmul_rn(s, __fadd_rn(__fmul_rn(256.f, ph), pl)); }
 
-// ---- prep: f16 rows, their norms, the per-row state of the selection.
+// ---- prep: f16 rows, their norms, the per-row state of the selection. A masked row's listed ids become its candidate
+// list here, as if collect had found exactly them: rescore and rank then treat it as a screened row (tau and collect
+// skip it, the full pass and its selection too).
 template <class XT>
 __global__ void __launch_bounds__(256) prep_kernel(const XT* x, int ldx, int ncap, const int* n_live, const int* full_rows,
-                                                   int full_all, Scr s) {
+                                                   int full_all, const int* masks, Scr s) {
     ptx::pdl_trigger();
     ptx::pdl_wait();
     const int j = blockIdx.x, tid = threadIdx.x;
@@ -196,14 +199,18 @@ __global__ void __launch_bounds__(256) prep_kernel(const XT* x, int ldx, int nca
     for (int d = 16; d; d >>= 1) s1 += __shfl_xor_sync(0xffffffffu, s1, d), s2 += __shfl_xor_sync(0xffffffffu, s2, d);
     __shared__ double r1[8], r2[8];
     if ((tid & 31) == 0) r1[tid >> 5] = s1, r2[tid >> 5] = s2;
+    const int fr = full_all ? 1 : full_rows ? full_rows[j] : 0;
+    const int* mk = fr == kHead2Masked && masks ? masks + size_t(j) * kHead2MaskLd : nullptr;
+    const int mc = mk ? max(0, min(mk[0], M)) : 0;
+    for (int i = tid; i < mc; i += 256) s.cand[size_t(j) * M + i] = mk[1 + i];
     __syncthreads();
     if (tid == 0) {
         double a = 0, b = 0;
         for (int w = 0; w < 8; ++w) a += r1[w], b += r2[w];
         // n1, n2 only enter the bounds: rounded up (a slack of 1e-9 relative covers the double sums' own rounding)
         s.norms[j] = make_float2(__double2float_ru(a * (1 + 1e-9)), __double2float_ru(__dsqrt_ru(b * (1 + 1e-9))));
-        s.cnt[j] = 0;
-        s.need[j] = full_all || (full_rows && full_rows[j] != 0);
+        s.cnt[j] = mc;
+        s.need[j] = mk ? 2 : fr != 0;
         s.tau[j] = -INFINITY;
     }
     for (int c = tid; c < kChunks; c += 256) s.cstat[size_t(j) * kChunks + c] = make_uint2(enc(-INFINITY), enc(-INFINITY));
@@ -321,7 +328,7 @@ __global__ void __launch_bounds__(256) full_kernel(const uint8_t* planes, const 
     if (threadIdx.x == 0) {
         int c = 0;
         for (int j = 0; j < n; ++j)
-            if (s.need[j]) fl[c++] = j;
+            if (s.need[j] == 1) fl[c++] = j;
         nf = c;
     }
     __syncthreads();
@@ -371,7 +378,9 @@ __global__ void __launch_bounds__(kTauThreads) tau_kernel(const float* a, int ld
     ptx::pdl_trigger();
     ptx::pdl_wait();
     const int j = blockIdx.x, c = threadIdx.x;
-    if (j >= live(ncap, n_live) || (s.need[j] && (!approx || (ex && ex[j])))) return;
+    if (j >= live(ncap, n_live)) return;
+    const int nd = s.need[j];   // masked rows (2) have their candidates; full rows need tau only for the screen
+    if (nd == 2 || (nd && (!approx || (ex && ex[j])))) return;
     const int K = approx ? approx : krow(k_row, k, j);
     __shared__ float srt[kTauThreads];
     __shared__ int qual[kChunks];
@@ -487,9 +496,56 @@ __global__ void __launch_bounds__(kCmThreads) chunkmax_kernel(const float* a, in
 }
 static_assert(kChunk == 4 * kCmThreads);
 
+// ---- approximate head at 17..32 rows (lever 18): the screen as src/kern/prod/rows_core.cuh's staged product (prod()'s
+// bits per row; the rows pass through shared memory once per CTA, where prod()'s loop read them from L2 once per tile)
+// with chunkmax_kernel's work in its epilogue. The CTA's 8 tiles (128 ids) lie in one selection chunk; per row the
+// maximum of their y (fmaxf, which drops a NaN as chunkmax_kernel's does) goes into the chunk's cstat by atomicMax of
+// enc, from prep's enc(-inf). The same maxima as chunkmax_kernel's up to the sign of a zero maximum (and a chunk of
+// nothing but NaN: -inf here), which compare the same: the maxima are only compared (tau's L and the qualifying
+// chunks, collect's skip), so tau and the candidates are the same bits.
+struct ScreenMax {
+    uint2* cstat;
+    template <int NT>
+    __device__ __forceinline__ void operator()(const rowscore::Args& a, int tile, bool has, int g, int t, int n,
+                                               const float (&d)[NT][4]) const {
+        __shared__ float red[rowscore::kWarps][NT * 8];
+        const int warp = threadIdx.x >> 5;
+        float* yt = a.y + tile * 16 + g;
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int col = 8 * nt + 2 * t + p;
+                const float y0 = d[nt][p] * a.scale2, y8 = d[nt][p + 2] * a.scale2;
+                if (has && col < n) {
+                    yt[size_t(col) * a.ldy] = y0;
+                    yt[size_t(col) * a.ldy + 8] = y8;
+                }
+                float m = has ? fmaxf(y0, y8) : -INFINITY;
+#pragma unroll
+                for (int s = 4; s < 32; s <<= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
+                if (g == 0) red[warp][col] = m;
+            }
+        __syncthreads();
+        const int col = threadIdx.x;
+        if (col < n) {
+            float m = red[0][col];
+#pragma unroll
+            for (int w = 1; w < rowscore::kWarps; ++w) m = fmaxf(m, red[w][col]);
+            if (m == m) {   // tile >> 5: the chunk of the CTA's 32-tile-aligned ids (any warp's tile gives it)
+                uint2* cs = cstat + size_t(col) * kChunks + (tile >> 5);
+                atomicMax(&cs->x, enc(m));
+                atomicMax(&cs->y, enc(m));
+            }
+        }
+    }
+};
+static_assert(kChunk == 4 * 16 * rowscore::kWarps);   // a chunk = 4 CTAs of the staged product
+constexpr int kScreenRowsMin = 17;                     // prod() up to 16 rows (kern_draft_tests rowspeed, screen line)
+
 // ---- rescoring: exact two-plane values of listed ids (gathered 16-row tiles, column 0 = the row's f16 activations).
-// ids: [ncap][ldi]; count per row = cnt ? cnt[j] : fixed. A row with need[j] (or a count above M) is skipped and
-// marked need (CTA (j, 0)).
+// ids: [ncap][ldi]; count per row = cnt ? cnt[j] : fixed. A row with need[j] == 1 (or a count above M) is skipped
+// and marked need (CTA (j, 0)); masked rows (need 2) are rescored like screened ones.
 constexpr int kRsWarps = 4, kRsY = 8;
 __global__ void __launch_bounds__(32 * kRsWarps) rescore_kernel(const uint8_t* planes, const float2* table, int ncap,
                                                                 const int* n_live, const uint16_t* x16, const int* ids, int ldi,
@@ -500,7 +556,7 @@ __global__ void __launch_bounds__(32 * kRsWarps) rescore_kernel(const uint8_t* p
     if (j >= live(ncap, n_live)) return;
     const int c = cnt ? cnt[j] : fixed;
     if (need) {
-        if (need[j]) return;
+        if (need[j] == 1) return;
         if (c > M) {
             if (blockIdx.y == 0 && threadIdx.x == 0) need[j] = 1;
             return;
@@ -533,7 +589,8 @@ __global__ void __launch_bounds__(32 * kRsWarps) rescore_kernel(const uint8_t* p
     }
 }
 
-// ---- rank: the screened rows' top-k among their candidates by (z desc, id asc), argmax and max_logit.
+// ---- rank: the screened rows' top-k among their candidates by (z desc, id asc), argmax and max_logit. Masked rows
+// also get lse over their candidates (a fixed-order sum: the same bits every run) and top_logprob = z - lse.
 constexpr int kRankThreads = 512;
 __global__ void __launch_bounds__(kRankThreads) rank_kernel(int ncap, const int* n_live, int k, const int* k_row, Scr s,
                                                             HeadOut out, int* full_out) {
@@ -541,7 +598,7 @@ __global__ void __launch_bounds__(kRankThreads) rank_kernel(int ncap, const int*
     ptx::pdl_wait();
     const int j = blockIdx.x, c = threadIdx.x;
     if (j >= live(ncap, n_live)) return;
-    const int full = s.need[j];
+    const int nd = s.need[j], full = nd == 1;
     if (full_out && c == 0) full_out[j] = full;
     if (full) return;
     __shared__ float zv[M];
@@ -549,18 +606,40 @@ __global__ void __launch_bounds__(kRankThreads) rank_kernel(int ncap, const int*
     const int cnt = min(s.cnt[j], M), K = krow(k_row, k, j);
     for (int i = c; i < cnt; i += kRankThreads) zv[i] = s.candz[size_t(j) * M + i], zi[i] = s.cand[size_t(j) * M + i];
     __syncthreads();
+    float lse = __int_as_float(0x7fffffff);
+    if (nd == 2) {   // uniform per block
+        __shared__ float red[kRankThreads / 32];
+        float mx = -INFINITY;
+        for (int i = c; i < cnt; i += kRankThreads) mx = fmaxf(mx, zv[i]);
+#pragma unroll
+        for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
+        if ((c & 31) == 0) red[c >> 5] = mx;
+        __syncthreads();
+        mx = red[0];
+        for (int w = 1; w < kRankThreads / 32; ++w) mx = fmaxf(mx, red[w]);
+        __syncthreads();
+        float sum = 0.f;
+        for (int i = c; i < cnt; i += kRankThreads) sum += expf(zv[i] - mx);
+#pragma unroll
+        for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+        if ((c & 31) == 0) red[c >> 5] = sum;
+        __syncthreads();
+        sum = 0.f;
+        for (int w = 0; w < kRankThreads / 32; ++w) sum += red[w];
+        lse = mx + logf(sum);
+    }
     for (int i = c; i < cnt; i += kRankThreads) {
         int rank = 0;
         for (int q = 0; q < cnt; ++q) rank += better(zv[q], zi[q], zv[i], zi[i]);
         if (rank < K) {
             const size_t o = size_t(j) * k + rank;
-            out.top_id[o] = zi[i], out.top_logit[o] = zv[i], out.top_logprob[o] = __int_as_float(0x7fffffff);
+            out.top_id[o] = zi[i], out.top_logit[o] = zv[i], out.top_logprob[o] = nd == 2 ? zv[i] - lse : lse;
         }
-        if (rank == 0) out.argmax[j] = zi[i], out.max_logit[j] = zv[i], out.lse[j] = __int_as_float(0x7fffffff);
+        if (rank == 0) out.argmax[j] = zi[i], out.max_logit[j] = zv[i], out.lse[j] = lse;
     }
-    for (int r = min(cnt, K) + c; r < k; r += kRankThreads) {   // ranks past the row's K (cnt >= K always)
+    for (int r = min(cnt, K) + c; r < k; r += kRankThreads) {   // ranks past the row's K (cnt >= K, unless masked)
         const size_t o = size_t(j) * k + r;
-        out.top_id[o] = -1, out.top_logit[o] = -INFINITY, out.top_logprob[o] = __int_as_float(0x7fffffff);
+        out.top_id[o] = -1, out.top_logit[o] = -INFINITY, out.top_logprob[o] = nd == 2 ? -INFINITY : __int_as_float(0x7fffffff);
     }
 }
 
@@ -625,11 +704,12 @@ cudaError_t go(Kn kernel, dim3 grid, int block, cudaStream_t st, bool pdl, A... 
 }
 
 cudaError_t launch_prep(XFmt xf, const void* h, int ldh, int ncap, const int* n_live, const int* full_rows, int full_all,
-                        const Scr& s, cudaStream_t st, bool pdl) {
+                        const Scr& s, cudaStream_t st, bool pdl, const int* masks = nullptr) {
     if (xf == XFmt::f32)
-        return go(prep_kernel<float>, dim3(ncap), 256, st, pdl, static_cast<const float*>(h), ldh, ncap, n_live, full_rows, full_all, s);
+        return go(prep_kernel<float>, dim3(ncap), 256, st, pdl, static_cast<const float*>(h), ldh, ncap, n_live, full_rows, full_all,
+                  masks, s);
     return go(prep_kernel<uint16_t>, dim3(ncap), 256, st, pdl, static_cast<const uint16_t*>(h), ldh, ncap, n_live, full_rows,
-              full_all, s);
+              full_all, masks, s);
 }
 
 template <bool STATS>
@@ -679,9 +759,17 @@ bool valid_approx(const Head2& m) {
 cudaError_t launch_screen(const Head2& m, int ncap, const int* n_live, const Scr& s, float* out, int ldo, int k,
                           const int* k_row, const int* ex, cudaStream_t st, bool pdl, bool screened = false) {
     cudaError_t e;
-    if (!screened && (e = prod(m.screen, XFmt::x16, s.x16, H, out, ldo, ncap, n_live, st, pdl)) != cudaSuccess) return e;
-    if ((e = go(chunkmax_kernel, dim3(kChunks, ncap), kCmThreads, st, pdl, static_cast<const float*>(out), ldo, ncap, n_live, s)) !=
-        cudaSuccess)
+    // the staged screen writes the chunk maxima itself (one K-chain, as draft_screen_build makes the copy)
+    const bool fused = !screened && ncap >= kScreenRowsMin && m.screen.chains == 1;
+    if (fused) {
+        const rowscore::Args a{static_cast<const uint8_t*>(m.screen.w), static_cast<const uint8_t*>(m.screen.s), m.screen.scale2,
+                               V, H, 1, s.x16, H, out, ldo, ncap, n_live, nullptr, nullptr};
+        if ((e = rowscore::chains(a, ScreenMax{s.cstat}, st, pdl)) != cudaSuccess) return e;
+    } else if (!screened && (e = prod(m.screen, XFmt::x16, s.x16, H, out, ldo, ncap, n_live, st, pdl)) != cudaSuccess) {
+        return e;
+    }
+    if (!fused && (e = go(chunkmax_kernel, dim3(kChunks, ncap), kCmThreads, st, pdl, static_cast<const float*>(out), ldo, ncap,
+                          n_live, s)) != cudaSuccess)
         return e;
     return go(tau_kernel, dim3(ncap), kTauThreads, st, pdl, static_cast<const float*>(out), ldo, m.table, ncap, n_live, k, k_row, s,
               m.approx, ex);
@@ -733,7 +821,7 @@ cudaError_t head2_convert(void* lm_head, float2* table, cudaStream_t st) {
 
 cudaError_t head2(const Head2& m, XFmt xf, const void* h, int ldh, int ncap, const int* n_live, int k, const int* k_row,
                   const int* full_rows, const HeadOut& out, int* full_out, void* scratch, cudaStream_t st, bool pdl,
-                  bool screened) {
+                  bool screened, const int* masks) {
     if (!m.planes || !m.table || !h || ncap < 1 || ncap > R || k < 1 || k > kHeadMaxK || !valid_out(out, k) || !scratch ||
         ldh < H || ldh % 8 || !valid_approx(m) || (screened && !m.approx))
         return cudaErrorInvalidValue;
@@ -741,7 +829,7 @@ cudaError_t head2(const Head2& m, XFmt xf, const void* h, int ldh, int ncap, con
     const uint8_t* p = static_cast<const uint8_t*>(m.planes);
     cudaError_t e;
     const int* ex = m.exact_full ? full_rows : nullptr;   // full rows (logprobs) keep the exact head
-    if ((e = launch_prep(xf, h, ldh, ncap, n_live, full_rows, 0, s, st, pdl)) != cudaSuccess) return e;
+    if ((e = launch_prep(xf, h, ldh, ncap, n_live, full_rows, 0, s, st, pdl, masks)) != cudaSuccess) return e;
     if (m.approx) {
         if ((e = launch_screen(m, ncap, n_live, s, out.logits, out.ldl, k, k_row, ex, st, pdl, screened)) != cudaSuccess)
             return e;
@@ -810,3 +898,7 @@ cudaError_t head2_rescore_ids(const Head2& m, XFmt xf, const void* h, int ldh, i
 }
 
 }  // namespace fp4::kern
+
+// Bound probes (src/gpu/probe.h): this file's weight loads (the two planes, and since lever 18 the staged screen of
+// 17..32 rows, which left prod.cu's family "prod") as family "head" (probe builds only).
+FP4_PROBE_FAMILY("head")

@@ -9,6 +9,7 @@
 //                                                     byte model and the measured read rate of the weights' memory
 //   weights in the server's precision set (kStageServe) unless NIBBLER_STAGE2 / NIBBLER_STAGE choose another
 //   options: --no-draft, --no-dflash, --no-lookup, --no-chunks, --max-window W, --ctx N, --kv-gib G, --quiet,
+//            --fingerprint (the slot's state fingerprint after the run: a bit-identity check of two builds),
 //            --models D, --model-dir D, --drafter-dir D, --w4-file F (as nibbler.exe: src/model/paths.h)
 #ifdef _WIN32
 #include <windows.h>
@@ -95,7 +96,7 @@ int main(int argc, char** argv) {
     std::string text;
     bool chat = false, have_text = false, profile = false;
     int n = 64, reps = 20, max_window = engine::kMaxWindow;
-    bool draft = true, dflash = true, lookup = true, chunks = true;
+    bool draft = true, dflash = true, lookup = true, chunks = true, fingerprint = false;
     engine::SamplerParams sp;
     sp.temperature = 0.0f;
     model::ModelFlags mf;
@@ -124,6 +125,7 @@ int main(int argc, char** argv) {
         else if (a == "--ctx" && more) o.max_context = std::atoi(argv[++i]);
         else if (a == "--kv-gib" && more) o.kv_gib = std::atof(argv[++i]);
         else if (a == "--quiet") o.verbose = false;
+        else if (a == "--fingerprint") fingerprint = true, o.test_hooks = true;
         else if (a == "--no-draft") draft = false;
         else if (a == "--no-dflash") dflash = false;
         else if (a == "--no-lookup") lookup = false;
@@ -240,6 +242,17 @@ int main(int argc, char** argv) {
                     static_cast<double>(out.size()) / gen.rounds(), static_cast<double>(rows_sum) / gen.rounds(),
                     static_cast<long long>(gen.drafts_offered()), static_cast<long long>(gen.drafts_accepted()),
                     round_ms[round_ms.size() / 2], round_ms.front(), round_ms.back());
+        engine::Fingerprint fp;
+        if (fingerprint) {
+            if (!core->fingerprint(0, &fp, &err)) {
+                std::printf("ERROR: %s\n", err.c_str());
+                return 1;
+            }
+            std::printf("fingerprint: pos %d gdn %016llx tail %016llx kv %016llx ring %016llx draft %016llx\n", fp.pos,
+                        static_cast<unsigned long long>(fp.gdn), static_cast<unsigned long long>(fp.tail),
+                        static_cast<unsigned long long>(fp.kv), static_cast<unsigned long long>(fp.ring),
+                        static_cast<unsigned long long>(fp.draft));
+        }
     }
     std::fflush(stdout);
     return 0;

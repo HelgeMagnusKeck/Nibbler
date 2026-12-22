@@ -7,18 +7,20 @@
 namespace fp4::engine {
 namespace {
 
-// Round time in ms per rows W of one slot, linear in between: GPU + host, median of 9 rounds at position 490 of
-// copy/01 (forward_tests speed, 2026-12-08, src/engine/README.md). The drafter block adds kDrafterMs to any W: its
-// commit + round with the screened head and NVFP4 matrices (draft_screen_build + draft_compress, src/kern/draft) take
-// 1.85 ms in kern_draft_tests and 1.5-2.5 ms in forward_tests speed (the 16-bit drafter took 5.7). RoundCost learns
-// the remaining offset per drafter flag from the rounds it observes.
+// Round time in ms per rows W of one slot without the drafter block, linear in between: wall ms of `batch_probe
+// rounds` (one slot of a core opened with 8 slots, as the server's; NVIDIA checkpoint, served set with kv8 and
+// Key16), the per-W medians of four runs and both forms (the drafter form minus its 1.5 ms) fitted by two lines,
+// 1..8 rows (1.12 ms a row) and 9..32 (0.80 ms a row, a step of 3 ms after the eighth row, where the 1..8-row
+// kernels end); no median is more than 1.1 ms off its line (README "Round cost check", lever 72, 2026-12-22). The
+// 2026-12-08 table priced 9..32 rows 6-16 % low against the 8-row round and 2..3 rows 4-6 % high. The drafter block
+// adds kDrafterMs to any W (the median of the two forms' difference). RoundCost learns the remaining offset per
+// drafter flag from the rounds it observes.
 struct Point {
     int rows;
     double ms;
 };
-constexpr Point kRound[] = {{1, 20.4},  {2, 22.3},  {3, 23.4},  {4, 24.0},  {5, 24.6},  {6, 25.9},
-                           {7, 26.8},  {8, 27.9},  {12, 30.5}, {16, 32.4}, {24, 40.9}, {32, 41.3}};
-constexpr double kDrafterMs = 2.0;
+constexpr Point kRound[] = {{1, 19.1}, {8, 26.9}, {9, 30.0}, {32, 48.4}};
+constexpr double kDrafterMs = 1.5;
 // Wide copy rounds: ms over the 32-row round of a 64- / 128-row bucket (RoundCost::ms; README "Wide copy rounds":
 // server rounds of the benchmark's edits and rewrites, 2026-12-17, with the head's screen once for all rows and the
 // K8 tiles from 33 rows: 32 rows 36 ms, 128 rows 76 ms, medians; 64 rows from Core::profile, 46.6 against 30.4 ms).

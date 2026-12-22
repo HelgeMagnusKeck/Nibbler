@@ -15,6 +15,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <deque>
 #include <mutex>
@@ -46,6 +47,14 @@ struct Job {
     std::string salt;   // RequestSpec::cache_salt: the cache matches only conversations with the same one
     bool cache = true;  // RequestSpec::cache_prompt: false matches nothing and is not kept, as the real engine
     std::vector<int32_t> prediction;   // RequestSpec::prediction: its "kept drafts" are the reply's prefix it matches
+    // RequestSpec::call_names: the state of the name being written (kNameOff: none), its text so far, armed while the
+    // opening waits in `inject` (ThinkControl::after)
+    std::shared_ptr<const chat::CallNames> names;
+    int32_t name_state = -3;
+    std::string name_text;
+    bool name_armed = false;
+    int64_t overridden = 0;
+    size_t seen_at = 0;   // its entry in Impl::seen (by submit count), for names_overridden
 
     // RequestSpec::think, copied when the engine honours it.
     bool in_think = false;
@@ -121,6 +130,18 @@ TokenInfo made_up_info(int32_t id, int32_t n_top) {
     return info;
 }
 
+constexpr int32_t kNameOff = -3;
+
+// fake:callname=NAME: the name, or empty
+std::string_view callname(std::string_view text) {
+    const size_t at = text.rfind("fake:callname=");
+    if (at == std::string_view::npos) return {};
+    const size_t b = at + 14;
+    size_t e = b;
+    while (e < text.size() && (std::isalnum(static_cast<unsigned char>(text[e])) || text[e] == '_' || text[e] == '-' || text[e] == '.')) ++e;
+    return text.substr(b, e - b);
+}
+
 int64_t directive(std::string_view text, std::string_view name, int64_t fallback) {
     const size_t at = text.rfind(name);
     if (at == std::string_view::npos) return fallback;
@@ -152,7 +173,12 @@ struct FakeEngine::Impl {
     Counters counters;
     RouteLog routes;   // the model view: every round's records, watched or not (deterministic for the tests)
     SlotId next_id = 1;
-    std::deque<FakeEngine::Seen> seen;   // the latest submits' media
+    struct Seen {
+        size_t at = 0;   // the submit's number
+        FakeEngine::Seen s;
+    };
+    std::deque<Seen> seen;   // the latest submits' media
+    size_t submits = 0;
 
     // Launch thread only.
     std::deque<std::unique_ptr<Job>> queue;
@@ -269,6 +295,43 @@ struct FakeEngine::Impl {
         return {};
     }
 
+    // The rest of a forced call after `opening` (ending in "<function" or "<function=NAME>\n"): to the opening's tool,
+    // or to fake:callname's when the opening leaves the name to the model. Empty: no such tool.
+    static std::string forced_rest(std::string_view text, std::string_view opening) {
+        std::string_view want;
+        if (const size_t f = opening.find("<function="); f != std::string_view::npos) {
+            const size_t e = opening.find('>', f);
+            if (e != std::string_view::npos) want = opening.substr(f + 10, e - f - 10);
+        } else if (const std::string_view wish = callname(text); !wish.empty() && opening.ends_with("<function")) {
+            return "=" + std::string(wish) + ">\n</function>\n</tool_call>";
+        }
+        const std::string body = call_body(text, want);
+        return body.starts_with(opening) ? body.substr(opening.size()) : std::string();
+    }
+
+    // A planned id the name constraint refuses: the model's wish is overridden by the first offered name that goes on
+    // from the text written since the opening; the plan becomes the rest of a call to it.
+    void replan_name(Job& j) {
+        ++j.overridden;
+        std::string text;
+        tok.decode(j.prompt, text);
+        for (const std::string& n : j.names->names()) {
+            const std::string spelled = "=" + n + ">";
+            if (!spelled.starts_with(j.name_text)) continue;
+            std::string body = call_body(text, n);
+            const std::string open = "<tool_call>\n<function" + j.name_text;
+            if (!body.starts_with(open)) body = "<tool_call>\n<function=" + n + ">\n</function>\n</tool_call>";
+            j.head.clear();
+            j.head_info.clear();
+            tok.encode_with_special(std::string_view(body).substr(open.size()), j.head);
+            j.cycle.clear();
+            j.cycle_tokens = 0;
+            j.end_after = true;
+            j.pos = 0;
+            return;
+        }
+    }
+
     void plan(Job& j) {
         {
             std::lock_guard lock(mu);
@@ -303,15 +366,9 @@ struct FakeEngine::Impl {
         const std::string_view turn = gen == std::string::npos ? std::string_view() : std::string_view(text).substr(gen);
         const size_t open = turn.rfind("<tool_call>");
         if (open != std::string::npos && turn.find("</tool_call>", open) == std::string::npos) {
-            const std::string_view opening = turn.substr(open);
-            std::string_view want;
-            if (const size_t f = opening.find("<function="); f != std::string::npos) {
-                const size_t e = opening.find('>', f);
-                if (e != std::string::npos) want = opening.substr(f + 10, e - f - 10);
-            }
-            const std::string body = call_body(text, want);
-            if (body.starts_with(opening)) {
-                tok.encode_with_special(body.substr(opening.size()), j.head);
+            const std::string rest = forced_rest(text, turn.substr(open));
+            if (!rest.empty()) {
+                tok.encode_with_special(rest, j.head);
                 return;
             }
         }
@@ -335,9 +392,11 @@ struct FakeEngine::Impl {
             j.head.push_back(kThinkEnd);
         }
 
-        // A call to the first tool when the conversation ends with a user turn.
+        // A call to the first tool when the conversation ends with a user turn (fake:callname: to that name).
         if (role == "user" && !nocall) {
-            const std::string body = call_body(text, {});
+            const std::string_view wish = callname(text);
+            const std::string body = wish.empty() ? call_body(text, {})
+                                                  : "<tool_call>\n<function=" + std::string(wish) + ">\n</function>\n</tool_call>";
             if (!body.empty()) {
                 tok.encode_with_special(body, j.head);
                 return;
@@ -423,6 +482,11 @@ struct FakeEngine::Impl {
                 if (j.cancel_at > 0) counters.last_cancel_ms = now - j.cancel_at;
             }
         }
+        {
+            std::lock_guard lock(mu);
+            for (Seen& s : seen)   // the names the constraint overrode, for the tests
+                if (s.at == j.seen_at) s.s.names_overridden = j.overridden;
+        }
         Sink* sink = j.sink;
         slot_job.reset();
         sink->done(f);
@@ -454,19 +518,14 @@ struct FakeEngine::Impl {
         std::string text, opening;
         tok.decode(j.prompt, text);
         tok.decode(j.after, opening);
-        std::string_view want;
-        if (const size_t f = opening.find("<function="); f != std::string::npos) {
-            const size_t e = opening.find('>', f);
-            if (e != std::string::npos) want = std::string_view(opening).substr(f + 10, e - f - 10);
-        }
-        const std::string body = call_body(text, want);
+        const std::string rest = forced_rest(text, opening);
         j.head.clear();
         j.head_info.clear();
         j.cycle.clear();
         j.cycle_tokens = 0;
         j.end_after = true;
         j.pos = -1;
-        if (body.starts_with(opening)) tok.encode_with_special(std::string_view(body).substr(opening.size()), j.head);
+        if (!rest.empty()) tok.encode_with_special(rest, j.head);
     }
 
     // ThinkControl for a planned id inside the thinking. True: the id is not written (an end token).
@@ -475,6 +534,7 @@ struct FakeEngine::Impl {
             j.inject.insert(j.inject.end(), a.begin(), a.end());
             j.inject.insert(j.inject.end(), b.begin(), b.end());
             j.in_think = false;
+            if (j.names && !b.empty()) j.name_armed = true;   // b is `after`, the forced opening: the name follows it
         };
         if (id == kImEnd || id == kEndOfText) {
             put(j.close, j.after);
@@ -525,9 +585,20 @@ struct FakeEngine::Impl {
                 j.written.push_back(ids[n]);
                 ++n;
                 ++j.emitted;
+                if (j.inject.empty() && j.name_armed) j.name_armed = false, j.name_state = 0, j.name_text.clear();
                 continue;
             }
-            const int32_t id = j.at(j.pos);
+            int32_t id = j.at(j.pos);
+            if (j.name_state >= 0 && id >= 0 && j.names->next(j.name_state, id) == chat::CallNames::kDead) {
+                replan_name(j);   // the constraint refuses the planned id: the device would have chosen another
+                id = j.at(j.pos);
+                if (id < 0 || j.names->next(j.name_state, id) == chat::CallNames::kDead) id = j.names->allowed(j.name_state)[0];
+            }
+            if (j.name_state >= 0 && id >= 0) {
+                const int32_t nx = j.names->next(j.name_state, id);
+                j.name_text += tok.token_bytes(id);
+                j.name_state = nx >= 0 ? nx : kNameOff;
+            }
             if (id < 0) {   // a scripted reply without an end token: it was cut by the cap when it was captured
                 over = true;
                 end = FinishReason::length;
@@ -815,6 +886,12 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
     seen.cache_prompt = spec.cache_prompt;
     j->prediction.assign(spec.prediction.begin(), spec.prediction.end());
     seen.prediction = j->prediction;
+    if (spec.call_names && !spec.call_names->empty()) {
+        j->names = spec.call_names;
+        j->name_state = spec.call_names_now ? 0 : kNameOff;
+        seen.call_names = spec.call_names->names().size();
+        seen.call_names_now = spec.call_names_now;
+    }
     if (impl_->opt.think_control) {
         const ThinkControl& t = spec.think;
         j->in_think = t.thinking;
@@ -833,8 +910,9 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
         j->id = id;
         impl_->by_id[id] = j.get();
         ++impl_->counters.submitted;
+        j->seen_at = ++impl_->submits;
         impl_->incoming.push_back(std::move(j));
-        impl_->seen.push_back(std::move(seen));
+        impl_->seen.push_back(Impl::Seen{impl_->submits, std::move(seen)});
         if (impl_->seen.size() > 64) impl_->seen.pop_front();
     }
 #ifdef _WIN32
@@ -875,7 +953,9 @@ FakeEngine::Counters FakeEngine::counters() const {
 
 std::vector<FakeEngine::Seen> FakeEngine::seen() const {
     std::lock_guard lock(impl_->mu);
-    return {impl_->seen.begin(), impl_->seen.end()};
+    std::vector<Seen> v;
+    for (const Impl::Seen& s : impl_->seen) v.push_back(s.s);
+    return v;
 }
 
 }  // namespace fp4::server

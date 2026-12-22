@@ -208,7 +208,7 @@ try {
     Expect (-not (Has (Get-PlanArguments ([ordered]@{ ctx = 196608; slots = 8 }) 'C:\m') '--no-w4')) 'absent: no --no-w4'
 
     # ---- G: the kernel forms' switches (2026-12-21) ----------------------------------------------------------------
-    Write-Host 'G: the kernel forms'' switches in settings.json and on the command line'
+    Write-Host 'G: the kernel forms'' switches, Ultra mode, sc5 and the copy corpus in settings.json and on the command line'
     $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly')
     Expect ($s.Code -eq 0 -and -not ($s.Text -match '--(no-)?(k8-tma|qfuse|pick-parts)|--hc2-level|--sel8')) "absent: none of them, the server's defaults: $($s.Text)"
     $j = Settings $A
@@ -226,6 +226,31 @@ try {
     [IO.File]::WriteAllText((Join-Path $A 'settings.json'), ($j | ConvertTo-Json))
     $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-NoK8Tma', '-NoPickParts')
     Expect ($s.Code -eq 0 -and (Has $s.Text ' --no-k8-tma --qfuse --hc2-level 3 --sel8 v3 --no-pick-parts ')) "true says on; -NoK8Tma / -NoPickParts win over true: $($s.Text)"
+    # Ultra mode (src/engine/README.md "Ultra mode"): off unless settings.json "ultra" is true or -Ultra is given
+    Expect ($s.Code -eq 0 -and -not ($s.Text -match '--ultra')) "ultra absent: no --ultra: $($s.Text)"
+    $j | Add-Member -NotePropertyName 'ultra' -NotePropertyValue $true -Force
+    [IO.File]::WriteAllText((Join-Path $A 'settings.json'), ($j | ConvertTo-Json))
+    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly')
+    Expect ($s.Code -eq 0 -and (Has $s.Text ' --pick-parts --ultra ')) "ultra true: --ultra after the kernel forms: $($s.Text)"
+    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-NoUltra')
+    Expect ($s.Code -eq 0 -and -not ($s.Text -match '--ultra')) "-NoUltra wins over ultra true: $($s.Text)"
+    # The expert scale codes (on by default, the same tokens) and the copy corpus (off by default): sc5 false gives
+    # --no-sc5 and true --sc5; copyCorpusMib above 0 gives --copy-corpus N and 0 nothing, as start-nibbler.sh and the app
+    Expect ($s.Code -eq 0 -and -not ($s.Text -match '--(no-)?sc5|--copy-corpus')) "sc5 and copyCorpusMib absent: neither: $($s.Text)"
+    $j | Add-Member -NotePropertyName 'sc5' -NotePropertyValue $false -Force
+    $j | Add-Member -NotePropertyName 'copyCorpusMib' -NotePropertyValue 64 -Force
+    [IO.File]::WriteAllText((Join-Path $A 'settings.json'), ($j | ConvertTo-Json))
+    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly')
+    Expect ($s.Code -eq 0 -and (Has $s.Text ' --ultra --copy-corpus 64 --no-sc5 --models ')) "sc5 false, copyCorpusMib 64: after Ultra mode: $($s.Text)"
+    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-Sc5', '-CopyCorpusMib', '0')
+    Expect ($s.Code -eq 0 -and (Has $s.Text ' --sc5 ') -and -not ($s.Text -match '--no-sc5|--copy-corpus')) "-Sc5 and -CopyCorpusMib 0 win over settings.json, 0 passes nothing: $($s.Text)"
+    $j | Add-Member -NotePropertyName 'sc5' -NotePropertyValue $true -Force
+    $j | Add-Member -NotePropertyName 'copyCorpusMib' -NotePropertyValue 0 -Force
+    [IO.File]::WriteAllText((Join-Path $A 'settings.json'), ($j | ConvertTo-Json))
+    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly')
+    Expect ($s.Code -eq 0 -and (Has $s.Text ' --ultra --sc5 --models ') -and -not (Has $s.Text '--copy-corpus')) "sc5 true says on, copyCorpusMib 0 nothing: $($s.Text)"
+    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-NoSc5', '-CopyCorpusMib', '128')
+    Expect ($s.Code -eq 0 -and (Has $s.Text ' --copy-corpus 128 --no-sc5 ') -and -not (Has $s.Text ' --sc5')) "-NoSc5 wins over true, -CopyCorpusMib 128 over 0: $($s.Text)"
 } finally {
     $listener.Stop(); $server.Dispose()
 }

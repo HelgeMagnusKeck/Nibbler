@@ -126,31 +126,14 @@ struct Args {
     const int* n_live;
 };
 
-__device__ __forceinline__ void cp_async16(void* smem, const void* g) {
-    const unsigned sa = static_cast<unsigned>(__cvta_generic_to_shared(smem));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(sa), "l"(g) : "memory");
-}
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
-template <int N>
-__device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
-// Cluster barrier phases. The partial sums are published with fence.acq_rel.cluster + a relaxed arrive: the release
-// form of the arrive (barrier.cluster.arrive.release) was 3-10 % slower (kern_prod_tests occ; it seems to wait for
-// the next group's weight loads in flight). The second phase (the peers have read the partial sums) needs no fence:
-// every remote load's value is consumed before the arrive, and a value nobody uses may be stale.
-__device__ __forceinline__ void arrive_publish() {
-    asm volatile("fence.acq_rel.cluster;\n\tbarrier.cluster.arrive.relaxed.aligned;" ::: "memory");
-}
-__device__ __forceinline__ void arrive_relaxed() { asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory"); }
-__device__ __forceinline__ void cluster_wait() { asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory"); }
-// The f32 at the same shared-memory place as `local`, in CTA `rank` of the cluster.
-__device__ __forceinline__ float ld_cluster(const void* local, int rank) {
-    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(local));
-    unsigned r;
-    float v;
-    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(rank));
-    asm volatile("ld.shared::cluster.f32 %0, [%1];" : "=f"(v) : "r"(r) : "memory");
-    return v;
-}
+// cp.async and the cluster barrier phases (ptx.cuh, shared with k8.cu stg8)
+using ptx::cluster_wait;
+using ptx::cp_async16;
+using ptx::cp_commit;
+using ptx::cp_wait;
+using ptx::ld_cluster;
+__device__ __forceinline__ void arrive_publish() { ptx::cluster_arrive_publish(); }
+__device__ __forceinline__ void arrive_relaxed() { ptx::cluster_arrive_relaxed(); }
 // Piece p (16 bytes) of a step of slice row r lies at piece p ^ swz(r) of the step's 128 bytes: the 8 lanes of a
 // quarter warp (rows 2q, 2q + 1; t = 0..3) then read 8 different bank groups in both B loads (p = t and 4 + t).
 __host__ __device__ constexpr int swz(int r) { return ((r & 1) << 2) | ((r >> 1) & 3); }

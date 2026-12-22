@@ -1058,8 +1058,8 @@ int main(int argc, char** argv) {
         int rows;
         bool pdl;
     };
-    const Speed speeds[] = {{Path::m1, 1, true},     {Path::m1, 8, true},      {Path::window, 1, true},
-                            {Path::window, 8, true}, {Path::window, 16, true}, {Path::window, 32, true},
+    const Speed speeds[] = {{Path::m1, 1, true},     {Path::m1, 4, true},      {Path::m1, 8, true},
+                            {Path::window, 1, true}, {Path::window, 8, true}, {Path::window, 16, true}, {Path::window, 32, true},
                             {Path::window, 1, false}, {Path::window, 32, false}};
     for (const Speed& sp : speeds) {
         if (cspeed || embspeed) break;

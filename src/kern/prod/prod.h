@@ -109,4 +109,14 @@ ProdLaunch prod_default_launch(const ProdMatrix& m, int ncap);
 // (M K / 16 bytes). M % 16 == 0, K % 256 == 0. The loader's GPU permutation must produce the same bytes.
 void prod_nvfp4_layout(const uint8_t* codes, const uint8_t* scales, int M, int K, uint8_t* codes_f, uint8_t* scales_f);
 
+// Scale codes (sc5.h, README "Scale codes (sc5)"): `tiles` consecutive tiles of K3 scale bytes (raw, K bytes each,
+// K % 512 == 0) -> out (sc5::tile_bytes(K) each) and, for the escaped tiles, their bytes at ovf + idx K, idx = 0, 1,
+// ... in tile order (deterministic). work: tiles ints of scratch; *count (device) = the escaped tiles. tiles <= 32,768.
+cudaError_t sc5_encode(const uint8_t* raw, int K, int tiles, uint8_t* out, uint8_t* ovf, int* work, int* count,
+                       cudaStream_t stream);
+// Adds to *bad (device) the K3 scale words of the coded tiles that do not decode, with the kernels' own device code
+// (the decode path's and the prompt tiles' shared-memory form), to the raw bytes. 0 = every scale byte equal.
+cudaError_t sc5_verify(const uint8_t* coded, const uint8_t* ovf, const uint8_t* raw, int K, int tiles, int* bad,
+                       cudaStream_t stream);
+
 }  // namespace fp4::kern

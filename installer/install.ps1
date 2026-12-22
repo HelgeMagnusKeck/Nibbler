@@ -2,6 +2,9 @@
 # (from Hugging Face, or from a folder with -Source) and checks every file's sha256, then adds Start Menu shortcuts.
 # Rerun it to repair or update: files that are already right are kept. "Install Nibbler.cmd" runs it with a
 # double-click. Plain ASCII source; runs in Windows PowerShell 5.1 and pwsh 7.
+# A file is right when its sha256 is the one models.json pins or one of its "sha256Also" (another known version of
+# the same file); downloads always fetch the pinned one. A file is replaced only by one that is complete and checked:
+# it comes as <file>.part and is renamed over the old file, so a failed download leaves the old file as it was.
 #   install.ps1                          to %LOCALAPPDATA%\Nibbler, the model files from Hugging Face (45 GB)
 #   install.ps1 -Target D:\Nibbler       another folder
 #   install.ps1 -Source E:\LLM [-Link]   model files from a folder (found by file name, checked by sha256);
@@ -9,10 +12,13 @@
 #   install.ps1 -ModelDir D:\Models\Qwen4   the model folder: keep the checkpoint (43.7 GB of the 45) in this folder
 #                                        instead of the install folder. Files already there are used where they are
 #                                        (checked by sha256), missing ones are fetched into it, and a copy in the
-#                                        install folder is removed. Nothing else in the folder is ever deleted. Kept
+#                                        install folder is removed. A file there that is not right is left as it is:
+#                                        it is named, and the install ends incomplete (exit 1). Nothing else in the
+#                                        folder is ever deleted. Kept
 #                                        in settings.json ("modelDir", which the Nibbler app's setup writes too), so
 #                                        a rerun keeps it; -NoModelDir puts the checkpoint back in the install folder
 #                                        (taken from the model folder, whose files stay)
+#   install.ps1 -ReplaceModelFiles       replace a wrong file in the model folder too (as in the install folder)
 #   The checkpoint is NVIDIA's (models.json "checkpoints"). RadixArk's, which earlier versions could install (11 shards,
 #   model-000NN-of-00011.safetensors), is no longer supported: in the install folder NVIDIA's is fetched in its place
 #   (asked first; -Unattended takes yes) and RadixArk's files go once NVIDIA's are all there; a model folder that holds
@@ -39,6 +45,7 @@ param(
     [switch]$Link,
     [string]$ModelDir = '',
     [switch]$NoModelDir,
+    [switch]$ReplaceModelFiles,
     [switch]$W4,
     [switch]$NoW4,
     [int]$Port = 0,
@@ -278,6 +285,8 @@ function Get-PlanArguments($Settings, [string]$Models) {
         $a += ' --ngram-ssd'
         if ("$($Settings['ngramCacheMib'])".Trim() -ne '' -and [int]$Settings['ngramCacheMib'] -gt 0) { $a += ' --ngram-cache-mib ' + [int]$Settings['ngramCacheMib'] }
     }
+    if ($Settings['gdn16'] -eq $true) { $a += ' --gdn16' } elseif ($Settings['gdn16'] -eq $false) { $a += ' --no-gdn16' }   # Ultra mode lever U10 (lossy)
+    if ($Settings['ultra'] -eq $true) { $a += ' --ultra' }   # Ultra mode turns on the 16-bit GDN state: smaller slots and snapshots
     if ("$($Settings['snapshots'])".Trim() -ne '' -and [int]$Settings['snapshots'] -ge 0) { $a += ' --snapshots ' + [int]$Settings['snapshots'] }
     if ($Settings['images'] -eq $false) { $a += ' --no-vision' }
     if ($null -ne $Settings['imageMaxPixels']) { $a += ' --image-max-pixels ' + [long]$Settings['imageMaxPixels'] }
@@ -412,8 +421,9 @@ $TargetFull = (Get-FullPath $Target).TrimEnd('\')
 $ModelsDir = Join-Path $TargetFull 'models'
 # The model folder: where the files of the checkpoint (models.json's checkpoints.dir) are kept when not in the install
 # folder: -ModelDir, else the "modelDir" an earlier run or the Nibbler app's setup left in settings.json. Its files are
-# treated as those in the install folder are (kept when right, replaced when wrong, fetched when missing), but
-# nothing else in it is ever deleted. The drafter and the side file stay in the install folder.
+# kept when right and fetched when missing, but the folder is the user's: a wrong file there is left as it is (and the
+# install fails it) unless -ReplaceModelFiles, and nothing else in it is ever deleted. The drafter and the side file
+# stay in the install folder.
 function Get-Folder([string]$Path) {
     $p = Get-FullPath $Path
     if ($p.Length -gt 3) { $p = $p.TrimEnd('\') }   # a drive's root keeps its backslash
@@ -789,9 +799,10 @@ $Cache = @{}
 if (Test-Path -LiteralPath $CacheFile) {
     try { (Get-Content -Raw -LiteralPath $CacheFile | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $Cache[$_.Name] = $_.Value } } catch { }
 }
-function Test-Cached([string]$Key, $Item, [string]$Sha) {
+# The cache holds the sha256 the file had: any of the file's accepted ones counts
+function Test-Cached([string]$Key, $Item, [string[]]$Shas) {
     $c = $Cache[$Key]
-    return [bool]($c -and $c.sha256 -eq $Sha -and [string]$c.size -eq [string]$Item.Length -and [string]$c.mtime -eq [string]$Item.LastWriteTimeUtc.Ticks)
+    return [bool]($c -and $Shas -contains [string]$c.sha256 -and [string]$c.size -eq [string]$Item.Length -and [string]$c.mtime -eq [string]$Item.LastWriteTimeUtc.Ticks)
 }
 function Set-Cached([string]$Key, [string]$Path, [string]$Sha) {
     $i = Get-Item -LiteralPath $Path
@@ -803,32 +814,52 @@ function Save-Cache {
     Write-Text $CacheFile (($o | ConvertTo-Json) + "`r`n")
 }
 
-# A file from disk: a hard link (-Link, same drive) or a copy, hashed on the way; $false if its sha256 differs
-function Get-FromFile([string]$From, [string]$Dest, [string]$Sha, [string]$Key) {
+# The sha256 values a model file may have: the one models.json pins (first; downloads fetch that one), then those of
+# its optional "sha256Also", other known versions of the same file that serve the same (NVIDIA's later upload of
+# shard 4 changed only the MTP tensors, which the server does not load). Lower-case hex; anything else is ignored.
+function Get-Digests($F) {
+    $list = @(([string]$F.sha256).ToLowerInvariant())
+    foreach ($a in @($F.sha256Also)) {
+        $s = ([string]$a).ToLowerInvariant()
+        if ($s -match '^[0-9a-f]{64}$' -and $list -notcontains $s) { $list += $s }
+    }
+    return $list
+}
+function Get-Url($F) { '{0}/{1}/resolve/{2}/{3}' -f $HfBase, $F.source.repo, $F.source.commit, $F.source.path }
+# The checked <file>.part renamed over the file, which stays as it was until this moment
+function Move-Into([string]$Part, [string]$Dest, [string]$Key) {
+    try { Move-Item -LiteralPath $Part -Destination $Dest -Force -ErrorAction Stop; return $true }
+    catch { Say "  error    $Key could not be put in place: $($_.Exception.Message)" Red; return $false }
+}
+
+# A file from disk as <file>.part: a hard link (-Link, same drive) or a copy, hashed on the way, and renamed into place
+# when its sha256 is one of $Shas. Returns that sha256, or '' when the copy is not right.
+function Get-FromFile([string]$From, [string]$Dest, [string[]]$Shas, [string]$Key) {
+    $temp = "$Dest.part"
+    # a .part left by an earlier run may be a hard link to a file of the user's: it is unlinked, never written into
+    Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
     $linked = $false
     if ($Link) {
         if (Test-SameVolume $From $Dest) {
-            $linked = New-HardLink $Dest $From
+            $linked = New-HardLink $temp $From
             if (-not $linked) { Say "  note     hard link failed for $Key; copying" Yellow }
         } else { Say "  note     $From is on another drive; copying" Yellow }
     }
-    $temp = "$Dest.part"
     try {
-        if ($linked) { $h = Invoke-HashCopy $Dest '' "Checking $Key" } else { $h = Invoke-HashCopy $From $temp "Copying $Key" }
+        if ($linked) { $h = Invoke-HashCopy $temp '' "Checking $Key" } else { $h = Invoke-HashCopy $From $temp "Copying $Key" }
     } catch {
         Say "  error    $Key from ${From}: $($_.Exception.Message)" Red
         Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
-        if ($linked) { Remove-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue }
-        return $false
+        return ''
     }
-    if ($h -ne $Sha) {
+    if ($Shas -notcontains $h) {
         Say "  skip     $From (sha256 differs)" Yellow
-        if ($linked) { Remove-Item -LiteralPath $Dest -Force } else { Remove-Item -LiteralPath $temp -Force }
-        return $false
+        Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+        return ''
     }
-    if (-not $linked) { Move-Item -LiteralPath $temp -Destination $Dest -Force }
+    if (-not (Move-Into $temp $Dest $Key)) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue; return '' }
     Say ("  {0} {1}" -f $(if ($linked) { 'linked  ' } else { 'copied  ' }), $Key) Green
-    return $true
+    return $h
 }
 
 # curl.exe (part of Windows) when BITS cannot work; it resumes a partial .part with -C -
@@ -880,51 +911,66 @@ function Invoke-Download([string]$Url, [string]$Part, [string]$Key, [int64]$Size
     return $false
 }
 
-function Get-FromWeb($F, [string]$Dest, [string]$Sha, [string]$Key) {
-    $url = '{0}/{1}/resolve/{2}/{3}' -f $HfBase, $F.source.repo, $F.source.commit, $F.source.path
+# The download as <file>.part, renamed into place when its sha256 is one of $Shas; returns it, or '' on failure
+function Get-FromWeb($F, [string]$Dest, [string[]]$Shas, [string]$Key) {
     $part = "$Dest.part"
-    if (-not (Invoke-Download $url $part $Key ([int64]$F.size))) { return $false }
+    if (-not (Invoke-Download (Get-Url $F) $part $Key ([int64]$F.size))) { return '' }
     $h = Invoke-HashCopy $part '' "Checking $Key"
-    if ($h -ne $Sha) {
-        Say "  BAD      $Key`: the download has sha256 $h, expected $Sha; deleted it" Red
+    if ($Shas -notcontains $h) {
+        Say "  BAD      $Key`: the download has sha256 $h, expected $($Shas[0]); deleted it" Red
         Remove-Item -LiteralPath $part -Force
-        return $false
+        return ''
     }
-    Move-Item -LiteralPath $part -Destination $Dest -Force
+    if (-not (Move-Into $part $Dest $Key)) { return '' }
     Say "  fetched  $Key" Green
-    return $true
+    return $h
 }
 
-$Bad = @(); $counts = @{ kept = 0; got = 0 }
+# $Left: wrong files of the model folder, left as they are (they are in $Bad too)
+$Bad = @(); $Left = @(); $counts = @{ kept = 0; got = 0 }
 foreach ($f in $Files) {
     $key = '{0}/{1}' -f $f.dir, $f.name
     $dest = Get-ModelPath $f
     $dir = Split-Path -Parent $dest
-    $sha = ([string]$f.sha256).ToLowerInvariant()
+    $shas = @(Get-Digests $f)
+    $usersFolder = [bool]($ModelFolder -and [string]$f.dir -eq $CpDir)
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $item = Get-Item -LiteralPath $dest -ErrorAction SilentlyContinue
     if ($item) {
         if ($item.Length -eq [int64]$f.size) {
-            if (-not $Verify -and (Test-Cached $key $item $sha)) { Say "  ok       $key (checked before)" Green; $counts.kept++; continue }
+            if (-not $Verify -and (Test-Cached $key $item $shas)) { Say "  ok       $key (checked before)" Green; $counts.kept++; continue }
             $h = Invoke-HashCopy $dest '' "Checking $key"
-            if ($h -eq $sha) { Set-Cached $key $dest $sha; Say "  ok       $key" Green; $counts.kept++; continue }
-            Say "  replace  $key (sha256 differs from this version's file)" Yellow
-        } else { Say ("  replace  {0} ({1} bytes, this version's file has {2})" -f $key, $item.Length, $f.size) Yellow }
-        Remove-Item -LiteralPath $dest -Force
+            if ($shas -contains $h) {
+                Set-Cached $key $dest $h
+                if ($h -eq $shas[0]) { Say "  ok       $key" Green } else { Say "  ok       $key (another known version of this file)" Green }
+                $counts.kept++; continue
+            }
+            $why = "sha256 differs from this version's file"
+        } else { $why = "{0} bytes, this version's file has {1}" -f $item.Length, $f.size }
         $Cache.Remove($key)
+        # The model folder is the user's: a file there is never deleted or overwritten unless -ReplaceModelFiles
+        if ($usersFolder -and -not $ReplaceModelFiles) {
+            Say ("  WRONG    {0} ({1}): it is in your model folder, so it was left as it is" -f $key, $why) Red
+            Say ("           {0}" -f $dest) Red
+            if ($f.source -isnot [string]) { Say ("           the right file: {0}" -f (Get-Url $f)) Yellow }
+            $Left += $key; $Bad += $key
+            continue
+        }
+        # replaced only by a file that is complete and checked: until then it stays
+        Say ("  replace  {0} ({1})" -f $key, $why) Yellow
     }
-    $got = $false
+    $got = ''
     $cands = @(Get-Candidates $f)
-    foreach ($c in $cands) { if (Get-FromFile $c.FullName $dest $sha $key) { $got = $true; break } }
+    foreach ($c in $cands) { $got = Get-FromFile $c.FullName $dest $shas $key; if ($got) { break } }
     if (-not $got) {
         if ($f.source -is [string]) {
             Say ("  MISSING  {0}: not in this package's models folder{1}" -f $key, $(if ($Source) { ' nor under -Source' } else { '' })) Red
         } else {
             if ($Source) { Say ("  note     {0}: {1} under -Source; downloading it" -f $key, $(if ($cands.Count) { 'no good copy' } else { 'not' })) Yellow }
-            $got = Get-FromWeb $f $dest $sha $key
+            $got = Get-FromWeb $f $dest $shas $key
         }
     }
-    if ($got) { Set-Cached $key $dest $sha; $counts.got++ } else { $Bad += $key }
+    if ($got) { Set-Cached $key $dest $got; $counts.got++ } else { $Bad += $key }
     Save-Cache
 }
 # The server loads every *.safetensors in these folders: anything else there (an older version's file, the other
@@ -1046,7 +1092,12 @@ if ($Bad.Count -eq 0) {
 Say ''
 if ($Bad.Count) {
     Say ("{0} model file(s) are missing or wrong: {1}" -f $Bad.Count, ($Bad -join ', ')) Red
-    Say 'Run the installer again to retry: finished files are kept, and downloads resume.' Yellow
+    if ($Left.Count) {
+        Say ("Left as they are in your model folder {0} (the installer never deletes or overwrites a file there on its own): {1}." -f
+            $ModelFolder, (($Left | ForEach-Object { ($_ -split '/')[-1] }) -join ', ')) Yellow
+        Say 'Put the right file there yourself (the link above), or run the installer again with -ReplaceModelFiles: it then downloads the right file beside the wrong one and renames it into place once it is complete and checked.' Yellow
+    }
+    if ($Bad.Count -gt $Left.Count) { Say 'Run the installer again to retry: finished files are kept, and downloads resume.' Yellow }
     if ($ModelFolderChanged -and $ModelFolder) { Say ('The model folder {0} is kept in settings.json; the copy in the install folder was not removed.' -f $ModelFolder) Yellow }
     exit 1
 }

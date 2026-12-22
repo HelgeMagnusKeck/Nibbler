@@ -12,7 +12,8 @@ copy. The host resets a mapped done word, launches, spins.
   accepted token, rows 1.. = drafts; `accept` (kernels.cu) samples t_j per row on the device, keeps drafts while
   d_{j+1} == t_j, cuts at stop tokens or the budget, writes keep into the GDN and QSA slot tables and (M5) `ring_end`
   and the DFlash slot row. The GDN window does not write S for its own rows; the slot's next window replays the
-  kept rows first (lazy commit, "Lazy GDN commit" below). hc reads use
+  kept rows first (lazy commit, "Lazy GDN commit" below), and with the GDN log ("GDN log" below) the kept rows of a
+  few rounds wait in a per-slot log and S is stored about once in four rounds. hc reads use
   `hc::read_window` (one call per read, up to 32 rows), PLE `gather_rows` / `mix_rows`.
 - DFlash 2 (M5, src/kern/draft): every round copies the `mixed` rows of hc's attention read at layers 20, 24, 28, 32,
   36 (`tap_rows`; f16 with the NVFP4 drafter, whose fc rounds its input to f16 anyway: same bits, half the bytes)
@@ -60,8 +61,15 @@ offset learnt from measured rounds), `DraftCalibration` (survival of a DFlash dr
 sampled apart, prior 0.10 + 0.85 q worth 3 drafts, memory 96), `best_dflash` (d maximising E(d) / T(1 + d),
 E = 1 + c_1 + c_1 c_2 + ..).
 
-`lookup.h` - prompt-lookup drafts: the longest suffix of prompt + output seen before proposes what followed it;
-`WindowPolicy` gives D and its E/T value from the match-length class acceptance and `RoundCost`.
+`lookup.h` - prompt-lookup drafts: the longest suffix of prompt + output seen before proposes what followed it, also
+in two side texts (the prediction, "Prediction field"; the prompt's line-numbered views without their numbers,
+"Line-numbered views"); `WindowPolicy` gives D and its E/T value from the match-length class acceptance and `RoundCost`
+(matches of 32+ tokens also learn from the rounds they did not draft: "Both draft sources in one round").
+
+`edit_copy.h` - edit copy (lever 44): replacements the model made while copying a source (a rename), learnt from the
+written tokens and carried into the lookup's later drafts ("Edit copy"). `corpus.h` - the copy corpus (lever 12,
+`--copy-corpus`, off by default): earlier requests' new prompt text and replies as lookup drafts for later ones ("Copy
+corpus").
 
 `generate.h` - `Generator`: one request on one slot: prompt through `Core::prompt` (above 32 tokens; else 32-row
 windows), then rounds: E/T of the best DFlash window and of the best lookup window, the higher one is offered; the
@@ -169,7 +177,10 @@ The Generator writes them itself, in the same pass, as forced rows:
   launch thread is 10 us per round at the median with one request (Sink 1.9 us, publish 0.3 us) and 22 us with four
   (Sink 5.5 us); the lock between iterations never waits (max 7 us). The launch thread never waits for the server.
   M8: a `# request prompt P cached C read R generated G rounds N prompt_ms .. decode_ms .. finish F` line per
-  finished request, in order with the rows (`tests/server/think_real.py measure` reads it).
+  finished request, in order with the rows (`tests/server/think_real.py measure` reads it). Since 2026-12-22 (levers
+  44 and 12) it goes on with `drafts D kept K edit_kept E edit_learnt L corpus_kept C`: drafts offered and kept, the
+  kept drafts of rounds that drafted from edit copy's proposals, the replacements it learnt, the kept drafts from the
+  copy corpus (`tools/edit_replay.py`, `tools/corpus_replay.py` read them).
 
 (Before M6, `engine.cpp` ran on the Generator.) `run.cpp` - `nibbler-run.exe`: as M1 plus
 `--no-draft`, `--no-dflash`, `--no-lookup`, `--no-chunks`, `--max-window W`. Since 2026-12-10 it runs the server's
@@ -543,8 +554,9 @@ Cheaper rounds (same bits, Core::profile below): the head's screen once for all 
 rows": head family 5.79 -> 3.10-3.26 ms at 128 rows, 2.93 -> 2.48 at 64), and K8 products from 33 rows on the int8
 tiles (a 64-row round read every K8 matrix twice as two 32-row slices: GDN family 8.46 -> 6.93 ms, the round 48.3 ->
 46.6 ms). The GDN scan is 1.1 / 2.0 / 3.8 ms of the GDN family at 32 / 64 / 128 rows (src/kern/gdn "Wide decode
-windows"): it must stay sequential for exact bits; its only exact lever (a value column split) would save ~1 ms at 128
-rows and was not built. MoE (17 / 25 / 31 ms) reads the experts the rows route to: no exact saving there.
+windows"): it must stay sequential for exact bits; its only exact lever, a value column split over three CTAs, was
+built on 2026-12-22 and is slower (GDN family 10.4 -> 12.1 ms at 128 rows; src/kern/gdn "Value columns over three CTAs
+in wide windows"), dropped. MoE (17 / 25 / 31 ms) reads the experts the rows route to: no exact saving there.
 
 GPU time of one greedy decode window (`engine_wide_tests profile approx`, the serving stage set and the server's
 approximate head; the table above was the exact head and stage 2 "head" only), ms, wide2 build:
@@ -720,6 +732,84 @@ the tokens do not change.
   --kv-gib 6 --snapshots 32 --image-cache-mib 512` started (block 30.93 GiB of 45.81 GiB free after the vision tower,
   dedicated memory grew by the block and nothing spilled; pinned 2.48 GiB; process 4.43 GB), read a 143,079-token
   prompt at 3,388 tok/s and wrote 1,536 greedy tokens at 201.3 tok/s, prose 144.1 tok/s.
+
+## Expert scale codes (lever 66, 2026-12-22; on by default: `--no-sc5`, `CoreOptions::expert_sc5`, `NIBBLER_SC5=0|1`)
+
+`relayout()` hands each layer's routed expert scales, once `relayout_experts` has put them in K3 order, to `sc5_layer`.
+It codes them on the GPU (`kern::sc5_encode`, src/kern/prod README "Scale codes (sc5)"), with the KV pool as
+scratch (133 MB: the K3 bytes, the codes, room for every tile to escape). It then copies codes and escape tables back
+over the E4M3 bytes, so there is one copy. Every word is decoded again (`kern::sc5_verify`) against the loaded bytes
+before `MoeLayer::sc5`, `gu_scales` / `dn_scales` and `gu_ovf` / `dn_ovf` point at them. A layer that fails keeps
+its E4M3 scales and the report says why. If the pool is smaller than the scratch, the codes stay off. Report line
+(NVIDIA checkpoint):
+`expert scales: sc5 codes in 40 of 40 layers, 2013.3 MB -> 1336.5 MB (... 3.73 % fewer routed expert bytes per read;
+677 MB of the scale region unused)`. The freed bytes are not handed back: the loader's plan places the region before
+the codes exist. The same tokens (identity tests); speed per kernel in src/kern/moe README "Scale codes".
+
+## 16-bit GDN state (Ultra mode lever U10, 2026-12-22; off by default, on with `--ultra`: `--gdn16` / `--no-gdn16`, settings.json `gdn16`, `CoreOptions::gdn16`, `NIBBLER_GDN16=1|b|h`)
+
+Ported from the Nibbler-Ultra fork (e006c51). S of the 30 linear-attention layers ([32][128][128] per layer) is kept
+in 16 bits wherever it is stored: the slots, the snapshot entries (GPU pool and host tier) and the prompt's snapshot
+staging. The conv history stays f32 behind it (`gdn.h` `state_floats`, `hist_offset`). The step runs in f32 registers
+as before; only the stored value is rounded (RN). `--gdn16` / `NIBBLER_GDN16=1` (or `b`) use bf16; `NIBBLER_GDN16=h`
+uses f16 (tested, the same quality; bf16 is the server's form because its range is f32's).
+
+**Rounded per row, not per store.** The fork rounded S when it was stored. That makes S depend on how the tokens were
+grouped: a W-row window keeps S in registers across its rows, the 1-row path stores and reloads it after every row, so
+drafted and undrafted runs, chunked and windowed reads, and resumed and unbroken reads would all differ. Here the scan
+rounds S in its registers after every row (after the row's output, `round_s`; leaves are not rounded, as they leave S
+unchanged). So S is one function of the token sequence again, and the identity tests run with gdn16 on as their own
+reference. The chunked form on tensor cores (`prompt_gdnc`, `wy_kernel`) cannot round per row; it rounds at the end of
+each 16-row run. That gives a read split at a run boundary what the unbroken read gives, as f32 does there; like
+f32, it does not match the serial scan's bits.
+
+Memory (start log, `nibbler-run`): GDN states 65.9 -> 34.4 MB per slot and per snapshot entry (-31.5 MB, -48 %); with
+8 slots and 128 snapshots about 4.2 GB less, mostly pinned RAM. The memory plan takes the smaller entry automatically
+(`snap_layout`).
+
+Quality against Qwen's BF16 model (`tools/kld`, 16,376 positions per text, the served set with kv8, nvidia checkpoint,
+all in one session):
+
+| | code KLD | code same top | wiki KLD | wiki same top |
+| --- | ---: | ---: | ---: | ---: |
+| f32 state (today) | 0.02769 +- 0.00068 | 95.72 % | 0.06339 +- 0.00135 | 89.88 % |
+| bf16 state | 0.02745 +- 0.00063 | 95.69 % | 0.06388 +- 0.00132 | 89.65 % |
+| f16 state | 0.02773 +- 0.00065 | 95.51 % | 0.06279 +- 0.00128 | 89.86 % |
+
+The changes are within the error bars. The documents are 4,096 tokens long, so this does not show whether the error
+builds up over a much longer context. A 7,393-token prompt (a README plus "summarize", K8 chunks with gdnc) gave a
+coherent summary with gdn16, worded a little differently from f32.
+
+Round time, `batch_probe rounds 60 slots=1,4 w=1,8,16`, served set with kv8 and Key16, A B B A (A = off, B = bf16),
+ms per round without / with the drafter block:
+
+| slots x rows | A | B | B | A | change |
+| --- | --- | --- | --- | --- | ---: |
+| 1 x 1 | 10.01 / 11.29 | 9.80 / 11.03 | 10.15 / 11.31 | 10.07 / 11.33 | ~0 |
+| 1 x 8 | 17.57 / 18.84 | 17.28 / 18.65 | 17.42 / 18.58 | 17.95 / 19.07 | -2.2 % |
+| 1 x 16 | 23.77 / 25.00 | 23.60 / 24.71 | 23.51 / 24.92 | 24.10 / 25.52 | -1.6 % |
+| 4 x 1 | 16.28 / 17.75 | 15.16 / 16.64 | 15.22 / 16.67 | 16.52 / 18.10 | -7.4 % |
+| 4 x 8 | 34.33 / 36.19 | 33.13 / 34.99 | 33.53 / 35.39 | 34.73 / 36.25 | -3.5 % |
+
+The gain comes from the state bytes. Each slot's S is read and written once per round, 63 MB each way in f32. At one
+slot the scan hides most of that; at four slots it shows (-1.2 ms). The 7,393-token prompt read at 7,698 tok/s with
+gdn16 and 7,750 without (one run each, noise level).
+
+Identity with `NIBBLER_GDN16=1` (RadixArk checkpoint, served set with kv8 and Key16), all checked against gdn16's own
+runs: `forward_tests window short` 13,238 checks, `drafted m5` 4 (golden greedy prefix still 439/439), `parallel
+identity` 22, `prompt identity short` 51, `cache identity` 43, `cache k8` (`NIBBLER_PROMPT_K8_MIN=0`) 58. All passed.
+`nibbler-run --fingerprint` gave the same state for drafted and `--no-draft` runs (400 tokens). `engine_hostcache_tests
+identity`: 55 of 57. Every restore check passed; the two failures are the test's capacity case, which expects 16
+conversations to overflow a 1.5 GiB tier ("never filled up: 453 of 509 blocks"). With 34 MB smaller entries they fit.
+With gdn16 off the bits are unchanged: the code prompt's fingerprint is the same as before the change, and
+`kern_gdn_tests` passed 4,160 checks. `cache k8` with `NIBBLER_PROMPT_GDNC=1` forced fails 2 of 58, and it fails the
+same 2 with the f32 state (turn 1 with snapshot points against without them). That is a property of the chunked form
+at arbitrary cuts, not of gdn16.
+
+Verdict: kept as an Ultra-mode option. It is lossy by construction, though the loss is not measurable at 4K context.
+It saves 31.5 MB per slot and snapshot and makes rounds at several slots up to 7 % faster. `--ultra` turns it on (engine.cpp `core_options`; `--no-gdn16`,
+settings.json `"gdn16": false`, keeps the 32-bit state there). `--plan` at 128K and 8 slots: slots 719 -> 468 MB on
+the GPU, the 96 snapshots 7.77 -> 4.75 GB pinned.
 
 ## Speculative sampling (server default for sampled requests, design A14 "rs" / spec 11 I8)
 
@@ -1230,6 +1320,61 @@ More conversations than slots (same session, `--agents 12 --target-tokens 65536 
 - Since lever 35 (below) a full pool gives up single entries before whole conversations: the same 12 agents on 32
   entries now take 201-205 s with no eviction and no turn read again.
 
+### Read order: shortest rest first, aged (2026-12-22, lever 55, branch pr-l55; the default, `NIBBLER_READ_ORDER=fifo` for the old order)
+
+Prompt reads run one at a time. Before, the waiting ones went in admission order (`read_order_`), so a 30K read that
+came first held up every short one behind it. Now `Batch::next_read` picks, whenever no read runs, by the rule of
+`src/engine/read_order.h` (`pick_read`):
+- **rank = tokens left - tokens waited**: left = P - 1 minus the restart point the cache would give the request now
+  (`ConvCache::restart_estimate`: find's position without its stats, or a host-tier conversation's if later); waited =
+  prompt tokens read for others since the request got its slot (`Batch::read_total_`, counted when a read opens, the
+  unread rest taken back when one is cancelled). The smallest goes first, ties by arrival.
+- **the cap**: every token read for another lowers the rank of each waiting one by one, so once the tokens read for
+  others reach its own rest, its rank is <= 0 and no request that arrives later goes before it. A later arrival
+  overtakes it only while its own rest is shorter than what the waiting one still has to wait. Admission from the
+  queue to a free slot stays in arrival order.
+- **the sibling that leads**: requests sharing a long prefix (several questions about one document, agents forked from
+  one system prompt) are read one after the other anyway; the first one picked (the leader) now also takes a snapshot
+  where each waiting sibling leaves its prompt (`open_read` point (6), with `snap_stride` on, kForkMin = 1,024 or more
+  past its restart point: the same cut as the fork point (4)). Each pick looks at the cache again, so the next sibling
+  ranks by its short rest and resumes right there: `parallel order` checks that sibling 2 took the whole shared
+  prefix (2,022 of 2,037 tokens) from the cache. Without point (6) it resumed at the last stride point or none.
+
+Bits: the order of reads changes no request's computation when it reads from nothing or from the same cache state
+(`parallel identity`, 4 prompts at once now read shortest first, equal to each alone; `parallel order`: every request
+equal to alone in tokens and state, in both orders). What the order can change is which cache state a request finds,
+as arrival timing always could: a sibling read after its leader resumes from the leader's snapshot instead of reading
+everything. Without gdnc and prompt_k8 that is the same bits (F4); with them a resume is a cache hit like any other
+(README "Snapshots along long reads": a rest under `prompt_k8_min` reads on the 4-bit path, gdnc rounds from the cut),
+and point (6) cuts the leader's chunks where it would not be cut, as point (4) does.
+
+Measured (2026-12-22, `forward_tests parallel order`: 4 slots, cache on, stride 8192, prompt_k8 off; a long 3,038-token
+prompt, two siblings of 2,037 sharing 2,022, a short one of 18, added in that order, first tokens from add()):
+
+| order | short | sibling 1 | sibling 2 | long | mean |
+| --- | --- | --- | --- | --- | --- |
+| arrival (fifo) | 1,393 ms | 1,248 | 1,322 | 611 | 1,143 ms |
+| shortest rest first | 54 ms | 690 | 764 | 1,408 | 729 ms (-36 %) |
+
+Through the server (2026-12-22, build l55, `--model-dir D:\Models\nvidia-Qwen4-35B-NVFP4 --ctx 65536 --slots 8`, the
+server defaults; one run per order, a server each; scratch client: 12 chat requests started 10 ms apart in a fixed
+shuffled order, solo prompts of 1K / 2K / 4K / 8K / 12K / 16K / 24K / 30K tokens of repo source and 4 siblings of
+11.5K sharing 11,479 tokens, 16 tokens each, thinking off; client-side first token; the last 4 wait for a slot, which
+stays in arrival order):
+
+| order | mean | median | max | 1K | 2K | 4K | 8K | 30K | siblings 2-4 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| arrival (`NIBBLER_READ_ORDER=fifo`) | 6,921 ms | 6,662 | 17,316 | 6,870 | 2,144 | 6,475 | 8,342 | 5,768 | 1,463-6,848 |
+| shortest rest first | 5,381 ms (-22 %) | 3,125 (-53 %) | 16,378 | 2,086 | 2,722 | 3,528 | 4,879 | 16,378 | 1,480-1,510 |
+
+The 30K read now goes last (its cap is its own length: 16.4 s instead of 5.8 s); everything shorter comes sooner. The
+siblings took 11,479-11,480 cached tokens in both runs: the fifo run has point (6) too (the code under test), so the
+old order without it (master) would have resumed them at the 8,192 stride point and read ~3.3K tokens more each.
+
+The CPU model of the same rule (`engine_readorder_tests`: 16 reads of 1K-30K tokens at once, 4 of them siblings of a
+12K prefix, 200 random sets) puts the mean tokens read until a read ends at -32 % against arrival order; the last one
+ends at the same time (the same work).
+
 ### Snapshot entries before conversations (2026-12-20, lever 35, branch pr-evict)
 
 Before, a full snapshot pool evicted the least recently used idle conversation, with its KV pages and all its entries,
@@ -1737,6 +1882,42 @@ per row read in each and the read times compare directly.
   16,384 bucket's part graphs; not made the default: it changes no tokens per second, and its start-up and graph
   memory saving is unmeasured.
 
+### Prompt cuts from a cost table: do not pay (2026-12-22, branch pr-l56, no code kept; docs/LEVERS.md 56)
+
+The idea (Slipstream): a read just over a bucket width pays the padded rows of the next bucket, so cut it into that
+width plus a narrow launch (their 1,046 tokens 58.5 -> 39.4 ms). Tried as a DP over the buckets (full buckets plus
+one last piece, every cut but the last at a multiple of 64 rows, so gdnc's 16-row runs would not move) with a cost
+table from a probe that timed every bucket's launches at several fills (`Core::prompt_start` / `prompt_run` per
+chunk; server prompt set: kv8, R16, hc2, GDNC, A16, Key16, k4x2; NVIDIA checkpoint; chunks of 16,384; reads from
+position 0 unless said; median of 3; a whole read includes its ring commit, which measured < 1 ms; K8 from the
+first run, a second run in a busier session agreed up to 4,096 rows and was 20-35 % slower at 8,192 and 16,384):
+
+| K8 chunk, ms | 1 row | half | full | lowest fill (rows) | narrowest bucket for those rows |
+|---|---:|---:|---:|---:|---:|
+| 64 | 19.8 | 39.0 (32) | 47.5 | - | - |
+| 256 | | 57.6 | 68.4 | 43.7 (65) | 47.5 (64 in the 64 bucket) |
+| 1,024 | | 125.9 | 171.8 | 77.1 (257) | 68.4 |
+| 4,096 | | 366.4 | 552.1 | 183.8 (1,025) | 171.8 |
+| 8,192 | | 843.9 | 1,150.9 (1,082 per launch in a cut read) | 577.4 (4,097) | 552.1 |
+| 16,384 | | 1,658.6 | 2,156.8 | 1,105.1 (8,193) | 1,082-1,151 |
+
+NVFP4 chunks (`prompt_k8_min` 4,096, reads under it): 64: 19.5 / 41.8 / 55.7; 256: 55.6 (65) / 79.7 / 97.0; 1,024:
+98.2 (257) / 172.3 / 243.0; 4,096: 257.1 (1,025) / 557.7 / 808.5. At position 32,768 (K8, up to 4,096): 1 row 20.5,
+64 in the 64 bucket 53.7 / 65 in the 256 bucket 49.7, 256 85.5 / 257 87.6, 1,024 190.0 / 1,025 206.6.
+
+Why it does not pay here: the chunk kernels read the live row count on the device (`ChunkControl::nrows`) and skip
+the padded rows, so a bucket one step wider costs only 0 to +25 ms for the same rows (2-8 %), while every extra launch
+reads all the weights once more: ~20 ms for a 1-row chunk, 39-48 ms for a 32-64-row piece. With the measured
+fill-dependent costs the DP keeps today's cut at every length tried (300 .. 40,000 tokens, both forms, position 0 and
+32K): 1,046 tokens 186 ms as one 4,096 launch against 1,024 + 22 at 172 + ~33; 2,112 313 against 1,024 + 1,024 + 64 at
+~390; 17,000 = 16,384 + 616 either way. Slipstream's numbers fit kernels that run every row of the bucket. A table
+taken as fill-independent (the full-launch costs alone) predicts -30 to -60 % and would make reads slower.
+
+The one gain the sweep shows is not a cut: a 33-64-row K8 read is 4-5 ms faster in the 256 bucket (65 rows 43.6-43.7
+ms against 64 rows 47.5-48.0 in the 64 bucket, both runs) or with `k8_loop_rows` 32 (64 rows 42.6 ms, one run): the
+64 bucket's K8 products run as two 32-row slices (`k8_loop_rows` 64), the decode windows have used the tiles from 33
+rows since 2026-12-17. Unmeasured A B, bits unchecked; a few ms on a short read.
+
 ### Several slots, batch-tp (32 slots)
 
 Where a round's time goes (nsys, stage set `gdn,hc,head,attn_q,attn_k,attn_o,shared`, the speed test's shape:
@@ -1836,6 +2017,45 @@ was slow too), total 213.3 -> 214.2. `think_probe N gen 1500` (4 runs each): pro
 1 136.7 -> 139.6 (+2.1 %), 2 137.3 -> 139.2 (+1.3 %). Device memory +0.052 GiB (8 slots, 512K context: 24.859 ->
 24.911 GiB of the 32 GiB share).
 
+### GDN log (2026-12-22, docs/LEVERS.md 57, branch pr-l57)
+
+On by default (`CoreOptions::gdn_log`, 16 rows; `NIBBLER_GDN_LOG=0` off, `=N` another size, 2..64). With the lazy commit
+a decode round still passes over every slot's S twice per layer: the window loads it, replays the previous round's kept
+rows and stores it again (2.2 MB each way per slot and layer; one-row rounds store it in place after their row). The log
+keeps the kept rows of a few rounds in a per-slot log instead (src/kern/gdn README "Log"): each window replays the log
+rows and then the pending rows, and stores S only when they would not fit.
+- Per slot: `nlog` rows in the log (S in the state block is the state before them). `fill()` gives every window entry
+  `nlog` and `lput` = (`nlog + pkeep < gdn_log`): the pending rows join the log, S is not stored. Otherwise S is
+  stored after the replay and the log is empty. `collect()` applies what the window did (`nlog_next`).
+- One-row decode rounds no longer run in place (their in-place store after the row is exactly what the log saves):
+  `inplace = !decode || (W == 1 && force_keep != 0 && !gdn_log)`. Prompt and score windows still run in place.
+- Flush entries (slots with pending rows outside the window) replay their log too and store S. `flush()` folds the
+  log into S as well, so everything that reads the state directly (snapshots, the host tier's entries, fingerprints,
+  save_state, prompt chunks, score) sees every committed row: snapshots never hold a log, and their format is
+  unchanged. `reset`, `resume` and `restore_state` drop the log with the pending rows.
+- Memory: 30 x 16 rows x 24,832 B = 11.9 MB per slot (8 slots: 95 MB, in the memory plan as "slots: GDN logs").
+- Bits: unchanged (the replay is the same step on the same staged values; kern_gdn_tests section 8). Wide copy rounds,
+  the draft tree's taken leaf, several slots, 16-bit S (`--gdn16`) and prompt chunks with and without `prompt_gdnc`
+  keep working as before: chunks start from a flushed state.
+
+Where it shows (2026-12-22, this build, `NIBBLER_GDN_LOG=0` against the default 16, the served stage set with Key16
+and wide copy rounds 128, the NVIDIA checkpoint; single runs a few minutes apart on a shared GPU, so the round spans
+carry the session's drift and only the GDN columns compare). `batch_probe same N` under lab/ktrace, exclusive kernel
+time per decode round, medians over the rounds (ms):
+
+| at once | round off | round on | GDN scan off | on | GDN prep off | on | GDN saved | of the round |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 (4.6 rows, 3.0 kept) | 14.90 | 15.02 | 0.443 | 0.371 | 0.061 | 0.048 | 0.084 | 0.6 % |
+| 8 (3.3 rows, 2.4 kept) | 34.51 | 32.95 | 4.81 | 3.98 | 0.359 | 0.328 | 0.86 | 2.5 % |
+
+`batch_probe rounds 30` (a fixed number of rows per slot, one kept; ms per round without / with the drafter block):
+1 x 1 10.45 / 11.59 -> 9.97 / 11.16, 1 x 4 13.89 / 15.07 -> 13.51 / 14.71, 1 x 6 16.09 / 17.28 -> 15.60 / 16.93,
+8 x 1 22.45 / 25.25 -> 20.23 / 22.86, 8 x 4 36.16 / 37.88 -> 33.65 / 35.61. These differ by more than the GDN kernels
+save (src/kern/gdn README "Log": 1 x 1 -0.24 ms, 8 x 1 -1.7 ms by the kernel timing), so part of it is drift; no
+A B B A run was made (the user measures speed). At one slot with drafting the scan was already mostly hidden: the
+replay and the store run before `griddepcontrol.wait`, overlapped with the products before them; the log pays where
+the scan is bandwidth-bound, several slots.
+
 ### Round tail (2026-12-08, branch round-tail)
 
 Where a decode round's time goes outside the MoE, base (master c66bc1b), nsys, `batch_probe same N tokens=512`, the
@@ -1892,6 +2112,46 @@ What is left outside the MoE, by expected gain: the hc window kernel (latency-bo
 gate|up of the drafter at 48-64 rows (5-8 slots) with the chain tree inside the CTA (~0.3 ms at 8); the head
 selection's chunk pass fused into the screen product (~0.2 ms at 8, ~0.06 at 4); the drafter commit on a forked graph
 branch next to the block (~0.1-0.2 ms).
+
+### Round tail leftovers (lever 18, 2026-12-22, branch pr-l18)
+
+The three items above, each as its own step, timed with ktrace (lab/ktrace) on `batch_probe same N tokens=256`, the
+served stage set, NVIDIA's checkpoint; base = master 4407939. The GPU's clock moved 5-15 % between these runs (the
+round's unchanged first 20 layers took 17.2 / 16.6 / 15.2 ms in three of them), so each step is read from its own
+kernels, or as a ratio to an unchanged stretch of the same round.
+
+- **gate|up of the drafter at 33-64 rows with the chain tree in the warp (kept).** src/kern/draft "All chains in one
+  warp". 8 at once (64 block rows): the 5 gate|up products 744 -> 539 us per round (base and new ran at the same clock
+  for these kernels: the down products 694 / 694 us). At 1-4 at once nothing changes (8-32 rows).
+- **The head's chunk maxima in the screen product (kept).** src/kern/head "The screen at 17-32 rows". 8 at once
+  (windows of 17-32 rows): screen + chunk maxima 1,582 + 68 us -> ~1,250 us in one kernel (prod()'s loop replaced by
+  the staged rows kernel, which is where most of it comes from); scaled by the run's DRAM clock (the MoE kernels ran
+  8.5 % faster in the new run) about -0.25 ms per round. Applies to any window of 17-32 rows (copy rounds at 1-4 at
+  once too), not to wide rounds (their screen is `head2_screen_rows`).
+- **The commit's products on a graph branch (dropped).** The commit (fc, hidden_norm, 5 k|v products: ~15 MB of
+  weights) needs only the taps, so a branch from the last tap (layer 36) can run it beside layers 36-39, the head and
+  the accept; only its store (k_norm, RoPE, ring cells; needs ring_end) waits for the accept. Measured: the segment
+  after the accept lost the commit (8 at once 82 -> 3 us, 4 at once 59 -> 3 us), but layers 36-39 (+ the final read)
+  took longer than layers 32-35 of the same round by 14.1-14.4 % instead of 12.6-12.9 % at 8 at once (~+40 us) and
+  13.2-13.3 % instead of 10.1 % at 4 at once (~+60 us): the products read DRAM beside layers that read DRAM at full
+  speed, so their time mostly moved. Net about -40 us per round at 8 at once and 0 at 4, the same with the branch's
+  stream at the engine stream's priority or the lowest. Not worth a second stream and a graph branch: the in-line
+  commit stays (the patch is not kept).
+
+Not done here: the drafter's hot screen at 56 rows (948 us per round at 8 at once against a ~555 us byte model) and
+its other 64-row products (down, kp, o): lever 18b below.
+
+**Lever 18b (2026-12-22, branch pr-l18b): the drafter at 5-8 slots.** src/kern/draft "The hot screen, o, q|k|v and kp
+at 33-64 rows". Same method (ktrace, base = master f04f54a and new back to back, the rounds of the two runs paired by
+order). The screen's selection reads only the 128-id chunks that can hold one of the 32 best (`hot_pick_kernel` from
+chunk maxima the screen writes; hot_select 227 -> 10 us per round at 8 at once, 108 -> 9 at 4), the screen skips the
+stores of chunks below a running bound (686 -> 575 us at 8, 611 -> 551 at 4), o and q|k|v run 4 of 8 chains per CTA
+(140 -> 122 and 132 -> 119 us), kpa + kpm as prod() per 32 rows (144 -> 97 us), hidden_proj per 32 rows (23 -> 8
+us). All exact: every output bit for bit (`kern_draft_tests rows / hotsel / hot / check`, `dump` equal to master's).
+The drafter's part of the round: 8 at once 2,438 -> 2,058 us (paired median -378 us; the round -349 us of 29.8 ms), 4
+at once 1,759 -> 1,596 (-159 us; the round -103 us of 23.4 ms); 1 and 9-16 slots unchanged. Dropped: the cluster
+reduction (slower), 4 chains for kp / down / fc, a wider silu_mul (no net gain). Left: down (283 us per round at 64
+rows against ~130 us of bytes) and gate|up (408 against ~260).
 
 ### MoE decode near the memory bound (2026-12-08, branch moe-decode)
 
@@ -2172,6 +2432,132 @@ chunks (64-16,384 rows), with lever 59's idea (trigger after the wait) as a thir
   8-128 rows and in prompt chunks: lever 59's whole-graph version answered no. The patch (Edges forms, the profile and
   `ab=pdl`) was not kept; it is in fp4-ref\research\2026-12-21-lever61\lv61-edge-forms.patch (403 lines).
 
+### PDL trigger placement: the start stays (2026-12-22, lever 59, branch pr-l59, no code kept)
+
+Every graph kernel triggers its dependents (`griddepcontrol.launch_dependents`) at its start. Slipstream found that
+form its worst for wide launches (its step 2.77 -> 2.66 ms with later triggers), and one hc chunk variant (a cluster
+form, not in the tree: src/kern/hc README) ran 3,240 -> 2,980 us with its trigger behind its main loop. Lever 61
+above asked it for whole graphs through edges; this asked the trigger instruction itself, family by family.
+- How (a probe build, taken out again): two temporary probe modes (src/gpu/probe.h): **wait** = the kernel triggers
+  right after its own `griddepcontrol.wait` instead of at its start, **none** = no trigger (dependents launch when the
+  grid has ended). About 95 trigger sites in 15 files got `if (early) trigger` at the start and `if (late) trigger`
+  after the wait, the shared product cores (prod_core, k8_core, tile_core) too, so the family `moe` covered the MoE
+  kernels built on them (src/kern/moe itself unchanged). The row-gated writers (GDN chunk, `quant_a8_gated`) and the
+  gated tiles kept their start trigger: their gate needs the product launched while they run. One family per
+  translation unit (prod, k8, k8tma, rows, head, hc, hcchunk, gdn, qsa, draft, ple, eng, moe); the probe's grid range
+  picks kernels by `gridDim.x` (1-48: one wave even at one CTA per SM; 49+: the multi-wave products, the head
+  screen, the routed experts, and a few one-wave grids of two CTAs per SM). `batch_probe rounds` switched the forms
+  live in one process (A B B A A B B A legs, median of the leg medians) with 37 / 40 rounds per leg, so that every leg
+  covers the same token positions (5-round legs scatter by up to 20 % at 8 slots: the rows' routed experts);
+  `batch_probe long 32768 ... fixed=1,6` and `forward_tests prompt speed ... chunk=16384` (one core, reads off on on
+  off) the same way.
+  Served set with kv8 and Key16 (prompts: R16, HC2, GDNC, A16, K4X2), NVIDIA checkpoint. Exact by construction: a
+  trigger only lets the next grid launch, and every kernel reads its producers' data after its own wait (before the
+  wait only weights, host-written slot tables and, in the GDN scan, the layer's own state; the slot-table copy kernel
+  has no early trigger for that reason).
+- Where the kernels stand (ktrace of `batch_probe rounds` and of a 16K prompt read, grids as CTAs): decode, 1 x 1 /
+  8 x 4: hc read / window 48 / 48 (512 threads, one per SM, grid barrier), K8 out_proj 32 / 32 (stg8 at 8 x 4), GDN
+  prep 8 / 256 and scan 256 / 256 (32 per slot of the core), QSA prep and pick 1 / 32 (one per row), bound16 96,
+  attend 66 / 2,112, merge 16 / 512, NVFP4 decode products 16-3,880 (one CTA per 16-row tile: in_proj 772, q 512;
+  the staged form 96 at 8 x 4), head screen 128-1,940, MoE start 81, routed experts 128-1,536; drafter kernels 1-1,536.
+  Prompt chunk of 16,384 rows: K8 products (k8tma) 48, tiles 48 (2,048 gated), hc chunk prep2 / down / up 48 / 48 / 47
+  per 256-row sub-chunk, lo 256, GDN wy 32 (the gated writer), QSA prompt_sel8 32,768, prep 16,384, pick 256, routed
+  experts 96. Every kernel triggers first; it waits right away or after its static loads (first weight units, hc's
+  W_down registers and TMA stream, the GDN scan's state and pending replays, slot tables). Exceptions: the slot-table
+  copy (no trigger, so nothing reads the tables early), the row-gated kernels (no wait; the last CTA waits at its end).
+- Decode, change of the round (+ = faster; legs within +-0.3 % at 1 slot, +-1 % at 8 x 4):
+
+  | form | 1 x 1 | 1 x 4 | 8 x 1 | 8 x 4 | 32K, 1 x 1 | 32K, 1 x 6 |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | every kernel after the wait | -1.7, -1.6 % | -1.7 % | -0.7 % | +0.7 % | -1.9 % | -1.2 % |
+  | after the wait in grids of 1-48 CTAs | | -1.8 % | | | | |
+  | after the wait in grids of 49+ CTAs | +0.0 % (9+) | +0.1 % | | | | |
+  | after the wait in one-CTA grids | +0.9 % | -0.0 % | | | +0.4 % | -0.8 % |
+  | no trigger anywhere | | -5.3 % | | | | |
+  | no trigger in grids of 49+ (97+) CTAs | | -1.4 (-0.8) % | | | | |
+  | prod after the wait | -0.1, +0.2 % | -0.3 % | | +0.3 % | | |
+  | prod after the wait, 1-96 / 97+ CTAs | | -0.1 / -0.4 % | | | | |
+  | prod no trigger, 1-96 / 97+ CTAs | / -0.0 % | -0.3 / -1.0 % | / -0.2 % | | | |
+  | k8 after the wait / no trigger | +0.3, -0.9 % | -0.6 / -1.7 % | | -0.1 % | | |
+  | hc after the wait / no trigger | -0.5, +0.0 % | +0.3 / -1.0 % | +0.3 % | -0.1 % | | |
+  | gdn after the wait | -0.4, -0.6 % | -0.7 % | -0.6 % | +0.1 % | | |
+  | qsa after the wait / no trigger | +0.9, +1.1, +0.6 / +0.2 % | +0.0 / -0.5 % | +0.2 % | -0.3 % | +0.0 % | +0.2 % |
+  | head + rows after the wait / no trigger in 97+ | -0.4, +0.3 % | +0.1 / -0.0 % | +0.1 % | | | |
+  | draft + rows after the wait | -0.3, +0.0 % | -0.5 % | | | | |
+  | eng + ple after the wait | +0.3, -0.0 % | | | | | |
+  | moe (its shared-core kernels) after the wait / no trigger | +0.4, +0.2 % | -0.3 / -0.3 % | | +0.6 / -0.3 % | | |
+
+- Prompt reads (a hot session: 8,600 -> 6,300 tok/s over one run, so only the interleaved pairs count): every kernel
+  after the wait 8K +0.96 % (median of the rounds +0.08 %), again +1.16 % (rounds -3.3 .. +6.7 %), at 4K over 10
+  rounds -0.21 % (median -0.05 %); the prompt-only kernels (prod, k8, k8tma, hcchunk, gdn, qsa) after the wait 4K
+  -0.32 %; gdn alone 8K +1.61 %, again 4K -0.19 % and 16K +0.30 %; no trigger in grids of 49+ CTAs 8K -0.11 / -0.47 %,
+  hc chunk kernels none -0.79 %, the products (prod, k8, k8tma) none 8K +0.60 %, 4K -0.35 %. All noise or a loss.
+- What it says: grids of at most one CTA per SM (hc reads and windows, K8 products, GDN prep and scan, QSA, the
+  staged products, the small kernels) want the start trigger: their dependent's part before its wait (its first
+  weights, the scan's state, the slot reads) runs under the kernel's own wait and work, and that is worth 1.8 % of a
+  1 x 4 round (5.3 % with no trigger at all). In wider grids the dependent launches only once the last CTA has started,
+  so the start and the wait are the same moment for every wave but the first (+0.1 % for all of them, -0.4 % for the
+  products), and no trigger loses the tail overlap (-1.0 % for the products, -1.4 % for all of them). Slipstream's
+  dependents that take room from the kernel before them would need a dependent launched before that kernel's last
+  CTAs are placed, which the trigger rule (all CTAs triggered or exited) does not allow; what an early dependent takes
+  is bandwidth for its first loads, which is what PDL buys here. The end of the main loop was not built: it lies
+  between the wait and none, and both are at or below the start in every family with a loop worth splitting (hc chunk
+  +0.04 / -0.79 %, K8 -0.6 / -1.7 %, GDN -0.7 % after the wait).
+- The one repeatable gain, QSA's one-CTA prep and pick triggering after their wait in one-row rounds (+0.6-1.1 % at
+  short context; bound16, attend, merge 0.0 %), is gone at 4 rows (-0.2 %), at 8 slots (+0.2 / -0.3 %) and at 32K
+  (+0.04 %), and one-row rounds are rare while the drafter runs (6.0 rows per round in the 32K decode).
+- Verdict: **dropped**; every kernel keeps its trigger at the start, also in src/kern/moe (nothing there to change).
+  The patch (probe modes, the instrumented sites, `abp=` in prompt speed, `L59_PROBES` in batch_probe long) and the
+  trace scripts are in fp4-ref\research\2026-12-22-lever59\.
+
+### Warm stream: does not pay (2026-12-22, lever 60, branch pr-l60, no engine code kept)
+
+Slipstream's third stream reads the next layer's dense weights into its 96 MB L2 while its zero-byte kernels run
+(+3.6 % at one stream). Our bound (lever 62, "Bound probes" below): every dense byte of the layers free (NVFP4 products,
+K8, hc) is at most ~7 % at 1 slot and ~2.5 % at 8; but a prefetch is not free bytes, it is the same bytes read at
+another time, so it pays only where DRAM would otherwise idle and the lines survive in L2 until used.
+- Where it could go (ktrace, served set, `batch_probe rounds` 1 x 6 rows): per GDN layer the round runs hc read (attn)
+  -> in_proj (772 CTAs, 14.2 MB NVFP4) -> GDN prep, scan -> K8 quantize, out_proj -> hc read (mlp) -> MoE start,
+  routed gate+up, down, shared down. The routed kernels stream ~50 MB per layer through the 24 MiB L2, so the only
+  place to warm the next layer's in_proj is the hc read in front of it: 23-36 us exclusive, ~4.4 MB of its own, about
+  half the DRAM rate; in_proj after it reads at 278-284 GB/s exclusive (at the DRAM bound at 1 slot; at 8 x 4 rows the
+  staged kernel needs 97 us for the same bytes, 146 GB/s, not DRAM-bound). The scan's window is no gap at 1 slot (it
+  moves the state at 254 GB/s), and the bytes of K8, hc and MoE start already load under the kernel before them.
+- How (built, measured, taken out again): `record()` forked after layer l - 1's last kernel (event, a side stream, as
+  the PLE gather branch) a `warm_l2` kernel that bulk-prefetched (`cp.async.bulk.prefetch.L2`) bytes of layer l's
+  first product (in_proj codes and their scales tile by tile; attention: q), joined before the done word. Values in
+  mapped memory, read at each launch: budget, piece, per-CTA pacing, CTAs, bytes skipped at the start; `batch_probe
+  rounds ... warm=KiB:pieceKiB:ns:delay:ctas:skipKiB/..` ran A (budget 0, the same graph) B B A A B B A inside one
+  process. Same bits by construction (the branch writes nothing).
+- lab/warm first: from many CTAs at once a bulk L2 prefetch is mostly dropped (8 CTAs x 32 KB: half of 3 MB lands);
+  one CTA with pieces of 32 KB or less, or pacing, lands all of it. And a latency-bound reader (the hc read's kind)
+  loses 8-20 % beside a prefetch of only 25-100 GB/s: the queues, not the DRAM ceiling, set its time.
+- The trade in the round (ktrace of the A B legs inside one process, per round, B - A; the warm kernels left out of
+  the exclusive chain): at 1 x 6 rows the branch starts at once (the hc read leaves room on the SMs):
+  16 MB per layer (all of in_proj, 8 CTAs): in_proj -400 us, q -94, the hc read before them +861, the other hc reads
+  +172, the round +596 us (+3.4 %); 3 MB, one CTA, at once: in_proj -22 to -120, q -19 to -60, hc read +99 to +159
+  (skipping the first 1-2 MB, in case in_proj's first CTAs load them under PDL anyway, changed nothing); 3 MB paced to
+  ~130 GB/s: in_proj -45 to -109, q -30 to -46, hc read +68 to +105; 0.75-2 MB paced to ~65 GB/s: in_proj -12 to -55,
+  q -10 to -30, hc read -84 to +21. Summed over in_proj, q and the hc reads the forms net -159 to +540 us per round;
+  the two below -35 us (-82, -159) have the hc read itself faster in B (-51, -84 us), which a prefetch beside it cannot
+  cause: drift between the legs, as the rest of the round moves by +-250 us. What the product saves the hc read beside
+  the prefetch loses: DRAM time moves, it is not made, and a gentle prefetch lands too little to matter.
+  At 8 x 4 rows the branch's CTA evidently finds no room beside the 32-row hc window kernel: it starts together with
+  in_proj (35-37 us after its event) and competes with it: in_proj +340 to +425 us (4 MB, ~130 GB/s), +970 (16 MB).
+- Round speed with the branch, A B B A A B B A inside one process (served set, NVIDIA checkpoint, medians of the legs'
+  medians; minus = slower with it): 8 CTAs at once, 1 / 2 / 3 / 4 / 6 MB at 1 x 6 rows:
+  -0.1 / -2.4 / -0.3 / -1.1 / -4.8 % (1 x 4 rows: +0.1 to -4.4 %); paced to ~130 GB/s: -0.9 to -2.4 %; one CTA, paced to
+  ~65 GB/s, 1 / 1.5 / 2 MB, three groups each: -0.6, -0.5, +0.3 / -1.0, -0.4, -1.6 / -0.6, -1.2, -1.4 %; that form (1.5
+  MB) in 12 finely interleaved groups: 1 x 6 rows -0.9 % (B slower in 9 of 12), 1 x 4 rows -0.8 % (8 of 12), 8 x 4 rows
+  -0.1 % (8 of 12); with 1-2 MB skipped (traced, six forms): -0.5, -1.4, +1.0, +1.1, -0.8, -0.4 %. 8 x 4 rounds spread
+  10 % between legs (clock states, 36-47 ms); no group there shows a gain beyond that.
+- Verdict: **dropped**. At 1 slot the round is DRAM-bound almost everywhere, and the hc read in front of the product
+  pays for every byte warmed; at 8 slots the branch cannot even run beside the hc window. Slipstream's gain needs a
+  96 MB L2 and rounds at twice their byte floor. Same answer as lever 5 (prefetch inside the product) and the prep
+  prefetch above, and it answers the side-branch form of decode-kernel-techniques item 4 (b) (a kernel beside the
+  chain warming the next product): no. The patch (warm_l2, the fork and join in `record()`, `Core::set_warm`,
+  batch_probe `warm=`) is in fp4-ref\research\2026-12-22-lever60\lv60-warm-branch.patch; lab/warm stays.
+
 ## Snapshot inside the chunk (2026-12-16, built in 09588c7; measured only together with step 1, readgap4)
 
 A single long user message has its snapshot point (the end of the user turn) ~3 tokens before the prompt's end. Cut
@@ -2289,6 +2675,250 @@ without), and a follow-up turn resumes at 1,290 cached tokens after the request 
 without (the cache kept the real tokens). `wide`: the engine part with 128-row copy rounds (4 checks, 18 s): same
 tokens, 497 of 511 kept drafts from the prediction. Engine tok/s in this test (one run each, small): 277 -> 595
 greedy, 290 -> 623 sampled; with 128-row rounds 328 -> 1,270 and 343 -> 1,240.
+
+## Line-numbered views (2026-12-22, pr-l10, docs/LEVERS.md lever 10; always on)
+
+Agents' read tools show a file with line numbers: `     1\tint x;` (cat -n), `     1→int x;`, `1: int x;`,
+`   1 | int x;`. The model writes the file back (an edit, a rewrite) without them, and a lookup draft copied from the
+view breaks at every line: each line costs a refused draft and a new match. A token-level skip of the number in the
+lookup cannot fix that, because the view's tokens differ from the clean file's around every line start, not only by
+the number tokens (tokenized by our tokenizer, the pre-split pattern of docs/spec/09): after cat -n's tab the tab fuses
+with the indentation (`\t   ` + ` if` against the file's `   ` + ` if`) or with the first word (`\tint`), and with
+an empty line (`\t\n` against `\n\n`); after `1: ` and ` | ` the space fuses with the indentation (`    ` against
+`   `); the arrow alone stays apart from the text, but its empty lines differ as well. The draft would need tokens
+that are not in the view at all.
+
+So the server makes them: `src/text/line_numbers.h` `strip_line_numbers` finds every run of at least two lines
+numbered n, n + 1, .. with the same separator (optional spaces, 1-9 digits, then `\t`, `→`, `:` or `|`, ` |` too, one
+space after `:` and `|` belonging to the prefix; a gap in the numbers, another separator or a line without a prefix
+ends a run; line ends are kept, CRLF too) and returns the runs' lines without their prefixes. `server/generate.cpp`
+decodes the prompt's ids back to text, strips, and tokenizes each run with the server's tokenizer:
+`RequestSpec::unnumbered` (runs separated by -1) -> `GenConfig::unnumbered` -> `PromptLookup::set_side(prediction,
+copies)`. The copies are side text like the prediction ("Prediction field"): their places sit in the lookup's chains
+newer than the prompt's (so the walk reaches them before the prompt's thousands of repeats, and a tie with the
+prompt's view goes to them) and older than the prediction's and the written tokens'; a match never runs across a
+piece's end (a -1 never equals a token) and a proposal stops there (`side_ends_`, a binary search only when a side
+match is the best so far). `Match::copy` keeps their kept drafts out of `prediction_accepted`. The side text has
+its own `kMaxTries` (4,096 places, newest first); when they are used up the walk jumps to the token's newest prompt
+place behind them (`behind_side_`, noted in `set_side`), so a large copies text, which repeats `\n` and the
+indentation tens of thousands of times, never takes the prompt's places out of reach: the prompt and the written
+tokens get their 4,096 tries as without a side text (before, the prediction's places counted against them). Wide
+copy rounds need nothing new: a copy from the side text confirms like one from the prompt.
+
+Drafts never change the tokens of a greedy request and only the speed of a sampled one (A14), so it is always on, no
+option. Cost: the decode, strip and encode on the HTTP thread, measured on a 2.0 MB prompt of 127 cat -n views
+(701,764 tokens, this repo's src/): decode 7-8 ms, strip 2-3 ms, encode 18-29 ms; a 64K-token prompt about a tenth
+of that. Memory: the copies once per request (4 bytes a token in the server and the engine's request until the
+Generator takes them, then 8 in the lookup).
+
+**Measured** (`tools/numbered_replay.py` through gpu.ps1, `--model-dir D:\Models\nvidia-Qwen4-35B-NVFP4 --ctx 65536
+--slots 8`, the server defaults, one request at a time, thinking off; master 3a4b571 against pr-l10, one run each).
+The file is src/engine/policy.cpp as of 7ba1965 (257 lines), as in "Prediction field": rewrite = the whole file back
+with `max_drafts` renamed (4,334 tokens), edit = the functions `RoundCost::ms` .. `DraftCalibration::update` back with
+one name changed and one line added (866 tokens). Tokens per round = generated / rounds (NIBBLER_TRACE).
+
+| case | tokens | tok/round before -> after | drafts kept / offered before -> after | tok/s before -> after |
+|---|---|---|---|---|
+| rewrite, cat -n, T 0 | 4,334 | 6.24 -> 54.17 | 3,640 / 6,663 -> 4,254 / 5,137 | 295 -> 1,148 |
+| rewrite, arrow, T 0 | 4,334 | 6.52 -> 52.85 | 3,669 / 6,883 -> 4,252 / 5,109 | 295 -> 1,128 |
+| rewrite, colon, T 0 | 4,334 | 6.10 -> 52.22 | 3,624 / 6,182 -> 4,251 / 5,162 | 287 -> 1,092 |
+| rewrite, bar, T 0 | 4,334 | 6.17 -> 52.22 | 3,631 / 6,591 -> 4,251 / 5,089 | 282 -> 1,107 |
+| rewrite, file as is, T 0 (control) | 4,334 | 51.60 -> 51.60 | 4,250 / 5,215 -> 4,250 / 5,149 | 1,026 -> 1,091 |
+| edit, cat -n, T 0 | 866 | 5.22 -> 18.83 | 700 / 1,356 -> 820 / 1,402 | 247 -> 577 |
+| edit, arrow, T 0 | 866 | 5.09 -> 17.67 | 696 / 1,342 -> 817 / 1,418 | 242 -> 555 |
+| edit, colon, T 0 | 866 | 5.48 -> 24.06 | 708 / 1,121 -> 830 / 1,284 | 271 -> 669 |
+| edit, bar, T 0 | 866 | 5.38 -> 23.41 | 705 / 1,188 -> 829 / 1,275 | 262 -> 662 |
+| edit, file as is, T 0 (control) | 843 | 24.09 -> 24.09 | 808 / 1,350 -> 808 / 1,351 | 627 -> 644 |
+| rewrite, cat -n, T 1 | 4,336 / 4,335 | 5.76 -> 54.19 | 3,583 / 5,083 -> 4,255 / 5,116 | 288 -> 1,100 |
+| edit, cat -n, T 1 | 860 / 860 | 5.48 -> 20.98 | 703 / 1,026 -> 819 / 1,364 | 271 -> 607 |
+| rewrite, file as is, T 1 (control) | 4,334 | 50.40 -> 50.40 | 4,248 / 5,149 -> 4,248 / 5,149 | 1,049 -> 1,061 |
+
+With line numbers every format now copies like the file as is: about the controls' rounds and kept drafts (the
+rewrite in 80-83 rounds instead of 665-710, the edit in 36-49 instead of 158-170). The tok/s column is a by-product of
+one run each, not an A B B A (the controls moved +1 to +6 %). An earlier after run (before the side text got its own
+tries, below; `server_tests` on the CPU at the same time) gave the same rewrite rounds and 22.8 / 22.8 / 24.1 / 22.8
+tokens per round on the cat -n / colon / bar / ... edits: the edit's round count moves by a few rounds between runs
+(timing-driven window choices), the cat -n edit between 38 and 46 rounds. The greedy cases wrote the same token counts
+before and after; at T 1 the server's rs sampling may write another text of the same distribution (4,336 against
+4,335 tokens). The arrow edit keeps the fewest tokens per round (17.7 in both after runs); not looked into.
+
+Tests: `engine_predict_tests` (44 checks; `unnumbered` the 30 host checks: the copies' place among the side and the
+prompt, piece ends, the side's own tries; `strip_line_numbers` on the four formats, number widths, text that starts
+with digits, gaps, a repeated number, CRLF, lists and lone lines that are not views, and a whole file in each format
+back as itself; `engine`: the same 519 tokens greedy and sampled (T 0.7, seed 42, `NIBBLER_SPEC=match`) with the
+unnumbered view as copies, `prediction_accepted` 0, kept drafts 449 of 500 -> 492 of 649). `forward_tests golden`
+(3), `parallel identity` (22), `drafted code` (1), `cache identity` (43), `engine_wide_tests single` (22): all pass on
+the final build; `server_tests` 3,863 checks, 0 failed (on a quiet machine; a run during a GPU replay had 6 timing
+failures).
+
+## Edit copy (2026-12-22, pr-l44, docs/LEVERS.md lever 44; always on)
+
+An agent's rename (`max_drafts` -> `draft_cap` everywhere in a file it rewrites) breaks the lookup's copy at every
+place of the name: the draft proposes the old name, the model refuses it at the first token of the new one, and the
+next round's suffix ends in the new name, which the source does not contain (or contains at the output's earlier
+renamed place, whose continuation is another line). The match then starts again short and grows over a round or two,
+at the low acceptance of the short match classes, before the copy runs again. yasakani (read in
+fp4-ref\research\2026-12-20-yasakani, Apache-2.0, nothing copied) reported 1.6-1.8x on rename-everywhere edits from
+drafts that carry a replacement the model has already made; this is our own form of that idea.
+
+`edit_copy.h` / `edit_copy.cpp`, one `EditCopy` per Generator, host only:
+
+- **The cursor** follows the output along its source (the prompt's tokens or the side text, lever 10's copies and the
+  prediction): the round's lookup match places it, kept drafts move it on, the model's own token is compared with the
+  source's next one.
+- **Learning.** A difference after at least 12 copied tokens waits. When the output copies the source again for 4
+  tokens within at most 8 tokens on either side, the smallest such edit is learnt as a replacement A -> B (A the
+  source's tokens, B what was written). An insertion (A empty) is learnt with the token before it (` scale` ->
+  ` scale` `_by`), a deletion as B empty. 16 replacements at most; the least recently used goes. The same A replaced
+  otherwise later: the newer B counts. A new edit closer than 12 tokens behind the last one is not learnt and the
+  run starts over: in records alike but for their values (JSONL), a cursor in another record than the model's sees
+  a "difference" at every value, and these must not chain. The beginning of a learnt replacement at its text (the
+  model wrote B's first tokens where the source has A) waits whatever the run, so places closer together than 12
+  tokens (SQL's `o.cust_id = c.cust_id`) still confirm it.
+- **Proposals.** Every lookup proposal (the plain match's, the copy corpus', or the cursor's) is rebuilt with the
+  learnt replacements applied where their A comes next (the longest A first; a replacement goes in whole or the
+  proposal ends before it). A substitution (A and B neither begin nor end alike: a rename) is carried from its first
+  place on; an insertion or a deletion only once the model made it a second time by itself, because those are often
+  one-off and anchored on a common token (` return` -> ` return min(64,`, `)` -> ` || !std::isfinite(ms))`, both from
+  the replay's ordinary edits). Kept whole a replacement is a hit, refused inside it a miss; more misses than hits
+  drop it (a rename in part of the file, a one-off substitution whose A comes again).
+- **Following.** Right after an edit (the cursor crossed one within the last 64 tokens) the plain match is short or
+  points at the wrong place; when the cursor's run of copied tokens is at least as long as the plain match, the
+  proposal comes from the cursor and is judged (WindowPolicy, wide rounds) by that run (at most 64). A plain match at
+  the cursor's own place is judged by the run as well.
+- **Rounds that end inside an edit.** When the model wrote the first tokens of a learnt replacement and the round
+  ended (its own token after the last offered draft is the replacement's next one), the next proposal is the rest of
+  it and then the source behind A; when the source goes on right after the token an insertion goes behind, the
+  insertion comes first. On the host model below, rounds that offer 3-7 drafts of a 31-token proposal: 149 / 121 /
+  101 / 88 / 78 rounds with edit copy, 154 / 137 / 109 / 108 / 94 without (a first version that lost the place there
+  took 161 rounds at 3 drafts, more than without).
+- **Its own policy class.** A 16+ proposal of edit copy's (followed, carrying a replacement, or the plain match at the
+  cursor's place credited with its run) is judged by a class of its own (`WindowPolicy::kEdit`, prior 0.95), not by
+  the plain 16+ class: before a rename is learnt each of its places refuses a 16+ copy, and in the SQL replay that
+  pulled the plain class so low that the drafter won every later round and the learnt replacement was never offered.
+  For the same reason a round without lookup drafts re-places a lost cursor from the round's plain match, so a
+  replacement the model writes there is still seen.
+
+Drafts only: the device keeps a draft only where the model writes the same token (greedy) or by the rs rule (sampled,
+the same distribution; seed-exact under `NIBBLER_SPEC=match`), so the text does not change, and edit copy is always on
+with no option (as lever 10). `NIBBLER_EDIT_COPY=0` (and `GenConfig::edit_copy = 0`) turn it off for tests and the
+replay. When nothing is learnt and no edit was crossed, `propose` hands the plain match back after one branch;
+`observe` walks the round's tokens against the cursor (one compare per token). Host time per round in
+`engine_predict_tests editcopy` (lookup + the round model, the best of 5 times 20 runs): an ordinary edit with a
+cursor to walk 0.85-0.91 us without, 1.15-1.20 us with; new text (no cursor) 0.07-0.08 us both. A round takes 15-20 ms. Memory: about 1.3 KB of
+replacements plus the proposal's vectors per Generator.
+
+**Measured** (`tools/edit_replay.py` through gpu.ps1, `--model-dir D:\Models\nvidia-Qwen4-35B-NVFP4 --ctx 65536
+--slots 8`, the server defaults, one request at a time, thinking off, `cache_prompt` false; one build, edit copy off
+with `NIBBLER_EDIT_COPY=0` and on, 2026-12-22, pr-l44). Tokens per round = generated / rounds (NIBBLER_TRACE). The
+files: src/engine/policy.cpp of 7ba1965 (257 lines), a 60-record JSONL file, an 18-query SQL file and a 60-line
+Python module (made by the tool with fixed seeds). "Kept from edit copy" = the kept drafts of rounds whose offered
+drafts edit copy had changed (`edit_kept`).
+
+| case | tokens | rounds off -> on | tok/round off -> on | kept from edit copy | learnt |
+|---|---|---|---|---|---|
+| rename C++ `max_drafts` -> `draft_cap` (13 places), whole file | 4,334 | 79 -> 52 | 54.9 -> 83.4 | 517 | 1 |
+| rename JSONL key `qty` -> `quantity` (60 places), whole file | 3,164 | 287 -> 33 | 11.0 -> 95.9 | 3,076 | 1 |
+| rename SQL column `cust_id` -> `customer_id`, whole file | 1,118 | 144 -> 31 | 7.8 -> 36.1 | 982 | 3 |
+| rename Python method `get_value` -> `lookup`, whole file | 598 | 48 -> 15 | 12.5 -> 39.9 | 322 | 2 |
+| edit C++: `kOffsetWeight` -> `kBlend` in some functions + one check, those functions only | 843 | 36 -> 27 | 23.4 -> 31.2 | 128 | 2 |
+| edit JSONL: one record's price and bin, whole file | 3,164 | 36 -> 36 | 87.9 -> 87.9 | 0 | 1 |
+| edit C++: one check added, whole file | 4,351 | 48 -> 48 | 90.7 -> 90.7 | 0 | 0 |
+| edit Python: one function capped at 64, whole file | 617 | 15 -> 16 | 41.1 -> 38.6 | 0 | 1 |
+| rename C++, T 1 seed 43 | 4,334 | 86 -> 53 | 50.4 -> 81.8 | 517 | 1 |
+| rename JSONL, T 1 seed 44 | 3,164 | 291 -> 33 | 10.9 -> 95.9 | 3,076 | 1 |
+
+All ten texts were the same with and without (the two sampled ones too: drafts change a sampled draw only where rs
+takes another path, never the distribution). The rename-everywhere cases copy 1.5x (C++, 13 places in 4,334 tokens)
+to 8.7x (JSONL, a place every 53 tokens) more tokens per round; yasakani's 1.6-1.8x is in that range. The ordinary
+edits keep their rounds, but for the Python one, a round more in every run of the final form (the insertion
+` return` -> ` return min(64,` is learnt and not carried; the extra round comes from the window choices after it, not
+looked into further). The tok/s column of the tool is a by-product (the user measures speed) and moved with the GPU's
+other work between runs.
+
+Tried on the way (the same replay):
+- First form (every replacement carried from its first place, 8 copied tokens before a difference): renames 79 -> 47
+  / 287 -> 33 / 144 -> 25 / 48 -> 15 rounds, but the JSONL record edit 36 -> 45: the cursor, placed by an 8-token
+  match `, "price": 9.9` in another record (9.91 there, 9.99 written), learnt 9 record-to-record "replacements"
+  (`50` -> `18`, `G-6227` -> `E-8369`, ...) and carried each once; the Python edit 15 -> 16 (` return` -> ` return
+  min(64,` proposed at the next ` return`).
+- Every replacement only once confirmed, 16 copied tokens, no difference within 16 behind an edit: the ordinary edits
+  were fixed, but the SQL rename stayed at 144 rounds (its places come every few tokens: nothing confirmed, and the
+  plain 16+ class had already lost to the drafter, above) and the C++ rename went 47 -> 53.
+- The final form (above) keeps the renames but for the C++ one (52, 5 rounds more than the first form, not looked
+  into) and the ordinary edits but for the Python one.
+
+On the host (`engine_predict_tests editcopy`: a model of the lookup's rounds that drafts the whole proposal up to 31
+tokens, the target written by a "model" that keeps a draft only where it equals the target; no GPU), rounds without
+-> with: a 2-token name renamed at 15 places of a 60-line made-up file 49 -> 23 (the same from lever 10's copies; 35
+-> 11 with 128-row rounds), at 2 places every other line 132 -> 32 (166 -> 58 with every other round the drafter's), an
+insertion 47 -> 25, a deletion 26 -> 22, a rename at the first 5 of 15 places only 29 -> 27 (refused 4 times, then
+dropped), an ordinary edit 24 -> 24, records alike with one changed 38 -> 38, new text 400 -> 400.
+
+On the GPU (`engine_predict_tests engine`, the engine's own greedy request with lever 10's unnumbered view): the same
+519 tokens with edit copy on and off (`NIBBLER_EDIT_COPY=0`), drafts kept 496 of 811 on and 488 of 722 off, 133 of
+them from edit copy's proposals; a sampled request (T 0.7, seed 42, `NIBBLER_SPEC=match`) writes the same 519 tokens
+with edit copy on and off.
+
+## Copy corpus (2026-12-22, pr-l44, docs/LEVERS.md lever 12; option, default off: `--copy-corpus N`, settings.json `copyCorpusMib`)
+
+A request's lookup sees its own prompt and its own output. A retry (the client asks the same again, with
+`cache_prompt` false or after a cancel), a subagent's file the parent then writes again, or the same edit asked in
+another conversation writes text that only an earlier request has seen. The copy corpus keeps that text: `corpus.h` /
+`corpus.cpp`, one per Batch, written and read on the launch thread only.
+
+- **What goes in.** At a request's end (also when cancelled; not after an error): the prompt tokens it read new (past
+  its cached part, at most the last 65,536; none of a prompt with images, whose pads repeat thousands of times) and
+  everything it wrote, as one piece. Requests with a `cache_salt` neither add nor read; `cache_prompt` false requests
+  read but add nothing (they ask to leave nothing behind).
+- **The structure.** A ring of 2^k tokens (N MiB / 16 bytes: the token, a chain link, two hash buckets per token),
+  pieces separated by -1. Each place where a 6-token key ends is put in a bucket by the key's hash and linked to the
+  key's previous place; old places are recognised by their position (uint32, modular) and drop out when the ring
+  passes them. A match never runs across a piece's start, a proposal stops at its end.
+- **Lookup.** Each round whose own match is shorter than 64 tokens asks the corpus: the newest 16 places of the last 6
+  tokens' key, each extended backwards up to 64 tokens; the longest wins (ties: the newest). Longer than the request's
+  own match, it becomes the round's lookup proposal (`Match::corpus`), judged by its length like any other; edit copy
+  applies its replacements to it as well.
+
+Exact as every draft. Off by default because it is a timing side channel between the server's users: a request's
+speed would tell whether another user's text continued the way its own does. One user (the App's own server), or
+users who send a `cache_salt`, lose nothing by it. Cost (`engine_predict_tests corpus`, 64 MiB, 4,194,304 tokens, the
+ring full): a lookup without a match 0.013 us, with a 64-token match 0.09 us; adding a 64K-token request 1.25 ms
+(once, at its end, between two rounds). Memory: N MiB of Windows RAM (16 bytes a token); the server takes 0..4096
+(`--no-copy-corpus` = 0). The start log says `engine: copy corpus N MiB (T tokens of earlier requests' ...)`.
+
+A corpus match proposes only from 12 tokens on (generate.cpp `kCorpusMinMatch`; the ring's key is 6): with 6, the
+replay's control request below kept 1 draft from the corpus and took 86 rounds instead of 83 (a 6-token match of
+common code whose continuation in the earlier request was another); with 12 it kept none and took 83.
+
+**Measured** (`tools/corpus_replay.py` through gpu.ps1, `--model-dir D:\Models\nvidia-Qwen4-35B-NVFP4 --ctx 65536
+--slots 8`, the server defaults, thinking off, the conversation cache on; one server without and one with
+`--copy-corpus 64`, the requests in this order, 2026-12-22, pr-l44). Tokens per round = generated / rounds.
+
+| request (seed) | tokens off / on | rounds off -> on | tok/round off -> on | kept from the corpus |
+|---|---|---|---|---|
+| write `inventory.py` (42), the first | 555 | 111 -> 111 | 5.0 -> 5.0 | 0 |
+| the same again, greedy (42): a retry | 555 | 111 -> 6 | 5.0 -> 92.5 | 549 |
+| the same again, T 1 (43) | 570 / 491 | 101 -> 91 | 5.6 -> 5.4 | 10 |
+| the file again in a new conversation, one method more (44) | 606 | 115 -> 109 | 5.3 -> 5.6 | 95 |
+| a subagent's edit of policy.cpp (45) | 435 | 14 -> 14 | 31.1 -> 31.1 | 0 |
+| its parent asks for the same edit, other words (46) | 435 | 13 -> 9 | 33.5 -> 48.3 | 180 |
+| control: unrelated new C code (47) | 447 | 83 -> 83 | 5.4 -> 5.4 | 0 |
+
+The greedy texts were the same with and without the corpus; the sampled retry wrote another text (rs with drafts from
+another source takes other paths: the same distribution, not the same draw) and copied little, since a sampled
+retry leaves the first text within a few tokens. A greedy retry copies its first reply whole (6 rounds for 555
+tokens); a request that writes the same code again in other words, or an edit another request already wrote, keeps a
+part (a sixth to a third of its drafts from the corpus here). The App's benchmark sends each request once with a
+fresh conversation and would gain nothing; agent traffic with retries and subagents does.
+
+Tests: `engine_predict_tests corpus` (16 host checks: keys, a match that proposes the rest of its piece, the 6-token
+floor, piece starts and ends, ties to the newest piece, a longer older match over a newer shorter one, the ring
+overwriting old pieces, a piece over half the ring keeping its tail, a key repeated 3,000 times, a simulated retry
+642 -> 26 rounds, no match 300 -> 300 rounds, the timings above) and `engine` with the engine opened with
+`copy_corpus_mib` 16: a greedy retry writes the same tokens as the first request and keeps more than half of its
+drafts from the corpus, the first request and a salted retry keep none, and a sampled retry (`NIBBLER_SPEC=match`,
+seed 42) writes the same tokens as the same request without the corpus.
 
 ## Snapshots along long reads (2026-12-17, `NIBBLER_SNAP_STRIDE=N`, `--snap-stride N`; the server's default 8192 since 2026-12-20)
 
@@ -2595,7 +3225,8 @@ and time the round: output is garbage, the time is an upper bound on what any le
   tried first: a disabled node also drops the PDL overlap across it, and made rounds slower.) Families: `prod` (the
   NVFP4 products; `@0-999` = grids under 1,000 CTAs = the layers' dense products, `@1000-` the head and drafter
   screens), `moe` (`@500-` the routed experts, `@0-499` MoE start and shared down), `k8` (K8 products: GDN out_proj,
-  o_proj of layers 11 / 15 / 19), `hc`, `rows` (drafter products).
+  o_proj of layers 11 / 15 / 19), `hc`, `rows` (drafter products; since lever 18 also gate|up at 33-64 rows), `head`
+  (since lever 18: head2.cu's two planes and the approximate head's screen at 17-32 rows, which left `prod`).
 - **Garbage feeds back, so two things are held fixed in every leg** (`base=moe.freeze,skip:head2_cu&full_kernel|
   head2_cu&collect`): garbage hidden states collapse the routing onto a few experts (k8.l2w looked +38 % and hc.l2w
   +27 % faster from that alone), so `moe.freeze` routes every token to the experts of the last unprobed round (the
@@ -2712,6 +3343,425 @@ Identity (the served build with the probe code compiled out, RadixArk checkpoint
 `forward_tests window` 17,968 checks passed, `drafted m5` 4 (golden greedy prefix 439/439), `batch_probe identity`
 16 / 8 / 5 at once equal to alone.
 
+## Block verification (lever 67, 2026-12-22; option, default off: `--block-verify`, settings.json `blockVerify`, `CoreOptions::block_verify`)
+
+Sun et al., "Block Verification Accelerates Speculative Decoding" (arXiv 2403.10444; read, not copied). Token
+verification (speculative sampling above) walks the drafts one by one and stops at the first refusal. Block
+verification looks at the whole drafted block before it decides how much of it to keep, and keeps a prefix of the
+same expected distribution, never fewer tokens on average (the paper proves it optimal among all exact verifiers of
+one drafted chain). Our sampled rows carry Qwen's top-k 20, so every sum it needs runs over at most 20 ids.
+
+- **The rule, in our words.** Let row i's target be p_i (the row's own distribution after penalties, temperature,
+  top-k, top-p, min-p, as `dist` computes it) and the drafter's proposal q_i (the ring's `DraftQ` row i, 16 ids), and
+  d_{i+1} the draft drawn from q_i. A running weight s starts at 1 and follows the drafts: after d_{i+1},
+  s <- min(1, s p_i(d_{i+1}) / q_i(d_{i+1})); s is the probability that the drafts up to d_{i+1} end up kept. For
+  every prefix length i = 1..g of the block (g drafts) a coin is thrown with probability h_i: h_g = s_g, and for
+  i < g h_i = r_i / (r_i + 1 - s_i), where r_i = sum_x max(0, s_i p_i(x) - q_i(x)) is the mass that row i's target
+  still owes after the drafts that go on past it. The kept length tau is the longest prefix whose coin came up (0 if
+  none). If tau = g, the next token is row g's own (its target's draw, or the match rule against a further draft
+  outside the block). Else the next token is drawn from norm(max(0, s_tau p_tau - q_tau)); for tau = 0 (s = 1) this
+  is exactly the token rule's residual. Why it is exact: by backward induction P(tau >= i | d_1..d_i) = s_i (the
+  choice of h_i makes h_i + (1 - h_i)(s_i - r_i) = s_i), and the prefix d_1..d_i followed by y is then reached with
+  probability Q(d_1..d_i) (max(0, s_i p_i(y) - q_i(y)) + min(s_i p_i(y), q_i(y))) = Q(d_1..d_i) s_i p_i(y): the
+  target's conditional. The induction needs only that "row i is the block's last" is decided by d_1..d_i, so a
+  number of drafts chosen by a stopping rule (policy.h `stop_dflash`) is fine, as for the token rule.
+- **The kernel** (kernels.cu `accept_kernel`, `AcceptArgs::block_verify`). The block is the slot's leading rows whose
+  `DraftQ` matches (the same rows the token rule would test, `g <= 7`); rows after the first row that does not match
+  keep their rules. Each lane computes, for its block rows, p's candidates (`dist`), q at those ids (into the row's
+  `cz`, free after `dist`) and the draft's ratio p / q; lane 0 then runs the rule over the at most 7 rows (one pass of
+  at most 6 x 20 multiply-adds) before the walk, sets the kept rows' tokens to their drafts and row tau's to the
+  residual draw. Random numbers: the coins on Philox stream 4 (+ the restart below), counter (position of d_i,
+  stream, anchor position, 0); the residual draw on stream 2 at row tau's position (as the token rule's); row g's own
+  draw on stream 0 as always. Streams 1 and 3 (the token test, the drafter) are not touched.
+- **Leaves.** A leaf (an other candidate for position p + 1) is taken when nothing of the block was kept (tau = 0)
+  and the residual draw gave its id: the same residual as the token rule's, the same matching, so leaves stay on and
+  change no distribution. With block verification tau = 0 can happen although d_1 alone would have passed, and the
+  residual can then even give d_1 back (it is emitted as row 0's token; the round ends there).
+- **Ultra mode's U2 on top.** When the block ends early at row tau and its draft d_{tau+1} is plausible for the row
+  (`relax_sampled`: among the row's first 3 kept candidates with at least 0.1 of the best's weight, no special or
+  stop id), U2 keeps it, as it keeps a token refused by the token rule, and the rule starts again on the rows after
+  it (s = 1, fresh coins on stream 4 + restart). Lossy, as U2 is without block verification.
+- **Off means master.** Without the option the kernel takes no new branch (g = 0) and greedy rows never enter it
+  (the block needs a sampled kSpecRs slot), so the bits are master's.
+- **Test:** `spec_tests block` (tests/forward/spec_tests.cpp, no model, seconds).
+  11 cases of 147,456 trials each (3 launches of 65,536 slots, a quarter with a stale `DraftQ`), rows whose target
+  depends on the token before (row k's 20 candidates and logits keyed by (k, S_{k-1})) and drafts drawn on the host
+  from q rows that depend on the draft before: 1 / 3 / 4 / 5 / 6 / 7 drafts, the App's sampler (T 1, top-p 0.95,
+  top-k 20), all 20 candidates flat (logit step 0.05) and skewed (1.2), top-k 3 (the joint of all 4 tokens), penalties
+  + min-p, 2 leaves, a stopping rule on d_{j-1} with leaves. Each trial's tokens are completed to the window's length
+  from the target on the host; the completed sequence must follow the target (Lemma 2 of the paper): per position
+  against p(. | S_{<k}) summed over the trials, and the joint of the first 2 (4) tokens against its exact
+  probabilities. Result (2026-12-22): 100 / 100 checks, every position and joint z <= 1.55 (bound 4.5; the lowest -2.9); stale rows
+  equal to the match rule and greedy slots equal with and without the flag in every trial; the control (U2 on top)
+  is caught (joint z 57). Tokens emitted per trial, block against token verification on the same trials: +2.7 %
+  (q unrelated to p, 7 drafts), +8.7 % (q close to p, 7 drafts), -0.03 % +- 0.03 (1 draft: the same rule), +2.3 %
+  (flat), +5.5 % (skewed), +4.3 % (penalties), +2.3 % (leaves), +2.1 % (stopping rule), 0 / +0.2 % (top-k 3, where
+  nearly every draft is kept or refused for certain).
+- **Gain on the model's own rows** (2026-12-22, this build, the NVIDIA checkpoint): `think_probe <0|1|2> rsdump 1500 1.0`
+  records 1,673 rounds of the three "think, then code" prompts (T 1, top-p 0.95, top-k 20, seed 42; every round
+  offers all 7 drafts drawn from q, and dumps per row the draft, q and the target's top-20). A replay (scratch tool,
+  exact expectations per round given its drafts: token rule sum_k prod_{i<=k} min(1, p_i/q_i), block rule sum_i (1 -
+  prod_{j>=i} (1 - h_j))) gives tokens per round token -> block: 2 drafts 2.103 -> 2.116 (+0.6 %), 3 drafts +1.1 %,
+  4 drafts 2.509 -> 2.549 (+1.6 %), 5 +1.9 %, 6 +2.3 %, 7 drafts 2.712 -> 2.779 (+2.5 %); drafts kept +1.1 / +2.7 /
+  +4.0 % at 2 / 4 / 7 drafts. The token rule's replayed 3.03 tokens per round on prompt 0 equals the run's measured
+  3.02. The server offers about 4 drafts per sampled round (`stop_dflash`), so expect about +1.5 % tokens per round
+  on sampled DFlash rounds, less than the lever's estimate of +2-4 % (the paper's larger gains come from longer blocks
+  and from drafters closer to the target).
+- **The server, one pass per arm** (the App's 21 writing and prose tests at its sampling: no temperature sent = 1.0,
+  top-p 0.95, seed 42; `--ctx 65536 --slots 8`, one request at a time; tokens per round from /metrics):
+
+  | arm | all | new code | rewrite + edit | write tests | think | free prose | drafts kept |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | defaults | 4.027 | 4.000 | 16.78 | 5.299 | 3.085 | 2.146 | 58.6 % |
+  | `--block-verify` | 4.054 | 3.811 | 17.38 | 5.260 | 3.006 | 2.064 | 59.3 % |
+  | `--ultra` | 4.694 | 4.414 | 18.72 | 5.961 | 3.844 | 2.320 | 63.0 % |
+  | `--ultra --block-verify` | 4.557 | 4.444 | 18.74 | 5.634 | 3.708 | 2.292 | 63.8 % |
+
+  Within the noise of one pass: the same configuration run twice (the U2 agent's default arm earlier the same night
+  against the one here) differs by 3 % on new code (3.882 / 4.000), 1.7 % on think, 1.5 % on free prose, and `--ultra`
+  by 3.8 % on think (3.992 / 3.844); the replay's +1.5 % is below that. The served texts diverge from the default arm
+  within the first 200 characters in 14 of 21 tests, two default runs in 4 of 21 (the think tests and the essay), so
+  the rule acts in serving. Tokens per second were not compared (one pass, no A B B A).
+
+## Ultra mode (2026-12-22, docs/LEVERS.md U1, U2 and U10, U3 measured and removed; `--ultra`, off by default)
+
+The user's request: one master switch for speed levers with a looser, measured quality budget than the gate, taken
+from the Nibbler-Ultra fork (its branch pr-ultra-1, commits 3fd8675 and a92a35b for U1, d64e5a5
+and 1c16207 of the batch worktree for U3), ported onto master 633706a. Everything is off unless the server gets
+`--ultra` (settings.json `"ultra": true`, `start-nibbler.ps1 -Ultra`, `start-nibbler.sh` from the same key). The
+start log then says what runs: `engine: ultra mode: lossy acceptance (greedy rows keep a draft in their top 3 with p
+>= 0.1 x the best's), lossy acceptance of sampled rows (top 3, p >= 0.1 x the best's), 16-bit GDN state`. Without `--ultra` the served bits are master's (measured below). No
+environment variables. `--ultra` also turns on the 16-bit GDN state (U10, "16-bit GDN state" above; `--no-gdn16`
+keeps it off).
+
+- **The switch and its tuning.** `--ultra` turns on Ultra's defaults (engine.cpp `kUltra*`); `--ultra-accept K,A`
+  changes U1's and `--ultra-accept-sampled K,A` U2's, 0 turns each off. The tuning acts only together with
+  `--ultra` (without it the server says it is ignored), so the master switch stays the only way in. `Settings::ultra*` -> `CoreOptions::ultra_accept_k /
+  ultra_accept_alpha / ultra_accept_sampled_k / ultra_accept_sampled_alpha`; `Core::open` checks the ranges.
+- **U1, lossy acceptance (on with `--ultra`, 3, 0.1).** In the accept kernel (kernels.cu, `AcceptArgs::relax_k`): a
+  chain row of a match slot whose own choice refused its draft d still keeps d when d is among the row's first K head
+  candidates and its logit is at least `best + ln A` (probability >= A times the best's). The row's token becomes d,
+  so the next row, computed on d, stays valid, and the GDN / KV / DFlash state the window wrote for the drafted rows
+  is that of the tokens kept. Never relaxed when a special id (>= 248044: end tokens, think and tool-call tags,
+  im_start) or one of the request's stop ids is the row's top-1, its choice or the draft: stopping and opening or
+  closing a block stay the model's exact decision (the fork's a92a35b; without it answers ran past their end).
+  Greedy rows only (temperature 0, no penalties); the fork applied it to the rows it gave K candidates, which were the
+  greedy rows too. With U1 on, greedy rows ask the stage-2 head for their top K instead of their top 1
+  (`Control::hk`), so the K candidates are exact. Sampled requests get U2 instead (below).
+- **U2, lossy acceptance for sampled requests (2026-12-22; on with `--ultra`, 3, 0.1; `--ultra-accept-sampled K,A`,
+  0 off).** Why: the App's speed tests and most clients send no temperature, so the server samples at its default
+  (temperature 1.0, top_p 0.95) and U1 never acts; those requests go through exact speculative sampling (design A14
+  "rs", "Speculative sampling" above) or, for drafts without a proposal row, the match rule. U2 changes only the
+  refusals: a sampled chain row of a match slot whose test refused its draft d still keeps d when d is among the
+  first K candidates the row's own distribution kept (`dist`: penalties, temperature, top-k, top-p, min-p applied, so
+  a token top-p cut is never kept) and its weight is at least A times the first's, i.e. p(d) >= A x max p under the
+  distribution the row samples from. Otherwise the row behaves exactly as before (residual draw, or its own draw), so
+  the kept drafts are a superset of today's. The same special / stop id guard as U1 (the row's argmax, its own token
+  and the draft). The row's token becomes d, so the next row and the window's state stay valid as in U1; the residual
+  draw that d replaces is simply not used. Kernel: kernels.cu `relax_sampled`, `AcceptArgs::relax_s_k /
+  relax_s_alpha`; the sampled rows already get all 20 head candidates, so the head is unchanged. Typical acceptance
+  (keep d when p(d) > min(eps, delta exp(-H(p)))) was considered and not built: its threshold falls as the row gets
+  flatter, so it keeps the most where the row is least sure, while the ratio to the best keeps only drafts the row
+  itself ranks close to its top; the ratio also reuses U1's rule and settings.
+
+  Measured (2026-12-22, build u2, NVIDIA's checkpoint, `--ctx 65536 --slots 8`, the App's 15 writing and 6 prose
+  tests one at a time with the App's request body at the server's default sampling (no temperature sent: 1.0, top_p
+  0.95, seed 42), one pass per arm, each its own server start; tokens per round from the server's round counter
+  (/metrics `rounds`) around each request, drafts from the replies' timings; tok/s are one pass each, not A B B A, so
+  only a hint):
+
+  | arm | tokens / round, all 21 | new code (3) | write tests (3) | think, then code (3) | prose (6) | rewrite, edit (6) | drafts kept | mean tok/s of the 21 |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | off (`--ultra` not given) | 4.04 | 3.89 | 5.23 | 3.10 | 2.80 | 21.5 | 59.9 % | 335.7 |
+  | `--ultra`, U2 3,0.3 | 4.40 (+9 %) | 4.48 | 5.69 | 3.51 | 2.91 | 22.5 | 61.5 % | 340.5 |
+  | `--ultra`, U2 3,0.2 | 4.57 (+13 %) | 4.56 | 5.56 | 3.68 | 2.94 | 22.6 | 63.3 % | 367.5 |
+  | `--ultra`, U2 3,0.1 (the default) | 4.77 (+18 %) | 4.49 (+15 %) | 5.84 (+12 %) | 4.01 (+29 %) | 3.03 (+8 %) | 22.8 | 63.8 % | 368.7 |
+
+  (Per group: the mean of its tests' tokens per round. Rewrite and edit change little: their rounds are mostly
+  copies. Every sampled reply differs from the off pass after its first differing token, so the figures carry the
+  sampling noise of one pass.) Quality, the 21 replies of each arm: no U+FFFD in any lossy arm (one in the off pass,
+  an emoji cut by max_tokens), doubled words only in test data ("cat cat") and in German ("der der", correct) as in
+  the off pass, no stray think or tool-call tag in any content, every think reply has its reasoning apart, every
+  complete code fence has balanced brackets, the edit and rewrite replies end with their closing fence as off does.
+  Read: the edit replies at 3,0.1 differ from off as two samples do (other names, other order, one guard less), all
+  coherent; C# think-then-code at 3,0.1 reads correct; the 3,0.1 C++ new code (cut at 1,536 tokens) has no `public:`
+  and uses a member its entry struct lacks (one sample; the off pass's is clean). One slip is most likely U2's: the
+  German translation at 3,0.1 and 3,0.2 (same seed, same drafts) has "eine StundeEarlier" (an English token, by its
+  look a kept draft the target ranked in its top 3 within a fifth of its best) and "hatte sich am Steg zu
+  versammelt"; off and 3,0.3 have neither (each arm has other slips of temperature 1.0: off "tageweile", 3,0.3
+  "zunehmendiven"). `--ultra-accept-sampled 3,0.3` is the cautious setting (half the gain). Without `--ultra` the
+  bits are master's (`relax_s_k` = 0 skips the new code; RadixArk checkpoint): `forward_tests golden` PASS (1520 /
+  1524 safe steps), `forward_tests parallel identity` 22 / 22, `forward_tests drafted code` 1 / 1, `engine_wide_tests
+  single` 22 / 22.
+- **U3, expert budget (measured below, then removed from the code on 2026-12-22; it lives in the merge 3f37e6b,
+  commit 3b4c7ad).** src/kern/moe `MoeLayer::budget`, as it was:
+  between the routing and the grouping, per slot of a decode window at most B distinct routed experts per layer (the
+  experts of the slot's row 0 always kept, so row 0, the token the round surely emits, routes exactly; then the other
+  rows' experts by summed weight), and B2 over all slots of the window. A dropped (row, rank) pair gets weight 0 and
+  no job, no renormalisation; the combine skips weight-0 pairs (routed weights are never 0 otherwise, so the bits
+  without the budget are unchanged). Decode windows (`moe()`, the start kernel's top-k) and wide copy rounds
+  (`moe_prompt`, one CTA of `p_budget_kernel` for up to 128 rows, the prompt scatter skips weight-0 pairs); the values
+  come from the window's control block (`Control::ebud`), {0, 0} for prompt and score windows, so prompts are never
+  read with the budget. Measurement only: `gate_run --ebudget B,G` runs score mode with every group of G rows as a slot
+  (`CoreOptions::ebudget_score_rows`, `MoeLayer::bgroup`), a stand-in for decode windows of G rows.
+
+Measured (2026-12-22, build ua, `tools/abtest.py` with NVIDIA's checkpoint, `--ctx 32768 --slots 8`, greedy new-code
+requests of 256 tokens in bursts of 1 / 4 / 8, 2 repeats per leg, pairs in random order, each leg its own server
+start; arms the same binary with and without the options; tok/s of the arm means, B against A with its 95 % interval):
+
+| arms (A -> B) | pairs | 1 request | 4 at once | 8 at once | replies equal | U+FFFD / doubled words in B |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| off -> U1 3,0.1 + U3 24,48 (the fork's set) | 6 | 219.8 -> 262.9, +19.7 % [+12.4, +27.4] | +26.1 % [+17.1, +35.7] | +30.2 % [+24.7, +36.0] | 0 / 156 | 22 / 20 (all at 8 at once; A 1 / 0) |
+| off -> U1 3,0.1 alone (`--ultra`, now) | 4 | 229.4 -> 242.3, +5.6 % [-3.1, +15.2] | +12.6 % [+8.2, +17.1] | +10.9 % [+7.6, +14.3] | 1 / 104 | 0 / 0 |
+| off -> U3 24,48 alone | 4 | 229.3 -> 222.1, -2.7 % [-23.9, +24.5] | +10.3 % [+3.9, +17.0] | +11.5 % [+3.0, +20.7] | 0 / 104 | 23 / 4 (all at 8 at once) |
+| U1 -> U1 + U3 48,96 | 4 | 231.0 -> 231.5, +0.2 % [-9.1, +10.5] | -1.7 % [-7.5, +4.5] | -1.3 % [-1.7, -0.9] | 0 / 104 | 0 / 2 (A 0 / 0) |
+| master (dev build of 633706a) -> ua without `--ultra` | 4 | 221.5 -> 224.4, +1.2 % [-1.7, +4.3] | +0.3 % [-2.4, +3.0] | +1.4 % [-4.5, +7.6] | 104 / 104 | - |
+
+- **U1 pays and reads clean.** +5.6 % at one request (the interval touches 0 over 4 pairs), +11-13 % at four and
+  eight. Nearly every reply differs from the greedy one (103 of 104), mostly in wording after the first relaxed token
+  ("version of the provided value" against "copy of the given value"); 12 replies read (8 whole, 4 in their first
+  1,000 characters; Rust, TypeScript, Go, Bash, Python, C#) showed no syntax error, no broken character, no doubled
+  word, and no reply of the four U1 runs has one (U+FFFD 0, doubled words 0, as without it). The fork's +21-32 % (batch_probe,
+  127.6 -> 159.6-168.4, on its December 17 base) does not repeat on today's master: most of the combined set's
+  +19.7 % at one request came from U3 making rows 1+ flatter, so that more drafts pass the relaxed test, which is
+  quality loss, not free speed.
+- **U3 does not pay.** At the fork's 24 per slot / 48 per round it garbles text at eight requests at once: 8 slots'
+  row-0 experts alone are up to 64 > 48, so every other row keeps only those; the replies then carry broken UTF-8
+  (box-drawing lines `�───`, tree listings `�├──`), doubled words ("PRIMARY PRIMARY KEY", "of the the value") and
+  syntax errors (`Vec<(i64, i64)` without its `>`, `|a, b) =>`). At one request the per-slot budget gains nothing
+  (-2.7 %, noisy). At a mild 48 / 96 it gains nothing on top of U1 (+0.2 / -1.7 / -1.3 %; the budget pass costs a
+  little). The gate (tests/gate, free routing against F, `--cumulative`, the served stage set with kv8 and the score
+  form as a stand-in for decode windows of 16 rows whose row 0 is exact; every position counts, also the prompt's,
+  which decode reads exactly, so the figures are a pessimistic bound):
+
+  | candidate | mean KLD | top-1 | top-1, F margin >= 1 | dNLL output (95 %) | safe steps lost | gate |
+  | --- | ---: | ---: | ---: | ---: | ---: | --- |
+  | served stage set | 0.201 | 86.4 % | 95.6 % | +0.0001 (+0.014) | 0.79 % | PASS |
+  | + budget 24 per 16 rows | 0.773 | 71.1 % | 82.8 % | +0.012 (+0.067) | 3.41 % | FAIL |
+  | + budget 48 per 16 rows | 0.264 | 84.7 % | 94.3 % | -0.004 (+0.006) | 0.71 % | PASS |
+
+  Verdict: Ultra is U1 (with U10); U3 was removed from the code (the user's decision, 2026-12-22; `--ultra-ebudget`
+  and `gate_run --ebudget` are gone with it, and src/kern/moe is master 633706a's again). A budget that scales with the number of slots (B2 above 8 x the slots' row-0
+  experts) would avoid the 8-slot damage but then rarely cuts anything at 8 slots (82 distinct experts per layer in
+  the fork's count).
+- **Off means master.** Without `--ultra` the replies equal master's bit for bit (104 / 104 against a dev build of
+  633706a, 26 / 26 against the installed 0.4.11 release), at the same speed (+1.0 % [-2.6, +4.7], within noise).
+- **Tests with the switch off** (RadixArk checkpoint): `kern_moe_tests check` all ok (decode and prompt paths against
+  numpy and each other), `forward_tests window short` 13,238 / 13,238 in two of three runs; the first run had one
+  state fingerprint differ (W=14 k=10, GDN state only, the tokens equal), the next two none; not reproduced, nothing
+  in this change touches the GDN state (noted for the orchestrator), `forward_tests golden` PASS (1520 / 1524 safe
+  steps, copy/01 greedy prefix 439 / 439), `forward_tests parallel identity` 22 / 22, `engine_wide_tests single`
+  22 / 22, `forward_tests drafted code` 1 / 1; `tests/installer/install_w4_tests.ps1` 29 / 29 (3 new checks for
+  `ultra`), linux `install_tests.sh` 124 / 124 (`"ultra": true` in the full settings). After the merge (2026-12-22) the Linux build (`build.sh main all`) is clean.
+- **The App** (Nibbler-App, not changed here) would need one switch "Ultra mode" in the Performance card, off by
+  default, with a caution like the 8-bit cache's: "Faster writing (new code about +6 % alone, +11-13 % with 4-8
+  requests) by accepting a drafted token when it is among the model's top 3 with at least a tenth of the best one's
+  probability: answers are no longer exactly the model's own, greedy requests only; ends of answers and tool calls stay
+  exact". Plumbing: a `bool ultra` in `ServerLayout`, the key `ultra` read and written by `ServerInstallation`
+  (written only when true), `--ultra` from `ServerCommand` (servers before this one refuse the option: send it only to
+  a server that knows it), a `SettingsField::Ultra` row in `SettingsPage`; not part of the presets.
+
+## Round cost check (2026-12-22, docs/LEVERS.md 72, branch pr-l72)
+
+The planner prices a round with `RoundCost` (policy.h): one slot, a prior table T(W) plus an offset per form (with /
+without the drafter block) learnt from the request's own rounds; 2..16 slots, the table T(n, R) times one learnt
+factor per form. Both tables were measured on 2026-12-08, before the kernels of levers 6 / U24 / U25 and before kv8
+and Key16 became the defaults. Checked here against `batch_probe rounds` (NVIDIA checkpoint, served set with kv8 and
+Key16, a core of 8 slots as the server's, medians of 9-31 rounds, four runs, two of them in falling row order
+against the heat drift) and against the planner's own predictions in real rounds (a temporary dump of measured and
+predicted ms per round, removed again).
+
+Several slots (ms with the drafter block, the mean of the runs' medians against the table): the table holds.
+
+| slots x rows (R) | 4 | 8 | 12 | 16 | 24 | 32 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2: measured / table | 27.7 / 26.1 | 30.3 / 30.0 | 34.5 / 33.5 | 35.5 / 36.3 | 42.9 / 41.8 | 50.6 / 46.5 |
+| 4: measured / table | 28.4 / 27.9 | 31.7 / 32.4 | 35.7 / 36.4 | 38.8 / 39.0 | 48.4 / 46.0 | 49.5 / 51.0 |
+| 8: measured / table | - | 36.4 / 35.7 | - | 44.6 / 44.3 | 53.2 / 50.9 | 56.5 / 56.0 |
+
+The leg-to-leg spread is 5-10 %, and the planner's rule (add a row while c T(R) >= E (T(R + 1) - T(R))) does not depend
+on the learnt factor, only on the table's shape, which matches within that spread. In real rounds (`batch_probe
+speed 4 8`, 256 tokens) the learnt prediction's median ratio measured / predicted was 0.98-1.01 at 4 and 8 slots
+(median error of a single round 3-6 %, round-to-round noise). Not changed.
+
+One slot (ms without the drafter block, per-W medians of four runs and both forms; prediction = the old table plus the
+offset learnt at 8 rows, where DFlash rounds run):
+
+| rows | 1 | 2 | 3 | 4 | 6 | 8 | 9 | 10 | 12 | 16 | 20 | 24 | 28 | 32 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| measured | 19.2 | 20.1 | 20.9 | 22.5 | 24.8 | 26.6 | 28.9 | 31.1 | 32.2 | 35.3 | 39.5 | 42.3 | 45.8 | 47.5 |
+| old table + offset | 19.1 | 21.0 | 22.1 | 22.7 | 24.6 | 26.6 | 27.3 | 27.9 | 29.2 | 31.1 | 35.4 | 39.6 | 39.8 | 40.0 |
+| error | 0 % | +4 % | +6 % | +1 % | -1 % | 0 % | -6 % | -10 % | -9 % | -12 % | -10 % | -6 % | -13 % | -16 % |
+
+The rows after the eighth now cost about 0.8 ms each (the old table: 0.3-0.6, and almost nothing from 24 to 32), with a
+step after the eighth row (the 1..8-row kernels end there); the 2nd and 3rd rows cost 0.8-1.0 ms, not 1.9 / 1.1. So a
+copy's 32-row lookup round was priced 16 % low against an 8-row DFlash round, and once the no-drafter offset was
+learnt at 32 rows, shorter lookup windows were priced high. In `forward_tests drafted copy` the first 32-row round of
+copy/03 was predicted 44.1 ms and took 50.9 (corrected from the next round on, as each form's first round sets its
+offset). New table (policy.cpp `kRound`): two lines fitted to the medians, 19.1 + 1.12 (W - 1) ms for 1..8 rows and
+30.0 + 0.80 (W - 9) for 9..32 (no median more than 1.1 ms off), drafter block 1.5 ms (was 2.0; the medians of the two
+forms' difference: 1.5 at one slot, 2.0 / 2.4 / 4.0 at 2 / 4 / 8 slots, where the multi-slot table's own drafter
+column, 2.0-3.5, stays). The wide buckets' extras (64 / 128 rows over the 32-row round) are differences measured on
+their own and stay.
+
+Online correction: one slot, each form's first round sets its offset, then an EWMA of weight 0.15 (a step change is 85 %
+followed after 12 rounds); several slots, the first multi-slot round sets the factor, which lives across requests in
+the Batch. Neither needs a change.
+
+Effect (`batch_probe speed 1 4 8`, 256 tokens, greedy, same text; tokens equal by construction): one slot 411 drafts
+offered and 187 kept (45.5 %) before, 379 and 187 (49.3 %) after, tokens per round 3.03 both: 8 % fewer draft rows for
+the same tokens; rounds by rows before 1-8: 5 / 1 / 3 / 13 / 35 / 6 / 11 / 17 (+ one of 11), after 5 / 2 / 14 / 12 / 21 /
+15 / 7 / 16. The median error of a one-slot round's prediction fell from 4.9 to 2.6 % (the unchanged 4 / 8 slots in the
+same runs: 5.3 / 4.6 -> 5.9 / 6.3 %). 4 and 8 slots: the same rounds and drafts (2.91 / 2.78 tokens per request-round).
+No speed measured here (the user's test).
+
+## Both draft sources in one round (2026-12-22, docs/LEVERS.md 11, branch pr-l11)
+
+The lever: a round that carries a lookup chain and DFlash leaves (or the other way round) instead of one source per
+slot, so the source that loses the E/T rule still gets its first draft checked. Measured first from recorded rounds;
+the leaves do not pay and were not built. The records showed a policy trap instead, fixed by letting long lookup
+matches learn from the rounds they did not draft (built, on by default, exact).
+
+**Recording.** `NIBBLER_SOURCE_TRACE=<file>` (measurement, off by default; generate.cpp `write_source_trace`): one line
+per round with the source taken, its drafts and kept count, both sources' offers for the round's anchor (DFlash's
+d_1..d_7 with q, its two alternatives, the lookup's match, class acceptance and first 32 proposed ids, both E/T
+values), the round's rows, ms and emitted tokens. The first emitted token is the target's own choice for row 0 whatever
+the drafts were, and the later rounds continue the text, so a replay can tell what the other source would have kept
+(exact for greedy rows and for the match rule; for speculative sampling's rows an estimate, since every emitted token
+is still a draw from the target). Recorded on the App's 15 writing tests (tools/appbench.py's prompts and body, one at
+a time, NVIDIA checkpoint, `--ctx 65536 --slots 8`), at the server's default sampling (T 1.0, top-p 0.95, rs) and
+greedy: 13,942 rounds, 63,178 tokens.
+
+**The leaves (lever 11 as written).** Where the lookup drafted and kept nothing with DFlash drafts at hand, DFlash's
+d_1 would have been the token in 80 of 215 rounds (its alternatives in 68 more); where DFlash kept nothing beside a
+lookup proposal, the lookup's L_1 in 89 of 1,344. A leaf turns such a hit into one more token:
+
+| group | sampling | rounds | tokens / round | lookup kept 0 (DFlash drafts at hand) / DFlash d_1 right | DFlash kept 0 (lookup proposal) / lookup L_1 right | every hit, rows free |
+| --- | --- | ---: | ---: | --- | --- | ---: |
+| new code | greedy / sampled | 1,105 / 1,528 | 4.17 / 4.02 | 17 / 3, 24 / 6 | 80 / 9, 76 / 8 | +0.26 / +0.23 % |
+| rewrite | greedy / sampled | 156 / 171 | 19.5 / 17.8 | 0 / 0, 1 / 0 | 1 / 0, 3 / 0 | 0 / 0 |
+| edit | greedy / sampled | 233 / 331 | 16.0 / 11.3 | 1 / 0, 2 / 1 | 2 / 0, 3 / 0 | 0 / +0.03 % |
+| write tests | greedy / sampled | 1,447 / 1,803 | 5.59 / 5.03 | 25 / 13, 48 / 21 | 59 / 5, 89 / 13 | +0.22 / +0.37 % |
+| think, then code | greedy / sampled | 2,684 / 4,484 | 3.21 / 2.93 | 56 / 24, 41 / 12 | 360 / 17, 671 / 37 | +0.48 / +0.37 % |
+| all | | 13,942 | 4.53 | 215 / 80 | 1,344 / 89 | +0.27 % |
+
+With the row's cost (the A13 rule, a leaf added when its chance x T(W) >= E x (T(W + 1) - T(W)), the chance taken as
+the hit rate of its bin of DFlash's calibrated c_1 or the lookup's class acceptance, i.e. what online calibration
+would learn): +0.00-0.02 % tokens per ms. A lookup leaf beside a DFlash round never pays (hit rates 0-5 % per bin);
+a DFlash leaf beside a lookup round would pay in some rounds but there are few: the lookup drafts 4 % of the rounds.
+Bounds from the same records (greedy, exact; `tools/source_replay.py leaves|choice|judge N` replays a trace): a
+perfect choice of the source per round (the other source sized as the policy sized it, taken only when it writes more)
++1.8 %; both whole chains in every round (two branches from the anchor, rows for both) -9.9 %; both only where that
+pays, with the outcome known, +1.0 %. So no form of "both in one round" reaches the lever's +1-3 %.
+
+**The trap.** The records' largest gap was not a missing leaf: in the sampled C# edit one lookup round kept 12 of 21
+drafts, its 16+ class fell from 0.95 to 0.929, and from then on each 8-row DFlash round keeping 7 of 7 won the E/T rule
+by 5-10 % (0.33-0.40 against 0.31-0.35 tokens per ms) for 90 rounds of a copy whose lookup proposals of 32 tokens were
+all right (match length 64): the class only learns from rounds it drafts, so it never recovered. 162 rounds where the
+greedy run needs 80; the sampled C# rewrite 95 where greedy needs 79. The same happens whenever one refusal comes
+early in a long copy and DFlash copies well.
+
+**The fix: a long match learns from rounds it did not draft** (generate.cpp `kPassiveMatch` = 32, lookup.h
+`WindowPolicy::judge`). After a round that did not draft from a lookup match of 32+ tokens, the match's proposal is
+judged against the tokens the round wrote, kept while equal, refused at the first difference, nothing refused when one
+side ends first, and counted in its class like a drafted round. Exact: drafts only, and the next round's choice
+depends on this round's outcome as the calibrations' already do (under speculative sampling the choice still never
+depends on the round's own d_j). Shorter matches stay with what their own rounds teach: judged this way too, they made
+the lookup win rounds it then lost. Replayed on the records (the lookup's class learning reproduced: 958 of 977 offers
+equal before the first diverging round; a diverging round's outcome from the text, the round after a broken
+lookup round without its DFlash drafts; wide rounds not modelled), tokens per ms:
+
+| judged matches | sampled writing (12 tests) | greedy writing (12 tests) | think, then code (6) |
+| --- | ---: | ---: | ---: |
+| every length | +0.4 % (write tests -0.6 to -2.6 %) | -2.0 % (write tests -1.7 to -5.7 %) | -0.7 % |
+| 16+ tokens | +1.6 % | -0.3 % | 0.0 % |
+| 32+ tokens (built) | +1.6 % (C# edit +31.7 %, C# rewrite +15.5 %, the rest -0.1 to +2.2 %) | +0.2 % (C# rewrite +6.3 %) | 0.0 % |
+| 64 tokens (the longest counted) | +1.5 % | +0.2 % | +0.1 % |
+
+Measured with the build (recording runs, the same settings; tokens per round from the trace; no speed runs). Sampled:
+three passes per arm of the two copy tests (seed 42; `NIBBLER_LOOKUP_PASSIVE=0` for the arm without the fix), one of
+all 12 writing tests; greedy: one pass of all 15:
+
+| test | sampled, without | sampled, with | greedy, without | greedy, with |
+| --- | ---: | ---: | ---: | ---: |
+| C# rewrite file | 10.12-10.22 (94-95 rounds, 3 passes) | 14.13-14.34 (67-68, 3 passes) | 12.14 (79) | 14.53 (66) |
+| C# code edit | 7.32 (162, 3 passes) | 14.86 (80, 3 passes) | 14.72 (80) | 15.10 (78) |
+| the other 4 copy tests | 13.95-55.35 (17-87) | 13.78-55.35 (17-88) | 16.14-55.35 | 16.33-55.35 |
+| 12 writing tests in all | 5.95 | 6.24 (+4.9 %) | 6.62 | 6.64 (+0.4 %) |
+| think, then code (3) | | | 3.21 (2,684 rounds) | 3.21 (2,688) |
+
+Without the fix the sampled passes repeat the trap round for round (the same seed, the same choices: 162 / 94 rounds
+three times); with it the class is lifted by the first judged round (one judged round per pass, then lookup rounds of
+38-42 tokens). Greedy: the 15 replies equal the run without the fix byte for byte, so the rounds compare one to one;
+only the C# rewrite changes beyond the rounds' own timing noise (the policy prices rounds by their measured ms: +-2 %
+rounds per test between runs of one build). The 12-test sampled total also carries other tests' sampling: their texts
+follow the drafts' count, which follows the measured round times, so new code moved by -12 to 0 % between passes
+without a single judged round. The clients' tok/s of the same passes (one pass each, no A B B A, a hint only): sampled
+C# edit 338-356 -> 564-598, C# rewrite 388-450 -> 530-570.
+
+`NIBBLER_LOOKUP_PASSIVE=0` turns the fix off (measurement). Test: `engine_lookup_tests` (tests/engine, CPU, 9 checks):
+`judge` against the policy's own update in every case, and the trap on the prior round costs (one refusal leaves the
+class at 0.929, E/T 0.271 against DFlash's 0.282; one judged round of 8 lifts it to 0.952 and 0.334; unjudged it stays).
+
+Also simulated and not built: taking the lookup when DFlash's whole chain agrees with its proposal (a 16+ match, 15
+drafts): +1.1 % sampled, +0.2 % greedy, the same two tests; under speculative sampling the choice would depend on the
+round's own drafts, which breaks exactness, while the judged class reaches the same two tests exactly.
+
+## Call names (2026-12-22, branch pr-toolmask, GitHub issue #16; always on, request-driven)
+
+Why: `tool_choice` "required" among several tools (OpenAI Chat and Responses; Anthropic `{"type":"any"}`) opens the
+reply with `<tool_call>\n<function` and lets the model write `=NAME>` itself. A tool the model would not pick by
+itself (issue #16's `xx_fetch`) then came back as a call to a tool that was never offered. Now the name is a hard
+constraint: the tokens after the opening must spell `=` + one of the offered names + `>`. A named choice, or
+"required" with one tool, already writes `=NAME>\n` in the opening (no constraint needed); the arguments, auto and
+`response_format` stay free. After the first complete forced call the server ends the reply (`tool_calls`, as Basalt),
+so there is one name per reply.
+
+- **The rule** (src/chat `CallNames`, built by the server per request from the request's tool names, 0.3-0.9 ms; the
+  vocabulary's byte index once per server, 46 ms): an automaton over token ids. Per state the allowed ids and the
+  state each leads to; a token is allowed when its bytes keep the text on the way to some name, or reach a name's `>`
+  (`>\n` is one token, so whatever follows `>` is free). With six names the largest state has 203 ids.
+- **Where it acts: the head.** `GenConfig::names` (from `RequestSpec::call_names`, only when `Core::masks()`, i.e. the
+  stage-2 head): from the round whose anchor is the opening's last token until the name is complete, `plan` gives
+  every row that may write a name token its list (`WindowIn::allow`): row j the state after the drafts d_1..d_j, the
+  leaves the state after their own token. The core writes the lists into a mapped buffer and marks the rows
+  `kHead2Masked`; the stage-2 head then rescores exactly the listed ids instead of the screen's candidates and ranks
+  them (src/kern/head README "Masked rows"). Every rule downstream sees the masked row as the target: its argmax,
+  top-k, logprobs and lse are those of the distribution renormalised over the list.
+- **Drafts and verification.** Nothing is cut or filtered on the draft side (DFlash 2, lookup and copy, edit copy,
+  the tree's leaves): a draft that is not in its row's list is never kept, because every acceptance rule keeps a draft
+  only when it is the row's choice or a candidate of the row: greedy match (the choice is the masked argmax);
+  speculative sampling (the target p of the row is 0 outside the list, so the test refuses the draft, and the
+  residual max(0, p - q) and the row's own draw lie inside the list); block verification (s becomes 0 at such a
+  draft, and the residual is over p's candidates); Ultra's lossy acceptance (it looks only at the row's first K
+  candidates, which are listed ids). After a refused draft the rows behind it are not emitted, so their lists do not
+  matter (they get none). Cutting the drafts at the first disallowed one was rejected: it would make the number of
+  drafts depend on the drafts' values, which speculative sampling must not see. The accept kernel's `dist` drops
+  trailing -inf candidates (a masked row with fewer ids than the top-k), so a draw can only return a listed id.
+- **Thinking.** With thinking on the opening is ThinkControl's `after`: `force` arms the constraint, and the forced
+  round that writes the opening's last id masks its last row (the name's first token) with state 0. Without engine
+  ThinkControl the server's further pass ends with the opening and starts in state 0 (`names_now`).
+- **Off while a name is written:** wide copy rounds (masked rows need a window of at most 32 rows). The Batch's
+  windows stay at most 32 rows otherwise, so a masked slot never meets the many-row head.
+- **Zero cost otherwise.** No list, no mask: `WindowIn::allow` is empty, `fill` writes nothing, the head's prep reads
+  no list, the graphs are the same (the mask buffer's address is a fixed kernel argument). The identity tests pass
+  bit for bit (below). The mask buffer is 257 KB of mapped memory, allocated with the stage-2 head.
+- **Cost when forced:** only the rounds that write the name (typically 2-6 rounds): the host walks the automaton per
+  row and copies at most 8 KB per masked row; on the GPU a masked row costs about nothing at a list of 203 ids and
+  0.11-0.17 ms per round at the 2,048-id maximum (`kern_head2_tests mask`). An emitted token that left the names
+  would be a broken invariant: the engine then writes one line to its log and stops masking that reply.
+- **No switch.** The constraint follows the request (it is what "required" means); without it the reply can name a
+  tool that was never offered. There is nothing to measure it against, so no option was added.
+
+Tests: `kern_head2_tests mask` (src/kern/head README); `chat_tests names` (src/chat README); `server_tests toolmask`
+(src/server README: the FakeEngine "wants" a wrong name in every dialect, with and without thinking and ThinkControl);
+`tests/server/toolmask_real.py` on the real model (src/server README). The model on its own picks offered names
+(T = 0 and 1, also with near-miss names such as `read_files` against a history of `read_file` calls; the issue's
+reporter saw no stray name since 0.4.9 either), so the test adds sampling noise: at T = 3 the unconstrained model
+names no offered tool in 8 of 16 draws (`read_file`, `fetch`, `xxxx_fetch`, `zz_edit_file_oder`, ...), while forced
+calls with the same seeds name an offered one in 16 of 16, and in all 28 other forced calls of each run (default, and
+block verification + Ultra + the server's think passes).
+
 ## Tests (`tests/forward`)
 
 - `ref`, `golden`, `greedy` as in M1. `window [short|long|pair]`: every W in 1..32 and every k against the 1-row path
@@ -2763,9 +3813,12 @@ Identity (the served build with the probe code compiled out, RadixArk checkpoint
   `NIBBLER_TREE=2` (leaves in every drafted round of every Generator).
 - Wide copy rounds: `engine_wide_tests [single|batch|profile]` (tests/engine, 44 checks, about 2 minutes for single
   and batch): wide rounds == rounds of at most 32 rows (tokens and state), see "Wide copy rounds".
-- Prediction field: `engine_predict_tests [lookup] [engine] [wide]` (tests/engine, 12 checks, 20 s): the same tokens
-  with and without `RequestSpec::prediction` (greedy, sampled with a fixed seed under `NIBBLER_SPEC=match`), the
-  side text's lookup rules, the cache keeps the real tokens; see "Prediction field".
+- Prediction field: `engine_predict_tests [lookup] [unnumbered] [editcopy] [corpus] [engine] [wide]` (tests/engine):
+  the same tokens with and without `RequestSpec::prediction` (greedy, sampled with a fixed seed under
+  `NIBBLER_SPEC=match`), the side text's lookup rules, the cache keeps the real tokens; see "Prediction field",
+  "Line-numbered views", "Edit copy" and "Copy corpus".
+- Lookup policy: `engine_lookup_tests` (tests/engine, CPU, 9 checks, milliseconds): long matches judged against rounds
+  they did not draft (also edit copy's, in its own class); see "Both draft sources in one round".
 - Reopened engines: `engine_reopen_tests [graphs] [arena] [plain]` (tests/engine, 18 checks, 52 s):
   engines opened after the first in one process, through the server's own retry after a start out of memory
   (`NIBBLER_TEST_OPEN_OOM`), equal the first engine bit for bit; see "Reopened engines".

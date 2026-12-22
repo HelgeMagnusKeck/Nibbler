@@ -118,8 +118,11 @@ bandwidth); it is latency-bound (two reductions, a grid barrier, the ring reads)
 
 ## Not done
 
-- The gather at 32 rows (55 us) is latency on the mapped host table, one CTA per row; more rows in flight per
-  CTA would help.
+- The gather at 32 rows (55 us alone) is latency on the mapped host table, one CTA per row. In a decode round it is
+  hidden already: it needs only the ids, so it runs before its PDL wait beside the layer before it. ktrace of the
+  served set (2026-12-22, lever 19 of docs/LEVERS.md): 20.5 us long at 8 at once (32 rows), 0.5 us of it on the
+  critical path; 20.7 / 0.8 us at 4 at once. The prompt path's `gather_grid` or a graph branch would save at most
+  that: lever 19 dropped, nothing changed.
 - Chunk K/V (`prod_rows_tiles`, src/kern/prod) is not measured here.
 - The mix kernel could load the taps of committed positions before its barrier (about 1 us).
 

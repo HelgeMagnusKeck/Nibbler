@@ -188,14 +188,20 @@ Expect ((Same (Join-Path $Empty 'model-00001-of-00001.safetensors') $data.nvShar
 Expect (-not (Has $r.Text 'download')) 'nothing is downloaded'
 Expect (Same (Join-Path $Mine 'model-00001-of-00001.safetensors') $data.nvShard) 'the old folder keeps its files'
 
-# ---- E: a file of the model folder that is wrong is replaced ---------------------------------------------------------
+# ---- E: a file of the model folder that is wrong is left as it is; -ReplaceModelFiles replaces it ----------------------
 Write-Host 'E: a wrong file in the model folder'
 $bad = [byte[]]$data.nvShard.Clone(); $bad[10] = 0x58
-[IO.File]::WriteAllBytes((Join-Path $Empty 'model-00001-of-00001.safetensors'), $bad)
-(Get-Item -LiteralPath (Join-Path $Empty 'model-00001-of-00001.safetensors')).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-5)
+$badPath = Join-Path $Empty 'model-00001-of-00001.safetensors'
+[IO.File]::WriteAllBytes($badPath, $bad)
+(Get-Item -LiteralPath $badPath).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-5)
+$badStamp = (Get-Item -LiteralPath $badPath).LastWriteTimeUtc.Ticks
 $r = Install $C @('-Source', $Mine)
-Expect ($r.Code -eq 0 -and (Has $r.Text "replace  $Cp/model-00001-of-00001.safetensors")) 'it is found wrong (same size, another sha256)'
-Expect (Same (Join-Path $Empty 'model-00001-of-00001.safetensors') $data.nvShard) 'and replaced in the model folder, from -Source'
+Expect ($r.Code -eq 1 -and (Has $r.Text "WRONG    $Cp/model-00001-of-00001.safetensors (sha256 differs from this version's file): it is in your model folder, so it was left as it is")) 'it is found wrong (same size, another sha256) and named; the install ends with 1'
+Expect ((Same $badPath $bad) -and (Get-Item -LiteralPath $badPath).LastWriteTimeUtc.Ticks -eq $badStamp -and -not (Test-Path -LiteralPath "$badPath.part")) 'it is left as it was, though -Source has the right one'
+Expect ((Has $r.Text "Left as they are in your model folder $Empty") -and (Has $r.Text 'run the installer again with -ReplaceModelFiles')) 'the last lines say where it is and what to do'
+$r = Install $C @('-Source', $Mine, '-ReplaceModelFiles')
+Expect ($r.Code -eq 0 -and (Has $r.Text "replace  $Cp/model-00001-of-00001.safetensors") -and (Has $r.Text "copied   $Cp/model-00001-of-00001.safetensors")) '-ReplaceModelFiles: it is replaced'
+Expect ((Same $badPath $data.nvShard) -and -not (Test-Path -LiteralPath "$badPath.part")) 'by the right file, from -Source; no .part is left'
 
 # ---- F: missing files are fetched into the model folder --------------------------------------------------------------
 Write-Host 'F: a model folder to download into'

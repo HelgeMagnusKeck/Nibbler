@@ -6,6 +6,12 @@
 //                       and with penalties + min-p; the first draft's keep rate against sum min(p, q); rows whose
 //                       DraftQ does not match and greedy slots give the sample-and-match tokens; a control: the
 //                       drafts themselves against p_0 must fail the same test.
+//   spec_tests block    block verification (lever 67, AcceptArgs::block_verify) on synthetic rows whose target depends
+//                       on the prefix (no model, seconds): the emitted tokens completed from the target must follow
+//                       it exactly (per position and the joint of the first tokens, chi-square), for 1..7 drafts,
+//                       top-k 3 / 20, flat and skewed rows, penalties, leaves, a stopping rule; at least as many tokens
+//                       emitted as token verification on the same trials; greedy slots and stale DraftQ rows unchanged;
+//                       a control (U2 on top, lossy) must fail.
 //   spec_tests draw     the drafter (model loaded): 1,000 drafter blocks for one anchor with different seeds; d_1
 //                       against q_1 and d_2 against q_2(. | d_1) (chi-square); q rows repeatable; the drafts and shares
 //                       the round returns equal the DraftQ's.
@@ -467,6 +473,337 @@ int run_stat() {
     return ck.failed ? 1 : 0;
 }
 
+// ------------------------------------------------------------------------------------------------ block (lever 67)
+// Block verification (AcceptArgs::block_verify) on synthetic rows whose target depends on the prefix: row k's 20
+// candidates and logits are keyed by (k, the token before), so p_k = p(. | S_{k-1}) (plus penalties over the whole
+// history in one case). Each trial's emitted tokens are completed to the window's length W with draws from the
+// target on the host; the completed sequence must follow the target exactly (the paper's Lemma 2): per position k
+// S_k against p(. | S_{<k}) summed over the trials, and the joint of S_0..S_{m-1} against its exact probabilities.
+// The same trials (drafts, seeds) under token verification give the mean emitted per trial to compare.
+
+struct BlockCase {
+    const char* name;
+    int rows;          // the window: anchor + rows - 1 drafts (2..8)
+    Sampler s;
+    float slope;       // logit fall per candidate rank: small = flat, large = skewed
+    double q_sharp;    // proposal: 0 unrelated to p, 1 close to p
+    int joint;         // tokens of the exact joint check
+    int leaves = 0;
+    bool history = false;
+    int stop = 0;      // 1: drafts offered by a stopping rule on the drafts before (a stopping time)
+    bool u2 = false;   // CONTROL: Ultra mode's U2 on top (lossy): the checks must fail
+};
+
+struct RowModel {
+    int ci = 0;
+    float slope = 0.3f;
+    Sampler s;
+    bool history = false;
+    std::map<std::pair<int, int32_t>, std::pair<std::vector<int32_t>, std::vector<float>>> cand_memo;
+    std::map<std::pair<int, int32_t>, std::map<int, double>> p_memo;
+    std::map<std::pair<int, int32_t>, std::pair<std::vector<int32_t>, std::vector<float>>> q_memo;
+    std::map<int, double> scratch;
+
+    // row k's head results given the token before: 20 ids of 1000..1059, value desc, id asc
+    const std::pair<std::vector<int32_t>, std::vector<float>>& cand(int k, int32_t prev) {
+        const auto key = std::make_pair(k, prev);
+        auto it = cand_memo.find(key);
+        if (it != cand_memo.end()) return it->second;
+        std::mt19937_64 g(0x9E3779B97F4A7C15ull * static_cast<uint64_t>(ci + 1) + 1000003ull * static_cast<uint64_t>(k + 1) +
+                          static_cast<uint64_t>(prev));
+        std::vector<std::pair<float, int32_t>> v;
+        while (v.size() < static_cast<size_t>(kCand)) {
+            const int32_t id = 1000 + static_cast<int32_t>(g() % 60);
+            bool dup = false;
+            for (const auto& x : v) dup |= x.second == id;
+            if (dup) continue;
+            const float r = static_cast<float>(g() % 1000) / 1000.0f;
+            v.push_back({4.0f - slope * (static_cast<float>(v.size()) + 1.5f * r), id});
+        }
+        std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        std::pair<std::vector<int32_t>, std::vector<float>> c;
+        for (const auto& x : v) c.first.push_back(x.second), c.second.push_back(x.first);
+        return cand_memo.emplace(key, std::move(c)).first->second;
+    }
+    // p of the token at position pos + 1 (row at pos, input token prev = hist[pos])
+    const std::map<int, double>& p(int k, int32_t prev, const int32_t* hist, int pos) {
+        const auto& c = cand(k, prev);
+        if (history) return scratch = target_p(c.first.data(), c.second.data(), hist, pos, s);
+        const auto key = std::make_pair(k, prev);
+        auto it = p_memo.find(key);
+        if (it != p_memo.end()) return it->second;
+        return p_memo.emplace(key, target_p(c.first.data(), c.second.data(), hist, pos, s)).first->second;
+    }
+};
+
+int launch(int n, const std::vector<engine::AcceptSlot>& slots, const std::vector<int32_t>& ids,
+           const std::vector<int32_t>& am, const std::vector<int32_t>& tidn, const std::vector<float>& tzn,
+           const std::vector<int32_t>& hist, const std::vector<engine::DraftQView>& qt, int block, bool u2,
+           std::vector<engine::AcceptOut>& out) {
+    std::vector<int32_t> keep(static_cast<size_t>(n), 0);
+    engine::AcceptArgs a;
+    a.slots = dev(slots), a.max_slots = n, a.ids = dev(ids), a.argmax = dev(am), a.top_id = dev(tidn), a.top_logit = dev(tzn);
+    a.history = dev(hist), a.ld_history = kLd;
+    a.gdn_keep = dev(keep), a.gdn_stride = 1, a.qsa_keep = dev(keep), a.qsa_stride = 1;
+    out.assign(static_cast<size_t>(n), engine::AcceptOut{});
+    a.out = dev(out);
+    a.qtab = dev(qt);
+    a.block_verify = block;
+    if (u2) a.relax_s_k = 3, a.relax_s_alpha = 0.1f;
+    if (!a.slots || !a.ids || !a.history || !a.out || !a.qtab) return std::printf("ERROR: cudaMalloc\n"), 1;
+    CK(engine::accept(a, nullptr));
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(out.data(), a.out, out.size() * sizeof(engine::AcceptOut), cudaMemcpyDeviceToHost));
+    for (const void* p : {(const void*)a.slots, (const void*)a.ids, (const void*)a.argmax, (const void*)a.top_id,
+                          (const void*)a.top_logit, (const void*)a.history, (const void*)a.gdn_keep,
+                          (const void*)a.qsa_keep, (const void*)a.out, a.qtab})
+        cudaFree(const_cast<void*>(p));
+    return 0;
+}
+
+int run_block() {
+    Checks ck;
+    const Sampler app{};                                        // the App's sampler: T 1, top-p 0.95, top-k 20
+    const Sampler full{1.0f, 1.0f, 0.0f, 20, 0, 0, 1, 64};      // all 20 candidates
+    const Sampler small{1.0f, 1.0f, 0.0f, 3, 0, 0, 1, 64};      // 3 candidates: the whole sequence's joint is checkable
+    const Sampler pen{0.7f, 0.9f, 0.05f, 8, 0.2f, 0.1f, 1.3f, 64};
+    const BlockCase cases[] = {
+        {"App sampler, 7 drafts, q unrelated to p", 8, app, 0.35f, 0.0, 2},
+        {"App sampler, 7 drafts, q close to p", 8, app, 0.35f, 0.8, 2},
+        {"1 draft (block = token rule)", 2, app, 0.35f, 0.5, 2},
+        {"top-k 20 flat (slope 0.05), 3 drafts", 4, full, 0.05f, 0.3, 2},
+        {"top-k 20 skewed (slope 1.2), 5 drafts", 6, full, 1.2f, 0.5, 2},
+        {"top-k 3, 3 drafts: the whole sequence's joint", 4, small, 0.4f, 0.3, 4},
+        {"top-k 3, 7 drafts, 4 tokens' joint", 8, small, 0.4f, 0.6, 4},
+        {"penalties over the history + min-p, 4 drafts", 5, pen, 0.35f, 0.5, 2, 0, true},
+        {"App sampler, 2 leaves beside d_1, 4 drafts", 5, app, 0.35f, 0.6, 2, 2},
+        {"App sampler, a stopping rule on d_{j-1}, 6 drafts, 2 leaves", 7, app, 0.35f, 0.5, 2, 2, false, 1},
+        {"CONTROL: block + U2 (lossy), top-k 20 flat", 4, full, 0.05f, 0.0, 2, 0, false, 0, true},
+    };
+    constexpr int kN = 65536, kLaunches = 3;
+    const auto t0 = Clock::now();
+    for (int ci = 0; ci < static_cast<int>(std::size(cases)); ++ci) {
+        const BlockCase& bc = cases[ci];
+        const int W = bc.rows, S = W + bc.leaves;
+        RowModel m;
+        m.ci = ci, m.slope = bc.slope, m.s = bc.s, m.history = bc.history;
+        std::vector<std::vector<double>> obs(static_cast<size_t>(W), std::vector<double>(60)), ex = obs;
+        std::map<int, double> jobs;
+        double sum_b = 0, sum_t = 0, sum_d = 0, sum_d2 = 0, kept_b = 0, kept_t = 0;
+        long long trials = 0, stale_n = 0, stale_eq = 0, greedy_n = 0, greedy_eq = 0, taken = 0, take_bad = 0;
+        std::vector<int32_t> h0(kLd, 0);
+        for (int q = 0; q < kPos0; ++q) h0[static_cast<size_t>(q)] = bc.history ? 1000 + static_cast<int32_t>((q * 7) % 60) : 5;
+        h0[kPos0] = 77;
+        std::mt19937_64 gc(99 + static_cast<uint64_t>(ci));   // the host's completion draws
+        for (int L = 0; L < kLaunches; ++L) {
+            const uint32_t sb = 1u + static_cast<uint32_t>(L) * 1000003u + static_cast<uint32_t>(ci) * 7919u;
+            std::mt19937_64 g(sb * 31ull + 5);
+            std::vector<std::vector<int32_t>> drafts(static_cast<size_t>(kN), std::vector<int32_t>(static_cast<size_t>(S), 0));
+            std::vector<int32_t> hist(static_cast<size_t>(kN) * kLd);
+            std::vector<engine::DraftQView> qt(static_cast<size_t>(kN));
+            std::vector<int> nchain(static_cast<size_t>(kN), W);
+            std::vector<engine::AcceptSlot> slots(static_cast<size_t>(kN));
+            std::vector<int32_t> ids(static_cast<size_t>(kN) * S), am(static_cast<size_t>(kN) * S);
+            std::vector<int32_t> tidn(static_cast<size_t>(kN) * S * kCand);
+            std::vector<float> tzn(static_cast<size_t>(kN) * S * kCand);
+            for (int i = 0; i < kN; ++i) {
+                int32_t* h = hist.data() + static_cast<size_t>(i) * kLd;
+                std::copy(h0.begin(), h0.end(), h);
+                std::vector<int32_t>& d = drafts[static_cast<size_t>(i)];
+                d[0] = 77;
+                engine::DraftQView& Q = qt[static_cast<size_t>(i)];
+                Q.pos = kPos0, Q.on = 1;
+                for (int e = 0; e + 1 < W; ++e) {
+                    const auto& p = m.p(e, d[static_cast<size_t>(e)], h, kPos0 + e);
+                    if (bc.history) {
+                        make_q(e + 100 * ci, d[static_cast<size_t>(e)], p, bc.q_sharp, Q.id[e], Q.q[e]);
+                    } else {
+                        const auto key = std::make_pair(e, d[static_cast<size_t>(e)]);
+                        auto it = m.q_memo.find(key);
+                        if (it == m.q_memo.end()) {
+                            std::pair<std::vector<int32_t>, std::vector<float>> qq{std::vector<int32_t>(16), std::vector<float>(16)};
+                            make_q(e + 100 * ci, d[static_cast<size_t>(e)], p, bc.q_sharp, qq.first.data(), qq.second.data());
+                            it = m.q_memo.emplace(key, std::move(qq)).first;
+                        }
+                        std::copy(it->second.first.begin(), it->second.first.end(), Q.id[e]);
+                        std::copy(it->second.second.begin(), it->second.second.end(), Q.q[e]);
+                    }
+                    d[static_cast<size_t>(e) + 1] = draw_q(Q.id[e], Q.q[e], g);
+                    Q.draft[e] = d[static_cast<size_t>(e) + 1];
+                    h[kPos0 + e + 1] = d[static_cast<size_t>(e) + 1];
+                }
+                int nd = W - 1;
+                if (bc.stop == 1)
+                    for (int j = 2; j < W; ++j) {   // offer d_j while q's share of d_{j-1} was >= 0.15
+                        float sh = 0;
+                        for (int c = 0; c < 16; ++c)
+                            if (Q.id[j - 2][c] == d[static_cast<size_t>(j) - 1]) sh = Q.q[j - 2][c];
+                        if (sh < 0.15f) {
+                            nd = j - 1;
+                            break;
+                        }
+                    }
+                nchain[static_cast<size_t>(i)] = 1 + nd;
+                const int nl = nd >= 1 ? bc.leaves : 0;
+                if (nl) {   // the best ids of p_0 other than d_1
+                    const auto& p0 = m.p(0, 77, h, kPos0);
+                    std::vector<std::pair<double, int32_t>> by;
+                    for (const auto& [k, v] : p0)
+                        if (k != d[1]) by.push_back({-v, k});
+                    std::sort(by.begin(), by.end());
+                    for (int l = 0; l < nl; ++l) d[static_cast<size_t>(W + l)] = by[static_cast<size_t>(l)].second;
+                }
+                if (i % 4 == 3) Q.pos = kPos0 + 1;   // stale: the match rule
+                const int nc = 1 + nd;
+                engine::AcceptSlot& a = slots[static_cast<size_t>(i)];
+                a = engine::AcceptSlot{};
+                a.row0 = i * S, a.nrows = nc + nl, a.nleaf = nl, a.pos0 = kPos0, a.state = i, a.mode = engine::kAcceptMatch;
+                a.budget = 32;
+                a.temperature = bc.s.temperature, a.top_p = bc.s.top_p, a.min_p = bc.s.min_p, a.top_k = bc.s.top_k;
+                a.presence = bc.s.presence, a.frequency = bc.s.frequency, a.repetition = bc.s.repetition, a.last_n = bc.s.last_n;
+                a.seed_lo = sb + static_cast<uint32_t>(i), a.seed_hi = 0xb10cu;
+                a.spec = engine::kSpecRs;
+                for (int r = 0; r < nc + nl; ++r) {
+                    const bool leaf = r >= nc;
+                    const int32_t in = leaf ? d[static_cast<size_t>(W + r - nc)] : d[static_cast<size_t>(r)];
+                    const auto& c = m.cand(leaf ? 1 : r, in);
+                    const size_t row = static_cast<size_t>(i) * S + r;
+                    ids[row] = in, am[row] = c.first[0];
+                    std::copy(c.first.begin(), c.first.end(), tidn.begin() + static_cast<ptrdiff_t>(row) * kCand);
+                    std::copy(c.second.begin(), c.second.end(), tzn.begin() + static_cast<ptrdiff_t>(row) * kCand);
+                }
+            }
+            std::vector<engine::AcceptOut> ob, ot, om;
+            if (launch(kN, slots, ids, am, tidn, tzn, hist, qt, 1, bc.u2, ob)) return 1;
+            if (launch(kN, slots, ids, am, tidn, tzn, hist, qt, 0, bc.u2, ot)) return 1;
+            {
+                std::vector<engine::AcceptSlot> sm = slots;
+                for (auto& x : sm) x.spec = 0;
+                if (launch(kN, sm, ids, am, tidn, tzn, hist, qt, 1, bc.u2, om)) return 1;
+            }
+            if (L == 0) {   // greedy slots: the flag changes no bit
+                std::vector<engine::AcceptSlot> sg = slots;
+                for (auto& x : sg) x.temperature = 0.0f;
+                std::vector<engine::AcceptOut> g1, g0;
+                if (launch(kN, sg, ids, am, tidn, tzn, hist, qt, 1, false, g1)) return 1;
+                if (launch(kN, sg, ids, am, tidn, tzn, hist, qt, 0, false, g0)) return 1;
+                for (int i = 0; i < kN; ++i) {
+                    const auto& x = g1[static_cast<size_t>(i)];
+                    const auto& y = g0[static_cast<size_t>(i)];
+                    ++greedy_n;
+                    greedy_eq += x.keep == y.keep && x.emitted == y.emitted && x.take == y.take &&
+                                 std::equal(x.token, x.token + x.emitted, y.token);
+                }
+            }
+            for (int i = 0; i < kN; ++i) {
+                const engine::AcceptOut& o = ob[static_cast<size_t>(i)];
+                if (i % 4 == 3) {
+                    const engine::AcceptOut& y = om[static_cast<size_t>(i)];
+                    ++stale_n;
+                    stale_eq += o.emitted == y.emitted && o.take == y.take && std::equal(o.token, o.token + o.emitted, y.token);
+                    continue;
+                }
+                ++trials;
+                const std::vector<int32_t>& d = drafts[static_cast<size_t>(i)];
+                const int nc = nchain[static_cast<size_t>(i)], nl = nc >= 2 ? bc.leaves : 0;
+                // the mean emitted, block against token rule on the same trial
+                const double eb = o.emitted, et = ot[static_cast<size_t>(i)].emitted;
+                sum_b += eb, sum_t += et, sum_d += eb - et, sum_d2 += (eb - et) * (eb - et);
+                kept_b += o.take ? 0 : o.emitted - 1, kept_t += ot[static_cast<size_t>(i)].take ? 0 : et - 1;
+                if (nl) {   // a leaf only when nothing of the block was kept and the residual drew its id
+                    int want = 0;
+                    const bool refused = o.token[0] != d[1] || o.take;
+                    for (int l = 0; l < nl && refused; ++l)
+                        if (o.token[0] == d[static_cast<size_t>(W + l)]) want = l + 1;
+                    taken += o.take > 0;
+                    take_bad += o.take != want;
+                }
+                // complete to W tokens from the target and count
+                std::vector<int32_t> hc(h0);
+                int32_t seq[8] = {};
+                int key = 0, mul = 1;
+                for (int k = 0; k < W; ++k) {
+                    const int32_t prev = k == 0 ? 77 : seq[k - 1];
+                    const auto& p = m.p(k, prev, hc.data(), kPos0 + k);
+                    int32_t x;
+                    if (k < o.emitted) {
+                        x = o.token[k];
+                    } else {
+                        double u = std::uniform_real_distribution<double>(0, 1)(gc);
+                        x = p.rbegin()->first;
+                        for (const auto& [id, v] : p) {
+                            if (u < v) {
+                                x = id;
+                                break;
+                            }
+                            u -= v;
+                        }
+                    }
+                    seq[k] = x;
+                    hc[static_cast<size_t>(kPos0 + k + 1)] = x;
+                    if (x >= 1000 && x < 1060) obs[static_cast<size_t>(k)][static_cast<size_t>(x - 1000)] += 1;
+                    for (const auto& [id, v] : p) ex[static_cast<size_t>(k)][static_cast<size_t>(id - 1000)] += v;
+                    if (k < bc.joint) key += mul * (x - 999), mul *= 64;
+                }
+                jobs[key] += 1;
+            }
+        }
+        // the exact joint of S_0..S_{joint-1} (depth-first over the target)
+        std::map<int, double> jex;
+        {
+            const int mj = std::min(bc.joint, W);
+            std::vector<int32_t> hc(h0);
+            auto rec = [&](auto&& self, int k, int32_t prev, double pr, int key, int mul) -> void {
+                if (k == mj) {
+                    jex[key] += pr * static_cast<double>(trials);
+                    return;
+                }
+                const std::map<int, double> p = m.p(k, prev, hc.data(), kPos0 + k);   // a copy: the recursion reuses scratch
+                for (const auto& [id, v] : p) {
+                    hc[static_cast<size_t>(kPos0 + k + 1)] = id;
+                    self(self, k + 1, id, pr * v, key + mul * (id - 999), mul * 64);
+                }
+            };
+            rec(rec, 0, 77, 1.0, 0, 1);
+        }
+        const double nt = static_cast<double>(trials);
+        const double md = sum_d / nt, sd = std::sqrt(std::max(0.0, sum_d2 / nt - md * md) / nt);
+        std::printf("%s: %lld trials, W %d; emitted per trial block %.4f, token %.4f (%+.2f %%, diff %.4f +- %.4f); drafts kept "
+                    "%.4f / %.4f%s\n", bc.name, trials, W, sum_b / nt, sum_t / nt, 100.0 * (sum_b - sum_t) / sum_t, md, sd,
+                    kept_b / nt, kept_t / nt, bc.leaves ? std::format("; leaf taken {}", taken).c_str() : "");
+        double zmax = 0;
+        for (int k = 0; k < W; ++k) {
+            std::map<int, double> o2, e2;
+            for (int x = 0; x < 60; ++x) {
+                if (obs[static_cast<size_t>(k)][static_cast<size_t>(x)] > 0) o2[x] = obs[static_cast<size_t>(k)][static_cast<size_t>(x)];
+                if (ex[static_cast<size_t>(k)][static_cast<size_t>(x)] > 0) e2[x] = ex[static_cast<size_t>(k)][static_cast<size_t>(x)];
+            }
+            const Chi c = chi_square(o2, e2);
+            std::printf("  position %d: chi2 %.1f df %d, z %.2f\n", k, c.x2, c.df, c.z);
+            zmax = std::max(zmax, c.z);
+            if (!bc.u2) ck.expect(c.z < 4.5, "%s: position %d differs from the target (z %.2f)", bc.name, k, c.z);
+        }
+        const Chi cj = chi_square(jobs, jex);
+        std::printf("  joint of the first %d tokens: %zu sequences, chi2 %.1f df %d, z %.2f\n", std::min(bc.joint, W), jex.size(), cj.x2,
+                    cj.df, cj.z);
+        zmax = std::max(zmax, cj.z);
+        if (bc.u2) {
+            ck.expect(zmax > 6, "%s: the lossy rule is not detected (largest z %.1f): the test has no power", bc.name, zmax);
+            continue;
+        }
+        ck.expect(cj.z < 4.5, "%s: the joint differs from the target (z %.2f)", bc.name, cj.z);
+        ck.expect(md > -4 * sd, "%s: block verification emits fewer tokens than the token rule (%.4f +- %.4f)", bc.name, md, sd);
+        if (bc.leaves) ck.expect(take_bad == 0 && taken > 100, "%s: leaves taken %lld, wrongly %lld", bc.name, taken, take_bad);
+        std::printf("  stale DraftQ: %lld of %lld equal to match; greedy slots with the flag: %lld of %lld equal\n", stale_eq,
+                    stale_n, greedy_eq, greedy_n);
+        ck.expect(stale_eq == stale_n, "%s: stale DraftQ rows differ from the match rule", bc.name);
+        ck.expect(greedy_eq == greedy_n, "%s: greedy slots differ with the block flag", bc.name);
+    }
+    std::printf("block: %.1f s\n%d checks passed, %d failed\nRESULT %s\n", ms_since(t0) / 1000, ck.passed, ck.failed,
+                ck.failed ? "FAIL" : "PASS");
+    return ck.failed ? 1 : 0;
+}
+
 // ------------------------------------------------------------------------------------------------ model tests
 
 std::unique_ptr<engine::Core> open_core(int slots, int snapshots) {
@@ -638,8 +975,9 @@ int run_engine() {
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "stat";
     if (mode == "stat") return run_stat();
+    if (mode == "block") return run_block();
     if (mode == "draw") return run_draw();
     if (mode == "engine") return run_engine();
-    std::printf("usage: spec_tests stat | draw | engine\n");
+    std::printf("usage: spec_tests stat | block | draw | engine\n");
     return 2;
 }

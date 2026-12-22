@@ -3,8 +3,9 @@
 // real target taps of tests/golden/basalt/chat/03_code_python by `drafter_ref.py fixture`).
 //   kern_draft_tests [all|check|wide|speed|speed4]   (wide: only the 8/16-slot identity checks; speed4: only the
 //   NVFP4 drafter with the screen)
-//   kern_draft_tests rows|rowspeed   draft_prod_rows (rows.cu) on random NVFP4 matrices of the drafter's shapes: bits vs
-//   prod() and speed vs prod_rows (rowspeed: speed only); needs no model files
+//   kern_draft_tests rows|rowspeed [shape]   draft_prod_rows (rows.cu) on random NVFP4 matrices of the drafter's shapes:
+//   bits vs prod() and speed vs prod_rows (rowspeed: speed only; shape: only the shapes whose name holds it, e.g. gate);
+//   needs no model files
 //   kern_draft_tests hotsel   the hot selection against a CPU sort, and its speed; needs no model files
 //   kern_draft_tests dump <file>   round outputs of fixed cases for every drafter form, to compare two builds' bits
 #include "src/model/devdirs.h"
@@ -778,7 +779,7 @@ __global__ void fill_nvfp4(uint8_t* codes, size_t nc, uint8_t* scales, size_t ns
 // The drafter's NVFP4 shapes (fc, layer products, screen) with random codes: draft_prod_rows == prod() per row (in
 // 32-row calls) bit for bit at 9..128 rows, with n_live, inside a PDL graph twice (the counters return to zero);
 // then its time against prod_rows (prod() up to 32 rows, the tiles above).
-void run_rows(Checks& ck, bool speed_only) {
+void run_rows(Checks& ck, bool speed_only, const char* only) {
     struct Shape {
         const char* name;
         int M, K;
@@ -809,6 +810,7 @@ void run_rows(Checks& ck, bool speed_only) {
         CK(cudaDeviceSynchronize());   // a pageable copy may land after cudaMemcpy returns; st does not wait for it
     }
     for (const Shape& sh : shapes) {
+        if (only && !std::strstr(sh.name, only)) continue;
         ProdMatrix m{};
         m.fmt = WFmt::nvfp4, m.M = sh.M, m.K = sh.K, m.chains = prod_chains(WFmt::nvfp4, sh.M, sh.K), m.scale2 = 0.0123f;
         const size_t nc = size_t(sh.M) * sh.K / 2, ns = size_t(sh.M) * sh.K / 16;
@@ -825,12 +827,24 @@ void run_rows(Checks& ck, bool speed_only) {
                 if (sh.M > 100000 && R != 7 && R != 14 && R != 21 && R != 56 && R != 128) continue;   // screen: 5 counts
                 for (int r0 = 0; r0 < R; r0 += 32)
                     CK(prod(m, XFmt::x16, x + size_t(r0) * ld, ld, yr + size_t(r0) * sh.M, sh.M, std::min(32, R - r0), nullptr, st));
-                CK(cudaMemsetAsync(y, 0xFF, size_t(R) * sh.M * 4, st));
-                CK(draft_prod_rows(m, x, ld, y, sh.M, R, nullptr, part, ctr, st));
-                CK(cudaStreamSynchronize(st));
-                const auto a = fix::to_host(y, size_t(R) * sh.M), b = fix::to_host(yr, size_t(R) * sh.M);
-                bad += std::memcmp(a.data(), b.data(), a.size() * 4) != 0;
-                ++cases;
+                // every form that applies: 2- and 4-chain matrices at 33..64 rows all chains in a warp (the default) or
+                // one chain per CTA; 8-chain matrices at 33..64 rows 1 or 4 chains per CTA
+                const bool both = (m.chains == 2 || m.chains == 4) && R > 32 && R <= 64;
+                const bool cl = m.chains == 8 && R > 32 && R <= 64;
+                for (int form = -1; form <= (both ? 0 : -1); ++form)
+                    for (int clf : {-1, 0, 1}) {
+                        if (clf != -1 && !cl) continue;
+                        g_draft_rows_tree = form;
+                        g_draft_rows_cl = clf;
+                        CK(cudaMemsetAsync(y, 0xFF, size_t(R) * sh.M * 4, st));
+                        CK(draft_prod_rows(m, x, ld, y, sh.M, R, nullptr, part, ctr, st));
+                        CK(cudaStreamSynchronize(st));
+                        const auto a = fix::to_host(y, size_t(R) * sh.M), b = fix::to_host(yr, size_t(R) * sh.M);
+                        bad += std::memcmp(a.data(), b.data(), a.size() * 4) != 0;
+                        ++cases;
+                    }
+                g_draft_rows_tree = -1;
+                g_draft_rows_cl = -1;
             }
             // n_live 13 of 64 in a PDL graph launched twice; rows 13.. untouched
             const int live = 13;
@@ -859,8 +873,8 @@ void run_rows(Checks& ck, bool speed_only) {
             int nz = 0;
             for (int v : hc) nz += v != 0;
             ck.check(bad == 0 && nl_ok && nz == 0,
-                     "rows %s (C %d): draft_prod_rows == prod() per row in %d of %d row counts (7..128); n_live 13 of 64 "
-                     "in a PDL graph %s; counters back to 0: %s",
+                     "rows %s (C %d): draft_prod_rows == prod() per row in %d of %d (row count, form) cases (7..128); "
+                     "n_live 13 of 64 in a PDL graph %s; counters back to 0: %s",
                      sh.name, m.chains, cases - bad, cases, nl_ok ? "equal, rows 13.. untouched" : "DIFFER", nz ? "no" : "yes");
             CK(cudaGraphExecDestroy(ge));
             CK(cudaGraphDestroy(gr));
@@ -868,9 +882,12 @@ void run_rows(Checks& ck, bool speed_only) {
         // speed: a graph of 8 calls each, median of 7
         const double bytes = double(nc + ns);
         std::printf("  %-20s C %d  %6.2f MB:", sh.name, m.chains, bytes / 1e6);
+        // 8-chain matrices at 33..64 rows also time 1 and 4 chains per CTA (lever 18b)
         for (int R : {7, 8, 14, 16, 21, 24, 32, 48, 56, 64, 112, 128}) {
-            double us[2];
-            for (int which = 0; which < 2; ++which) {
+            const bool cl = m.chains == 8 && R > 32 && R <= 64;
+            double us[4] = {0, 0, 0, 0};
+            for (int which = 0; which < (cl ? 4 : 2); ++which) {
+                g_draft_rows_cl = which >= 2 ? which - 2 : -1;
                 cudaGraph_t gr;
                 cudaGraphExec_t ge;
                 CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
@@ -886,9 +903,13 @@ void run_rows(Checks& ck, bool speed_only) {
                 CK(cudaGraphExecDestroy(ge));
                 CK(cudaGraphDestroy(gr));
             }
-            std::printf("  %d: %.1f/%.1f", R, us[0], us[1]);
+            g_draft_rows_tree = -1;
+            g_draft_rows_cl = -1;
+            if (cl) std::printf("  %d: %.1f/%.1f/%.1f/%.1f", R, us[0], us[1], us[2], us[3]);
+            else std::printf("  %d: %.1f/%.1f", R, us[0], us[1]);
         }
-        std::printf(" us (prod_rows / draft_prod_rows); byte model at 280 GB/s %.1f us\n", bytes / 280e9 * 1e6);
+        std::printf(" us (prod_rows / draft_prod_rows [/ 1 / 4 chains per CTA]); byte model at 280 GB/s %.1f us\n",
+                    bytes / 280e9 * 1e6);
         CK(cudaFree(part));
         CK(cudaFree(w));
     }
@@ -926,6 +947,17 @@ void run_hotsel(Checks& ck) {
     uint32_t s = 777;
     auto rnd = [&] { return s = s * 1664525u + 1013904223u; };
     int bad = 0, cases = 0, ordered = 0;
+    // draft_hot_pick (lever 18b) on the same rows, from chunk keys made here, with extras on some rows: the same ids in
+    // the same order as the CPU (and as draft_hot_select given the same extras)
+    uint32_t* ckd;
+    float* xz;
+    int *xid, *xn, *sid2;
+    CK(cudaMalloc(&ckd, size_t(Rmax) * 2048 * 4));
+    CK(cudaMalloc(&xz, size_t(Rmax) * kDraftExtra * 4));
+    CK(cudaMalloc(&xid, size_t(Rmax) * kDraftExtra * 4));
+    CK(cudaMalloc(&xn, Rmax * 4));
+    CK(cudaMalloc(&sid2, Rmax * kDraftScreenK * 4));
+    int pbad = 0, pcases = 0, pvs = 0;
     for (int T : {1024, 1152, 65536, 98304, 131072, 131200, 247936}) {
         const int R = T > 131072 ? 9 : 21;
         std::vector<float> hz(size_t(R) * T);
@@ -970,25 +1002,108 @@ void run_hotsel(Checks& ck) {
                 bad += have != want;
             }
         }
+        if (T < 4096) continue;   // the pick needs 32 chunks of 128
+        const int G = T / 128;
+        std::vector<uint32_t> hck(size_t(R) * 2048, 0u);
+        for (int r = 0; r < R; ++r)
+            for (int c = 0; c < G; ++c) {
+                uint32_t m = 0;
+                for (int i = 0; i < 128; ++i) m = std::max(m, key(hz[size_t(r) * T + c * 128 + i]));
+                hck[size_t(r) * 2048 + c] = m;
+            }
+        CK(cudaMemcpyAsync(ckd, hck.data(), hck.size() * 4, cudaMemcpyHostToDevice, st));
+        // extras: row r gets (r * 37) % 513 of them (0 .. 512), values from the row's own value set (ties with the
+        // screen's ids: those win), ids 1,000,000 + j
+        std::vector<int> hxn(R), hxid(size_t(R) * kDraftExtra);
+        std::vector<float> hxz(size_t(R) * kDraftExtra);
+        for (int r = 0; r < R; ++r) {
+            hxn[r] = (r * 37) % 513;
+            for (int j = 0; j < kDraftExtra; ++j) {
+                hxid[size_t(r) * kDraftExtra + j] = 1000000 + j;
+                hxz[size_t(r) * kDraftExtra + j] = hz[size_t(r) * T + (rnd() % T)] * (j % 3 == 0 ? 1.5f : 1.f);
+            }
+        }
+        CK(cudaMemcpyAsync(xn, hxn.data(), R * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(xid, hxid.data(), hxid.size() * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(xz, hxz.data(), hxz.size() * 4, cudaMemcpyHostToDevice, st));
+        for (int ex = 0; ex < 2; ++ex)
+            for (int live : {R, R - 2}) {
+                CK(cudaMemcpyAsync(nr, &live, 4, cudaMemcpyHostToDevice, st));
+                CK(cudaMemsetAsync(sid, 0xFF, Rmax * kDraftScreenK * 4, st));
+                CK(cudaMemsetAsync(sid2, 0xFF, Rmax * kDraftScreenK * 4, st));
+                CK(draft_hot_pick(z, T, ckd, 2048, R, nr, hot, sid, st, true, ex ? xz : nullptr, ex ? xid : nullptr,
+                                  ex ? xn : nullptr));
+                CK(draft_hot_select(z, T, R, nr, hot, sid2, st, true, ex ? xz : nullptr, ex ? xid : nullptr, ex ? xn : nullptr));
+                CK(cudaStreamSynchronize(st));
+                const std::vector<int> got = fix::to_host(sid, size_t(R) * kDraftScreenK);
+                const std::vector<int> old = fix::to_host(sid2, size_t(R) * kDraftScreenK);
+                pvs += std::memcmp(got.data(), old.data(), got.size() * 4) == 0;
+                std::vector<int> idx;
+                for (int r = 0; r < R; ++r) {
+                    ++pcases;
+                    const float* zr = hz.data() + size_t(r) * T;
+                    const int nx = ex ? hxn[r] : 0;
+                    idx.resize(size_t(T) + nx);
+                    for (int i = 0; i < T + nx; ++i) idx[i] = i;
+                    auto val = [&](int i) { return i < T ? zr[i] : hxz[size_t(r) * kDraftExtra + i - T]; };
+                    std::partial_sort(idx.begin(), idx.begin() + kDraftScreenK, idx.end(), [&](int a, int b) {
+                        const uint32_t ka = key(val(a)), kb = key(val(b));
+                        return ka > kb || (ka == kb && a < b);
+                    });
+                    std::vector<int> want(kDraftScreenK, -1), have(got.begin() + size_t(r) * kDraftScreenK,
+                                                                   got.begin() + size_t(r + 1) * kDraftScreenK);
+                    if (r < live)
+                        for (int j = 0; j < kDraftScreenK; ++j)
+                            want[j] = idx[j] < T ? hh[idx[j]] : hxid[size_t(r) * kDraftExtra + idx[j] - T];
+                    pbad += have != want;
+                }
+            }
     }
+    ck.check(pbad == 0 && pvs == 20, "hot pick from chunk keys: %d of %d rows the same 32 ids in the CPU order (T 65,536 .. "
+             "247,936, ties, +-0, one value per row, n_live, extras 0..512); equal to draft_hot_select in %d of 20 calls",
+             pcases - pbad, pcases, pvs);
     ck.check(bad == 0, "hot selection: %d of %d rows the same 32 ids as the CPU order (T 1,024 .. 247,936, ties, +-0, "
              "n_live; %d of them also in its order)", cases - bad, cases, ordered);
-    std::printf("  hot selection speed, T 131,072:");
-    for (int R : {7, 28, 112}) {
-        CK(cudaMemcpyAsync(nr, &R, 4, cudaMemcpyHostToDevice, st));
+    // speed on rows of mostly distinct values (the last T's rows of kind 0, repeated), chunk keys made on the host
+    {
+        const int T = 131072, G = T / 128;
+        std::vector<float> hz(size_t(Rmax) * T);
+        for (auto& v : hz) v = (int(rnd() >> 8) % 200001 - 100000) * 1e-4f;
+        std::vector<uint32_t> hck(size_t(Rmax) * 2048, 0u);
+        for (int r = 0; r < Rmax; ++r)
+            for (int c = 0; c < G; ++c) {
+                uint32_t m = 0;
+                for (int i = 0; i < 128; ++i) m = std::max(m, key(hz[size_t(r) * T + c * 128 + i]));
+                hck[size_t(r) * 2048 + c] = m;
+            }
+        CK(cudaMemcpyAsync(z, hz.data(), hz.size() * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(ckd, hck.data(), hck.size() * 4, cudaMemcpyHostToDevice, st));
         CK(cudaStreamSynchronize(st));
-        cudaGraph_t gr;
-        cudaGraphExec_t ge;
-        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-        for (int r = 0; r < 8; ++r) CK(draft_hot_select(z, 131072, R, nr, hot, sid, st));
-        CK(cudaStreamEndCapture(st, &gr));
-        CK(cudaGraphInstantiate(&ge, gr, 0));
-        const auto [best, med] = fix::time_ms([&] { CK(cudaGraphLaunch(ge, st)); }, 7, st);
-        std::printf("  %d rows %.1f us (best %.1f)", R, med * 1000 / 8, best * 1000 / 8);
-        CK(cudaGraphExecDestroy(ge));
-        CK(cudaGraphDestroy(gr));
     }
-    std::printf("\n");
+    for (int pick = 0; pick < 2; ++pick) {
+        std::printf("  hot %s speed, T 131,072:", pick ? "pick (chunk keys)" : "selection");
+        for (int R : {7, 28, 56, 112}) {
+            CK(cudaMemcpyAsync(nr, &R, 4, cudaMemcpyHostToDevice, st));
+            CK(cudaStreamSynchronize(st));
+            cudaGraph_t gr;
+            cudaGraphExec_t ge;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+            for (int r = 0; r < 8; ++r)
+                CK(pick ? draft_hot_pick(z, 131072, ckd, 2048, R, nr, hot, sid, st) : draft_hot_select(z, 131072, R, nr, hot, sid, st));
+            CK(cudaStreamEndCapture(st, &gr));
+            CK(cudaGraphInstantiate(&ge, gr, 0));
+            const auto [best, med] = fix::time_ms([&] { CK(cudaGraphLaunch(ge, st)); }, 7, st);
+            std::printf("  %d rows %.1f us (best %.1f)", R, med * 1000 / 8, best * 1000 / 8);
+            CK(cudaGraphExecDestroy(ge));
+            CK(cudaGraphDestroy(gr));
+        }
+        std::printf("\n");
+    }
+    CK(cudaFree(ckd));
+    CK(cudaFree(xz));
+    CK(cudaFree(xid));
+    CK(cudaFree(xn));
+    CK(cudaFree(sid2));
     CK(cudaFree(z));
     CK(cudaFree(sid));
     CK(cudaFree(hot));
@@ -1047,7 +1162,7 @@ int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "all";
     if (mode == "rows" || mode == "rowspeed") {
         Checks ck;
-        run_rows(ck, mode == "rowspeed");
+        run_rows(ck, mode == "rowspeed", argc > 2 ? argv[2] : nullptr);
         std::printf("%s: %d checks, %d failed\n", ck.failed ? "FAIL" : "PASS", ck.run, ck.failed);
         return ck.failed ? 1 : 0;
     }
@@ -1150,6 +1265,59 @@ int main(int argc, char** argv) {
                  "the full screen's %d/%zu (full drafts in the set %d)", mh.screen.M, cand_in, cand_n, same,
                  full.drafts.size(), full_in);
         run_wide_checks(G, fx, ck, "hot vocabulary");
+        {   // lever 18b: the hot pick (chunk keys, skipped screen values), o and q|k|v at 4 chains per CTA and kp as
+            // prod() per 32 rows against the forms before them (hot_select over all of z, one chain per CTA,
+            // draft_prod_rows): whole rounds at 2..8 slots, n_live, without and with extras (ring 0: 300 ids outside the
+            // hot set), every output bit for bit
+            const int* rpos = fx.get("real_pos").as<int>();
+            const int* ranc = fx.get("real_anchor").as<int>();
+            std::vector<DraftSlot> sl(8);
+            for (int j = 0; j < 8; ++j) sl[j] = {0, ranc[j % 4] + j / 4, rpos[j % 4] - 3 * (j / 4), 0};
+            int* dex = nullptr;
+            int* dexn = nullptr;
+            CK(cudaMalloc(&dex, size_t(G.rings.count) * kDraftExtra * 4));
+            CK(cudaMalloc(&dexn, size_t(G.rings.count) * 4));
+            // first the full screen's candidates outside the hot set (they score high: the extras then win places
+            // among the 32 best), then the lowest ids outside it
+            std::vector<int> hx(size_t(G.rings.count) * kDraftExtra, 0), hxn(G.rings.count, 0);
+            int k = 0;
+            for (int c : full.cand)
+                if (k < 300 && !std::binary_search(ids.begin(), ids.end(), c) && std::find(hx.begin(), hx.begin() + k, c) == hx.begin() + k)
+                    hx[k++] = c;
+            for (int id = 0; id < kHeadVocab && k < 300; ++id)
+                if (!std::binary_search(ids.begin(), ids.end(), id) && std::find(hx.begin(), hx.begin() + k, id) == hx.begin() + k)
+                    hx[k++] = id;
+            hxn[0] = k;
+            CK(cudaMemcpyAsync(dex, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice, G.st));
+            CK(cudaMemcpyAsync(dexn, hxn.data(), hxn.size() * 4, cudaMemcpyHostToDevice, G.st));
+            int same = 0, total = 0, xcand = 0;
+            for (int ex = 0; ex < 2; ++ex) {
+                G.m.extra = ex ? dex : nullptr, G.m.extra_n = ex ? dexn : nullptr;
+                for (int n : {2, 3, 4, 5, 8})
+                    for (int live : {-1, n - 1}) {
+                        const std::vector<DraftSlot> s(sl.begin(), sl.begin() + n);
+                        g_draft_hot_pick = 0, g_draft_rows_cl = 0, g_draft_kp_split = 0;
+                        const RoundResult a = run_round(G, s, n, live);
+                        g_draft_hot_pick = -1, g_draft_rows_cl = -1, g_draft_kp_split = -1;
+                        // poison the screen's values with a value above any score: a chunk the screen skipped and the
+                        // pick read anyway would put its ids among the 32 best
+                        CK(cudaMemsetAsync(draft_debug(G.scratch, G.m.scratch_slots).z, 0x7F,
+                                           size_t(n) * kDraftDrafts * mh.screen.M * 4, G.st));
+                        const RoundResult b = run_round(G, s, n, live);
+                        const int m = live >= 0 ? live : n;
+                        for (int j = 0; j < m; ++j) same += same_bits(a, j, b, j);
+                        total += m;
+                        if (ex)
+                            for (int c : b.cand) xcand += !std::binary_search(ids.begin(), ids.end(), c);
+                    }
+            }
+            G.m.extra = nullptr, G.m.extra_n = nullptr;
+            ck.check(same == total, "hot pick, 4-chain and split products vs hot_select and the one-chain forms: %d of %d slots bit "
+                     "for bit (2, 3, 4, 5, 8 slots, n_live, without and with 300 extras; %d candidates from the extras)",
+                     same, total, xcand);
+            CK(cudaFree(dex));
+            CK(cudaFree(dexn));
+        }
         if (mode == "hot") {
             std::printf("with the hot vocabulary (%d rows):\n", mh.screen.M);
             run_speed(G);

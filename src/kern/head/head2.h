@@ -22,6 +22,10 @@ inline constexpr int kHead2Tiles = kHeadVocab / 16;
 inline constexpr size_t kHead2TileBytes = 65536;
 inline constexpr int kHead2MaxCand = 2048;   // rescored ids per row; a larger candidate set runs the full pass
 inline constexpr int kHead2CodeMax = 32639;  // |256 h + l| <= this, so h fits [-127, 127]
+// A masked row (full_rows[j] == kHead2Masked, README "Masked rows"): its candidates are the ids listed in
+// masks[j * kHead2MaskLd]: the count in word 0, then up to kHead2MaxCand ids. The forced tool call's name constraint.
+inline constexpr int kHead2Masked = 2;
+inline constexpr int kHead2MaskLd = kHead2MaxCand + 4;
 
 // The converted head: planes (the former BF16 buffer) and the per-id table {s_v, e2_v} (f32 pairs): s_v the row
 // scale (amax / 32639), e2_v = sqrt(sum_i l_i^2) rounded up (the Cauchy-Schwarz bound of the low plane).
@@ -63,19 +67,25 @@ size_t head2_scratch_bytes();
 // k_row: optional device int[ncap], the row's own top-k (greedy rows 1, sampling rows their top-k): the screen of row
 // j keeps K_j = min(k, max(1, k_row[j])) (fewer rescored ids); top_id/top_logit ranks K_j..k-1 of a screened row are
 // -1 / -inf (a full row fills all k). nullptr: K_j = k.
-// full_rows: optional device int[ncap]; a row with full_rows[j] != 0 runs the full two-plane pass (exact logits for
-// every id, exact lse). Results per row j < n, the stage-1 HeadOut:
-//   argmax, max_logit, top_id[k], top_logit[k]: exact two-plane values, (value desc, id asc), every row.
-//   lse, top_logprob: exact for full rows; NaN for screened rows (their denominator is not computed).
-//   logits[j]: full rows: the two-plane logits; screened rows: the pass-1 scores a_v = s_v 256 (h . x).
+// full_rows: optional device int[ncap]; a row with full_rows[j] == 1 runs the full two-plane pass (exact logits for
+// every id, exact lse); a row with kHead2Masked (and `masks` given) is a masked row: its candidates are its listed ids
+// in place of the screen's, so the results are those of the distribution restricted to them. Results per row j < n,
+// the stage-1 HeadOut:
+//   argmax, max_logit, top_id[k], top_logit[k]: exact two-plane values, (value desc, id asc), every row. A masked
+//     row with fewer than K_j ids fills the ranks past them with -1 / -inf.
+//   lse, top_logprob: exact for full rows; over the listed ids for masked rows; NaN for screened rows (their
+//     denominator is not computed).
+//   logits[j]: full rows: the two-plane logits; screened and masked rows: the pass-1 scores a_v = s_v 256 (h . x).
 // full_out: optional device int[ncap]: 1 if row j ran the full pass (asked for, or more than kHead2MaxCand
 // candidates), else 0. Kernels: 9 PDL launches (prep, pass 1 with the chunk maxima, tau, collect, rescore, rank, full
 // pass, 2 of head_select_rows); the full pass and its selection exit at once when no row needs them.
 // screened (approximate head only, m.approx > 0): out.logits already holds the screen's y of these rows, written by
 // head2_screen_rows; the screen product is skipped, every result has the same bits.
+// masks: optional device int[ncap][kHead2MaskLd], read only for the masked rows (prep copies the list). Rows that are
+// not masked keep every bit they have without it.
 cudaError_t head2(const Head2& m, XFmt xf, const void* h, int ldh, int ncap, const int* n_live, int k,
                   const int* k_row, const int* full_rows, const HeadOut& out, int* full_out, void* scratch, cudaStream_t stream,
-                  bool pdl = true, bool screened = false);
+                  bool pdl = true, bool screened = false, const int* masks = nullptr);
 
 // The approximate head's screen for any number of rows (wide copy rounds, src/engine README): y[j][v] for j < n (n as
 // in prod_rows), the bits head2's own screen product gives row j (f16 rows rounded as head2's prep does, then
