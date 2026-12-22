@@ -220,11 +220,16 @@ void usage() {
         "                         --tables-gpu, the GPU share: a page cache holds the rows in use (the same tokens;\n"
         "                         default off)\n"
         "  --ngram-cache-mib N    with --ngram-ssd: the page cache in MiB (default 1024)\n"
+        "  --gdn16                keep the linear attention layers' state in 16 bits (bf16): 31.5 MB less per slot\n"
+        "                         and per snapshot, the text changes slightly (default off; on with --ultra,\n"
+        "                         --no-gdn16 keeps it off there)\n"
         "  Kernel forms of 2026-12-21, on by default and giving the same tokens as the forms before them; the switches\n"
         "  below go back to those, for a machine where a new kernel misbehaves (the start log's \"kernel forms\" line\n"
         "  says what runs; each also has an environment variable, which the option overrides):\n"
         "  --no-k8-tma            long prompts' 8-bit dense products on the tiles before the TMA-fed ones (reads\n"
         "                         ~1 %% slower; NIBBLER_K8_TMA=0; --k8-tma on)\n"
+        "  --no-sc5               the routed experts' block scales as loaded (8-bit) instead of 5-bit codes: the same\n"
+        "                         tokens, ~4 %% more expert bytes per round (NIBBLER_SC5=0; --sc5 on, the default)\n"
         "  --no-qfuse             long prompts' GDN scan and attention write 16-bit rows that a quantization pass\n"
         "                         reads back, instead of the 8-bit rows themselves (reads ~2 %% slower;\n"
         "                         NIBBLER_QFUSE=0; --qfuse on)\n"
@@ -235,6 +240,27 @@ void usage() {
         "  --no-pick-parts        writing beyond 256K tokens of context picks the attended groups in one block per\n"
         "                         row instead of several (~3-7 %% slower attention there; NIBBLER_PICK_PARTS=0;\n"
         "                         --pick-parts on)\n"
+        "  --block-verify         sampled requests (temperature > 0) check the drafted block as a whole instead of\n"
+        "                         token by token (block verification, Sun et al. 2024): the same distribution of\n"
+        "                         text, at least as many drafts kept on average (default off; --no-block-verify)\n"
+        "  --copy-corpus N        keep N MiB (1..4096; 0 off, the default; --no-copy-corpus) of what earlier requests\n"
+        "                         read new and wrote, and let later requests draft from it: a retried request or a\n"
+        "                         file written again in another conversation copies the earlier reply (the same\n"
+        "                         tokens; 64 MiB hold ~4M tokens). Requests then run faster when their text matches\n"
+        "                         another client's, a timing side channel between users: requests with a\n"
+        "                         cache_salt neither add to it nor read from it\n"
+        "  --ultra                Ultra mode: speed levers that change the written text a little (lossy; default\n"
+        "                         off, --no-ultra): greedy requests keep a drafted token that is among the model's\n"
+        "                         3 most likely with at least a tenth of the best one's probability (writing new\n"
+        "                         code +6 %% at one request, +11-13 %% at four and eight, 2026-12-22); never at end,\n"
+        "                         think or tool-call tokens. Sampled requests (temperature > 0) keep a drafted\n"
+        "                         token the exact test refused when it is among their 3 most likely with at least\n"
+        "                         a tenth of the best one's probability. Also turns on --gdn16.\n"
+        "                         The start log's \"ultra mode\" line says what runs\n"
+        "  --ultra-accept K,A     with --ultra: the lossy acceptance's top K (1..16) and probability ratio A (0..1];\n"
+        "                         0 turns it off (default 3,0.1)\n"
+        "  --ultra-accept-sampled K,A\n"
+        "                         with --ultra: the same for sampled requests (default 3,0.1; 0 off)\n"
         "  --build-info TEXT      /props build_info (\"basalt-compatible nibbler <version>\": llmtop reads /metrics then)\n"
         "  --late-system-as-user  system messages after the first become user turns (Basalt's choice)\n"
         "  --answer-room N        tokens of a thinking request's cap kept for the answer (-1 Basalt's rule, 0 off)\n"
@@ -293,12 +319,22 @@ int main(int argc, char** argv) {
     double prompt_slice_ms = -1;   // --prompt-slice-ms: -1 = the engine's default (0 or NIBBLER_PROMPT_SLICE_MS)
     bool ngram_ssd = false;
     int ngram_cache_mib = 1024;
+    int gdn16 = -1;             // --gdn16: 1 (bf16); -1 = NIBBLER_GDN16, else off
     // The kernel forms of 2026-12-21 (on by default, the same tokens): 1 the flag, 0 its --no- form, -1 the default
     int k8_tma = -1;            // --k8-tma, --no-k8-tma
+    int expert_sc5 = -1;        // --sc5, --no-sc5 (lever 66)
     int qfuse = -1;             // --qfuse, --no-qfuse
     int hc2_level = -1;         // --hc2-level 2|3
     int sel8 = -1;              // --sel8 v3|v1: 0 v3, 1 v1
     int pick_parts = -1;        // --pick-parts, --no-pick-parts
+    // Ultra mode (src/engine/README.md "Ultra mode"): the master switch; the tunings act only with it (-1: defaults)
+    bool ultra = false;
+    int ultra_k = -1;
+    double ultra_alpha = -1;
+    int ultra_sk = -1;
+    double ultra_salpha = -1;
+    bool block_verify = false;   // --block-verify, --no-block-verify (lever 67; exact, default off)
+    int copy_corpus_mib = 0;     // --copy-corpus N, --no-copy-corpus (lever 12; the same tokens, default off)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const bool has = i + 1 < argc;
@@ -343,9 +379,13 @@ int main(int argc, char** argv) {
         else if (a == "--snap-stride" && has) snap_stride = std::max(0, std::atoi(next().c_str()));
         else if (a == "--prompt-slice-ms" && has) prompt_slice_ms = std::clamp(std::atof(next().c_str()), 0.0, 60000.0);
         else if (a == "--ngram-ssd") ngram_ssd = true;
+        else if (a == "--gdn16") gdn16 = 1;
+        else if (a == "--no-gdn16") gdn16 = 0;
         else if (a == "--ngram-cache-mib" && has) ngram_cache_mib = std::atoi(next().c_str());
         else if (a == "--k8-tma") k8_tma = 1;
         else if (a == "--no-k8-tma") k8_tma = 0;
+        else if (a == "--sc5") expert_sc5 = 1;
+        else if (a == "--no-sc5") expert_sc5 = 0;
         else if (a == "--qfuse") qfuse = 1;
         else if (a == "--no-qfuse") qfuse = 0;
         else if (a == "--hc2-level" && has) {
@@ -366,6 +406,42 @@ int main(int argc, char** argv) {
         }
         else if (a == "--pick-parts") pick_parts = 1;
         else if (a == "--no-pick-parts") pick_parts = 0;
+        else if (a == "--block-verify") block_verify = true;
+        else if (a == "--no-block-verify") block_verify = false;
+        else if (a == "--copy-corpus" && has) {
+            const std::string v = next();
+            const bool digits = !v.empty() && v.size() <= 4 && v.find_first_not_of("0123456789") == std::string::npos;
+            copy_corpus_mib = digits ? std::atoi(v.c_str()) : -1;
+            if (copy_corpus_mib < 0 || copy_corpus_mib > 4096) {
+                std::fprintf(stderr, "nibbler: --copy-corpus takes MiB 0..4096 (0 off), not %s\n", v.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--no-copy-corpus") copy_corpus_mib = 0;
+        else if (a == "--ultra") ultra = true;
+        else if (a == "--no-ultra") ultra = false;
+        else if (a == "--ultra-accept" && has) {
+            const std::string v = next();
+            const size_t c = v.find(',');
+            ultra_k = std::atoi(v.c_str());
+            ultra_alpha = c == std::string::npos ? -1 : std::atof(v.c_str() + c + 1);
+            if (ultra_k < 0 || ultra_k > 16 || (ultra_k > 0 && c != std::string::npos && !(ultra_alpha > 0 && ultra_alpha <= 1))) {
+                std::fprintf(stderr, "nibbler: --ultra-accept takes K,A with K 0..16 and A in (0, 1], not %s\n", v.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--ultra-accept-sampled" && has) {
+            const std::string v = next();
+            const size_t c = v.find(',');
+            ultra_sk = std::atoi(v.c_str());
+            ultra_salpha = c == std::string::npos ? -1 : std::atof(v.c_str() + c + 1);
+            if (ultra_sk < 0 || ultra_sk > 16 ||
+                (ultra_sk > 0 && c != std::string::npos && !(ultra_salpha > 0 && ultra_salpha <= 1))) {
+                std::fprintf(stderr, "nibbler: --ultra-accept-sampled takes K,A with K 0..16 and A in (0, 1], not %s\n",
+                             v.c_str());
+                return 2;
+            }
+        }
         else if (a == "--build-info" && has) cfg.build_info = next();
         else if (a == "--late-system-as-user") cfg.late_system_as_user = true;
         else if (a == "--answer-room" && has) cfg.answer_room = std::atoi(next().c_str());
@@ -395,8 +471,13 @@ int main(int argc, char** argv) {
     (void)kv_gib, (void)prompt_chunk, (void)kv8, (void)prompt_r16, (void)prompt_hc2, (void)prompt_gdnc, (void)prompt_k4x2;
     (void)prompt_a16, (void)copy_wide, (void)host_cache_gib, (void)qsa_key16, (void)prompt_k8_min, (void)snap_stride;
     (void)tables_gpu, (void)snapshots, (void)prompt_slice_ms, (void)k8_tma, (void)qfuse, (void)hc2_level, (void)sel8;
-    (void)pick_parts;
+    (void)pick_parts, (void)ultra, (void)ultra_k, (void)ultra_alpha, (void)ultra_sk, (void)ultra_salpha;
+    (void)block_verify, (void)ngram_ssd, (void)gdn16, (void)copy_corpus_mib, (void)expert_sc5;
 #endif
+    if (!ultra && ultra_k >= 0)
+        std::fprintf(stderr, "nibbler: --ultra-accept acts only with --ultra (ignored)\n");
+    if (!ultra && ultra_sk >= 0)
+        std::fprintf(stderr, "nibbler: --ultra-accept-sampled acts only with --ultra (ignored)\n");
     if (no_w4) mf.w4_file.clear();   // --no-w4 wins: the start log names no side file
 
     // 4,194,304 pixels = 16,384 patch rows, the largest call the tower's workspace is sized and measured for.
@@ -443,11 +524,20 @@ int main(int argc, char** argv) {
         es.snapshots = snapshots;
         es.ngram_ssd = ngram_ssd;
         es.ngram_cache_mib = ngram_cache_mib;
+        es.gdn16 = gdn16;
         es.k8_tma = k8_tma;
+        es.expert_sc5 = expert_sc5;
         es.prompt_qfuse = qfuse;
         es.hc2_level = hc2_level;
         es.sel8 = sel8;
         es.pick_parts = pick_parts;
+        es.ultra = ultra;
+        es.ultra_accept_k = ultra_k;
+        es.ultra_accept_alpha = ultra_alpha;
+        es.ultra_accept_sampled_k = ultra_sk;
+        es.ultra_accept_sampled_alpha = ultra_salpha;
+        es.block_verify = block_verify;
+        es.copy_corpus_mib = copy_corpus_mib;
         return es;
     };
 #endif

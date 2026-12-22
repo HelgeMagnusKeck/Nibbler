@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <format>
+#include <string_view>
 
 namespace fp4::engine {
 namespace {
@@ -21,6 +23,28 @@ constexpr int kMinDraftRows = 3;       // rows left for drafts below which a rou
 // snap_stride: the fork point (4) is taken only this far past the restart point (a cut costs a ring commit and a
 // snapshot entry; a shorter rest is cheap to read again)
 constexpr int kForkMin = 1024;
+// The copy corpus (README "Copy corpus") takes at most this many of a request's new prompt tokens (a long first read
+// would push everything else out of the ring; the reply and the newest tool results are what a later request copies)
+constexpr size_t kCorpusPromptMax = 65536;
+
+int common_prefix(std::span<const int32_t> a, std::span<const int32_t> b) {
+    const size_t n = std::min(a.size(), b.size());
+    size_t i = 0;
+    while (i < n && a[i] == b[i]) ++i;
+    return static_cast<int>(i);
+}
+
+// The ids the cache matches for a request: its prompt, with media keys in the image and video cells (empty: text
+// only, the prompt itself)
+void keyed_ids(const BatchRequest& q, std::vector<int32_t>& out) {
+    out.clear();
+    if (q.media.empty()) return;
+    out.assign(q.prompt.begin(), q.prompt.end());
+    for (const MediaInput& m : q.media) {
+        const bool video = q.prompt[static_cast<size_t>(m.span.cell)] == kVideoPad;
+        for (int j = 0; j < span_rows(m.span); ++j) out[static_cast<size_t>(m.span.cell + j)] = media_key(video, m.key, j);
+    }
+}
 
 }  // namespace
 
@@ -80,6 +104,8 @@ struct Batch::Running {
     std::vector<const uint16_t*> rows;
     Clock::time_point added, read_start, decode_start;
     double queued_ms = 0, prompt_ms = -1, ttft_ms = -1;
+    int64_t wait_from = 0;          // Batch::read_total_ when it began waiting to read (next_read's ageing)
+    int64_t counted = 0;            // the tokens its read added to Batch::read_total_ (open_read)
     // From read_start to the last step that moved the position: /slots' read_ms, so that a reading speed taken from
     // its changes and prefill_done's always pairs tokens with the time they took (a chunk part moves neither).
     double read_ms = 0;
@@ -90,6 +116,9 @@ Batch::Batch(Core& core, ConvCache* cache, const BatchConfig& cfg) : core_(core)
     n = std::clamp(n, 1, kMaxWindowSlots);
     slots_.resize(static_cast<size_t>(n));
     if (cache_ && !cache_->enabled()) cache_ = nullptr;
+    if (cfg_.copy_corpus_mib > 0) corpus_ = std::make_unique<CopyCorpus>(static_cast<int64_t>(cfg_.copy_corpus_mib) << 20);
+    const char* e = std::getenv("NIBBLER_READ_ORDER");
+    read_fifo_ = e && std::string_view(e) == "fifo";
 }
 
 Batch::~Batch() = default;
@@ -146,8 +175,39 @@ void Batch::admit() {
         Running& r = *slots_[s];
         r.state = State::waiting;
         r.queued_ms = ms_since(r.added);
+        r.wait_from = read_total_;
         read_order_.push_back(static_cast<int>(s));
     }
+}
+
+// Lever 55 (read_order.h, README "Read order"): the waiting read with the fewest tokens left after the cache match it
+// would get now, aged by the tokens read for others since it began waiting. Each pick looks at the cache again, so a
+// request whose shared prefix another one just read (its sibling, the leader) ranks by its short rest then.
+int Batch::next_read() {
+    size_t k = 0;
+    if (!read_fifo_ && read_order_.size() > 1) {
+        read_wait_.clear();
+        std::vector<int32_t> keyed;
+        for (const int s : read_order_) {
+            const Running* r = slots_[static_cast<size_t>(s)].get();
+            if (!r) {   // gone: step() skips it
+                read_wait_.push_back({INT64_MIN, 0, 0});
+                continue;
+            }
+            const int P = static_cast<int>(r->req.prompt.size());
+            int restart = 0;
+            if (cache_ && r->req.cache) {
+                keyed_ids(r->req, keyed);
+                restart = cache_->restart_estimate(keyed.empty() ? std::span<const int32_t>(r->req.prompt) : keyed, P - 1,
+                                                   r->req.salt);
+            }
+            read_wait_.push_back({std::max(0, P - 1 - restart), read_total_ - r->wait_from, r->id});
+        }
+        k = pick_read(read_wait_);
+    }
+    const int s = read_order_[k];
+    read_order_.erase(read_order_.begin() + static_cast<std::ptrdiff_t>(k));
+    return s;
 }
 
 // The request's conversation: a cache match (A17) or a fresh slot, the snapshot points of its read, the Generator.
@@ -156,23 +216,17 @@ bool Batch::start_read(int s, std::string* error) {
     const std::span<const int32_t> ids = r.req.prompt;
     r.read_start = Clock::now();
     r.gen = std::make_unique<Generator>(core_, s);
+    // the copy corpus (README "Copy corpus"): not for requests with a cache_salt (it would let them time each other)
+    r.req.cfg.corpus = corpus_ && r.req.salt.empty() ? corpus_.get() : nullptr;
     std::string err;
     if (!r.gen->begin(ids, r.req.cfg, &err)) {
         complete(s, kDoneError, err);
         return true;
     }
     // images: the cache matches their cells by content key and row (design 4), the chunks read their rows
-    r.match.clear(), r.spans.clear(), r.rows.clear();
-    if (!r.req.media.empty()) {
-        r.match.assign(ids.begin(), ids.end());
-        for (const MediaInput& m : r.req.media) {
-            r.spans.push_back(m.span);
-            r.rows.push_back(m.rows);
-            const bool video = ids[static_cast<size_t>(m.span.cell)] == kVideoPad;
-            for (int j = 0; j < span_rows(m.span); ++j)
-                r.match[static_cast<size_t>(m.span.cell + j)] = media_key(video, m.key, j);
-        }
-    }
+    r.spans.clear(), r.rows.clear();
+    keyed_ids(r.req, r.match);
+    for (const MediaInput& m : r.req.media) r.spans.push_back(m.span), r.rows.push_back(m.rows);
     // host tier: copies back or out first, beside the rounds (prepare_read); none for cache_prompt false (open_read
     // bypasses the cache; make_room may still copy idle conversations out)
     if (cache_ && cache_->host_enabled() && r.req.cache) {
@@ -269,6 +323,18 @@ bool Batch::open_read(int s, std::string* error) {
         // about the same document) resumes right there
         const bool stride = cfg_.snap_stride > 0 && core_.prompt_chunk() > 0;
         if (stride && common - r.cached >= kForkMin) pts.push_back(common);
+        // (6) lever 55, the leader: where a request still waiting to read (same salt, text only) leaves this prompt,
+        // when that lies as far past the restart point: it reads after this one and resumes right there (next_read
+        // ranks it by its rest then); the same cut as (4)
+        if (stride) {
+            int sib = 0;
+            for (const int q : read_order_) {
+                const Running* o = slots_[static_cast<size_t>(q)].get();
+                if (!o || q == s || !o->req.cache || !o->req.media.empty() || o->req.salt != r.req.salt) continue;
+                sib = std::max(sib, std::min(common_prefix(mids, o->req.prompt), P - 1));
+            }
+            if (sib - r.cached >= kForkMin && sib != common) pts.push_back(sib);
+        }
         std::sort(pts.begin(), pts.end());
         int last = r.cached;
         for (int p : pts)
@@ -309,6 +375,8 @@ bool Batch::open_read(int s, std::string* error) {
     }
     r.state = State::reading;
     reading_ = s;
+    r.counted = std::max(0, P - 1 - core_.position(s));
+    read_total_ += r.counted;
     if (r.req.progress) r.req.progress(r.cached, P, r.cached);
     return true;
 }
@@ -584,8 +652,24 @@ void Batch::complete(int s, int finish, const std::string& error) {
         d.generated = r.gen->generated(), d.rounds = r.gen->rounds();
         d.drafts_offered = r.gen->drafts_offered(), d.drafts_accepted = r.gen->drafts_accepted();
         d.prediction_accepted = r.gen->prediction_accepted();
+        d.edit_accepted = r.gen->edit_accepted(), d.corpus_accepted = r.gen->corpus_accepted();
+        d.edit_learnt = r.gen->edit_learnt();
+    }
+    // The copy corpus takes what this request read new (the prompt past its cached part, at most kCorpusPromptMax
+    // tokens; nothing of a prompt with images, whose pads repeat thousands of times) and all it wrote, also when it
+    // was cancelled (a client that stops a reply and asks again is the retry the corpus is for). Not with a salt or
+    // cache_prompt false (which keep nothing), not after an error.
+    if (corpus_ && r.gen && r.req.salt.empty() && r.req.cache && finish != kDoneError && r.state == State::decoding) {
+        const std::span<const int32_t> seq = r.gen->sequence();
+        const size_t P = r.req.prompt.size();
+        size_t from = P;
+        if (r.req.media.empty()) from = std::max(static_cast<size_t>(r.cached), P > kCorpusPromptMax ? P - kCorpusPromptMax : 0);
+        from = std::min(from, seq.size());
+        corpus_->add(seq.subspan(from));
     }
     if (r.state == State::decoding) d.decode_ms = ms_since(r.decode_start);
+    if (reading_ == s && r.counted > 0)   // a read cut short: its unread rest was never read for anyone (next_read)
+        read_total_ -= std::min<int64_t>(r.counted, std::max(0, d.prompt_tokens - 1 - core_.position(s)));
     const bool mid = core_.prompt_slot() == s && core_.prompt_mid_chunk();
     if (core_.prompt_slot() == s) core_.prompt_abort();
     if (cache_ && r.conv >= 0) {
@@ -634,8 +718,7 @@ bool Batch::step(std::string* error) {
     admit();
     std::string err;
     while (reading_ < 0 && !read_order_.empty()) {
-        const int s = read_order_.front();
-        read_order_.pop_front();
+        const int s = next_read();
         if (!slots_[static_cast<size_t>(s)]) continue;
         if (!start_read(s, &err)) {
             fail_all(err);

@@ -47,6 +47,9 @@ inline constexpr int kMaxWide = 128;
 inline constexpr int kWideBucketCount = 2;
 inline constexpr int kWideBuckets[kWideBucketCount] = {64, 128};
 inline constexpr int kMaxStopIds = 16;      // request stop ids the device accept checks (besides the end tokens)
+// The GDN log (CoreOptions::gdn_log; README "GDN log"): its rows per slot, default and largest.
+inline constexpr int kGdnLogDefault = 16;
+inline constexpr int kGdnLogMax = 64;
 
 // DFlash 2 (design section 7): drafts per block, positions a block reads back (the ring keeps the last 2,047).
 inline constexpr int kDraftCount = 7;
@@ -196,6 +199,11 @@ struct CoreOptions {
     int k8_loop_rows = 64;          // prompt chunks up to this many rows run K8 as 32-row slices, above: tiles
     int gdn_gate = -1;              // GDN out_proj behind the scan (row gate, src/engine README): 1 on, 0 off,
                                     // -1: on unless NIBBLER_GDN_GATE=0. Speed only, the same bits.
+    int gdn_log = -1;               // the GDN log (src/engine README "GDN log", docs/LEVERS.md 57): a decode slot's kept
+                                    // rows go to a per-slot log of this many rows, replayed by its next windows, and S
+                                    // is stored only when the log is full (~1 round in 4 instead of every round; 1-row
+                                    // decode rounds no longer run in place). 0 off, 2..kGdnLogMax the rows, -1:
+                                    // NIBBLER_GDN_LOG, else kGdnLogDefault. Same bits; 30 x rows x 24,832 B per slot
     int prompt_k8 = -1;             // with dense_w4: the dense_w4 matrices that were K8 keep their K8 form too, and
                                     // prompt chunks run it (dense_a8, the int8 rate) while windows run NVFP4. 1 on,
                                     // 0 off (A1 exact), -1: on unless NIBBLER_PROMPT_K8=0. NOT bit-identical between
@@ -243,6 +251,16 @@ struct CoreOptions {
                                     // NIBBLER_SEL8 (v1, old), else v3
     int pick_parts = -1;            // pick's partitioned pass in deep decode windows (qsa::set_pick_parts): 1 the
                                     // default policy, 0 off (before lever 32), -1: NIBBLER_PICK_PARTS, else the policy
+    int expert_sc5 = -1;            // the routed experts' block scales as 5-bit codes (docs/LEVERS.md 66; src/kern/moe
+                                    // README "Scale codes"): the same bits, ~4 % fewer expert bytes per read; 1 on,
+                                    // 0 off (the E4M3 scales as loaded), -1: on unless NIBBLER_SC5=0
+    // Ultra mode (README "Ultra mode", the server's --ultra): lossy speed levers, all 0 = off (the bits of master).
+    int ultra_accept_k = 0;         // lossy acceptance (kernels.h AcceptArgs::relax_k): greedy rows keep a refused draft
+    double ultra_accept_alpha = 0;  // among their top k whose probability is >= alpha times the best's (0 < alpha <= 1)
+    int ultra_accept_sampled_k = 0;         // lossy acceptance of sampled rows (AcceptArgs::relax_s_k, U2): a draft the
+    double ultra_accept_sampled_alpha = 0;  // exact test refused is kept among the row's top k with p >= alpha x the best's
+    bool block_verify = false;      // block verification of sampled drafts (kernels.h AcceptArgs::block_verify, README
+                                    // "Block verification (lever 67)"): exact; greedy rows unchanged
     int wide = -1;                  // wide copy rounds (kMaxWide): the most rows of a one-slot decode window, 0 (off),
                                     // 64 or 128; -1: NIBBLER_COPY_WIDE=<rows> (0, 64, 128), else 0. Needs the chunk
                                     // path (prompt_chunk > 0). On: +~0.6 GB device memory (row buffers, GDN staging,
@@ -267,6 +285,11 @@ struct CoreOptions {
     // gather. The same bytes reach the GPU, so the results are bit-identical. Off: the table is pinned as before.
     bool ngram_ssd = false;
     int ngram_cache_mib = 1024;     // the page cache, 64..65536 MiB (plain host memory, not pinned)
+    // 16-bit GDN state (Ultra mode, docs/LEVERS.md U10; src/engine/README "16-bit GDN state"): S of the 30 linear
+    // attention layers kept in 16 bits in the slots, the snapshots and the staging (the step still runs in f32):
+    // -31.5 MB per slot and per snapshot. Lossy (S is rounded once per store). 1 bf16, 2 f16, 0 off, -1:
+    // NIBBLER_GDN16 (1 / b bf16, h f16), else off
+    int gdn16 = -1;
 };
 
 // A conversation's non-positional state saved from a slot (design A17): GDN states + conv history, QSA TAIL, the
@@ -334,7 +357,13 @@ struct WindowIn {
                                              // kSpecDraw: the drafter block draws this slot's next drafts from its
                                              // distribution q; kSpecAccept: tokens[1..] are the drafts of the slot's
                                              // last kSpecDraw block (a prefix of them), accepted by the rule
+    // Masked rows (README "Call names", a forced tool call's name; decode, Core::masks(), windows of <= kMaxWindow
+    // rows): empty, or one list per row, the chain's rows then the leaves; a non-empty list (at most kMaxMaskIds ids)
+    // restricts the row's head to those ids, so its choice, top-k and logprobs are those of the distribution
+    // renormalised over them. Rows with an empty list are unchanged.
+    std::span<const std::span<const int32_t>> allow;
 };
+inline constexpr int kMaxMaskIds = 2048;   // = kern::kHead2MaxCand
 inline constexpr int kSpecDraw = 1, kSpecAccept = 2;
 inline constexpr int kMaxLeaves = 2;
 
@@ -477,6 +506,7 @@ public:
     bool prompt(int slot, std::span<const int32_t> tokens, const std::function<bool(int)>& progress, std::string* error,
                 int nv4 = -1);
     bool has_drafter() const;
+    bool masks() const;          // WindowIn::allow works: the stage-2 head is in effect (CoreOptions::stage2 kStageHead)
     int leaf_capacity() const;   // leaves (draft tree) one window may hold in all slots together; 0 = no tree
     int wide_rows() const;       // CoreOptions::wide in effect: rows a one-slot decode window may hold (0: kMaxWindow)
     int prompt_chunk() const;   // 0: no chunk path

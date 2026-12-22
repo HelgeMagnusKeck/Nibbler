@@ -170,5 +170,6 @@ void test_cache_salt(const text::Tokenizer& tok);
 void test_cache_prompt(const text::Tokenizer& tok);
 void test_cache_divergence(const text::Tokenizer& tok);
 void test_prediction(const text::Tokenizer& tok);
+void test_toolmask(const text::Tokenizer& tok);
 
 }  // namespace fp4::server::test

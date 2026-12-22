@@ -21,6 +21,8 @@ inline constexpr int kMoeLogitsLd = 264;   // router row: 256 expert logits, the
 // order; down in fragment order. Experts are contiguous: expert e at base + e * these.
 inline constexpr size_t kMoeGuCodeBytes = 1024ull * 2048 / 2, kMoeGuScaleBytes = 1024ull * 2048 / 16;
 inline constexpr size_t kMoeDnCodeBytes = 2048ull * 512 / 2, kMoeDnScaleBytes = 2048ull * 512 / 16;
+// The same scales as sc5 codes (MoeLayer::sc5; src/kern/prod/sc5.h): 64 tiles of 1,296 bytes, 128 of 336.
+inline constexpr size_t kMoeGuSc5Bytes = 64ull * (16 + 8 * 128 + 4 * 64), kMoeDnSc5Bytes = 128ull * (16 + 2 * 128 + 64);
 
 // One layer's weights on the device.
 struct MoeLayer {
@@ -80,6 +82,13 @@ struct MoeLayer {
     // sx, sh: the layer's input_scale of gate/up and of down (one value for all 256 experts, S04 3.4).
     int a4 = 0;
     float sx = 0.f, sh = 0.f;
+    // Scale codes (lever 66, README "Scale codes"): with sc5 set, gu_scales / dn_scales hold the routed experts' block
+    // scales as sc5 codes (256 x kMoeGuSc5Bytes / kMoeDnSc5Bytes, the K3 tiles' bytes coded in place) and gu_ovf /
+    // dn_ovf the escaped tiles' K3 bytes (sc5_encode's idx order, per matrix of the layer). Every kernel decodes the
+    // stored scale bytes exactly: the same bits as the K3 scales, 4 % fewer expert bytes per read.
+    int sc5 = 0;
+    const void* gu_ovf = nullptr;
+    const void* dn_ovf = nullptr;
 };
 // Bytes of one activation row in the k4x2 form (MoeLayer::a4): K code bytes (per 64-value step 64 bytes, lane t's 16
 // at 16 t: term 0 values 8t..8t+7 and 32+8t..39+8t, then term 1 the same; nibble i = value 8t+i), then K / 8 bytes of

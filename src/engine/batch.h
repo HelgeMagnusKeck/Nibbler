@@ -1,6 +1,7 @@
 // batch.h - several requests at once on the Core's slots (design A18, D8, A17; milestone M6): requests wait in a
 // queue for a free slot; a request's prompt is matched against the conversation cache (cache.h) and only the rest is
-// read; prompt reads run one at a time, in chunk parts interleaved with the decode rounds of the other slots; every
+// read; prompt reads run one at a time, the shortest rest first (read_order.h), in chunk parts interleaved with the
+// decode rounds of the other slots; every
 // decode round puts the rows of all decoding slots (anchor + drafts each) into one window, so one weight stream
 // serves them all, with the drafter block for every slot that wants DFlash drafts. The rows are shared out by the
 // rule of design A13 across the slots. Cancellation per request between rounds. Used by the Engine (engine.cpp) and
@@ -17,9 +18,11 @@
 
 #include "src/engine/cache.h"
 #include "src/engine/core.h"
+#include "src/engine/corpus.h"
 #include "src/engine/generate.h"
 #include "src/engine/mrope.h"
 #include "src/engine/policy.h"
+#include "src/engine/read_order.h"
 
 namespace fp4::server {
 class RouteLog;
@@ -50,6 +53,9 @@ struct BatchConfig {
                                     // chunks, at the chunk ends the read has anyway) and one where the prompt leaves
                                     // the longest cached prefix (kForkMin or more past the restart point), so a new
                                     // question about the same long document resumes near its end instead of re-reading it
+    int copy_corpus_mib = 0;        // > 0 (docs/LEVERS.md 12, off by default; README "Copy corpus"): a ring of this many
+                                    // MiB (tokens and index) of what earlier requests read new and wrote, from which
+                                    // later requests' lookup drafts copy (corpus.h); requests with a salt stay out
 };
 
 inline constexpr int kDoneCancelled = -1, kDoneError = -2;
@@ -61,6 +67,9 @@ struct BatchDone {
     int prompt_tokens = 0, cached = 0, generated = 0, rounds = 0;
     int64_t drafts_offered = 0, drafts_accepted = 0;
     int64_t prediction_accepted = 0;   // of drafts_accepted: from GenConfig::prediction (Generator::prediction_accepted)
+    int64_t edit_accepted = 0;         // ... in rounds that drafted from edit copy's proposals (Generator::edit_accepted)
+    int64_t corpus_accepted = 0;       // ... from the copy corpus (Generator::corpus_accepted)
+    int64_t edit_learnt = 0;           // replacements edit copy learnt (Generator::edit_learnt)
     double queued_ms = 0, prompt_ms = 0, decode_ms = 0, ttft_ms = -1;   // ttft: from add() to the first tokens
     CacheDivergence divergence;        // lever 47: ConvCache::find's report (ideal -1: none)
 };
@@ -127,6 +136,7 @@ public:
     SlotView view(int slot) const;
     int slots() const { return static_cast<int>(slots_.size()); }
     uint64_t rounds() const { return rounds_; }
+    const CopyCorpus* corpus() const { return corpus_.get(); }
     double last_round_ms() const { return last_round_ms_; }
     int last_round_rows() const { return last_round_rows_; }
 
@@ -139,6 +149,7 @@ private:
     bool prompt_slice(bool alone, std::string* error);
     bool read_piece(Running& r, bool alone, std::string* error);
     bool decode_round(std::string* error);
+    int next_read();
     void complete(int s, int finish, const std::string& error);
     void fail_all(const std::string& error);
 
@@ -147,7 +158,10 @@ private:
     BatchConfig cfg_;
     std::deque<std::unique_ptr<Running>> queue_;
     std::vector<std::unique_ptr<Running>> slots_;
-    std::deque<int> read_order_;    // slots waiting to read, in admission order
+    std::deque<int> read_order_;    // slots waiting to read, in admission order (next_read picks from it)
+    std::vector<ReadWait> read_wait_;   // next_read's ranks, kept to allocate nothing per pick
+    int64_t read_total_ = 0;        // prompt tokens read since the start (lever 55: the waiting reads' ageing)
+    bool read_fifo_ = false;        // NIBBLER_READ_ORDER=fifo: reads in admission order, as before lever 55
     int reading_ = -1;              // the slot whose prompt is being read
     bool last_was_decode_ = false;
     RoundCost cost_;                // T(R) of multi-slot rounds
@@ -155,6 +169,7 @@ private:
     double last_round_ms_ = 0;
     int last_round_rows_ = 0;
     server::RouteLog* routes_ = nullptr;
+    std::unique_ptr<CopyCorpus> corpus_;   // BatchConfig::copy_corpus_mib (null: off)
 };
 
 }  // namespace fp4::engine

@@ -38,7 +38,9 @@ distance is the same or smaller (below); states saved by the old kernels continu
 - Staging per row per layer: 57,600 B (kn 8,192 + v 16,384 + dec/beta 256 + m 32,768). Design A9 budgets 57,472.
 - `Slot {row0, nrows, state, flags, keep, nleaf, take}`: rows of a slot are consecutive window rows; `nrows = 0` =
   idle; `kInPlace` = the window commits all its rows itself (1-row slot, prompt chunk); `keep` for the commit;
-  `nleaf`, `take`: the draft tree (Leaves, below). `nleaf = 0, take = 0` is the old behaviour.
+  `nleaf`, `take`: the draft tree (Leaves, below). `nleaf = 0, take = 0` is the old behaviour. Since 2026-12-22 also
+  `buf, pkeep, prow0, palt` (Lazy commit), `snap` (chunk snapshot) and `nlog, lput` ("Log" below): 64 bytes.
+- `Layer::log`, `log_stride` (optional, window mode): the slots' logs, a row of 24,832 B (`kLogFloats`) per layer.
 
 ## What the engine must know
 
@@ -86,12 +88,69 @@ over S twice (the window reads it, replays the previous round's kept rows and wr
   end, after the wait (prep of this launch has read hist), hist <- the last three of (hist, pending m, and for an
   in-place slot its own m). A slot with `nrows = 0, pkeep > 0` only commits: a flush entry.
 - `flags` of a window slot is read before the wait now (host-written in the engine).
+- The log ("Log" below): `nlog`, `lput` are host-written and read before the wait; log rows are read and appended
+  before the wait too (no kernel of the launch reads the rows it appends). With `lput` the host keeps `nlog + pkeep`
+  within the log's rows.
 - Bits: the replay is the commit's step on the same staged rows in the same order, so S and hist equal the commit's
   (`kern_gdn_tests check` section 7: window pairs with every kind of pending set, in place, flush entries, a taken leaf,
   two slots).
 - The engine's side (src/engine README "Lazy GDN commit"): the buffers alternate per window; slots with pending rows
   that are not in a window get a flush entry in it; a flush graph (30 windows on flush entries) before anything reads
   the state directly.
+
+## Log (docs/LEVERS.md 57, 2026-12-22, branch pr-l57)
+
+With the lazy commit a drafted round still passes over S twice: the window loads it, replays the previous round's
+kept rows and stores it again. The log saves most of the stores. The kept rows of a few rounds stay in a per-slot log
+(`Layer::log`, rows of kn, v, dec and beta at the staged row's offsets, no m), and the state block keeps S from before
+them. Each window replays the log rows and then the pending rows, all before `griddepcontrol.wait`. With
+`Slot::lput = 1` it then copies the pending rows into the log behind the others (log row i = replay row i) and does
+not store S. With `lput = 0` it stores S as before and the log is empty afterwards. The host decides: lput while
+`nlog + pkeep` < the log's rows (src/engine README "GDN log"). hist is shifted at once, as before (the pending rows'
+m), so a log row never needs its m and prep is unchanged.
+- Bits: a replayed log row is the same `step<false>` (+ `round_s` for 16-bit S) on the same staged values as the
+  replay of a pending row, so S after the replay is the state the old lazy window stored. The stored S at a log
+  boundary is the state the old path stored at that row. So the bits are those of single-row decoding, with f32 and
+  with 16-bit S.
+- The producers load replay row i from the log (i < nlog) or the pending buffer, in mixed tiles. With lput the
+  producer warps write the rows they just loaded: kn by the even value head of a key head pair (the odd head has the
+  same bits), v and dec / beta by every head. That is 24.8 KB per row and layer, against 2.2 MB for a store of S and
+  hist.
+- `nrows = 0` entries work as before (a flush): `nlog > 0` alone also flushes. Chunks and commit ignore the log, so
+  the engine folds it into S before a chunk (`flush`).
+- Test (`kern_gdn_tests check` section 8, 30 runs and 325 windows per layer): runs of drafted windows (W 1..17, keeps
+  0..W, rejected rows, in-place and non-in-place one-row rounds, cancelled windows) with Tl 1, 4, 8, 16, 33 and 48 log
+  rows. Every row equals single-row decoding. After each append the state block holds S of the last store and the
+  current hist; after each store and each in-place row it holds the single-step state. The flush entries at the end,
+  with and without pending rows, also give the single-step state. Also covered: a taken leaf through the log, two
+  slots (one a flush entry appending to its log), and 16-bit S (bf16) against its own single-row run. 2,720 checks
+  per layer, all passed.
+
+Timing (`kern_gdn_tests log`: decode rounds of prep + window, 30 layers, the steady cycle of buffer parity and log
+fill as one graph per round; each round keeps K rows per slot; us per layer and round; Tl 0 = no log, which is today's
+lazy commit, and its 1-row rounds run in place):
+
+| slots x rows, keep | Tl 0 | Tl 8 | Tl 16 | Tl 24 | Tl 32 | stores per round at 16 | rows replayed per round at 16 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 x 1, 1 | 18.70 | 11.12 | 10.86 | 11.39 | 12.15 | 0.06 | 8.5 |
+| 1 x 6, 4 | 22.74 | 21.02 | 20.28 | 20.90 | 21.36 | 0.25 | 10.0 |
+| 1 x 8, 6 | 24.78 | 23.00 | 23.04 | 23.19 | 24.71 | 0.33 | 12.0 |
+| 4 x 1, 1 | 72.24 | 43.33 | 42.78 | 45.54 | 48.13 | 0.06 | 8.5 |
+| 4 x 4, 3 | 84.98 | 62.87 | 61.03 | 63.64 | 68.57 | 0.17 | 10.5 |
+| 8 x 1, 1 | 148.18 | 87.23 | 91.21 | 98.43 | 107.42 | 0.06 | 8.5 |
+| 8 x 4, 3 | 181.96 | 141.13 | 142.72 | 147.34 | 163.12 | 0.17 | 10.5 |
+
+So the stores were the cost: replaying 10 rows instead of 3-4 costs far less than storing 2.2 MB per slot and layer
+(at 1 slot x 1 row, the in-place store after the row was on the critical path: -42 %). 16 rows is the best or close
+to it everywhere (Tl 8 is 1-4 % better at 8 slots), so the engine uses 16. These rounds have no products around the
+scan; how much of it a served round sees is in src/engine README "GDN log". A second run 25 minutes later
+(`kern_gdn_tests speed`) gave Tl 0 / 16: 1 x 1 19.10 / 11.12, 8 x 1 146.02 / 87.78, 8 x 4 177.05 / 134.84.
+
+Not done: the lever's other half, "decode, a draft of 8 and a 4,096-row chunk give the same bits" with gdnc. The
+chunked form `chunk_wy` is not bit-identical to the serial step, and a read with it already differs from decoding
+(`prompt_gdnc` is a deliberate exception to A1). Equal bits would need the decode windows to run the WY arithmetic too,
+on runs aligned to positions mod 16. That changes every decoded token's bits against master, so it is not exact in
+the sense the identity tests use. Not built.
 
 ## Leaves (the draft tree, M9)
 
@@ -304,7 +363,7 @@ after the conv, but an NVFP4 in_proj CTA owns only a slice of them, and the gate
 of prep into the scan was measured on 2026-12-09 (`prep_window`, docs/research/decode-round-profile.md): -14 us per
 round at 1 request, slower with more slots, dropped.
 
-### Wide decode windows: the scan's share, no exact faster form built (2026-12-17)
+### Wide decode windows: the scan's share, no exact faster form (2026-12-17; the column split measured 2026-12-22)
 
 The engine's wide copy rounds (src/engine README "Wide copy rounds") run `prep` + `window` on 64 or 128 rows. The GDN
 family of such a round (`engine_wide_tests profile approx`, serving stage set; scan only and products only measured by
@@ -324,8 +383,52 @@ for decode windows, where wide and narrow rounds must give the same tokens. The 
 column split ("Value columns over more CTAs" above): columns are independent in the step, so 32 heads x 3 column
 slices (96 CTAs, 2 per SM) would use all 48 SMs and could take the scan from ~3.8 to ~2.6 ms at 128 rows (~2 % of the
 round), at the cost of a second kernel layout (the norm needs the whole head: a cluster exchange) and smaller CTAs.
-Not built; the engine instead sends 64-row K8 products to the int8 tiles (products 6.97 -> ~5.0 ms at 64 rows,
-src/engine).
+Not built then; the engine instead sends 64-row K8 products to the int8 tiles (products 6.97 -> ~5.0 ms at 64 rows,
+src/engine). Built and measured on 2026-12-22: slower, dropped (next section).
+
+### Value columns over three CTAs in wide windows: built, exact, slower; dropped (2026-12-22, lever 13, branch pr-l13)
+
+The split of the section above, built for the window kernel (`Layer::split`, used only in wide rounds): a cluster of 3
+CTAs per value head, rank c with consumer warps 3c .. 3c + 2 of the 8 (rank 2's third idle; each warp its 16 columns,
+the step unchanged) and 3 producer warps (6 warps per CTA, so two CTAs per SM keep 168 registers: with 4 producer
+warps ptxas allowed 128 and spilled 800 loads in the step). Every rank loaded the whole rows; rank 0 alone loaded z,
+appended the log and shifted hist, and normed each output row with the other ranks' o read through DSMEM (two
+mbarriers per stage: "o ready" in rank 0, "o read" in ranks 1 and 2). The stage barriers took immediate ids: an id
+computed in a register reserves all 16 named barriers and allows one CTA per SM (above). It was exact: `kern_gdn_tests
+check` with every window in the split form passed all 5,440 checks (W 1..32, five slots, the lazy commit, the log with
+16-bit S, leaves, two slots). No code is kept (the patch went with the lever's report).
+
+`kern_gdn_tests wide` (30 layers, us per layer and round; one slot of N rows replaying the previous round's K kept
+rows; split off / on alternating in one process, medians of 3-5 runs):
+
+| N, K | prep + window: one CTA | split | window alone: one CTA | split |
+| --- | ---: | ---: | ---: | ---: |
+| 32, 32 | 56.0 | 76.4 (+36 %) | 36.9 | 46.4 (+26 %) |
+| 64, 64 | 101.0 | 144.6 (+43 %) | 64.7 | 78.3 (+21 %) |
+| 128, 0 | 145.9 | 199.2 (+37 %) | 82.5 | 110.5 (+34 %) |
+| 128, 128 | 197.8 | 271.6 (+37 %) | 114.1 | 144.2 (+26 %) |
+
+In the engine (`engine_wide_tests profile approx`, the serving stage set with Key16, the NVIDIA checkpoint, a switch
+in `record` for wide rounds, runs off, on, off, on, off): GDN family at 128 rows 10.43-10.44 ms one CTA, 12.10-12.14
+ms split (+1.7 ms); the whole 128-row window 61.3-62.4 / 63.0-64.1 ms; at 64 rows GDN 7.23-7.27 / 8.21 ms.
+
+Why: the step is partly issue-bound per scheduler, not per SM. One split CTA alone on an SM (extra shared memory, so
+96 CTAs run in two waves) steps 128 rows in ~63 us against the 8-warp CTA's ~84 us: one consumer warp per scheduler
+instead of two is ~25 % faster per row. But two CTAs on an SM put 6 consumer warps on 4 schedulers, so at least two
+schedulers carry two again, together with the producers of both CTAs (6 producer warps per SM instead of 4); every
+CTA has a warp there, and a head runs at the pace of its slowest rank (the norm couples them at every tile). So no CTA
+steps faster than today, and the extra producer warps and the coupling make it slower. No split shape escapes this:
+256 consumer warps on 192 schedulers leave 64 schedulers with two, and one CTA per SM means two waves (+50 % window
+alone). The window also takes every SM now, so prep's last wave and the window's start compete (prep + window loses
+more than the window alone). Lighter warps (2 columns per lane, 3 half-warps per scheduler) would at best take ~1/4
+off the consumers' part, with less operand reuse per FMA; not tried.
+
+What does cost in a wide round besides the steps: `prep`. At 128 rows it takes 41.7 us per layer alone (1,024 CTAs,
+3.6 waves), and it adds 63-67 us per layer to prep + window (148.5 against 81.7 window alone, K 0), ~1.9 ms per
+128-row round: a window CTA (384 threads x 168 registers, a whole SM) can start on an SM only once every prep CTA there
+has left, so its S load and its replay of the pending rows, both before `griddepcontrol.wait`, cannot hide prep. A
+quick try (prep looping over rows in 16-64 CTA rows, same per-row code) was inconclusive: the loop itself made the
+row-per-CTA form slower (41 -> 61 us), so the comparison says nothing about the original; not pursued here.
 
 ### Decode prep: the history taps before the wait (2026-12-21, lever 6, branch pr-lv6)
 
@@ -338,6 +441,83 @@ In the round (CUPTI trace, src/engine README "Zero-byte kernels: shorter chains"
 and the scan rose 342 -> 486: at 1 slot both run at the byte floor (in_proj 14.2 MB + S 2.1 MB = 67.6 us per layer
 against 68.5), so the scan's S load absorbs most of it. A B C C B A with and without this change: 0.1-0.4 % of the
 round at 1 slot, -0.4 % (all lever 6 changes) also at 4 slots; kept.
+
+## 16-bit state (`Layer::s16`, Ultra mode lever U10, 2026-12-22)
+
+S can be stored as bf16 (`kS16Bf16`) or f16 (`kS16F16`): the first `kStateS / 2` floats of a state block hold
+`S16[h][i][j]`, and the f32 hist follows (`state_floats(s16)`, `hist_offset(s16)`). The same layout is used for
+`Layer::snap`. The step stays f32. The window, commit and serial chunk kernels round S in their registers after every
+row (`round_s`), so a row's bits stay independent of W, k, the window position and chunk cuts, as in f32. `wy_kernel`
+rounds at every 16-row run end. With `s16 = 0` nothing changes (`kern_gdn_tests` 4,160 checks). Engine side,
+measurements and verdict: src/engine README "16-bit GDN state".
+
+## The scan writes the out_proj input in decode windows (Ultra lever U11, 2026-12-22): dropped, no gain
+
+The Nibbler-Ultra fork (78387d2) let the window scan write out_proj's 16-bit input rows itself, as `f16(bf16(r))` into
+Z16 (`Layer::out16`, `out16_h`). That replaced `round_z` / `prod_round_rows_bh`, 30 kernels per round. The fork's
+out_proj was NVFP4 (dense_w4). On master the default skip list (`kW4DefaultSkip`) keeps gdn_out in K8 with W8A8
+activations. There `round_z` is already skipped (the quantization reads the f32 r), so the ported change never acts
+in the served set.
+
+The served-set equivalent was built and measured: the window scan writes out_proj's int8 group codes and scales into
+Q8 / QS (`store_q8`, the `prompt_qfuse` path of the chunks, enabled for `kWindowMode`). The engine then calls `prod8g` /
+`prod8g_rows` directly instead of `prod8g_quantize` + `prod8g`, which is 30 kernels fewer per round.
+- Bits: exact. `nibbler-run --fingerprint` over 400 drafted tokens of a C++ prompt gave the same state (GDN, KV, PLE
+  ring, DFlash ring) with and without it. `forward_tests drafted m5` passed 4 checks, golden 439/439, served set.
+- Speed: `batch_probe rounds 60 slots=1,4 w=1,8,16`, A B B A (A = without), ms per round: 1 x 1 10.08 / 10.03 /
+  10.03 / 10.02, 1 x 8 17.55 / 17.67 / 17.53 / 17.51, 4 x 1 16.35 / 16.37 / 16.19 / 16.22, 4 x 8 36.31 / 37.60 /
+  34.53 / 35.36. That is no difference: under PDL the quantization kernels mostly overlap with the scan's tail.
+
+Verdict: dropped. It is exact, but gains nothing measurable. Not kept as a switch either, because a lossless change
+needs none. If gdn_out ever goes to NVFP4 (lever 53), the fork's one line in `convert_stage2`
+(`g.L.out16 = Z16, ld_out16 = kValue, out16_h = true`, with `round_z` skipped) applies unchanged. It is the GDN twin of
+the attention merge's `a.L.out16`.
+
+## U24: prep in one wave at 32 rows (2026-12-22, docs/LEVERS.md U24)
+
+The question was which serial "zero-byte" chains of a decode round could still be shortened, with the output bits
+unchanged. It was measured with lab/ktrace (CUPTI; nsys 2026.5.2 still crashes every CUDA program on this machine,
+even gpu_basics) and with bound probes (src/gpu/probe.h, `batch_probe rounds ... probes=skip:<kernel>`, served stage
+set, nvidia checkpoint, A B B A A B B A inside one process).
+
+| X skipped (its boundary kept) | 1 slot x 4 rows | 8 slots x 4 rows |
+| --- | ---: | ---: |
+| GDN prep | +0.7 % | **+2.2 %** (A 29.40-29.48 ms, B 28.78-28.85) |
+| QSA merge | -0.4 % (nothing) | noisy |
+| drafter attn_tc + attn_merge | +0.5 % | noisy |
+| QSA pick + bound16 | +0.1 % (1 x 6: +0.8 %) | noisy |
+
+At 1 slot the chains have little left to give, as lever 6 found: they sit beside byte-bound work under PDL. At 32K
+context the QSA chain grows (per layer at ~6 rows: bound16 16, pick 18, attend 52, merge 18 us in the trace), but in
+isolation (`kern_qsa_tests tdecode 32768 6`) merge takes 4.3 us and bound16 7.3. So in the engine their extra time is
+the o_proj weight stream and the cold group keys, not their own chains. attend is byte-bound (the selected cells).
+
+At 8 slots prep shows a real cost, and the trace says why. With 48 registers, 5 prep CTAs fit on an SM, so at 32 rows
+(grid 8 x 32 = 256 CTAs, 240 slots) the last 16 CTAs ran as a second wave. The window grid launches only once every
+prep CTA has started. So the window started at +1.7 us after in_proj's end (at 1 slot: -4.4 us), and its first wave
+began loading S late. `__launch_bounds__(256, 6)` gives 40 registers (no spills, no local memory), and 256 CTAs then
+fit in one wave. The code is the same, so the bits are the same.
+
+| per GDN layer, 8 at once (ktrace `batch_probe same 8`, 2,130 layer instances, medians; A = 48 regs, B = 40) | A | B | B | A |
+| --- | ---: | ---: | ---: | ---: |
+| prep end after in_proj's end (us) | 15.2 | 11.6 | 11.3 | 15.3 |
+| window start (us) | +1.8 | +0.1 | +0.1 | +1.7 |
+| window end (us) | 175.6 | 172.5 | 168.7 | 171.6 |
+
+So the window ends about 3-4 us sooner per layer, about 0.1 ms per round at 8 at once (~0.3 %). The traced round
+spans (34.96 / 33.01 / 31.85 / 32.57 ms) drift too much with heat and the other GPU jobs to give a round number.
+`kern_gdn_tests speed` (A B B A, us per layer): only the 256-CTA shape moves. 1 slot x 32 rows window + prep 39.35 /
+38.02 / 38.07 / 39.55. Every other shape (1 x 1..16, 4 x 1, 4 x 4) is within +-0.5 %. Below 31 rows the grid already
+fit in one wave, so 1-4 at once are unchanged.
+
+Identity (RadixArk checkpoint), all passed: `kern_gdn_tests check` 4,062, `forward_tests golden` 3, `parallel identity`
+22, `drafted code` 1, `cache identity` 43, `window short` 13,238, `engine_wide_tests single` 22; with NIBBLER_GDN16=1
+`drafted m5` 4 and `parallel identity` 22.
+
+Not done (measured, no gain worth the risk): the drafter's attn_merge loads all chunks' o up front (~2 us per layer,
+but 3 -> 1 CTA per SM at 8 slots); a last-CTA or spin-wait merge in QSA attend / drafter attn_tc (saves only the
+~1 us boundary; at 32K merge's engine time is o_proj's prefetch); pick across a cluster (exact but a large rework for
+<= 0.8 %).
 
 ## Exactness of the prompt path (design A2, A16, section 16)
 

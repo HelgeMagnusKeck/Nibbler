@@ -4,6 +4,9 @@
 # then writes the systemd user service. Rerun it to repair or update: files that are already right are kept.
 # The Linux twin of install.ps1: the same layout, the same settings.json, the same models.json.
 # Needs bash, curl, sha256sum and python3 (standard library only); nothing is installed system-wide, no sudo.
+# A file is right when its sha256 is the one models.json pins or one of its "sha256Also" (another known version of
+# the same file); downloads always fetch the pinned one. A file is replaced only by one that is complete and checked:
+# it comes as <file>.part and is renamed over the old file, so a failed download leaves the old file as it was.
 #   ./install.sh                           to ~/.local/share/nibbler, the model files from Hugging Face (45 GB)
 #   ./install.sh --target /data/nibbler    another folder
 #   ./install.sh --source /mnt/usb [--link]  model files from a folder (found by file name, also behind symbolic
@@ -12,10 +15,13 @@
 #   ./install.sh --model-dir /data/qwen4   the model folder: keep the checkpoint (43.7 GB of the 45) in this folder
 #                                          instead of the install folder. Files already there are used where they are
 #                                          (checked by sha256), missing ones are fetched into it, and a copy in the
-#                                          install folder is removed. Nothing else in the folder is ever deleted. Kept
+#                                          install folder is removed. A file there that is not right is left as it
+#                                          is: it is named, and the install ends incomplete (exit 1). Nothing else in
+#                                          the folder is ever deleted. Kept
 #                                          in settings.json ("modelDir"), so a rerun keeps it; --no-model-dir puts the
 #                                          checkpoint back in the install folder (taken from the model folder, whose
 #                                          files stay)
+#   ./install.sh --replace-model-files     replace a wrong file in the model folder too (as in the install folder)
 #   The checkpoint is NVIDIA's (models.json "checkpoints"). RadixArk's, which earlier versions could install (11
 #   shards, model-000NN-of-00011.safetensors), is no longer supported: in the install folder NVIDIA's is fetched in
 #   its place (asked first; --unattended takes yes) and RadixArk's files go once NVIDIA's are all there; a model folder
@@ -130,7 +136,14 @@ def manifest(path, *folders):
         else: kind, repo, commit, where = 'url', src['repo'], src['commit'], src['path']
         if bad_part(f['dir']) or bad_part(f['name']) or '/' in f['name']:
             out('error', 'models.json: not a file name: %r in %r' % (f['name'], f['dir'])); return
-        out('file', f['dir'], f['name'], int(f['size']), str(f['sha256']).lower(), kind, repo, commit, where)
+        # the sha256 values the file may have: the pinned one, then "sha256Also" (other known versions of it; the
+        # downloads still fetch the pinned one); anything that is not 64 hex digits is ignored
+        shas = [str(f['sha256']).lower()]
+        also = f.get('sha256Also')
+        for a in (also if isinstance(also, list) else []):
+            a = str(a).lower()
+            if len(a) == 64 and all(c in '0123456789abcdef' for c in a) and a not in shas: shas.append(a)
+        out('file', f['dir'], f['name'], int(f['size']), ' '.join(shas), kind, repo, commit, where)
 
 def setting(path, key):
     v = load(path).get(key)
@@ -259,8 +272,15 @@ cache_save() {
         printf '%s\x1f%s\x1f%s\x1f%s\n' "$k" "${CACHE_SIZE[$k]}" "${CACHE_MTIME[$k]}" "${CACHE_SHA[$k]}"
     done | py cache_write "$CACHE_FILE"
 }
-is_cached() {   # key, path, sha256
-    [ "${CACHE_SHA[$1]:-}" = "$3" ] && [ "${CACHE_SIZE[$1]:-}" = "$(stat -L -c %s -- "$2")" ] &&
+# A sha256 among the file's accepted ones: the list is models.json's pinned value, then its "sha256Also", by spaces
+sha_ok() {   # sha256, list
+    local x
+    if [ -z "$1" ]; then return 1; fi
+    for x in $2; do if [ "$x" = "$1" ]; then return 0; fi; done
+    return 1
+}
+is_cached() {   # key, path, accepted sha256 list (the cache holds the one the file had)
+    sha_ok "${CACHE_SHA[$1]:-}" "$3" && [ "${CACHE_SIZE[$1]:-}" = "$(stat -L -c %s -- "$2")" ] &&
         [ "${CACHE_MTIME[$1]:-}" = "$(stat -L -c %.9Y -- "$2")" ]
 }
 set_cached() {   # key, path, sha256
@@ -271,6 +291,7 @@ set_cached() {   # key, path, sha256
 drop_cached() { unset "CACHE_SIZE[$1]" "CACHE_MTIME[$1]" "CACHE_SHA[$1]"; }
 
 # ---- The model files' list (filled from models.json in main) ------------------------------------------------------
+# F_SHA: the sha256 values a file may have, by spaces: the pinned one first, then models.json's "sha256Also"
 F_DIR=() F_NAME=() F_SIZE=() F_SHA=() F_KIND=() F_REPO=() F_COMMIT=() F_PATH=()
 CP_NAMES=()                 # every file name of every checkpoint models.json offers
 declare -A SRC_CANDS=()     # file name -> lines "size<TAB>path" found under --source
@@ -302,29 +323,41 @@ candidates() {
     fi
 }
 
-# A file from disk: a hard link (--link, same file system) or a copy, hashed on the way; fails if its sha256 differs
-from_file() {   # from, destination, sha256, key
-    local from=$1 dest=$2 sha=$3 key=$4 linked=0 h part="$2.part"
+# The checked <file>.part renamed over the file (rename(2): the old file stays as it was until this moment)
+move_into() {   # part, destination, key
+    if mv -f -- "$1" "$2"; then return 0; fi
+    bad "  error    $3 could not be put in place"
+    return 1
+}
+# A file from disk as <file>.part: a hard link (--link, same file system) or a copy, hashed on the way, and renamed
+# into place when its sha256 is one of the accepted ones; GOT_SHA is that sha256. Fails if it differs.
+from_file() {   # from, destination, accepted sha256 list, key
+    local from=$1 dest=$2 shas=$3 key=$4 linked=0 h part="$2.part"
+    GOT_SHA=''
+    # a .part left by an earlier run may be a hard link to a file of the user's: it is unlinked, never written into
+    rm -f -- "$part"
     if [ "$LINK" = 1 ]; then
         if [ "$(stat -L -c %d -- "$from")" = "$(fs_id "$dest")" ]; then
-            if ln -L -- "$from" "$dest" 2>/dev/null; then linked=1; else note "  note     hard link failed for $key; copying"; fi
+            if ln -L -- "$from" "$part" 2>/dev/null; then linked=1; else note "  note     hard link failed for $key; copying"; fi
         else
             note "  note     $from is on another file system; copying"
         fi
     fi
     if [ "$linked" = 1 ]; then
-        h=$(sha_of "$dest") || h=''
+        h=$(sha_of "$part") || h=''
     else
         # one read: tee writes the copy while sha256sum hashes it
         h=$(tee -- "$part" < "$from" | sha256sum | cut -d ' ' -f 1) || h=''
     fi
-    if [ "$h" != "$sha" ]; then
+    if ! sha_ok "$h" "$shas"; then
         if [ -z "$h" ]; then bad "  error    $key from $from: could not be read or written"
         else note "  skip     $from (sha256 differs)"; fi
-        if [ "$linked" = 1 ]; then rm -f -- "$dest"; else rm -f -- "$part"; fi
+        rm -f -- "$part"
         return 1
     fi
-    if [ "$linked" = 1 ]; then good "  linked   $key"; else mv -f -- "$part" "$dest"; good "  copied   $key"; fi
+    move_into "$part" "$dest" "$key" || { rm -f -- "$part"; return 1; }
+    GOT_SHA=$h
+    if [ "$linked" = 1 ]; then good "  linked   $key"; else good "  copied   $key"; fi
 }
 
 # curl into <file>.part; -C - continues a partial file with a range request. A server that cannot continue it
@@ -355,18 +388,21 @@ download() {   # url, part, key, size
     bad "  error    $key: curl stopped (exit $rc) with $have of $size bytes; run the installer again to resume"
     return 1
 }
-from_web() {   # index, destination, sha256, key
-    local i=$1 dest=$2 sha=$3 key=$4 url part h
-    url=$HF_BASE/${F_REPO[$i]}/resolve/${F_COMMIT[$i]}/${F_PATH[$i]}
+file_url() { printf '%s/%s/resolve/%s/%s' "$HF_BASE" "${F_REPO[$1]}" "${F_COMMIT[$1]}" "${F_PATH[$1]}"; }   # index
+# The download as <file>.part, renamed into place when its sha256 is one of the accepted ones (GOT_SHA)
+from_web() {   # index, destination, accepted sha256 list, key
+    local i=$1 dest=$2 shas=$3 key=$4 part h
+    GOT_SHA=''
     part=$dest.part
-    download "$url" "$part" "$key" "${F_SIZE[$i]}" || return 1
+    download "$(file_url "$i")" "$part" "$key" "${F_SIZE[$i]}" || return 1
     h=$(sha_of "$part")
-    if [ "$h" != "$sha" ]; then
-        bad "  BAD      $key: the download has sha256 $h, expected $sha; deleted it"
+    if ! sha_ok "$h" "$shas"; then
+        bad "  BAD      $key: the download has sha256 $h, expected ${shas%% *}; deleted it"
         rm -f -- "$part"
         return 1
     fi
-    mv -f -- "$part" "$dest"
+    move_into "$part" "$dest" "$key" || return 1
+    GOT_SHA=$h
     good "  fetched  $key"
 }
 
@@ -405,8 +441,8 @@ systemd_user() { command -v systemctl > /dev/null 2>&1 && systemctl --user show-
 main() {
     local TARGET='' SOURCE='' MODEL_DIR='' NO_MODEL_DIR=0 PORT=0 AUTOSTART='' UNATTENDED=0 VERIFY=0 FORCE=0
     local W4_OPT=''   # --w4 yes, --no-w4 no, else the setting
-    local MIN_RAM_GB=100 MIN_DISK_GB=50 MIN_DRIVER=''
-    LINK=0
+    local MIN_RAM_GB=100 MIN_DISK_GB=50 MIN_DRIVER='' REPLACE_MODEL_FILES=0
+    LINK=0 GOT_SHA=''
     while [ $# -gt 0 ]; do
         case $1 in
             --target | --source | --model-dir | --port | --min-ram-gb | --min-disk-gb | --min-driver)
@@ -419,6 +455,7 @@ main() {
                 shift 2 ;;
             --link) LINK=1; shift ;;
             --no-model-dir) NO_MODEL_DIR=1; shift ;;
+            --replace-model-files) REPLACE_MODEL_FILES=1; shift ;;
             --w4) if [ "$W4_OPT" = no ]; then die '--w4 and --no-w4: give one of them'; fi; W4_OPT=yes; shift ;;
             --no-w4) if [ "$W4_OPT" = yes ]; then die '--w4 and --no-w4: give one of them'; fi; W4_OPT=no; shift ;;
             --autostart) AUTOSTART=yes; shift ;;
@@ -467,9 +504,10 @@ main() {
     local EXE=$TARGET/bin/nibbler
 
     # The model folder: where the files of the checkpoint (models.json's checkpoints.dir) are kept when not in the
-    # install folder: --model-dir, else the "modelDir" an earlier run left in settings.json. Its files are treated as
-    # those in the install folder are (kept when right, replaced when wrong, fetched when missing), but nothing else
-    # in it is ever deleted. The drafter and the side file stay in the install folder.
+    # install folder: --model-dir, else the "modelDir" an earlier run left in settings.json. Its files are kept when
+    # right and fetched when missing, but the folder is the user's: a wrong file there is left as it is (and the
+    # install fails it) unless --replace-model-files, and nothing else in it is ever deleted. The drafter and the side
+    # file stay in the install folder.
     CP_DIR=$(py cpdir "$HERE/models.json") || die 'models.json cannot be read'
     local OWN_CP_DIR='' OLD_MODEL_FOLDER='' om=''
     if [ -n "$CP_DIR" ]; then OWN_CP_DIR=$MODELS_DIR/$CP_DIR; fi
@@ -835,33 +873,48 @@ main() {
     if [ "$USE_W4" = 0 ] && [ ${#SIDE_KEYS[@]} -gt 0 ]; then say '  without the dense W4 side file (settings.json "w4": false; the server starts with --no-w4): writing is about 13-20 % slower and long prompts read more slowly; install.sh --w4 fetches it'; fi
     CACHE_FILE=$MODELS_DIR/.verified.json
     cache_load
-    local BAD=() KEPT=0 GOT=0 key sha size got ncand name d
+    # LEFT: wrong files of the model folder, left as they are (they are in BAD too)
+    local BAD=() LEFT=() KEPT=0 GOT=0 key shas size got ncand name d h why users_folder
     for i in "${!F_NAME[@]}"; do
-        key=${F_DIR[$i]}/${F_NAME[$i]}; sha=${F_SHA[$i]}; size=${F_SIZE[$i]}
+        key=${F_DIR[$i]}/${F_NAME[$i]}; shas=${F_SHA[$i]}; size=${F_SIZE[$i]}
         dest=$(model_path "$i")
+        users_folder=0
+        if [ -n "$MODEL_FOLDER" ] && [ "${F_DIR[$i]}" = "$CP_DIR" ]; then users_folder=1; fi
         mkdir -p -- "$(dirname "$dest")"
         if [ -e "$dest" ] || [ -L "$dest" ]; then
             have=$(stat -L -c %s -- "$dest" 2> /dev/null || echo -1)
             if [ "$have" = "$size" ]; then
-                if [ "$VERIFY" = 0 ] && is_cached "$key" "$dest" "$sha"; then
+                if [ "$VERIFY" = 0 ] && is_cached "$key" "$dest" "$shas"; then
                     good "  ok       $key (checked before)"; KEPT=$((KEPT + 1)); continue
                 fi
                 if [ "$size" -ge $((GIB / 4)) ]; then say "  checking $key ($(gb "$size")) ..."; fi
-                if [ "$(sha_of "$dest")" = "$sha" ]; then
-                    set_cached "$key" "$dest" "$sha"; good "  ok       $key"; KEPT=$((KEPT + 1)); continue
+                h=$(sha_of "$dest") || h=''
+                if sha_ok "$h" "$shas"; then
+                    set_cached "$key" "$dest" "$h"
+                    if [ "$h" = "${shas%% *}" ]; then good "  ok       $key"; else good "  ok       $key (another known version of this file)"; fi
+                    KEPT=$((KEPT + 1)); continue
                 fi
-                note "  replace  $key (sha256 differs from this version's file)"
+                why="sha256 differs from this version's file"
             else
-                note "  replace  $key ($have bytes, this version's file has $size)"
+                why="$have bytes, this version's file has $size"
             fi
-            rm -f -- "$dest"
             drop_cached "$key"
+            # The model folder is the user's: a file there is never deleted or overwritten unless --replace-model-files
+            if [ "$users_folder" = 1 ] && [ "$REPLACE_MODEL_FILES" = 0 ]; then
+                bad "  WRONG    $key ($why): it is in your model folder, so it was left as it is"
+                bad "           $dest"
+                if [ "${F_KIND[$i]}" = url ]; then note "           the right file: $(file_url "$i")"; fi
+                LEFT+=("${F_NAME[$i]}"); BAD+=("$key")
+                continue
+            fi
+            # replaced only by a file that is complete and checked: until then it stays
+            note "  replace  $key ($why)"
         fi
         got=0; ncand=0
         while IFS= read -r cand; do
             if [ -z "$cand" ]; then continue; fi
             ncand=$((ncand + 1))
-            if from_file "$cand" "$dest" "$sha" "$key"; then got=1; break; fi
+            if from_file "$cand" "$dest" "$shas" "$key"; then got=1; break; fi
         done < <(candidates "$i")
         if [ "$got" = 0 ]; then
             if [ "${F_KIND[$i]}" != url ]; then
@@ -871,10 +924,10 @@ main() {
                     if [ "$ncand" -gt 0 ]; then note "  note     $key: no good copy under --source; downloading it"
                     else note "  note     $key: not under --source; downloading it"; fi
                 fi
-                if from_web "$i" "$dest" "$sha" "$key"; then got=1; fi
+                if from_web "$i" "$dest" "$shas" "$key"; then got=1; fi
             fi
         fi
-        if [ "$got" = 1 ]; then set_cached "$key" "$dest" "$sha"; GOT=$((GOT + 1)); else BAD+=("$key"); fi
+        if [ "$got" = 1 ]; then set_cached "$key" "$dest" "$GOT_SHA"; GOT=$((GOT + 1)); else BAD+=("$key"); fi
         cache_save
     done
     # The server loads every *.safetensors in these folders: anything else there (an older version's file, the other
@@ -1042,7 +1095,12 @@ UNIT
     if [ ${#BAD[@]} -gt 0 ]; then
         local list="${BAD[*]}"
         bad "${#BAD[@]} model file(s) are missing or wrong: ${list// /, }"
-        note 'Run the installer again to retry: finished files are kept, and downloads resume.'
+        if [ ${#LEFT[@]} -gt 0 ]; then
+            local left="${LEFT[*]}"
+            note "Left as they are in your model folder $MODEL_FOLDER (the installer never deletes or overwrites a file there on its own): ${left// /, }."
+            note 'Put the right file there yourself (the link above), or run the installer again with --replace-model-files: it then downloads the right file beside the wrong one and renames it into place once it is complete and checked.'
+        fi
+        if [ ${#BAD[@]} -gt ${#LEFT[@]} ]; then note 'Run the installer again to retry: finished files are kept, and downloads resume.'; fi
         if [ "$MODEL_FOLDER_CHANGED" = 1 ] && [ -n "$MODEL_FOLDER" ]; then note "The model folder $MODEL_FOLDER is kept in settings.json; the copy in the install folder was not removed."; fi
         exit 1
     fi

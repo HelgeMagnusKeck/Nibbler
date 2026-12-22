@@ -18,6 +18,11 @@ if(NOT WIN32)
     target_link_libraries(engine_sha256_tests PRIVATE fp4_engine_sha256)
 endif()
 
+# engine_readorder_tests: lever 55's read order (src/engine/read_order.h): shortest rest first, ties by arrival, the
+# ageing cap against a stream of shorter reads, the sibling that leads a shared prefix, the mean wait against arrival
+# order, on a model of the batch's reads. CPU only, no model.
+add_executable(engine_readorder_tests readorder_tests.cpp)
+
 # engine_routes_tests: the model view's host parts (src/engine/route_rows.h, src/server/routes.h): which window row's
 # experts belong to which token, and the route log's since rules, ring and seqlocks. CPU only, no model.
 add_executable(engine_routes_tests routes_tests.cpp)
@@ -62,6 +67,12 @@ target_compile_definitions(engine_hostcache_tests PRIVATE FP4_REPO_DIR="${CMAKE_
 # keeps the real tokens. The engine part loads the model: run through tools\gpu.ps1.
 add_executable(engine_predict_tests predict_tests.cpp)
 target_link_libraries(engine_predict_tests PRIVATE fp4_engine fp4_text)
+
+# engine_lookup_tests: the lookup policy learning from rounds it did not draft (src/engine/README "Both draft sources
+# in one round", docs/LEVERS.md 11): WindowPolicy::judge against the policy's own update, and the trap it ends (a 16+
+# class that one refusal left below 8-row DFlash rounds). CPU only, no model.
+add_executable(engine_lookup_tests lookup_tests.cpp)
+target_link_libraries(engine_lookup_tests PRIVATE fp4_engine)
 
 # engine_ngram_ssd_tests: --ngram-ssd (src/engine/README "N-gram table on the SSD"). `cpu`: the staged rows equal the file's rows (no GPU);
 # `gpu --ssd 0|1 --out F` then `compare A B`: the table pinned and on the SSD give the same logits bits and tokens.

@@ -1,5 +1,5 @@
 {
-  "about": "The files the Nibbler server needs, by folder under <install>\\models. install.ps1 downloads each from https://huggingface.co/<repo>/resolve/<commit>/<path> (or takes it from -Source or, for \"bundled\", from the zip's models folder) and checks its size and sha256.",
+  "about": "The files the Nibbler server needs, by folder under <install>\\models. install.ps1 downloads each from https://huggingface.co/<repo>/resolve/<commit>/<path> (or takes it from -Source or, for \"bundled\", from the zip's models folder) and checks its size and sha256. \"sha256Also\" (optional) lists other sha256 values a file may have: another known version of it that serves the same (NVIDIA's later upload of shard 4, whose only changes are the MTP tensors, which the server does not load); a file with one of them is kept, but downloads still fetch the pinned commit.",
   "format": 1,
   "files": [
     {
@@ -73,6 +73,7 @@
       "name": "model-00004-of-00004.safetensors",
       "size": 6384025288,
       "sha256": "3096b3b6ce39b9752dd2edb86e92d2edfc54dae96f70724c32bbf5164c81230f",
+      "sha256Also": ["0fb81e2c2937cf96bd6a0a45b764cd842b9db8c413aeb9cacd5d773e724a8b33"],
       "source": {
         "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
         "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
@@ -195,6 +196,7 @@
             "name": "model-00004-of-00004.safetensors",
             "size": 6384025288,
             "sha256": "3096b3b6ce39b9752dd2edb86e92d2edfc54dae96f70724c32bbf5164c81230f",
+            "sha256Also": ["0fb81e2c2937cf96bd6a0a45b764cd842b9db8c413aeb9cacd5d773e724a8b33"],
             "source": {
               "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
               "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",

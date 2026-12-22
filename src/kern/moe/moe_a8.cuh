@@ -334,11 +334,12 @@ __global__ void __launch_bounds__(256) xq4_kernel(const uint16_t* xh, int ldx, i
 // prompt kernel, so the same bits (A1). Weights stream from memory (fragment order, 16 B per lane and step, in
 // double-buffered groups of 4 steps), the 8-bit activations come from L2/L1. FORM (MoeLayer::a8form): H4 h as int8
 // rows and the int8 down; E1 h as MXFP8 rows for the W4A8 down; E2 gate+up stores h as f16 by pair (hq = moe()'s
-// s.h) for the A16 down.
-template <int NI, bool DOWN, int FORM>
-__global__ void __launch_bounds__(128) dec_kernel(const MoeJob* jobs, const int* njobs, const uint8_t* codes,
-                                                  const uint8_t* scales, const float* scale2, const uint8_t* bq,
-                                                  const uint8_t* bs, uint8_t* hq, uint8_t* hs, void* y, int yf) {
+// s.h) for the A16 down. SC5 (MoeLayer::sc5): scales = the sc5 codes, ovf = the escape table (sc5.h).
+// Launched as dec_kernel, or for the H4 down at 9..32 rows as dec_dn3_kernel (below).
+template <int NI, bool DOWN, int FORM, bool SC5>
+__device__ __forceinline__ void dec_body(const MoeJob* jobs, const int* njobs, const uint8_t* codes, const uint8_t* scales,
+                                         const uint8_t* ovf, const float* scale2, const uint8_t* bq, const uint8_t* bs,
+                                         uint8_t* hq, uint8_t* hs, void* y, int yf) {
     constexpr int K = DOWN ? kMoeInner : kMoeHidden, S = K / 64, PER = DOWN ? 32 : 16;   // items per job
     constexpr int BROW = DOWN ? kHRow : kXRow, BSC = DOWN ? kHScale : kXScale;
     constexpr bool I8 = DOWN && FORM == kH4;
@@ -354,10 +355,27 @@ __global__ void __launch_bounds__(128) dec_kernel(const MoeJob* jobs, const int*
         const MoeJob& jb = jobs[it / PER];
         const int mb = it % PER, n = jb.n, e = jb.expert;
         const int m16 = mb * 4 + w;
-        const TileRef tr = DOWN ? tile_nvfp4(codes + e * kMoeDnCodeBytes, scales + e * kMoeDnScaleBytes, K, m16)
-                                : tile_nvfp4(codes + e * kMoeGuCodeBytes, scales + e * kMoeGuScaleBytes, K, m16);
+        const TileRef tr = DOWN ? expert_tile<SC5>(codes, scales, ovf, e, kMoeDnCodeBytes, kMoeDnScaleBytes, kMoeDnSc5Bytes, K, m16)
+                                : expert_tile<SC5>(codes, scales, ovf, e, kMoeGuCodeBytes, kMoeGuScaleBytes, kMoeGuSc5Bytes, K, m16);
         const uint8_t* wp = tr.w + lane * 16;
-        const uint8_t* sp = tr.s + (2 * g + (t >> 1)) * 16;
+        // group g4's scales: 16 raw bytes, or its coded quad: the nibbles, and at even quads the oct's plane word (the
+        // tile header with the row bases loads once); an escaped tile (esc = its header, known once group 0 has
+        // arrived) loads its K3 words from the side table instead
+        uint32_t esc = 0, hdr = 0, pl = 0, B = 0;
+        auto sload = [&](int q) {
+            if constexpr (SC5) {
+                if (esc) return ptx::ldw(sc5::raw(ovf, make_uint4(0u, 0u, 0u, esc), K, q, g, t));
+                const int e5 = 2 * g + (t >> 1);
+                const uint2 nb = sc5::ld8(tr.s + sc5::nib_off(q, e5));
+                if ((q & 1) == 0) pl = sc5::ld4(tr.s + sc5::pl_off(K, q, e5));
+                return make_uint4(nb.x, nb.y, pl, 0u);
+            } else {
+                return ptx::ldw(tr.s + (2 * g + (t >> 1)) * 16 + q * 256);
+            }
+        };
+        auto sexp = [&](const uint4& c, int q) {   // odd quads: the plane word's high nibbles
+            return sc5::expand(make_uint4(c.x, c.y, (q & 1) ? c.z >> 4 : c.z, 0u), B);
+        };
         const uint8_t* brow[NI];
         const uint8_t* bsr[NI];
         const uint8_t* hsc[NI][2];   // I8: the h scales of columns 2t, 2t + 1 (the epilogue's)
@@ -377,15 +395,42 @@ __global__ void __launch_bounds__(128) dec_kernel(const MoeJob* jobs, const int*
         float cur[NI][4];
 #pragma unroll
         for (int ni = 0; ni < NI; ++ni) cur[ni][0] = cur[ni][1] = cur[ni][2] = cur[ni][3] = 0.f;
-        uint4 wv[4], sw4, wn[4], swn;
+        // SC5: the coded scales load two groups ahead (s2) and expand at the end of the group before theirs, so the
+        // expansion is off the path from a group's loads to its mma; sv = group g4's K3 words. Expanded at arrival,
+        // and with the header and plane loaded every group, the codes lost 0-2.8 % of the decode layer to K3 at
+        // 32 rows (kern_moe_tests sc5speed; src/kern/moe README "Scale codes")
+        uint4 wv[4], sw4, wn[4], swn, sv = make_uint4(0u, 0u, 0u, 0u), s2 = sv;
 #pragma unroll
         for (int k = 0; k < 4; ++k) wv[k] = ptx::ldw(wp + k * 512);
-        sw4 = ptx::ldw(sp);
+        sw4 = sload(0);
+        if constexpr (SC5) {
+            hdr = sc5::ld2(tr.s + 2 * g);
+            if (S / 4 > 1) swn = sload(1);
+        }
         for (int g4 = 0; g4 < S / 4; ++g4) {
             if (g4 + 1 < S / 4) {
 #pragma unroll
                 for (int k = 0; k < 4; ++k) wn[k] = ptx::ldw(wp + (4 * g4 + 4 + k) * 512);
-                swn = ptx::ldw(sp + (g4 + 1) * 256);
+                if constexpr (SC5) {
+                    if (g4 + 2 < S / 4) s2 = sload(g4 + 2);
+                } else {
+                    swn = sload(g4 + 1);
+                }
+            }
+            if constexpr (SC5) {
+                if (g4 == 0) {   // group 0 on arrival; an escaped tile (warp-uniform, rare) waits once here and
+                    if (hdr & sc5::kEsc) {   // reloads groups 1 and 2 raw at once, the later ones load raw
+                        esc = hdr;
+                        sv = ptx::ldw(sc5::raw(ovf, make_uint4(0u, 0u, 0u, esc), K, 0, g, t));
+                        if (S / 4 > 1) swn = sload(1);
+                        if (S / 4 > 2) s2 = sload(2);
+                    } else {
+                        B = sc5::bases(hdr);
+                        sv = sexp(sw4, 0);
+                    }
+                }
+            } else {
+                sv = sw4;
             }
             if (!FP4_PROBE(::fp4::gpu::probe::kNoMath)) {   // bound probe (src/gpu/probe.h): loads kept, maths skipped
                 uint4 bv[4][NI];
@@ -404,7 +449,7 @@ __global__ void __launch_bounds__(128) dec_kernel(const MoeJob* jobs, const int*
                     }
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    const uint32_t s4 = k == 0 ? sw4.x : k == 1 ? sw4.y : k == 2 ? sw4.z : sw4.w;
+                    const uint32_t s4 = k == 0 ? sv.x : k == 1 ? sv.y : k == 2 ? sv.z : sv.w;
                     if constexpr (I8) {
                         uint32_t A0[4], A1[4];
                         float e[4];
@@ -433,7 +478,13 @@ __global__ void __launch_bounds__(128) dec_kernel(const MoeJob* jobs, const int*
             }
 #pragma unroll
             for (int k = 0; k < 4; ++k) wv[k] = wn[k];
-            sw4 = swn;
+            if constexpr (SC5) {
+                if (g4 + 1 < S / 4) sv = esc ? swn : sexp(swn, g4 + 1);
+                swn = s2;
+            } else {
+                sw4 = swn;
+                (void)s2;
+            }
         }
         if constexpr (DOWN) {
             const float sc = scale2[e];
@@ -495,6 +546,25 @@ __global__ void __launch_bounds__(128) dec_kernel(const MoeJob* jobs, const int*
             __syncthreads();   // wmax of the next item
         }
     }
+}
+// Gate+up at every size and the down product at 1..8 rows: the compiler's register choice (96-168 registers, 3-5
+// CTAs per SM).
+template <int NI, bool DOWN, int FORM, bool SC5>
+__global__ void __launch_bounds__(128) dec_kernel(const MoeJob* jobs, const int* njobs, const uint8_t* codes,
+                                                  const uint8_t* scales, const uint8_t* ovf, const float* scale2, const uint8_t* bq,
+                                                  const uint8_t* bs, uint8_t* hq, uint8_t* hs, void* y, int yf) {
+    dec_body<NI, DOWN, FORM, SC5>(jobs, njobs, codes, scales, ovf, scale2, bq, bs, hq, hs, y, yf);
+}
+// The H4 down product at 9..32 rows (NI >= 2) with at least 3 CTAs per SM (lever 17, README "Routed grids at decode
+// sizes"): left alone ptxas gives it 128 / 136 / 255 registers at NI = 2 / 3 / 4 (4 / 3 / 2 CTAs per SM); capped at 168
+// it runs 3 per SM and its time falls by about 1 / 4-6 / 7-15 %. At NI = 1 the cap would cost 4 -> 3 CTAs per SM and
+// does not pay.
+template <int NI, int FORM, bool SC5>
+__global__ void __launch_bounds__(128, 3) dec_dn3_kernel(const MoeJob* jobs, const int* njobs, const uint8_t* codes,
+                                                         const uint8_t* scales, const uint8_t* ovf, const float* scale2,
+                                                         const uint8_t* bq, const uint8_t* bs, uint8_t* hq, uint8_t* hs, void* y,
+                                                         int yf) {
+    dec_body<NI, true, FORM, SC5>(jobs, njobs, codes, scales, ovf, scale2, bq, bs, hq, hs, y, yf);
 }
 
 }  // namespace a8

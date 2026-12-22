@@ -161,5 +161,6 @@ void test_cases(const text::Tokenizer& tok, const std::string& repo);
 void test_parser(const text::Tokenizer& tok);
 void test_speed(const text::Tokenizer& tok, const std::string& repo);
 void test_media(const text::Tokenizer& tok);
+void test_call_names(const text::Tokenizer& tok);
 
 }  // namespace fp4::chat::test

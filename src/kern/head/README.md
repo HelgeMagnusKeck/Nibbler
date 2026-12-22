@@ -97,7 +97,7 @@ argmax differs 0 of 10,016, top-K 0 / 0 / 2 of 3,360 / 3,328 / 3,328 as before).
 `head_select` k = 16: the drafter's candidates from the high plane), `head2_rescore_ids` (exact z of given ids, same
 bits as the full pass), `head2_full`. Scratch `head2_scratch_bytes()` (1.88 MB).
 
-**Tests** (`kern_head2_tests [all|check|speed|sweep|prof] [rows]`, rows = head_screen rows, default 10016): conversion
+**Tests** (`kern_head2_tests [all|check|speed|sweep|prof|approx|mask] [rows]`, rows = head_screen rows, default 10016; `mask`: section "Masked rows" below): conversion
 vs host reference (all 248,320 rows); logits vs BF16 head (64 rows: max |dz| 0.035, argmax 64/64, KL max 2.3e-5) and
 vs float64 (34 real rows of spec 07: two-plane 0.0041, BF16 0.029); head_screen 10,016 rows K = 1, 20, 32: 0 differ,
 0 fallbacks (rescored per row K = 1 median 3 / max 185, K = 20 median 187 / max 729); per-row K; fallback rows; row
@@ -228,6 +228,23 @@ identity`: all pass. Default stays off: the gate cannot bound a truncated distri
 would report log-probabilities over the C. Recommended C = 128 when switched on (64 had one top-20 miss in 11,654
 rows; 128 none, at the same speed: the rescore of 128 ids is ~0.5 MB).
 
+### C = 64 instead of 128 (Ultra lever U12, 2026-12-22): dropped, no gain
+
+The Nibbler-Ultra fork lowered C to 64 together with its hot-vocabulary screen (`NIBBLER_ULTRA_HEAD_HOT`, lever U6).
+There, at C = 128, the exact full pass (4.6 ms) ran in 78 % of the rounds, so C mattered. Master has no hot screen.
+C only sets how many ids are rescored (about 0.25 MB at 64 against 0.5 MB at 128 per row) and the width of tau / collect.
+- Exactness: not exact by construction. The recall table above has one row in 11,654 with an exact top-20 id
+  outside 64 (none at 128), and the argmax was inside C in every row at both. Greedy runs with `NIBBLER_HEAD_APPROX=64`
+  against 128 (nibbler-run, served set with kv8, nvidia checkpoint, 400 tokens each, C++ prompt and a German story):
+  the same state fingerprints (GDN, KV, PLE ring, DFlash ring), so the same tokens.
+- Speed: nibbler-run on the German story (1.45 tokens per round, the head's share of the round at its largest), round
+  medians, A B B A A B (A = 128): 12.87 (first run, warm-up) / 12.25 / 12.40 / 12.39 / 12.27 / 12.25 ms. That is 12.33
+  against 12.30 without the warm-up run, i.e. noise. `batch_probe rounds 60 slots=1,4 w=1,8,16` A B B A was noise too
+  (1 x 1: 10.02 / 10.30 / 10.13 / 11.28 ms, a hot second half).
+
+Verdict: dropped. It gains nothing on master and is not exact by construction. If U6 (the hot-vocabulary screen) is
+ported, retest C = 64 there, where the fork measured its gain.
+
 ## One screen for many rows (`head2_screen_rows`, `head2(..., screened)`, 2026-12-17)
 
 What: the approximate head's screen product for any number of rows in one call, and a `screened` flag on `head2` that
@@ -246,6 +263,28 @@ wide rounds against rounds of at most 32 rows, greedy and sampled, tokens and sl
 Speed (`engine_wide_tests profile approx`, serving stage set, head family alone, same session): 128 rows 5.79 ->
 3.10-3.26 ms, 64 rows 2.93 -> 2.48 ms; the whole 128-row round 64.3 -> 61.5-61.7 ms. Rows that ask for logprobs (full
 rows, `exact_full`) do not read y; the screen is computed for them anyway (one product for all rows).
+
+## The screen at 17-32 rows with its chunk maxima (lever 18, 2026-12-22, branch pr-l18)
+
+At 8 at once the round's windows have 17-32 rows, and there the screen ran prod()'s loop (15,520 CTAs, every warp
+reading the 32 f16 rows from L2 again for each 16-id tile): 1,582 us per round in the 8-slot trace (ktrace, exclusive)
+against ~1,050 at 1-8 rows, then `chunkmax_kernel` read y again (68 us). Now `head2` runs the screen at 17..32 rows
+(and not after `head2_screen_rows`) as the staged rows kernel of the drafter (`src/kern/prod/rows_core.cuh`, one
+chain: no partial sums), the rows through shared memory once per CTA and K step, with its own epilogue: y as before,
+and per row the maximum of the CTA's 128 ids (a quarter of one 512-id chunk; shuffles, then the 8 warps in shared
+memory) into the chunk's `cstat` by `atomicMax` of `enc`, from prep's `enc(-inf)`. `chunkmax_kernel` is not launched.
+Bits: y is prod()'s (the staged kernel's guarantee, `kern_draft_tests rows`), and fmaxf drops a NaN as
+`chunkmax_kernel` does; the maxima can differ only in the sign of a zero (and a chunk of nothing but NaN: -inf here),
+which compare the same, and the maxima are only compared. `kern_head2_tests approx`: 32 rows and n_live 13 of 32 give
+each row's top-20, tau and candidate count bit for bit as the row alone (prod() loop and chunkmax_kernel).
+
+Speed, `kern_head2_tests approx` (graph of 6 calls), approx C = 128 at N = 32, k = 20 / k = 1: master 2,048 / 2,041
+us, now 1,400 / 1,639 and 1,362 / 1,365 us (two runs; N = 1..16 unchanged, 1,056-1,296 us in all three). In the
+8-slot round (ktrace, `batch_probe same 8`, windows of up to 32 rows): screen + chunk maxima 1,582 + 68 us -> 1,171-
+1,250 us in one kernel over three runs, about -0.25 ms per round after scaling by the runs' DRAM clocks (src/engine
+README "Round tail leftovers"). The staged kernel alone is no faster than prod() at 21-32 rows (`kern_draft_tests
+rowspeed`: 1,119-1,248 / 1,143-1,210 us); in the round prod()'s loop, its 15,520 CTAs reading the rows from L2 for
+every tile, lost far more.
 
 ## Screen in 2 or 3 bits (lever 4, 2026-12-21, branch pr-lv4): dropped
 
@@ -298,3 +337,37 @@ Not built either, for later: the drafter's hot screen (lever 4's note, ~0.55 ms 
 takes the top 16 of their exact values, and the 2-bit argmax rank above (p99.9 43, max 95, on the target's rows, not
 the drafter's) says the drafts would rarely change, for about -0.25 ms per round. It needs the 2-bit product this
 lever did not build.
+
+## Masked rows (`kHead2Masked`, 2026-12-22, branch pr-toolmask, GitHub issue #16)
+
+Why: the forced tool call's name (src/engine README "Call names") must be one of the offered names, so the head of
+such a row must choose only among the ids the name's automaton allows (src/chat `CallNames`), and the drafts and their
+verification must see the same restricted distribution. A row with `full_rows[j] == kHead2Masked` and `masks` given
+takes its candidates from `masks[j * kHead2MaskLd]` (count in word 0, then up to 2,048 ids) instead of from the
+screen: prep copies the list into the candidate buffer, tau and the full pass skip the row, rescore computes the exact
+two-plane z of every listed id (the full pass's bits), and rank sorts them as usual (value desc, id asc) and adds the
+row's lse over the listed ids (a block reduction in a fixed order), so top_logprob = z - lse of the restricted
+distribution. A row with fewer ids than K fills the ranks past them with -1 / -inf; the engine's accept kernel stops
+its distributions at the first -inf (src/engine kernels.cu `dist`). The screen still reads the row (it is one product
+for all rows), so the cost is the rescore of the list and the lse, and nothing for the other rows: their bits do not
+change (prep reads `masks` only for a masked row; `full_rows` == 1 is the full pass as before, and `head.cu`'s
+selection takes only those rows).
+
+`kern_head2_tests mask` (2026-12-22, 32 real rows; GPU shared with other work that day): 8 masked rows of 1 / 7 / 20 /
+50 / 203 / 600 / 2,048 / 3 ids (every other list holds the row's own argmax), rows 6 and 20 full, k = 20, on the exact
+head and on the approximate head (C = 128, exact_full, as served): masked top-20 and argmax == the exact full pass
+restricted to the list, the ranks past the list -1 / -inf: 0 differ; top_logprob == z - lse: 0 differ; lse within
+5.1e-7 of float64; the same bits twice and for the row alone (n = 1): 0 differ; the 24 other rows bit-identical to a
+call without masks: 0 differ. Cost (graph of 6 calls, best of 5, approximate head C = 128), one masked row against
+none:
+
+| N | no mask | 203 ids | 2,048 ids |
+|---|---|---|---|
+| 1 | 1,051.2 us | 1,040.0 (-11.2) | 1,182.2 (+131.0) |
+| 4 | 1,087.5 | 1,079.7 (-7.8) | 1,225.0 (+137.5) |
+| 32 | 1,378.2 | 1,390.0 (+11.9) | 1,540.5 (+162.3) |
+
+A second run the same day: 203 ids +42.4 / -127.4 / -61.5 us, 2,048 ids +169.2 / +125.0 / +107.8 us at N = 1 / 4 /
+32 (the GPU was busy with other work, so the base moved by up to 120 us between runs). A name's list is up to a few
+hundred ids (203 at most for six real names, src/chat README), so its cost is within the noise; 2,048 ids (only from
+many tools sharing long prefixes) cost about 0.11-0.17 ms per head call.

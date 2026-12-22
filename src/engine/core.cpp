@@ -340,6 +340,12 @@ struct Core::Impl {
     unsigned stage2g = 0;                     // stage-2 groups in effect (kStage*)
     int moe_yfmt = kern::kMoeYf32;            // the y format the MoE prompt scratch is sized for (moe_y: f16)
     double k8_freed = 0;                      // BF16 bytes the int8 forms no longer use (left in place)
+    // CoreOptions::expert_sc5 (docs/LEVERS.md 66, src/kern/moe README "Scale codes"): relayout() re-codes each layer's
+    // routed expert scales as sc5 codes in place (MoeLayer::sc5); the counts for the report
+    bool sc5 = true;
+    int sc5_layers = 0;
+    size_t sc5_raw = 0, sc5_coded = 0, sc5_esc_gu = 0, sc5_esc_dn = 0;
+    std::string sc5_note;
     bool w4 = false;                          // dense_w4 (kStageDenseW4): the K8 groups as NVFP4 (convert_w4)
     double w4_k8 = 0, w4_bytes = 0;           // dense_w4: bytes per pass of those matrices as K8 and as NVFP4
     double w4_bf16 = 0;                       // dense_w4: of those, matrices that were BF16 (v, index q/k, o 11/15/19): BF16 bytes
@@ -466,7 +472,14 @@ struct Core::Impl {
     void *ple_work = nullptr, *hc_work = nullptr, *head_scratch = nullptr;
     float* logits = nullptr;                  // [kRows][kVocab]
     uint16_t* head_x16w = nullptr;            // wide copy rounds with the approximate head: f16 rows of the screen
-    float* gdn_state = nullptr;               // [slots][30][kStateFloats]
+    float* gdn_state = nullptr;               // [slots][30][gfl]
+    // CoreOptions::gdn16 (Ultra mode, default off): S of the GDN states (slots, snapshots, staging) in 16 bits,
+    // gdn::kS16Bf16 / kS16F16 (gdn::Layer::s16), set first thing in init(); gfl = floats of one layer's state block.
+    int gdn16 = 0;
+    size_t gfl = gdn::kStateFloats;
+    // CoreOptions::gdn_log (README "GDN log"): rows of a slot's log (0: off), and the logs [slots][30][gdn_log][kLogFloats]
+    int gdn_log = 0;
+    float* gdn_logs = nullptr;
     uint8_t* kv_pool = nullptr;
     int kv_pages = 0;
     // Key16 (CoreOptions::qsa_key16, NIBBLER_QSA_KEY16; 2026-12-17, src/kern/qsa README "Key16"): the f16 copy of the
@@ -608,6 +621,8 @@ struct Core::Impl {
     int32_t* xstat_host = nullptr;            // NIBBLER_TRIM_STATS: [40][32][8] every row's experts, mapped
     int32_t* xstat_dev = nullptr;
     uint8_t* route_host = nullptr;            // [32][40][8] every row's routed experts of the last full window, mapped
+    int32_t* mask_host = nullptr;             // [kMaxWindow][kHead2MaskLd] masked rows' ids (WindowIn::allow), mapped;
+    int32_t* mask_dev = nullptr;              // the stage-2 head's prep reads a row's list only when hfull says masked
     uint8_t* route_dev = nullptr;             // (written by the MoE's top-k kernel: MoeLayer::route, GET /api/routes)
 
     // graphs: per bucket the prompt form (no head), the full round (head, accept, commits) and the full round with
@@ -648,6 +663,9 @@ struct Core::Impl {
         std::vector<int> pages;     // one reference each (design A17)
         // lazy GDN commit: kept rows of the slot's last window not yet in its GDN state (gdn::Slot pkeep, prow0, palt)
         int pkeep = 0, prow0 = 0, palt = 1;
+        // GDN log (README "GDN log"): committed rows in the slot's log, before the pending ones (S in the state block is
+        // the state before them); nlog_next: what the window filled now leaves there (-1: the window does not touch it)
+        int nlog = 0, nlog_next = -1;
         // images (docs/design/vision.md 3): text cells sit at cell + delta (qsa::Slot::delta of every window entry);
         // media_end: the end of the last span read, a window row's group start must not lie below it
         int delta = 0, media_end = 0;
@@ -719,6 +737,7 @@ struct Core::Impl {
     void snap_layout();
     Result<void> layout(bool dry, size_t* total);
     Result<void> relayout();
+    Result<void> sc5_layer(int l, const load::ExpertLayer& ex);
     Result<void> convert_stage2();
     // gu8: the parts are gate and up of the shared expert, rows interleaved by 8 (moe_interleave_gate_up) on the device
     Result<void> convert_w4(const kern::ProdMatrix& m, kern::ProdMatrix* out, const std::vector<W4Part>& parts = {},
@@ -796,6 +815,20 @@ Result<load::LoadPlan> Core::Impl::configure() {
         lo.tables_device = std::string_view(e) == "1";
     }
     lo.skip_ngram = opt.ngram_ssd;
+    // 16-bit GDN state (CoreOptions::gdn16, Ultra mode): before anything is sized by gfl (layout, snap_layout)
+    gdn16 = opt.gdn16 > 0 ? (opt.gdn16 == 2 ? gdn::kS16F16 : gdn::kS16Bf16) : 0;
+    if (opt.gdn16 < 0)
+        if (const char* e = std::getenv("NIBBLER_GDN16"); e && *e && std::string_view(e) != "0") {
+            if (e[0] == 'h' || e[0] == 'H') gdn16 = gdn::kS16F16;
+            else if (e[0] == '1' || e[0] == 'b' || e[0] == 'B') gdn16 = gdn::kS16Bf16;
+            else return fail("NIBBLER_GDN16: {} (0, 1 / b bf16, h f16)", e);
+        }
+    gfl = gdn::state_floats(gdn16);
+    // the GDN log (CoreOptions::gdn_log): before layout sizes the logs
+    gdn_log = opt.gdn_log >= 0 ? opt.gdn_log : kGdnLogDefault;
+    if (opt.gdn_log < 0)
+        if (const char* e = std::getenv("NIBBLER_GDN_LOG"); e && *e) gdn_log = std::atoi(e);
+    if (gdn_log == 1 || gdn_log < 0 || gdn_log > kGdnLogMax) return fail("gdn_log: {} (0 off, 2..{})", gdn_log, kGdnLogMax);
     chunk_cap = 0;
     for (int b = 0; b < kChunkBucketCount; ++b)
         if (kChunkBuckets[b] <= opt.prompt_chunk) chunk_cap = kChunkBuckets[b], chunk_graphs = b + 1;
@@ -942,6 +975,11 @@ Result<load::LoadPlan> Core::Impl::configure() {
     // The kernel forms of lever 23, 31 and 32 (CoreOptions::k8_tma, sel8, pick_parts): process-wide, set before any
     // graph is captured; -1 leaves each to its variable
     if (opt.k8_tma >= 0) kern::prod8g_tma_select(opt.k8_tma);
+    if (opt.expert_sc5 >= 0) sc5 = opt.expert_sc5 > 0;
+    else if (const char* e = std::getenv("NIBBLER_SC5"); e && *e) {
+        if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_SC5: {} (0, 1)", e);
+        sc5 = std::string_view(e) == "1";
+    }
     if (opt.sel8 >= 0) {
         if (opt.sel8 > 1) return fail("sel8: form {} (0 v3, 1 v1)", opt.sel8);
         qsa::set_sel8_form(opt.sel8);
@@ -969,6 +1007,16 @@ Result<load::LoadPlan> Core::Impl::configure() {
     }
     if (wide != 0 && wide != 64 && wide != 128) return fail("wide must be 0, 64 or 128 rows, not {}", wide);
     if (wide && !chunk_cap) return fail("wide copy rounds need the prompt chunk path (prompt_chunk > 0)");
+    // Ultra mode (README "Ultra mode")
+    if (opt.ultra_accept_k < 0 || opt.ultra_accept_k > kTopK ||
+        (opt.ultra_accept_k > 0 && !(opt.ultra_accept_alpha > 0.0 && opt.ultra_accept_alpha <= 1.0)))
+        return fail("ultra_accept: k must be 0..{} and alpha in (0, 1], not {}, {}", kTopK, opt.ultra_accept_k,
+                    opt.ultra_accept_alpha);
+    if (opt.ultra_accept_sampled_k < 0 || opt.ultra_accept_sampled_k > kTopK ||
+        (opt.ultra_accept_sampled_k > 0 &&
+         !(opt.ultra_accept_sampled_alpha > 0.0 && opt.ultra_accept_sampled_alpha <= 1.0)))
+        return fail("ultra_accept_sampled: k must be 0..{} and alpha in (0, 1], not {}, {}", kTopK,
+                    opt.ultra_accept_sampled_k, opt.ultra_accept_sampled_alpha);
     rows_max = wide ? wide : kMaxWindow;
     ring_rows = std::max(kRingRows, 9 + rows_max);
     host_gib = opt.host_cache_gib;
@@ -1354,6 +1402,27 @@ Result<void> Core::Impl::init() {
         report += std::format("prompt_r16: the K8 prompt chunks keep the streams in BF16 ({}; y rounded to BF16 where "
                               "read), the NVFP4 chunks and windows f32\n",
                               cr16_only ? "streams buffer at BF16 size" : "in the f32 streams buffer");
+    if (sc5_layers) {
+        const double ex_bytes = static_cast<double>(sc5_layers) * kern::kMoeExperts *
+                                (kern::kMoeGuCodeBytes + kern::kMoeDnCodeBytes + kern::kMoeGuScaleBytes + kern::kMoeDnScaleBytes);
+        report += std::format("expert scales: sc5 codes in {} of {} layers, {:.1f} MB -> {:.1f} MB ({:.2f} % of the gate+up "
+                              "tiles and {:.2f} % of the down tiles kept as E4M3 beside them; the same bits, {:.2f} % fewer "
+                              "routed expert bytes per read; {:.0f} MB of the scale region unused){}\n",
+                              sc5_layers, kLayers, sc5_raw / 1e6, sc5_coded / 1e6,
+                              100.0 * sc5_esc_gu / (64.0 * kern::kMoeExperts * sc5_layers),
+                              100.0 * sc5_esc_dn / (128.0 * kern::kMoeExperts * sc5_layers),
+                              100.0 * (sc5_raw - sc5_coded) / ex_bytes, (sc5_raw - sc5_coded) / 1e6,
+                              sc5_note.empty() ? "" : ";" + sc5_note);
+    } else
+        report += std::format("expert scales: E4M3 as loaded (sc5 {})\n", sc5_note.empty() ? "off" : sc5_note);
+    if (gdn16)
+        report += std::format("gdn16: the GDN states are kept in {} ({:.1f} MB per slot and per snapshot instead of "
+                              "{:.1f}; lossy, Ultra mode)\n", gdn16 == gdn::kS16F16 ? "f16" : "bf16",
+                              30.0 * gfl * 4 / 1e6, 30.0 * gdn::kStateBytes / 1e6);
+    report += gdn_log ? std::format("gdn log: decode rows replayed from a log of {} rows per slot, the GDN state stored "
+                                    "when it is full ({:.1f} MB per slot; same bits)\n",
+                                    gdn_log, 30.0 * gdn_log * gdn::kLogFloats * 4 / 1e6)
+                      : std::string("gdn log: off (the GDN state stored every round)\n");
     if (hc2)
         report += std::format("prompt_hc2: the hc reads of those chunks run the faster kernels (level {})\n", hc2);
     else if (hc2_asked)
@@ -1445,7 +1514,7 @@ Result<void> Core::Impl::init() {
 // One snapshot entry (A17): [GDN states | TAIL | PLE ring | DFlash ring kv | tags], 4 KiB aligned pieces.
 void Core::Impl::snap_layout() {
     auto al = [](size_t b) { return (b + 4095) & ~size_t{4095}; };
-    size_t o = al(static_cast<size_t>(30) * gdn::kStateBytes);
+    size_t o = al(static_cast<size_t>(30) * (gfl * 4));
     snap_off_tail = o;
     o += al(qsa::kTailFloats * 4);
     snap_off_ple = o;
@@ -1711,16 +1780,17 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         rctl_gpu = static_cast<RingControl*>(take(sizeof(RingControl), "prompt: control copy"));
         // 65.9 MB: a snapshot point near a read's end costs no piece of its own (README "Snapshot inside the chunk")
         if (opt.snapshots > 0)
-            stage_snap = f(static_cast<size_t>(30) * gdn::kStateFloats + qsa::kTailFloats, "prompt: snapshot staging");
+            stage_snap = f(static_cast<size_t>(30) * gfl + qsa::kTailFloats, "prompt: snapshot staging");
     }
     ring = f(static_cast<size_t>(S + leaf_cap) * ring_rows * kW, "slots: PLE rings");   // + the leaves' spare rings
     leaf_kv = static_cast<uint8_t*>(take(qsa::kLayers * qsa::kLeafKvBytes, "engine: draft tree cells"));
     tail = f(static_cast<size_t>(S) * qsa::kTailFloats, "slots: TAIL");
-    gdn_state = f(static_cast<size_t>(S) * 30 * gdn::kStateFloats, "slots: GDN states");
+    gdn_state = f(static_cast<size_t>(S) * 30 * gfl, "slots: GDN states");
+    if (gdn_log) gdn_logs = f(static_cast<size_t>(S) * 30 * gdn_log * gdn::kLogFloats, "slots: GDN logs");
     kv_pool = static_cast<uint8_t*>(take(static_cast<size_t>(kv_pages) * page_b, "KV pool"));
     if (key16) ikey16 = static_cast<uint8_t*>(take(static_cast<size_t>(kv_pages + 1) * qsa::kK16Page, "KV pool: key16 copy"));
     if (opt.test_hooks) {
-        snap_gdn = f(static_cast<size_t>(S) * 30 * gdn::kStateFloats, "test: saved states");
+        snap_gdn = f(static_cast<size_t>(S) * 30 * gfl, "test: saved states");
         snap_tail = f(static_cast<size_t>(S) * qsa::kTailFloats, "test: saved states");
         if (drafter)
             snap_ring = static_cast<uint8_t*>(take(static_cast<size_t>(S) * (kern::kDraftRingKvBytes + kern::kDraftRingTagBytes),
@@ -1797,6 +1867,12 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         if (!m9) return std::unexpected(m9.error());
         route_host = static_cast<uint8_t*>(m9->host), route_dev = static_cast<uint8_t*>(m9->dev);
         std::memset(route_host, 0, static_cast<size_t>(kRows) * kLayers * 8);
+    }
+    if (stage2g & kStageHead) {   // masked rows (README "Call names"): 257 KB, read only for rows that have a list
+        static_assert(kMaxMaskIds == kern::kHead2MaxCand);
+        auto m10 = arena->mapped(static_cast<size_t>(kMaxWindow) * kern::kHead2MaskLd * 4, "mapped: masks");
+        if (!m10) return std::unexpected(m10.error());
+        mask_host = static_cast<int32_t*>(m10->host), mask_dev = static_cast<int32_t*>(m10->dev);
     }
     if (const char* e = std::getenv("NIBBLER_TRIM_STATS"); e && *e) {
         auto m8 = arena->mapped(kLayers * kMaxWindow * 8 * 4, "mapped: expert stats");
@@ -1968,10 +2044,15 @@ Result<void> Core::Impl::describe_layers() {
             L.z = proj + kOffZ, L.ld_z = kGdnProj;
             L.b = proj + kOffB, L.ld_b = kGdnProj;
             L.a = proj + kOffA, L.ld_a = kGdnProj;
-            L.state_base = gdn_state + static_cast<size_t>(gdn_index[l]) * gdn::kStateFloats;
-            L.state_stride = 30 * gdn::kStateFloats;
+            L.state_base = gdn_state + static_cast<size_t>(gdn_index[l]) * gfl;
+            L.state_stride = 30 * gfl;
+            L.s16 = gdn16;
             L.stage = stage + static_cast<size_t>(gdn_index[l]) * rows_max * gdn::kRowFloats;
             L.stage_b = L.stage + static_cast<size_t>(30) * rows_max * gdn::kRowFloats;
+            if (gdn_log) {   // slot-major as the states: [slot][layer][row]
+                L.log = gdn_logs + static_cast<size_t>(gdn_index[l]) * gdn_log * gdn::kLogFloats;
+                L.log_stride = static_cast<size_t>(30) * gdn_log * gdn::kLogFloats;
+            }
             L.qs = qs;
             L.out = r, L.ld_out = gdn::kValue;
             L.o_debug = nullptr;
@@ -1984,13 +2065,13 @@ Result<void> Core::Impl::describe_layers() {
                 C.stage = nullptr, C.qs = nullptr, C.out = nullptr;
                 C.out16 = cx16, C.ld_out16 = gdn::kValue;
                 C.slots = cctl_gpu->gslot, C.max_slots = 1;
-                C.snap = stage_snap ? stage_snap + static_cast<size_t>(gdn_index[l]) * gdn::kStateFloats : nullptr;
+                C.snap = stage_snap ? stage_snap + static_cast<size_t>(gdn_index[l]) * gfl : nullptr;
             }
             g.Lf = L;
             g.Lf.slots = fctl_gpu->gslot, g.Lf.max_slots = opt.slots;
             gdn.push_back(g);
             fam_bytes[1] += (double)kGdnProj * kH * 2 + (double)kH * gdn::kValue * 2 + 8192.0 * 8 + 64 + 64 + 256 +
-                            2.0 * gdn::kStateBytes;
+                            2.0 * (gfl * 4);
         } else {
             qsa_index[l] = nq++;
             QsaLayer a;
@@ -2218,6 +2299,7 @@ Result<void> Core::Impl::relayout() {
             return fail("layer {}: unexpected expert layout of the loader", l);
         FP4_CUDA(relayout_experts(const_cast<uint8_t*>(ex.codes), const_cast<uint8_t*>(ex.scales), E, kv_pool,
                                   stream.get()));
+        if (sc5) FP4_TRY(sc5_layer(l, ex));
         // weight_scale_2 [e][gate, up, down] -> [gate 256 | down 256 | up 256]; gate == up is what moe assumes
         for (int e = 0; e < E; ++e) {
             const float g = ex.scale2_host[3 * e], up = ex.scale2_host[3 * e + 1], dn = ex.scale2_host[3 * e + 2];
@@ -2230,6 +2312,65 @@ Result<void> Core::Impl::relayout() {
     }
     FP4_TRY(stream.sync());
     relayout_s = seconds_since(t);
+    return {};
+}
+
+// Lever 66: layer l's routed expert scales (gate+up then down, K3 order, as relayout_experts left them) re-coded in
+// their own place as sc5 codes (src/kern/prod/sc5.h): the coded tiles, then the escaped tiles' K3 bytes. The encoder
+// writes into the KV pool (scratch, as relayout's), the result is copied back over the E4M3 bytes (one copy of every
+// weight) and decoded again by the kernels' own device code against the loaded bytes: a layer whose codes do not
+// give every byte back keeps its E4M3 scales (and the report says so). The bytes freed stay unused in the region.
+Result<void> Core::Impl::sc5_layer(int l, const load::ExpertLayer& ex) {
+    constexpr size_t E = kern::kMoeExperts;
+    constexpr size_t gu_raw = kern::kMoeGuScaleBytes * E, dn_raw = kern::kMoeDnScaleBytes * E, raw = gu_raw + dn_raw;
+    constexpr size_t gu_c = kern::kMoeGuSc5Bytes * E, coded = gu_c + kern::kMoeDnSc5Bytes * E;
+    constexpr int gu_tiles = 64 * static_cast<int>(E), dn_tiles = 128 * static_cast<int>(E);
+    // scratch: the K3 bytes, the codes, the escape tables at their largest (every tile), the encoder's work words
+    const size_t need = raw + coded + raw + (static_cast<size_t>(dn_tiles) + 4) * 4;
+    if (static_cast<size_t>(kv_pages) * page_b < need) {
+        sc5_note = std::format("off: the KV pool ({:.0f} MB) is smaller than the {:.0f} MB the encoder needs as scratch",
+                               static_cast<double>(kv_pages) * page_b / 1e6, need / 1e6);
+        sc5 = false;
+        return {};
+    }
+    uint8_t* Ss = const_cast<uint8_t*>(ex.scales);
+    uint8_t* K3s = kv_pool;
+    uint8_t* Cs = K3s + raw;
+    uint8_t* Og = Cs + coded;
+    uint8_t* Od = Og + gu_raw;
+    int* work = reinterpret_cast<int*>(Od + dn_raw);
+    int* cnt = work + dn_tiles;   // escaped gate+up tiles, escaped down tiles, words that do not decode
+    cudaStream_t st = stream.get();
+    FP4_CUDA(cudaMemcpyAsync(K3s, Ss, raw, cudaMemcpyDeviceToDevice, st));
+    FP4_CUDA(cudaMemsetAsync(cnt, 0, 4 * sizeof(int), st));
+    FP4_CUDA(kern::sc5_encode(K3s, kern::kMoeHidden, gu_tiles, Cs, Og, work, cnt, st));
+    FP4_CUDA(kern::sc5_encode(K3s + gu_raw, kern::kMoeInner, dn_tiles, Cs + gu_c, Od, work, cnt + 1, st));
+    int h[3] = {0, 0, 0};
+    FP4_CUDA(cudaMemcpyAsync(h, cnt, 2 * sizeof(int), cudaMemcpyDeviceToHost, st));
+    FP4_CUDA(cudaStreamSynchronize(st));
+    const size_t og = static_cast<size_t>(h[0]) * kern::kMoeHidden, od = static_cast<size_t>(h[1]) * kern::kMoeInner;
+    if (coded + og + od > raw) {   // cannot happen with these checkpoints (a few % of the tiles escape)
+        sc5_note += std::format(" layer {} keeps its E4M3 scales ({} of {} gate+up tiles escape);", l, h[0], gu_tiles);
+        return {};
+    }
+    FP4_CUDA(cudaMemcpyAsync(Ss, Cs, coded, cudaMemcpyDeviceToDevice, st));
+    FP4_CUDA(cudaMemcpyAsync(Ss + coded, Og, og, cudaMemcpyDeviceToDevice, st));
+    FP4_CUDA(cudaMemcpyAsync(Ss + coded + og, Od, od, cudaMemcpyDeviceToDevice, st));
+    FP4_CUDA(kern::sc5_verify(Ss, Ss + coded, K3s, kern::kMoeHidden, gu_tiles, cnt + 2, st));
+    FP4_CUDA(kern::sc5_verify(Ss + gu_c, Ss + coded + og, K3s + gu_raw, kern::kMoeInner, dn_tiles, cnt + 2, st));
+    FP4_CUDA(cudaMemcpyAsync(h + 2, cnt + 2, sizeof(int), cudaMemcpyDeviceToHost, st));
+    FP4_CUDA(cudaStreamSynchronize(st));
+    if (h[2] != 0) {   // a bug: the E4M3 bytes back, the layer stays as loaded
+        FP4_CUDA(cudaMemcpyAsync(Ss, K3s, raw, cudaMemcpyDeviceToDevice, st));
+        FP4_CUDA(cudaStreamSynchronize(st));
+        sc5_note += std::format(" layer {} keeps its E4M3 scales ({} scale words did not decode: a bug);", l, h[2]);
+        return {};
+    }
+    kern::MoeLayer& M = moe[l];
+    M.sc5 = 1;
+    M.gu_scales = Ss, M.dn_scales = Ss + gu_c, M.gu_ovf = Ss + coded, M.dn_ovf = Ss + coded + og;
+    ++sc5_layers;
+    sc5_raw += raw, sc5_coded += coded + og + od, sc5_esc_gu += static_cast<size_t>(h[0]), sc5_esc_dn += static_cast<size_t>(h[1]);
     return {};
 }
 
@@ -3180,7 +3321,7 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
                                               ctl_gpu->hfull));
                 else
                     FP4_CUDA(kern::head2(head2m, kern::XFmt::f32, X, kH, rows, nlive, kTopK, ctl_gpu->hk, ctl_gpu->hfull, ho,
-                                         nullptr, head_scratch, s));
+                                         nullptr, head_scratch, s, true, false, mask_dev));
                 count(5, head2m.approx ? 10 : 9);
             } else {
                 FP4_CUDA(kern::head(lm_head, kern::XFmt::f32, X, kH, rows, nlive, kTopK, ho, head_scratch, s));
@@ -3197,6 +3338,12 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
                 if (drafter) a.ring_end = ring_end, a.draft_slot = dslot, a.qtab = qtab;
                 a.gdn_take = &ctl_gpu->gslot[0].take, a.qsa_take = &ctl_gpu->qslot[0].take;
                 a.drow = reinterpret_cast<int32_t*>(ctl_gpu->drow);
+                if (opt.ultra_accept_k > 0)   // Ultra mode's lossy acceptance (greedy rows; kernels.h)
+                    a.relax_k = opt.ultra_accept_k, a.relax_lnalpha = static_cast<float>(std::log(opt.ultra_accept_alpha));
+                if (opt.ultra_accept_sampled_k > 0)   // ... and of sampled rows (U2)
+                    a.relax_s_k = opt.ultra_accept_sampled_k,
+                    a.relax_s_alpha = static_cast<float>(opt.ultra_accept_sampled_alpha);
+                a.block_verify = opt.block_verify ? 1 : 0;   // lever 67 (kernels.h)
                 FP4_CUDA(accept(a, s));
                 count(5, 1);
                 if (tree)   // a kept leaf's PLE ring row into its slot's ring
@@ -3549,7 +3696,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         // commit below changes it (the GDN states were stored by gdn::chunk)
         if (stage_snap && !score)
             FP4_CUDA(snapshot_tail(&cctl_gpu->snap, &cctl_gpu->qslot[0].pos0, &cctl_gpu->qslot[0].state, tail, crwin,
-                               qsa::scratch_rwin(chunk_cap), stage_snap + static_cast<size_t>(30) * gdn::kStateFloats, s));
+                               qsa::scratch_rwin(chunk_cap), stage_snap + static_cast<size_t>(30) * gfl, s));
         qsa::Commit cm{cctl_gpu->qslot, 1, tail, crwin, qsa::scratch_rwin(chunk_cap)};
         cm.kv8 = kv8;
         FP4_CUDA(qsa::commit(cm, s));
@@ -3632,14 +3779,16 @@ Result<void> Core::Impl::flush(int s) {
     int n = 0;
     for (int i = 0; i < opt.slots; ++i) {
         SlotState& st = slot[static_cast<size_t>(i)];
-        if ((s >= 0 && i != s) || st.pkeep <= 0) continue;
-        fctl->gslot[n++] = gdn::Slot{0, 0, i, 0, 0, 0, 0, stage_buf ^ 1, st.pkeep, st.prow0, st.palt, {}};
+        if ((s >= 0 && i != s) || (st.pkeep <= 0 && st.nlog <= 0)) continue;
+        gdn::Slot& g = fctl->gslot[n++];
+        g = gdn::Slot{0, 0, i, 0, 0, 0, 0, stage_buf ^ 1, st.pkeep, st.prow0, st.palt, {}};
+        g.nlog = st.nlog;   // the GDN log is replayed first and S stored (lput 0): S then holds every committed row
     }
     if (n == 0) return {};
     for (int i = n; i < opt.slots; ++i) fctl->gslot[i] = gdn::Slot{};
     FP4_TRY(launch(g_flush));
     for (int i = 0; i < opt.slots; ++i)
-        if (s < 0 || i == s) slot[static_cast<size_t>(i)].pkeep = 0;
+        if (s < 0 || i == s) slot[static_cast<size_t>(i)].pkeep = 0, slot[static_cast<size_t>(i)].nlog = 0;
     return {};
 }
 
@@ -3666,6 +3815,7 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
                          !(in[0].spec & kSpecAccept);
     const int cap = wide_ok ? rows_max : kMaxWindow;
     for (int i = 0; i < kWS; ++i) c.gslot[i] = gdn::Slot{}, c.acc[i] = AcceptSlot{}, c.dsamp[i] = kern::DraftSample{};
+    for (SlotState& st : slot) st.nlog_next = -1;
     for (int i = 0; i < kQsaSlots; ++i) c.qslot[i] = qsa::Slot{};
     for (size_t i = 0; i < in.size(); ++i) {
         const WindowIn& wi = in[i];
@@ -3713,7 +3863,28 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
             const bool full = mode == Mode::score || wi.full_head || opt.head_exact;
             const bool greedy1 = decode && hp.temperature <= 0.f && hp.presence == 0.f && hp.frequency == 0.f &&
                                  hp.repetition == 1.f;
-            for (int j = 0; j < W + NL; ++j) c.hfull[n + j] = full ? 1 : 0, c.hk[n + j] = greedy1 ? 1 : kTopK;
+            // Ultra mode's lossy acceptance compares a greedy row's draft with its first ultra_accept_k candidates
+            const int gk = opt.ultra_accept_k > 0 ? std::min(opt.ultra_accept_k, kTopK) : 1;
+            for (int j = 0; j < W + NL; ++j) c.hfull[n + j] = full ? 1 : 0, c.hk[n + j] = greedy1 ? gk : kTopK;
+            // Masked rows (README "Call names"): a screened row whose candidates are the listed ids. Its logprobs (want
+            // info) come from the masked distribution, which needs every rank; otherwise its top-k as a free row's.
+            if (!wi.allow.empty()) {
+                if (wi.allow.size() != static_cast<size_t>(W + NL)) return fail("allow: {} lists for {} rows", wi.allow.size(), W + NL);
+                if (!decode || !mask_host || n + W + NL > kMaxWindow)
+                    return fail("masked rows need a decode window of <= {} rows and the stage-2 head", kMaxWindow);
+                for (int j = 0; j < W + NL; ++j) {
+                    const std::span<const int32_t> l = wi.allow[static_cast<size_t>(j)];
+                    if (l.empty()) continue;
+                    if (l.size() > static_cast<size_t>(kMaxMaskIds)) return fail("allow: {} ids in one row", l.size());
+                    int32_t* m = mask_host + static_cast<size_t>(n + j) * kern::kHead2MaskLd;
+                    for (int32_t t : l)
+                        if (t < 0 || t >= kVocab) return fail("allow: token id {} out of range", t);
+                    m[0] = static_cast<int32_t>(l.size());
+                    std::memcpy(m + 1, l.data(), l.size() * 4);
+                    c.hfull[n + j] = kern::kHead2Masked;
+                    if (full) c.hk[n + j] = kTopK;
+                }
+            }
         }
         for (int j = 0; j < NL; ++j) {   // leaf rows after the slot's chain: position p + 1, children of row 0
             const int lr = n + W + j, lk = nl + j;
@@ -3726,10 +3897,16 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
             c.leaf[lk] = LeafRow{s, st.pos + 1, lr, static_cast<int32_t>(i), opt.slots + lk, {}};
         }
         // A decode slot with one row commits in place unless it keeps nothing (cancel, A12); more rows: replay (A2).
-        const bool inplace = !decode || (W == 1 && wi.force_keep != 0);
+        // With the GDN log every decode row is replayed (its store is what the log saves; README "GDN log").
+        const bool inplace = !decode || (W == 1 && wi.force_keep != 0 && !gdn_log);
         // lazy commit: the window stages its rows in buffer stage_buf ^ 1 and first replays the slot's pending rows
         c.gslot[i] = gdn::Slot{n, W + NL, s, inplace ? gdn::kInPlace : 0, decode ? 0 : W, NL, 0, stage_buf ^ 1,
                                st.pkeep, st.prow0, st.palt, {}};
+        {   // the GDN log, replayed before the pending rows; they join it while it has room, else S is stored
+            const bool put = gdn_log > 0 && !inplace && st.nlog + st.pkeep < gdn_log;
+            c.gslot[i].nlog = st.nlog, c.gslot[i].lput = put ? 1 : 0;
+            st.nlog_next = put ? st.nlog + st.pkeep : 0;   // an in-place slot stores S at its end
+        }
         c.qslot[i] = qsa::Slot{n, W, st.pos, decode ? 0 : W, s, 0, 0, {}};
         c.qslot[i].delta = st.delta;
         AcceptSlot& a = c.acc[i];
@@ -3759,13 +3936,18 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
     {
         int e = static_cast<int>(in.size());
         for (int s = 0; s < opt.slots; ++s) {
-            const SlotState& st = slot[static_cast<size_t>(s)];
+            SlotState& st = slot[static_cast<size_t>(s)];
             if (st.pkeep <= 0) continue;
             bool inside = false;
             for (const WindowIn& wi : in) inside |= wi.slot == s;
             if (inside) continue;
-            if (e < ws) c.gslot[e++] = gdn::Slot{0, 0, s, 0, 0, 0, 0, stage_buf ^ 1, st.pkeep, st.prow0, st.palt, {}};
-            else FP4_TRY(flush(s));
+            if (e < ws) {   // with its GDN log, and S stored (a log row only replayed here would be replayed again)
+                c.gslot[e] = gdn::Slot{0, 0, s, 0, 0, 0, 0, stage_buf ^ 1, st.pkeep, st.prow0, st.palt, {}};
+                c.gslot[e++].nlog = st.nlog;
+                st.nlog_next = 0;
+            } else {
+                FP4_TRY(flush(s));
+            }
         }
     }
     c.nrows = n;
@@ -3789,7 +3971,11 @@ void Core::Impl::collect(std::span<const WindowIn> in, Mode mode, std::span<Wind
     // lazy commit: the window replayed every pending row (its slots' and the flush entries'); its own kept rows of
     // non-in-place slots now wait in the buffer it staged them in
     stage_buf ^= 1;
-    for (SlotState& st : slot) st.pkeep = 0;
+    for (SlotState& st : slot) {
+        st.pkeep = 0;
+        if (st.nlog_next >= 0) st.nlog = st.nlog_next;   // the GDN log as the window left it
+        st.nlog_next = -1;
+    }
     for (size_t i = 0; i < in.size(); ++i) {
         const WindowIn& wi = in[i];
         const int W = static_cast<int>(wi.tokens.size());
@@ -4176,7 +4362,7 @@ Result<void> Core::Impl::do_snapshot_save(int s, int e) {
     if (job.slot == s && job.part != 0) return fail("slot {} is in the middle of a prompt chunk", s);
     FP4_TRY(flush(s));
     const SlotState& st = slot[s];
-    FP4_TRY(snap_copy(s, e, gdn_state + static_cast<size_t>(s) * 30 * gdn::kStateFloats,
+    FP4_TRY(snap_copy(s, e, gdn_state + static_cast<size_t>(s) * 30 * gfl,
                       tail + static_cast<size_t>(s) * qsa::kTailFloats));
     snap_info[static_cast<size_t>(e)] = SnapshotInfo{true, st.pos, st.prev1, st.prev2, st.delta, st.media_end};
     return {};
@@ -4191,7 +4377,7 @@ Result<void> Core::Impl::do_snapshot_save_staged(int s, int e) {
     if (e < 0 || e >= opt.snapshots) return fail("snapshot entry {} out of range", e);
     if (!staged.valid || staged.slot != s || slot[s].pos != staged.end || job.slot >= 0)
         return fail("slot {} has no snapshot taken inside its last read", s);
-    FP4_TRY(snap_copy(s, e, stage_snap, stage_snap + static_cast<size_t>(30) * gdn::kStateFloats));
+    FP4_TRY(snap_copy(s, e, stage_snap, stage_snap + static_cast<size_t>(30) * gfl));
     const Staged& g = staged;
     snap_info[static_cast<size_t>(e)] = SnapshotInfo{true, g.pos, g.prev1, g.prev2, g.delta, g.media_end};
     staged.valid = false;
@@ -4202,7 +4388,7 @@ Result<void> Core::Impl::do_snapshot_save_staged(int s, int e) {
 Result<void> Core::Impl::snap_copy(int s, int e, const float* gdn_src, const float* tail_src) {
     cudaStream_t cs = stream.get();
     uint8_t* dst = snap_pool + static_cast<size_t>(e) * snap_bytes;
-    FP4_CUDA(cudaMemcpyAsync(dst, gdn_src, 30 * gdn::kStateBytes, cudaMemcpyDefault, cs));
+    FP4_CUDA(cudaMemcpyAsync(dst, gdn_src, 30 * (gfl * 4), cudaMemcpyDefault, cs));
     FP4_CUDA(cudaMemcpyAsync(dst + snap_off_tail, tail_src, qsa::kTailFloats * 4, cudaMemcpyDefault, cs));
     FP4_CUDA(cudaMemcpyAsync(dst + snap_off_ple, ring + static_cast<size_t>(s) * ring_rows * kW,
                              static_cast<size_t>(ring_rows) * kW * 4, cudaMemcpyDefault, cs));
@@ -4233,7 +4419,7 @@ Result<void> Core::Impl::do_resume(int s, int e, std::span<const int32_t> histor
     SlotState& st = slot[s];
     cudaStream_t cs = stream.get();
     const uint8_t* src = snap_pool + static_cast<size_t>(e) * snap_bytes;
-    FP4_CUDA(cudaMemcpyAsync(gdn_state + static_cast<size_t>(s) * 30 * gdn::kStateFloats, src, 30 * gdn::kStateBytes,
+    FP4_CUDA(cudaMemcpyAsync(gdn_state + static_cast<size_t>(s) * 30 * gfl, src, 30 * (gfl * 4),
                              cudaMemcpyDefault, cs));
     FP4_CUDA(cudaMemcpyAsync(tail + static_cast<size_t>(s) * qsa::kTailFloats, src + snap_off_tail, qsa::kTailFloats * 4,
                              cudaMemcpyDefault, cs));
@@ -4370,7 +4556,7 @@ Result<void> Core::Impl::do_reset(int s) {
     SlotState& st = slot[s];
     for (int p : st.pages) release_page(p);
     st = SlotState{};
-    FP4_CUDA(cudaMemsetAsync(gdn_state + static_cast<size_t>(s) * 30 * gdn::kStateFloats, 0, 30 * gdn::kStateBytes,
+    FP4_CUDA(cudaMemsetAsync(gdn_state + static_cast<size_t>(s) * 30 * gfl, 0, 30 * (gfl * 4),
                              stream.get()));
     if (drafter) FP4_CUDA(kern::draft_rings_clear(rings, s, stream.get()));
     if (dmodel.extra) extra_host[static_cast<size_t>(rings.count) * kern::kDraftExtra + s] = 0;
@@ -4466,7 +4652,7 @@ Result<void> Core::Impl::do_fingerprint(int s, Fingerprint* out) {
     const SlotState& st = slot[s];
     cudaStream_t cs = stream.get();
     FP4_CUDA(cudaMemsetAsync(hash_acc, 0, 64, cs));
-    FP4_CUDA(hash_add(gdn_state + static_cast<size_t>(s) * 30 * gdn::kStateFloats, 30 * gdn::kStateFloats, 0, hash_acc + 0, cs));
+    FP4_CUDA(hash_add(gdn_state + static_cast<size_t>(s) * 30 * gfl, 30 * gfl, 0, hash_acc + 0, cs));
     // TAIL: only the entries of the open group's committed positions 4 floor(pos/4) .. pos-1 mean anything
     for (int l = 0; l < qsa::kLayers; ++l)
         for (int p = st.pos & ~3; p < st.pos; ++p)
@@ -4591,6 +4777,7 @@ int Core::pin_launch_thread() {
 
 int Core::slots() const { return impl_->opt.slots; }
 bool Core::has_drafter() const { return impl_->drafter; }
+bool Core::masks() const { return impl_->mask_host != nullptr; }
 int Core::prompt_chunk() const { return impl_->chunk_cap; }
 
 bool Core::hess_dump(std::string* error) {
@@ -4965,8 +5152,8 @@ bool Core::save_state(int slot, std::string* error) {
     if (auto f = m.flush(slot); !f) return fail_out(f.error(), error);
     const Impl::SlotState& st = m.slot[slot];
     cudaStream_t s = m.stream.get();
-    const size_t gs = static_cast<size_t>(slot) * 30 * gdn::kStateFloats, ts = static_cast<size_t>(slot) * qsa::kTailFloats;
-    auto r = gpu::check(cudaMemcpyAsync(m.snap_gdn + gs, m.gdn_state + gs, 30 * gdn::kStateBytes, cudaMemcpyDeviceToDevice, s),
+    const size_t gs = static_cast<size_t>(slot) * 30 * m.gfl, ts = static_cast<size_t>(slot) * qsa::kTailFloats;
+    auto r = gpu::check(cudaMemcpyAsync(m.snap_gdn + gs, m.gdn_state + gs, 30 * (m.gfl * 4), cudaMemcpyDeviceToDevice, s),
                         "saving the state");
     if (r) r = gpu::check(cudaMemcpyAsync(m.snap_tail + ts, m.tail + ts, qsa::kTailFloats * 4, cudaMemcpyDeviceToDevice, s),
                           "saving the TAIL");
@@ -4982,8 +5169,8 @@ bool Core::restore_state(int slot, std::string* error) {
     if (slot < 0 || slot >= m.opt.slots || !m.saved[slot].valid) return fail_out(Error{"no saved state for this slot"}, error);
     Impl::SlotState& st = m.slot[slot];
     cudaStream_t s = m.stream.get();
-    const size_t gs = static_cast<size_t>(slot) * 30 * gdn::kStateFloats, ts = static_cast<size_t>(slot) * qsa::kTailFloats;
-    auto r = gpu::check(cudaMemcpyAsync(m.gdn_state + gs, m.snap_gdn + gs, 30 * gdn::kStateBytes, cudaMemcpyDeviceToDevice, s),
+    const size_t gs = static_cast<size_t>(slot) * 30 * m.gfl, ts = static_cast<size_t>(slot) * qsa::kTailFloats;
+    auto r = gpu::check(cudaMemcpyAsync(m.gdn_state + gs, m.snap_gdn + gs, 30 * (m.gfl * 4), cudaMemcpyDeviceToDevice, s),
                         "restoring the state");
     if (r) r = gpu::check(cudaMemcpyAsync(m.tail + ts, m.snap_tail + ts, qsa::kTailFloats * 4, cudaMemcpyDeviceToDevice, s),
                           "restoring the TAIL");
@@ -4993,7 +5180,7 @@ bool Core::restore_state(int slot, std::string* error) {
     const Impl::Saved& sv = m.saved[slot];
     st.pos = sv.pos, st.prev1 = sv.prev1, st.prev2 = sv.prev2;   // pages stay: KV is position-addressed
     st.delta = sv.delta, st.media_end = sv.media_end;
-    st.pkeep = 0;   // the saved state holds every committed row
+    st.pkeep = 0, st.nlog = 0;   // the saved state holds every committed row
     return true;
 }
 

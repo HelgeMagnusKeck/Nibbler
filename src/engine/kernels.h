@@ -67,7 +67,8 @@ cudaError_t snapshot_tail(const int32_t* snap, const int32_t* pos0, const int32_
 // row draws from p_j as always (stream 0). Streams 1, 2 are keyed by counter (position of the token, stream, anchor
 // position, 0). A row whose DraftQ does not match falls back to the match rule. Leaves (the tree) keep the match rule
 // on row 0's token: when d_1 is refused, a leaf whose id the residual draw gave is taken (its row draws t_1 as always);
-// the token itself is the rule's, so leaves change no distribution.
+// the token itself is the rule's, so leaves change no distribution. AcceptArgs::block_verify replaces the token test
+// by block verification (lever 67) on the slot's leading DraftQ rows.
 
 inline constexpr int kAcceptRows = 128;   // rows of the largest window bucket (a wide copy round, core.h kMaxWide)
 inline constexpr int kAcceptCand = 20;    // candidates per row from the head (core.h kTopK)
@@ -132,7 +133,34 @@ struct AcceptArgs {
     int32_t* qsa_take = nullptr;           // &qsa slot table[0].take, stride qsa_stride
     int32_t* drow = nullptr;               // [rows][2] DraftCommitRow {ring, pos}
     const void* qtab = nullptr;            // speculative sampling: kern::DraftQ [states] (src/kern/draft), or nullptr
+    // Ultra mode's lossy acceptance (README "Ultra mode", CoreOptions::ultra_accept_k; relax_k = 0: off, the bits of
+    // master). A greedy chain row of a match slot (temperature 0, no penalties) whose choice refused its draft d still
+    // keeps d when d is among the row's first relax_k head candidates and its logit is within relax_lnalpha (= ln
+    // alpha <= 0) of the row's best; never when a special id (>= kAcceptSpecial: end tokens, think and tool-call tags)
+    // or a stop id of the request is the row's top-1, its choice or the draft. The row's token becomes d, so the next
+    // row (computed on d) stays valid and the state the window wrote for the drafted rows is that of the tokens kept.
+    int32_t relax_k = 0;
+    float relax_lnalpha = 0.0f;
+    // Ultra mode's lossy acceptance of sampled rows (README "Ultra mode" U2, CoreOptions::ultra_accept_sampled_k;
+    // relax_s_k = 0: off). A sampled chain row of a match slot (temperature > 0; exact speculative sampling or the
+    // match rule) whose test refused its draft d still keeps d when d is among the first relax_s_k candidates the row's
+    // own distribution kept (penalties, temperature, top-k, top-p, min-p applied) with a weight >= relax_s_alpha times
+    // the first's; the same special and stop id guard as relax_k.
+    int32_t relax_s_k = 0;
+    float relax_s_alpha = 0.0f;
+    // Block verification of sampled drafts (README "Block verification (lever 67)", CoreOptions::block_verify; 0: off,
+    // the bits of master). The leading rows 0..g-1 of a kSpecRs slot whose DraftQ matches form one block: its kept
+    // length tau is decided jointly (Sun et al., arXiv 2403.10444): s_0 = 1, s_i = min(1, s_{i-1} p(d_i) / q(d_i));
+    // tau = the largest i with eta_i < h_i, h_g = s_g, else h_i = r_i / (r_i + 1 - s_i) with r_i = sum_x max(0,
+    // s_i p_i(x) - q_i(x)) over row i's kept candidates (eta_i: Philox stream kBlockStream + restart, counter (position
+    // of d_i, stream, anchor position, 0)). Rows < tau keep their drafts; row tau < g draws from norm(max(0, s_tau
+    // p_tau - q_tau)) (stream 2); tau = g goes on at row g with its own rule. Exactly the target's distribution. A
+    // leaf is taken when tau = 0 and the draw gave its id (as with token verification). With relax_s_k (U2) a refused
+    // d_{tau+1} the row finds plausible is kept and the rule starts again on the rows after it ("restart").
+    int32_t block_verify = 0;
 };
+inline constexpr uint32_t kBlockStream = 4;   // Philox streams 4..10 (0 target, 1 test, 2 residual, 3 the drafter)
+inline constexpr int32_t kAcceptSpecial = 248044;
 cudaError_t accept(const AcceptArgs& a, cudaStream_t s);
 
 // The draft tree's PLE rings (src/engine/README "Draft tree"). A leaf at position P (= its slot's p + 1) runs PLE with a

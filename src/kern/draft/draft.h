@@ -111,7 +111,25 @@ inline constexpr int kDraftExtra = 512;
 // itself if hot is null) of the kDraftScreenK largest z[r][i] by (value desc, i asc; -0 below +0), best first.
 // 256 <= T, T % 8 == 0, T <= 262,144.
 cudaError_t draft_hot_select(const float* z, int T, int rows, const int* nrows, const int* hot, int* sid,
-                             cudaStream_t stream, bool pdl = true);
+                             cudaStream_t stream, bool pdl = true, const float* xz = nullptr, const int* xid = nullptr,
+                             const int* xn = nullptr);
+// The hot screen at 9..64 rows (draft_walk from 3 slots, lever 18b): draft_prod_rows of the one-chain screen (M % 128
+// == 0), and per row r < n the largest selection key (the float order, -0 below +0) of ids 128 c .. 128 c + 127 into
+// ck[r][c] (ldc >= M / 128). Then draft_hot_pick selects from z and ck what draft_hot_select selects from z alone (the
+// same ids in the same order, extras xz / xid / xn included), reading only the chunks that can hold one of the 32 best:
+// 4,096 <= T <= 262,144, T % 128 == 0.
+// With `run` ([ncap][32], zero before the call) it skips the y of chunks that a lower bound of the 32nd largest chunk
+// key already rules out (draft_hot_pick never reads them; rows.cu, ScreenKeys).
+cudaError_t draft_screen_rows(const ProdMatrix& m, const uint16_t* x16, int ldx, float* y, int ldy, int ncap,
+                              const int* n_live, uint32_t* ck, int ldc, cudaStream_t stream, bool pdl = true,
+                              uint32_t* run = nullptr);
+cudaError_t draft_hot_pick(const float* z, int T, const uint32_t* ck, int ldc, int rows, const int* nrows, const int* hot,
+                           int* sid, cudaStream_t stream, bool pdl = true, const float* xz = nullptr,
+                           const int* xid = nullptr, const int* xn = nullptr);
+// Tests: -1 (default) draft_walk takes draft_screen_rows + draft_hot_pick wherever they apply; 0 never.
+extern int g_draft_hot_pick;
+// Tests: -1 (default) the block's 512-row products (kp) at 33..64 rows as prod() per 32 rows; 0 draft_prod_rows.
+extern int g_draft_kp_split;
 
 // The drafter's own matrices (fc and the 9 products of each layer; not hidden_projection) converted IN PLACE to
 // NVFP4 (as the screen) in the memory of their BF16 weights, which are gone afterwards (no extra memory: codes and
@@ -255,10 +273,17 @@ cudaError_t draft_walk(const DraftModel& m, const DraftSlot* slots, int ncap, co
 // (any n, any grouping). The rows go through shared memory once per CTA instead of once per weight tile. A matrix of
 // more than one K-chain needs `part` (draft_rows_part_bytes(m, ncap) bytes) and `ctr` (one int per 8 tiles of 16
 // rows, zero before the first call; every call leaves it zero). One launch, PDL, graph-capturable.
+// A 2- or 4-chain matrix at 33..64 rows (gate|up) runs all chains of a tile in one warp and needs neither; o and q|k|v
+// (8 chains) at 33..64 rows run 4 chains per CTA, 2 CTAs per tile group (still `part` and `ctr`).
 inline constexpr int kDraftRowsMax = 128;
 size_t draft_rows_part_bytes(const ProdMatrix& m, int ncap);
 cudaError_t draft_prod_rows(const ProdMatrix& m, const uint16_t* x16, int ldx, float* y, int ldy, int ncap,
                             const int* n_live, float* part, int* ctr, cudaStream_t stream, bool pdl = true);
+// Tests: -1 (default) the form above; 0 the one-chain form at every row count; 1 the all-chains form where it applies.
+extern int g_draft_rows_tree;
+// Tests (lever 18b): 8-chain matrices at 33..64 rows, -1 (default) four chains per CTA for o and q|k|v (K 2048, M >=
+// 2048), one for the rest; 0 one chain per CTA for all; 1 four for all.
+extern int g_draft_rows_cl;
 
 // Views into the scratch after a call, for tests (layouts per pass slot s; valid until the next call).
 struct DraftDebug {
@@ -272,6 +297,8 @@ struct DraftDebug {
     const float* l0_att;     // [s][8][2048]
     const float* commit_c;   // [row][2048] c of the last commit (C3)
     const float* lattice;    // [s][7][16 pp][16 c] the selector's full lattice: row e's scores given predecessor pp
+    float* z;                // the screen's values [row of rows 1..7][screen.M] (tests poison it: the hot pick must
+                             // never read a chunk whose values the screen skipped)
 };
 DraftDebug draft_debug(const void* scratch, int slots = kDraftScratchSlots);   // slots: as in draft_scratch_bytes
 

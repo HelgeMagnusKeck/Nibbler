@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 
+#include "src/chat/call_names.h"
 #include "src/chat/chat.h"
 #include "src/gpu/result.h"
 
@@ -108,6 +109,18 @@ struct RequestSpec {
     // "Prediction field"); drafts are only checked against the tokens the model chooses, so the tokens never change.
     // Empty: none. An engine without lookup drafts ignores it.
     std::span<const int32_t> prediction;
+    // The prompt's line-numbered file views (agents' read tools) without their numbers, tokenized, pieces separated by
+    // -1 (src/engine/README.md "Line-numbered views", src/text/line_numbers.h): more text for the lookup drafts to copy
+    // from, since the model writes such a file back without the numbers. Like the prediction it changes drafts only.
+    // Empty: none.
+    std::span<const int32_t> unnumbered;
+    // A forced tool call's name (tool_choice "required" with several tools; src/chat/call_names.h, src/engine/README.md
+    // "Call names"): after the opening "<tool_call>\n<function" the model's tokens must spell "=" + one of these names
+    // + ">", the device only chooses among them. call_names_now: ids end with the opening; else the opening is
+    // think.after (the engine's ThinkControl), and the constraint starts once that has been written. Null or empty:
+    // none. Immutable; the engine keeps the pointer until the request is done.
+    std::shared_ptr<const chat::CallNames> call_names;
+    bool call_names_now = false;
 };
 
 enum class FinishReason : uint8_t {
@@ -192,6 +205,8 @@ struct Finish {
     const char* error = nullptr;    // FinishReason::error: a static sentence
     CacheDivergence divergence{};   // lever 47 (2026-12-20): a trailing member with defaults (an engine that leaves it:
                                     // none)
+    int32_t edit_accepted = 0;      // of draft_accepted: kept in rounds that drafted from edit copy's proposals (lever 44)
+    int32_t corpus_accepted = 0;    // of draft_accepted: drafts copied from the copy corpus and kept (lever 12)
 };
 
 // While the prompt is read: tokens processed so far (the cached part counted in), out of total.
@@ -348,6 +363,8 @@ struct Settings {
                                     // engine's default (off unless NIBBLER_TABLES_GPU=1)
     bool ngram_ssd = false;         // the PLE n-gram table stays on the SSD (engine::CoreOptions::ngram_ssd)
     int32_t ngram_cache_mib = 1024; // its page cache
+    int32_t gdn16 = -1;             // 16-bit GDN state (engine::CoreOptions::gdn16; Ultra mode, lossy): 1 bf16, 2 f16,
+                                    // 0 off, -1: NIBBLER_GDN16, else off
     // The kernel forms of 2026-12-21 (docs/LEVERS.md 23, 26, 28, 31, 32): on by default and bit-identical to the forms
     // before them; these turn them off on a machine where one misbehaves (the option wins over the variable)
     int32_t k8_tma = -1;            // the K8 prompt tiles on TMA (CoreOptions::k8_tma): 1 on, 0 off, -1: on unless
@@ -359,6 +376,21 @@ struct Settings {
     int32_t sel8 = -1;              // prompt_sel8's form (CoreOptions::sel8): 0 v3, 1 v1; -1: NIBBLER_SEL8, else v3
     int32_t pick_parts = -1;        // pick's partitioned pass in deep decode windows (CoreOptions::pick_parts): 1 on,
                                     // 0 off, -1: NIBBLER_PICK_PARTS, else on
+    int32_t expert_sc5 = -1;        // the routed experts' block scales as 5-bit codes (CoreOptions::expert_sc5, docs/
+                                    // LEVERS.md 66; the same bits): 1 on, 0 off, -1: on unless NIBBLER_SC5=0
+    // Ultra mode (src/engine/README.md "Ultra mode", docs/LEVERS.md U1, U10): lossy speed levers behind one master
+    // switch, off by default (it also turns on gdn16 above). The tuning below acts only with ultra on (-1: Ultra's defaults, 0: that lever off).
+    bool ultra = false;             // --ultra / settings.json "ultra"
+    int32_t ultra_accept_k = -1;    // lossy acceptance (CoreOptions::ultra_accept_k): top k, default 3
+    double ultra_accept_alpha = -1; // ... and the probability ratio to the best, default 0.1
+    int32_t ultra_accept_sampled_k = -1;    // lossy acceptance of sampled requests (CoreOptions::ultra_accept_sampled_k,
+    double ultra_accept_sampled_alpha = -1; // U2): top k and probability ratio, default 3, 0.1
+    // Block verification of sampled drafts (CoreOptions::block_verify, docs/LEVERS.md 67): exact, default off
+    bool block_verify = false;      // --block-verify / settings.json "blockVerify"
+    // The cross-request copy corpus (engine::BatchConfig::copy_corpus_mib, docs/LEVERS.md 12): MiB of a ring of what
+    // earlier requests read new and wrote, as lookup drafts for later ones (the same tokens; a timing side channel
+    // between users, so off by default; requests with a cache_salt stay out); 0 off
+    int32_t copy_corpus_mib = 0;    // --copy-corpus N / settings.json "copyCorpusMib"
 };
 
 // The model view (GET /api/routes, src/server/README.md "Model view"): per token a decode round ran through the model,

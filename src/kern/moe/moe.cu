@@ -62,6 +62,17 @@ __device__ __forceinline__ float combine_out(const float* lg, const float* wts, 
     return combine_t(lg, wts, static_cast<const float*>(y), c, row, s);
 }
 
+// An expert tile's weights: K3 scales, or (SC5, MoeLayer::sc5) its sc5 codes and the matrix's escape table.
+template <bool SC5>
+__device__ __forceinline__ TileRef expert_tile(const uint8_t* codes, const uint8_t* scales, const uint8_t* ovf, size_t e,
+                                               size_t code_bytes, size_t scale_bytes, size_t sc5_bytes, int K, int tile) {
+    if constexpr (SC5)
+        return {codes + e * code_bytes + static_cast<size_t>(tile) * (K >> 6) * 512,
+                scales + e * sc5_bytes + static_cast<size_t>(tile) * sc5::tile_bytes(K), 16, ovf};
+    else
+        return tile_nvfp4(codes + e * code_bytes, scales + e * scale_bytes, K, tile);
+}
+
 #include "src/kern/moe/moe_a8.cuh"
 
 // The routed experts' input: x rounded once to f16 (RN, as ldx8 rounds f32 rows at the mma input, so the products'
@@ -140,18 +151,21 @@ struct Jobs {
 };
 
 // 4. Routed gate+up: h = f16(silu(c g) * (c u)), c = weight_scale_2 of gate (== up).
-struct ExpertGuP : Jobs {
+template <bool SC5>
+struct ExpertGuPT : Jobs {
     static constexpr bool kStaticWeights = false;
+    static constexpr bool kSc5 = SC5;
     const uint8_t* codes;
     const uint8_t* scales;
+    const uint8_t* ovf;
     const float* scale2;
     const uint16_t* xh;   // XHalf::xh
     uint16_t* h;
     __device__ int items() const { return nj * 64; }
     __device__ int ncols(int i) const { return jobs[i >> 6].n; }
     __device__ TileRef tile(int i) const {
-        const size_t e = static_cast<size_t>(jobs[i >> 6].expert);
-        return tile_nvfp4(codes + e * kMoeGuCodeBytes, scales + e * kMoeGuScaleBytes, kMoeHidden, i & 63);
+        return expert_tile<SC5>(codes, scales, ovf, static_cast<size_t>(jobs[i >> 6].expert), kMoeGuCodeBytes,
+                                kMoeGuScaleBytes, kMoeGuSc5Bytes, kMoeHidden, i & 63);
     }
     __device__ const uint16_t* xrow(int i, int c) const {
         const MoeJob& j = jobs[i >> 6];
@@ -166,10 +180,13 @@ struct ExpertGuP : Jobs {
 };
 
 // 5. Routed down: y = c_d * (Wd h), one output row per (row, rank) pair.
-struct ExpertDnP : Jobs {
+template <bool SC5>
+struct ExpertDnPT : Jobs {
     static constexpr bool kStaticWeights = false;
+    static constexpr bool kSc5 = SC5;
     const uint8_t* codes;
     const uint8_t* scales;
+    const uint8_t* ovf;
     const float* scale2;
     const uint16_t* h;
     void* y;
@@ -177,8 +194,8 @@ struct ExpertDnP : Jobs {
     __device__ int items() const { return nj * 128; }
     __device__ int ncols(int i) const { return jobs[i >> 7].n; }
     __device__ TileRef tile(int i) const {
-        const size_t e = static_cast<size_t>(jobs[i >> 7].expert);
-        return tile_nvfp4(codes + e * kMoeDnCodeBytes, scales + e * kMoeDnScaleBytes, kMoeInner, i & 127);
+        return expert_tile<SC5>(codes, scales, ovf, static_cast<size_t>(jobs[i >> 7].expert), kMoeDnCodeBytes,
+                                kMoeDnScaleBytes, kMoeDnSc5Bytes, kMoeInner, i & 127);
     }
     __device__ const uint16_t* xrow(int i, int c) const {
         const MoeJob& j = jobs[i >> 7];
@@ -874,8 +891,10 @@ struct ExpertTile {
 // suffices, and the layout gives at least 8 L + 1, so L = 3 G / 8 + 2. The list is padded to whole rounds.
 // K-plans: gate+up 4 chains (K = 2,048), down 2 chains (K = 512), as decode's moe() (A4).
 // YF = MoeLayer::yfmt at compile time (a runtime choice in the epilogue made the kernel spill 168 bytes).
-template <int YF>
+// SC5 = MoeLayer::sc5: gs / ds hold the scale codes, gov / dov the escape tables (tile_core expands them).
+template <int YF, bool SC5 = false>
 struct ExpertFusedT {
+    static constexpr bool kSc5 = SC5;
     const ExpertTile* qt;
     const int* nq;
     int* qdone;
@@ -886,6 +905,8 @@ struct ExpertFusedT {
     const uint8_t* dc;
     const uint8_t* ds;
     const float* d2;
+    const uint8_t* gov = nullptr;
+    const uint8_t* dov = nullptr;
     const uint16_t* xh;
     int ldx;
     const int* spair;
@@ -936,8 +957,8 @@ struct ExpertFusedT {
     __device__ bool m16_valid(const Job& j, int m16) const { return !empty(j) && m16 < (j.aux & 1 ? 128 : 64); }
     __device__ TileRef tile(const Job& j, int m16) const {
         const size_t e = static_cast<size_t>(qt[j.aux >> 1].e);
-        if (j.aux & 1) return tile_nvfp4(dc + e * kMoeDnCodeBytes, ds + e * kMoeDnScaleBytes, kMoeInner, m16);
-        return tile_nvfp4(gc + e * kMoeGuCodeBytes, gs + e * kMoeGuScaleBytes, kMoeHidden, m16);
+        if (j.aux & 1) return expert_tile<SC5>(dc, ds, dov, e, kMoeDnCodeBytes, kMoeDnScaleBytes, kMoeDnSc5Bytes, kMoeInner, m16);
+        return expert_tile<SC5>(gc, gs, gov, e, kMoeGuCodeBytes, kMoeGuScaleBytes, kMoeGuSc5Bytes, kMoeHidden, m16);
     }
     __device__ const uint16_t* xrow(const Job& j, int c) const {
         if (empty(j)) return nullptr;
@@ -994,12 +1015,12 @@ struct ExpertFusedT {
 // after that kernel's PDL wait; h waits per tile (qdone, as in ExpertFusedT). No deadlock: the gate+up kernel's CTAs
 // are all resident (persistent grid) and wait for nothing. The CTA that exits last waits for the gate+up kernel
 // (Gate::exit), so the PDL chain stays transitive.
-template <int YF>
-struct ExpertDnGatedT : ExpertFusedT<YF> {
+template <int YF, bool SC5 = false>
+struct ExpertDnGatedT : ExpertFusedT<YF, SC5> {
     tilecore::Gate gate;
     __device__ int jobs() {
         gate.wait(1);
-        return ExpertFusedT<YF>::jobs();
+        return ExpertFusedT<YF, SC5>::jobs();
     }
     __device__ void gate_exit() const { gate.exit(); }
 };
@@ -1180,54 +1201,63 @@ cudaError_t moe(const MoeLayer& L, const float* x, int ldx, float* out, int ldo,
         if ((e = stage8<int8_t>(p, kMoeHidden, L.sh_gu8.chains, 64, ncap, st, pdl)) != cudaSuccess) return e;
     }
     const int jobs_max = ncap * kMoeTopK < kMoeExperts ? ncap * kMoeTopK : kMoeExperts;
-    if (L.a8) {   // stage 2 moe_a8: the W4A8 routed experts (moe_a8.cuh), the arithmetic of moe_prompt's
-        uint8_t* hq = reinterpret_cast<uint8_t*>(s.h);
-        uint8_t* hsc = hq + kMoeMaxRows * kMoeTopK * a8::kHRow;
-        const uint8_t* xs = s.xq + kMoeMaxRows * a8::kXRow;
-        auto go = [&](auto ni) {
-            constexpr int NI = decltype(ni)::value;
-            const int gg = std::min(jobs_max * 16, 1536);
-            const auto* jb = static_cast<const MoeJob*>(s.jobs);
-            const auto* nj = static_cast<const int*>(s.njobs);
-            const auto* xq = static_cast<const uint8_t*>(s.xq);
-            if (L.a8form == kMoeA8E2) {   // E2: W4A8 gate+up (h f16), then the A16 down
-                cudaError_t r = launch(a8::dec_kernel<NI, false, a8::kE2>, gg, 128, 0, st, pdl, jb, nj, u8(L.gu_codes),
-                                       u8(L.gu_scales), L.gu_scale2, xq, xs, hq, hsc, s.y, L.yfmt);
-                if (r != cudaSuccess) return r;
-                ExpertDnP p{};
-                p.jobs = s.jobs, p.njobs = s.njobs, p.nj = 0, p.codes = u8(L.dn_codes), p.scales = u8(L.dn_scales),
-                p.scale2 = L.dn_scale2, p.h = s.h, p.y = s.y, p.yf = L.yfmt;
-                return stage<kNVFP4, uint16_t>(p, kMoeInner, pl.dn, jobs_max * 128, std::min(ncap, kMoeJobRows), st, pdl);
-            }
-            auto two = [&](auto form) {   // H4 / E1: W4A8 gate+up (h 8-bit), then the 8-bit down
-                constexpr int F = decltype(form)::value;
-                cudaError_t r = launch(a8::dec_kernel<NI, false, F>, gg, 128, 0, st, pdl, jb, nj, u8(L.gu_codes),
-                                       u8(L.gu_scales), L.gu_scale2, xq, xs, hq, hsc, s.y, L.yfmt);
-                if (r != cudaSuccess) return r;
-                return launch(a8::dec_kernel<NI, true, F>, std::min(jobs_max * 32, 1536), 128, 0, st, pdl, jb, nj,
-                              u8(L.dn_codes), u8(L.dn_scales), L.dn_scale2, static_cast<const uint8_t*>(hq),
-                              static_cast<const uint8_t*>(hsc), hq, hsc, s.y, L.yfmt);
-            };
-            return L.a8form == kMoeA8E1 ? two(std::integral_constant<int, a8::kE1>{}) : two(std::integral_constant<int, a8::kH4>{});
-        };
-        const int nt = (std::min(ncap, kMoeJobRows) + 7) / 8;
-        e = nt == 1 ? go(std::integral_constant<int, 1>{}) : nt == 2 ? go(std::integral_constant<int, 2>{})
-          : nt == 3 ? go(std::integral_constant<int, 3>{}) : go(std::integral_constant<int, 4>{});
-        if (e != cudaSuccess) return e;
-    } else {
-    {
-        ExpertGuP p{};
-        p.jobs = s.jobs, p.njobs = s.njobs, p.nj = 0, p.codes = u8(L.gu_codes), p.scales = u8(L.gu_scales),
-        p.scale2 = L.gu_scale2, p.xh = s.xh, p.h = s.h;
-        if ((e = stage<kNVFP4, uint16_t>(p, kMoeHidden, pl.gu, jobs_max * 64, std::min(ncap, kMoeJobRows), st, pdl)) != cudaSuccess) return e;
-    }
-    {
-        ExpertDnP p{};
-        p.jobs = s.jobs, p.njobs = s.njobs, p.nj = 0, p.codes = u8(L.dn_codes), p.scales = u8(L.dn_scales),
+    // The routed experts' scales: K3 bytes, or (MoeLayer::sc5) their sc5 codes; one kernel instance per form.
+    const uint8_t* gov = u8(L.gu_ovf);
+    const uint8_t* dov = u8(L.dn_ovf);
+    auto dn16 = [&](auto c5) {   // the A16 down
+        ExpertDnPT<decltype(c5)::value> p{};
+        p.jobs = s.jobs, p.njobs = s.njobs, p.nj = 0, p.codes = u8(L.dn_codes), p.scales = u8(L.dn_scales), p.ovf = dov,
         p.scale2 = L.dn_scale2, p.h = s.h, p.y = s.y, p.yf = L.yfmt;
-        if ((e = stage<kNVFP4, uint16_t>(p, kMoeInner, pl.dn, jobs_max * 128, std::min(ncap, kMoeJobRows), st, pdl)) != cudaSuccess) return e;
-    }
-    }
+        return stage<kNVFP4, uint16_t>(p, kMoeInner, pl.dn, jobs_max * 128, std::min(ncap, kMoeJobRows), st, pdl);
+    };
+    auto routed = [&](auto c5) -> cudaError_t {
+        constexpr bool C5 = decltype(c5)::value;
+        if (L.a8) {   // stage 2 moe_a8: the W4A8 routed experts (moe_a8.cuh), the arithmetic of moe_prompt's
+            uint8_t* hq = reinterpret_cast<uint8_t*>(s.h);
+            uint8_t* hsc = hq + kMoeMaxRows * kMoeTopK * a8::kHRow;
+            const uint8_t* xs = s.xq + kMoeMaxRows * a8::kXRow;
+            auto go = [&](auto ni) {
+                constexpr int NI = decltype(ni)::value;
+                const int gg = std::min(jobs_max * 16, 1536);
+                const auto* jb = static_cast<const MoeJob*>(s.jobs);
+                const auto* nj = static_cast<const int*>(s.njobs);
+                const auto* xq = static_cast<const uint8_t*>(s.xq);
+                if (L.a8form == kMoeA8E2) {   // E2: W4A8 gate+up (h f16), then the A16 down
+                    cudaError_t r = launch(a8::dec_kernel<NI, false, a8::kE2, C5>, gg, 128, 0, st, pdl, jb, nj,
+                                           u8(L.gu_codes), u8(L.gu_scales), gov, L.gu_scale2, xq, xs, hq, hsc, s.y, L.yfmt);
+                    if (r != cudaSuccess) return r;
+                    return dn16(c5);
+                }
+                auto two = [&](auto form) {   // H4 / E1: W4A8 gate+up (h 8-bit), then the 8-bit down
+                    constexpr int F = decltype(form)::value;
+                    cudaError_t r = launch(a8::dec_kernel<NI, false, F, C5>, gg, 128, 0, st, pdl, jb, nj, u8(L.gu_codes),
+                                           u8(L.gu_scales), gov, L.gu_scale2, xq, xs, hq, hsc, s.y, L.yfmt);
+                    if (r != cudaSuccess) return r;
+                    // one item per CTA up to 1,536 CTAs: resident-sized (persistent) grids were no faster, -0.2 to
+                    // +3.8 % (README "Routed grids at decode sizes"); the H4 down at 9..32 rows runs 3 CTAs per SM.
+                    // [&]: GCC 14 refuses the enclosing lambdas' constexpr NI / F / C5 in a lambda without captures
+                    auto* kd = [&] {
+                        if constexpr (F == a8::kH4 && NI >= 2) return a8::dec_dn3_kernel<NI, F, C5>;
+                        else return a8::dec_kernel<NI, true, F, C5>;
+                    }();
+                    return launch(kd, std::min(jobs_max * 32, 1536), 128, 0, st, pdl, jb, nj, u8(L.dn_codes),
+                                  u8(L.dn_scales), dov, L.dn_scale2, static_cast<const uint8_t*>(hq),
+                                  static_cast<const uint8_t*>(hsc), hq, hsc, s.y, L.yfmt);
+                };
+                return L.a8form == kMoeA8E1 ? two(std::integral_constant<int, a8::kE1>{}) : two(std::integral_constant<int, a8::kH4>{});
+            };
+            const int nt = (std::min(ncap, kMoeJobRows) + 7) / 8;
+            return nt == 1 ? go(std::integral_constant<int, 1>{}) : nt == 2 ? go(std::integral_constant<int, 2>{})
+                 : nt == 3 ? go(std::integral_constant<int, 3>{}) : go(std::integral_constant<int, 4>{});
+        }
+        ExpertGuPT<C5> p{};
+        p.jobs = s.jobs, p.njobs = s.njobs, p.nj = 0, p.codes = u8(L.gu_codes), p.scales = u8(L.gu_scales), p.ovf = gov,
+        p.scale2 = L.gu_scale2, p.xh = s.xh, p.h = s.h;
+        cudaError_t r = stage<kNVFP4, uint16_t>(p, kMoeHidden, pl.gu, jobs_max * 64, std::min(ncap, kMoeJobRows), st, pdl);
+        if (r != cudaSuccess) return r;
+        return dn16(c5);
+    };
+    if ((e = L.sc5 ? routed(std::true_type{}) : routed(std::false_type{})) != cudaSuccess) return e;
     if (a8) {
         if ((e = prod8a8_quantize(XFmt::x16, s.hs, kMoeInner, kMoeInner, s.a8h, kMoeInner, s.a8hs, ncap, n_live, st, pdl)) !=
             cudaSuccess)
@@ -1323,12 +1353,13 @@ cudaError_t routed_a8(const MoeLayer& L, const uint16_t* xh, int ld16, int ncap,
     p.qt = static_cast<const ExpertTile*>(s.qt), p.nq = s.nq, p.qdone = s.qdone;
     p.gc = u8(L.gu_codes), p.gs = u8(L.gu_scales), p.g2 = L.gu_scale2;
     p.dc = u8(L.dn_codes), p.ds = u8(L.dn_scales), p.d2 = L.dn_scale2;
+    p.gov = u8(L.gu_ovf), p.dov = u8(L.dn_ovf);
     p.xq = s.xq, p.xs = xs, p.spair = s.spair;
     p.hq = reinterpret_cast<uint8_t*>(s.h), p.hs = p.hq + P * a8::kHRow, p.y = s.y;
     if (L.a8form == kMoeA8E2) p.go = reinterpret_cast<unsigned*>(a8_gate(s));
-    auto go = [&](auto yf, auto wc, auto mc, auto form, auto sim) {
+    auto go1 = [&](auto yf, auto wc, auto mc, auto form, auto sim, auto c5) {
         constexpr int YF = decltype(yf)::value, W = decltype(wc)::value, MI = decltype(mc)::value;
-        auto* k = a8::expert_kernel<YF, W, MI, 2, decltype(form)::value, decltype(sim)::value>;
+        auto* k = a8::expert_kernel<YF, W, MI, 2, decltype(form)::value, decltype(sim)::value, decltype(c5)::value>;
         static int grid = 0;
         if (grid == 0) {
             cudaError_t r = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, a8::kSmem);
@@ -1340,6 +1371,11 @@ cudaError_t routed_a8(const MoeLayer& L, const uint16_t* xh, int ld16, int ncap,
         }
         p.L = 3 * grid / 8 + 2;
         return launch(k, grid, 32 * W, a8::kSmem, st, pdl, p);
+    };
+    auto go = [&](auto yf, auto wc, auto mc, auto form, auto sim) {   // sc5 only in the served shapes (no SIM)
+        if constexpr (decltype(sim)::value == 0)
+            if (L.sc5) return go1(yf, wc, mc, form, sim, std::true_type{});
+        return go1(yf, wc, mc, form, sim, std::false_type{});
     };
     using S0 = std::integral_constant<int, 0>;
     auto by_shape = [&](auto yf, auto form) {
@@ -1382,10 +1418,11 @@ cudaError_t routed_a4(const MoeLayer& L, const uint16_t* xh, int ld16, int ncap,
     p.qt = static_cast<const ExpertTile*>(s.qt), p.nq = s.nq, p.qdone = s.qdone;
     p.gc = u8(L.gu_codes), p.gs = u8(L.gu_scales), p.g2 = L.gu_scale2;
     p.dc = u8(L.dn_codes), p.ds = u8(L.dn_scales), p.d2 = L.dn_scale2;
+    p.gov = u8(L.gu_ovf), p.dov = u8(L.dn_ovf);
     p.xq = s.xq, p.spair = s.spair, p.hq = reinterpret_cast<uint8_t*>(s.h), p.y = s.y;
     p.sx = L.sx, p.sh = L.sh, p.r6h = r6h;
-    auto go = [&](auto yf) {
-        auto* k = a8::expert_kernel<decltype(yf)::value, 4, 2, 2, a8::kK4>;
+    auto go1 = [&](auto yf, auto c5) {
+        auto* k = a8::expert_kernel<decltype(yf)::value, 4, 2, 2, a8::kK4, 0, decltype(c5)::value>;
         static int grid = 0;
         if (grid == 0) {
             cudaError_t r = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, a8::kSmem4);
@@ -1398,6 +1435,7 @@ cudaError_t routed_a4(const MoeLayer& L, const uint16_t* xh, int ld16, int ncap,
         p.L = 3 * grid / 8 + 2;
         return launch(k, grid, 128, a8::kSmem4, st, pdl, p);
     };
+    auto go = [&](auto yf) { return L.sc5 ? go1(yf, std::true_type{}) : go1(yf, std::false_type{}); };
     return L.yfmt == kMoeYf16 ? go(std::integral_constant<int, kMoeYf16>{}) : go(std::integral_constant<int, kMoeYf32>{});
 }
 
@@ -1410,6 +1448,7 @@ cudaError_t routed_a16(const MoeLayer& L, const uint16_t* xh, int ld16, const Mo
         p.qt = static_cast<const ExpertTile*>(s.qt), p.nq = s.nq, p.qdone = s.qdone;
         p.gc = u8(L.gu_codes), p.gs = u8(L.gu_scales), p.g2 = L.gu_scale2;
         p.dc = u8(L.dn_codes), p.ds = u8(L.dn_scales), p.d2 = L.dn_scale2;
+        p.gov = u8(L.gu_ovf), p.dov = u8(L.dn_ovf);
         p.xh = xh, p.ldx = ld16, p.spair = s.spair, p.h = s.h, p.y = s.y;
         if constexpr (requires { p.gate; }) {
             p.dn_only = 1, p.dsplit = dsplit;
@@ -1429,6 +1468,11 @@ cudaError_t routed_a16(const MoeLayer& L, const uint16_t* xh, int ld16, const Mo
     };
     using Y16 = std::integral_constant<int, kMoeYf16>;
     using Y32 = std::integral_constant<int, kMoeYf32>;
+    if (L.sc5) {
+        if (dsplit > 0)
+            return L.yfmt == kMoeYf16 ? go(Y16{}, ExpertDnGatedT<kMoeYf16, true>{}) : go(Y32{}, ExpertDnGatedT<kMoeYf32, true>{});
+        return L.yfmt == kMoeYf16 ? go(Y16{}, ExpertFusedT<kMoeYf16, true>{}) : go(Y32{}, ExpertFusedT<kMoeYf32, true>{});
+    }
     if (dsplit > 0)
         return L.yfmt == kMoeYf16 ? go(Y16{}, ExpertDnGatedT<kMoeYf16>{}) : go(Y32{}, ExpertDnGatedT<kMoeYf32>{});
     return L.yfmt == kMoeYf16 ? go(Y16{}, ExpertFusedT<kMoeYf16>{}) : go(Y32{}, ExpertFusedT<kMoeYf32>{});
