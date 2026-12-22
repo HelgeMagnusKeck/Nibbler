@@ -182,6 +182,21 @@ program `lab_pin` times the pinning alone and how fast the GPU reads the memory 
 for a in "alloc 20" "reg 20 16 0" "reg 20 16 1" "reg 20 16 0" "alloc 20"; do tools/gpu.sh build/pin/bin/lab_pin $a; done
 ```
 
+## 7c. Optional: Ultra mode and block verification
+
+Since 2026-12-22 three settings, off by default, trade a little exactness for speed or check sampled drafts in
+blocks ([Nibbler on Linux, Use](linux.md#use)). Nobody has run them on a DGX Spark yet. One start with all three:
+
+```bash
+s=~/.local/share/nibbler/start-nibbler.sh
+$s -- --ultra --block-verify 2>&1 | tee ultra-start.log      # the settings.json keys "ultra", "blockVerify" do the same
+```
+
+and in the second terminal `python3 -I spark-check.py` as in [section 5](#5-the-check). `--ultra` also keeps the
+linear attention state in 16 bits (`gdn16`). The report needs `grep -E '^engine: (ultra|block)|^memory plan' ultra-start.log`
+and the check's lines next to those of section 5: the answers should read as well as before, and writing should be
+faster.
+
 ## 8. Optional: build from source and run the test programs
 
 For those who want to dig deeper. It needs `sudo` for the compilers:
@@ -239,7 +254,8 @@ the title "DGX Spark test report" and paste:
    server did not start.
 4. The output of `spark-check.py` (its lines are enough; `spark-check.json` if you like).
 5. The exit code after Ctrl+C, and whether the service started and stopped.
-6. If you did them: section 7's result, section 7b's lines, and section 8's exit codes and `probe.log`.
+6. If you did them: section 7's result, section 7b's lines, section 7c's lines, and section 8's exit codes and
+   `probe.log`.
 
 Before you post, look for your user name, host name and network addresses in what you paste, and remove them.
 

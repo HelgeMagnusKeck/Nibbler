@@ -31,6 +31,10 @@ __device__ __forceinline__ void cp16(uint32_t dst, const void* src, bool valid) 
 __device__ __forceinline__ void cp8(uint32_t dst, const void* src, bool valid) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(dst), "l"(src), "r"(valid ? 8 : 0) : "memory");
 }
+// 4 bytes (sc5 scale codes: plane and header words), through L1.
+__device__ __forceinline__ void cp4(uint32_t dst, const void* src, bool valid) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(dst), "l"(src), "r"(valid ? 4 : 0) : "memory");
+}
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 template <int N>
 __device__ __forceinline__ void cp_wait() {
@@ -185,6 +189,9 @@ struct Prep {
     const uint8_t* aw[G::M16];
     const uint8_t* as[G::M16];
     int arows[G::M16];
+    // sc5 policies (prodcore::policy_sc5): each tile's escape table and its header word 0 (sc5.h; escaped: bit 15)
+    const uint8_t* ao[G::kFmt == kNVFP4 ? G::M16 : 1];
+    uint32_t esc[G::kFmt == kNVFP4 ? G::M16 : 1];
     Job job;
 };
 template <class G>
@@ -210,6 +217,10 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
     constexpr bool kSkip = requires(const P& q, const Job& j) { q.ncols(j); };
     // Row-gated policies (Gate below) wait in jobs() for the rows they read instead of the PDL wait.
     constexpr bool kGate = requires(const P& q) { q.gate_exit(); };
+    // NVFP4 scales as sc5 codes (src/kern/prod/sc5.h, README "Scale codes (sc5)"): the copies bring each entry's coded
+    // bytes (or an escaped tile's K3 bytes) into its 16-byte ring slot, the thread that copied it expands it there
+    // before the barrier that publishes the step, so compute() reads K3 words as ever.
+    constexpr bool SC5 = FMT == kNVFP4 && prodcore::policy_sc5<P>();
     ptx::pdl_trigger();
     if constexpr (!kGate) ptx::pdl_wait();
     const int njobs = pol.jobs();
@@ -227,6 +238,10 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
     // Job j of this CTA into prep[j & 1]: its tiles and activation row pointers (written by the first warps only:
     // the others do not read the job).
     constexpr int PW = ((BN > M16 ? BN : M16) + 31) / 32 * 32;
+    // sc5: thread m's tile header word, loaded by prepare() and stored into prep one phase later (hpend, prep_next),
+    // so the load's latency hides behind a phase; job 0's is stored at once (one wait per CTA).
+    uint32_t hreg = 0;
+    int hpend = 0;
     auto prepare = [&](int j) {
         if (PW < NT && tid >= PW) return;
         Prep<G>& p = prep[j & 1];
@@ -238,6 +253,12 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
             const bool v = pol.m16_valid(jb, jb.m16_0 + m);
             const TileRef tr = v ? pol.tile(jb, jb.m16_0 + m) : TileRef{nullptr, nullptr, 0};
             p.aw[m] = tr.w, p.as[m] = tr.s, p.arows[m] = v ? tr.rows : 0;
+            if constexpr (SC5) {
+                p.ao[m] = tr.o;
+                hreg = v ? sc5::ld4(tr.s) : 0u;
+                if (j == 0) p.esc[m] = hreg;
+                else hpend = j;
+            }
         }
         if (tid == 0) p.job = jb;
     };
@@ -318,6 +339,8 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
     const uint8_t* asrc8[FMT == kBF16 ? AROWS : 1];   // BF16: row g + 8
     const uint8_t* ssrc[SROWS > 0 ? SROWS : 1];
     bool bok[BROWS], aok[AROWS], aok8[FMT == kBF16 ? AROWS : 1], sok[SROWS > 0 ? SROWS : 1];
+    bool sraw[SROWS > 0 ? SROWS : 1];   // sc5: the item's tile is escaped (its K3 bytes from the escape table)
+    uint32_t smode = 0;                 // sc5: bit slot SROWS + j = item j of ring slot `slot` was copied raw
     const uint8_t* gsrc = nullptr;   // kI8G: row tid's group scales
     bool gok = false;
     auto refresh = [&]() {
@@ -360,7 +383,15 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
         for (int j = 0; j < SROWS; ++j) {
             const int q = tid + j * NT, ti = q >> 4;
             sok[j] = (SITEMS % NT == 0 || q < SITEMS) && p.arows[ti] > 0;
-            ssrc[j] = sok[j] ? p.as[ti] + (q & 15) * 16 : safe;
+            if constexpr (SC5) {
+                const uint32_t h = sok[j] ? p.esc[ti] : 0u;
+                sraw[j] = (h & sc5::kEsc) != 0;
+                ssrc[j] = !sok[j]   ? safe
+                          : sraw[j] ? p.ao[ti] + static_cast<size_t>(h & 0x7fffu) * kj + (q & 15) * 16
+                                    : p.as[ti];
+            } else {
+                ssrc[j] = sok[j] ? p.as[ti] + (q & 15) * 16 : safe;
+            }
         }
     };
     auto load_next = [&]() {
@@ -393,10 +424,29 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
         if constexpr (FMT == kNVFP4) {
             if ((lst & 3) == 0) {
                 const uint32_t d = sbase + ST * G::STAGE + (lgrp & 1) * G::SRING + tid * 16;
+                const int qd = lst >> 2;
+                uint32_t mode = 0;
 #pragma unroll
                 for (int j = 0; j < SROWS; ++j)
-                    if (SITEMS % NT == 0 || tid + j * NT < SITEMS)
-                        cp16(d + j * NT * 16, ssrc[j] + static_cast<uint32_t>(lst >> 2) * 256, sok[j]);
+                    if (SITEMS % NT == 0 || tid + j * NT < SITEMS) {
+                        if constexpr (SC5) {   // entry e: nibbles, plane word, header word (sc5::expand_entry's form)
+                            const int e = (tid + j * NT) & 15;
+                            if (sraw[j]) {
+                                cp16(d + j * NT * 16, ssrc[j] + static_cast<uint32_t>(qd) * 256, sok[j]);
+                                mode |= 1u << j;
+                            } else {
+                                cp8(d + j * NT * 16, ssrc[j] + sc5::nib_off(qd, e), sok[j]);
+                                cp4(d + j * NT * 16 + 8, ssrc[j] + sc5::pl_off(lsteps * 64, qd, e), sok[j]);
+                                cp4(d + j * NT * 16 + 12, ssrc[j] + 4 * (e >> 2), sok[j]);
+                            }
+                        } else {
+                            cp16(d + j * NT * 16, ssrc[j] + static_cast<uint32_t>(qd) * 256, sok[j]);
+                        }
+                    }
+                if constexpr (SC5) {
+                    const int sh = (lgrp & 1) * SROWS;
+                    smode = (smode & ~(((1u << SROWS) - 1u) << sh)) | (mode << sh);
+                }
                 ++lgrp;
             }
         }
@@ -663,6 +713,8 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
     // earlier phase) and is published by a barrier before job p's first load: every job needs at least ST steps.
     constexpr int U = G::kU, LA = ST - U;
     auto prep_next = [&]() {
+        if constexpr (SC5)
+            if (hpend > 0) prep[hpend & 1].esc[tid] = hreg, hpend = 0;
         if (pq > 0 && pq < mine) prepare(pq);
         pq = 0;
     };
@@ -673,15 +725,29 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
     }
     prep_next();
     int slot = 0;
-    auto publish = [&]() {
+    // Before step st of the job: its stages (and at a group start its scales) landed, rewritten in place, published.
+    auto publish = [&](int st) {
         cp_wait<LA - U>();
 #pragma unroll
         for (int u = 0; u < U; ++u) permute(slot + u < ST ? slot + u : slot + u - ST);
+        if constexpr (SC5) {
+            if ((st & 3) == 0) {   // the group's ring slot (cgrp): this thread's coded entries to K3 words
+                uint8_t* ring = smem + ST * G::STAGE + (cgrp & 1) * G::SRING;
+#pragma unroll
+                for (int j = 0; j < SROWS; ++j) {
+                    const int q = tid + j * NT;
+                    if ((SITEMS % NT == 0 || q < SITEMS) && !((smode >> ((cgrp & 1) * SROWS + j)) & 1u)) {
+                        uint4* pe = reinterpret_cast<uint4*>(ring + q * 16);
+                        *pe = sc5::expand_entry(*pe, st >> 2, (q & 15) >> 1);
+                    }
+                }
+            }
+        }
         __syncthreads();
     };
     // K steps st .. st + U - 1 of the current job.
     auto phase = [&](int st) {
-        if (st > 0) publish();
+        if (st > 0) publish(st);
 #pragma unroll
         for (int u = 0; u < U; ++u) {
             if (lj < mine) load_next();
@@ -702,7 +768,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
     };
     Job prev{};   // the last job, finished at the next barrier (kFinish)
     for (int j = 0; j < mine; ++j) {
-        publish();   // the job's first stages and its prep; the last job's stores
+        publish(0);   // the job's first stages and its prep; the last job's stores
         if constexpr (kFinish)
             if (j > 0 && tid == NT - 32) pol.finish(prev);
         const Job jb = prep[j & 1].job;

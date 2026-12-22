@@ -489,16 +489,23 @@ int run_identity() {
         ck.expect(cache.stats().host_restores == 1, "no restore beside the writer");
         cache.make_room(1 << 30);
     }
-    // more conversations than the tier holds: the oldest are dropped from it (LRU), the newest come back
+    // more conversations than the tier holds: the oldest are dropped from it (LRU), the newest come back. The first
+    // 16 overflow the 1.5 GiB tier with the 32-bit GDN state; with the 16-bit one (NIBBLER_GDN16, Ultra mode) the
+    // entries are smaller and 16 fit, so conversations are added until the tier has dropped one.
     {
         engine::ConvCache cache(*core);
         const char* names[] = {"chat/01_prose_story", "chat/02_prose_facts", "chat/04_code_cpp", "chat/05_json",
                                "chat/06_numbered_list", "chat/07_german", "chat/09_chinese", "raw/01_prose_story",
                                "raw/02_prose_facts", "raw/03_code_python", "raw/04_code_cpp", "raw/06_numbered_list",
                                "chat/08_arithmetic", "chat/11_document_1500", "chat/12_document_3000",
-                               "raw/11_document_1500"};
+                               "raw/11_document_1500",
+                               // only while the tier has dropped nothing yet
+                               "raw/12_document_3000", "chat/13_document_6000", "raw/07_german", "raw/09_chinese",
+                               "raw/13_document_6000", "chat/10_chat_format", "raw/10_chat_format", "raw/08_arithmetic"};
+        constexpr size_t kFirst = 16;
         std::vector<std::vector<int32_t>> t1, rep;
         for (const char* n : names) {
+            if (t1.size() >= kFirst && cache.stats().host_drops > 0) break;
             Golden g;
             if (!load_golden(n, g)) return std::printf("ERROR: golden %s\n", n), 1;
             const Outcome o = run_one(*core, &cache, g.prompt, 16, &ok);

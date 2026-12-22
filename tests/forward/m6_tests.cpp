@@ -21,6 +21,11 @@
 //                    drafts on; and two sampled ones, not compared under NIBBLER_SPEC=rs, which keeps only the
 //                    distribution); 2 requests added while 4 decode (their prompts read in chunk
 //                    parts between rounds); one request cancelled while the others go on.
+//   forward_tests parallel order       lever 55 (src/engine/read_order.h): 4 requests at once with the cache - a long
+//                    one, two siblings sharing a 2K-token prefix, a short one, added in that order - are read shortest
+//                    first (short, sibling 1, sibling 2 resumed where sibling 1 left the shared prefix, long), and
+//                    every request gives the same tokens and state as alone without the cache; then the same with
+//                    NIBBLER_READ_ORDER=fifo (arrival order) for the first-token times. prompt_k8 off, as cache identity.
 //   forward_tests parallel speed [N ..] [nodraft]   total tok/s with N requests at once (default 1 2 4 8).
 //   forward_tests parallel interleave  a writer's longest gap between two rounds while an 8K-token prompt is read.
 //   forward_tests parallel interleave tokens=T [chunk=C] [far=F] [forms=R,..]   T-token reads beside a writer, one per
@@ -809,6 +814,108 @@ int run_parallel_rounds(const std::vector<std::string>& args) {
 
 }  // namespace
 
+// Lever 55: shortest rest first, the sibling that leads a shared prefix, the order changes no request's bits.
+int run_parallel_order() {
+    text::Tokenizer tok;
+    std::string err;
+    if (!tok.load(::fp4::model::dev_model_dir(), &err)) {
+        std::printf("ERROR: tokenizer: %s\n", err.c_str());
+        return 1;
+    }
+    std::string doc_a, doc_b;
+    if (!read_file(std::string(FP4_REPO_DIR) + "/src/engine/batch.cpp", doc_a) ||
+        !read_file(std::string(FP4_REPO_DIR) + "/src/engine/cache.cpp", doc_b)) {
+        std::printf("ERROR: cannot read the source files used as prompts\n");
+        return 1;
+    }
+    auto text_tokens = [&](const std::string& t, size_t n) {
+        std::vector<int32_t> ids;
+        tok.encode(t, ids);
+        if (ids.size() > n) ids.resize(n);
+        return ids;
+    };
+    auto chat = [&](const std::vector<int32_t>& body, const char* question) {
+        std::vector<int32_t> p, t;
+        tok.encode_with_special("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nRead this file:\n", p);
+        p.insert(p.end(), body.begin(), body.end());
+        tok.encode_with_special(std::string("\n") + question + "<|im_end|>\n<|im_start|>assistant\n<think></think>", t);
+        p.insert(p.end(), t.begin(), t.end());
+        return p;
+    };
+    const std::vector<int32_t> shared = text_tokens(doc_a, 2000);
+    const std::vector<int32_t> p_long = chat(text_tokens(doc_b, 3000), "What does this file do? One sentence.");
+    const std::vector<int32_t> p_sib1 = chat(shared, "Name the main class in one word.");
+    const std::vector<int32_t> p_sib2 = chat(shared, "What language is this? One word.");
+    std::vector<int32_t> p_short;
+    tok.encode_with_special("<|im_start|>user\nWrite a haiku about a cache.<|im_end|>\n<|im_start|>assistant\n<think></think>", p_short);
+    if (shared.size() < 2000) return std::printf("ERROR: batch.cpp gave only %zu tokens\n", shared.size()), 1;
+    const int lcp = [&] {
+        size_t i = 0;
+        while (i < p_sib1.size() && i < p_sib2.size() && p_sib1[i] == p_sib2[i]) ++i;
+        return static_cast<int>(i);
+    }();
+    auto core = open_core({4, 8192, 2.0, 16, true, 0});
+    if (!core) return 1;
+    Checks ck;
+    std::vector<Job> jobs{{p_long, greedy(24)}, {p_sib1, greedy(24)}, {p_sib2, greedy(24)}, {p_short, greedy(24)}};
+    const char* names[] = {"long", "sibling 1", "sibling 2", "short"};
+    // alone: each without the cache, one slot
+    engine::BatchConfig one;
+    one.slots = 1;
+    std::vector<Outcome> alone;
+    for (Job& j : jobs) {
+        std::vector<Job> js{j};
+        std::vector<Outcome> o;
+        if (!run_batch(*core, nullptr, js, o, one, true)) return 1;
+        alone.push_back(o[0]);
+    }
+    std::printf("prompts: long %zu, sibling 1 %zu, sibling 2 %zu (shared prefix %d), short %zu tokens\n", p_long.size(),
+                p_sib1.size(), p_sib2.size(), lcp, p_short.size());
+    auto set_order = [](const char* v) {
+#ifdef _WIN32
+        _putenv_s("NIBBLER_READ_ORDER", v);
+#else
+        if (*v) setenv("NIBBLER_READ_ORDER", v, 1);
+        else unsetenv("NIBBLER_READ_ORDER");
+#endif
+    };
+    for (const char* order : {"", "fifo"}) {
+        set_order(order);
+        engine::ConvCache cache(*core);
+        engine::BatchConfig bc;
+        bc.snap_stride = 8192;   // the server's default: the leader's point (6) is a snap_stride point
+        std::vector<Outcome> o;
+        const bool ok = run_batch(*core, &cache, jobs, o, bc, true);
+        set_order("");
+        if (!ok) return 1;
+        std::vector<int> by_ttft{0, 1, 2, 3};
+        std::sort(by_ttft.begin(), by_ttft.end(), [&](int a, int b) { return o[static_cast<size_t>(a)].done.ttft_ms < o[static_cast<size_t>(b)].done.ttft_ms; });
+        double mean = 0;
+        std::printf("%s:\n", *order ? "NIBBLER_READ_ORDER=fifo (arrival order)" : "shortest rest first (default)");
+        for (int i : by_ttft) {
+            const Outcome& c = o[static_cast<size_t>(i)];
+            const Outcome& a = alone[static_cast<size_t>(i)];
+            const bool tok_ok = c.tokens == a.tokens, fp_ok = c.have_fp && a.have_fp && c.fp == a.fp;
+            mean += c.done.ttft_ms / 4;
+            std::printf("  %-10s prompt %5d, cached %5d, first token %7.1f ms, tokens %s, state %s\n", names[i],
+                        c.done.prompt_tokens, c.done.cached, c.done.ttft_ms, tok_ok ? "equal" : "DIFFER", fp_ok ? "equal" : "DIFFERS");
+            if (!fp_ok) std::printf("      alone  %s\n      batch  %s\n", fp_str(a.fp).c_str(), fp_str(c.fp).c_str());
+            ck.expect(tok_ok, "%s %s: tokens differ from alone", order, names[i]);
+            ck.expect(fp_ok, "%s %s: state after the prompt read differs from alone", order, names[i]);
+        }
+        std::printf("  mean first token %.1f ms\n", mean);
+        const std::vector<int> want = *order ? std::vector<int>{0, 1, 2, 3} : std::vector<int>{3, 1, 2, 0};
+        ck.expect(by_ttft == want, "%s: first tokens in the order %d %d %d %d", *order ? "fifo" : "short", by_ttft[0], by_ttft[1],
+                  by_ttft[2], by_ttft[3]);
+        // the sibling read second resumes where the first left the shared prefix (the leader's point (6); with fifo
+        // the same point: sibling 2 still waits while sibling 1 reads)
+        ck.expect(o[2].done.cached >= lcp - 1, "%s: sibling 2 took %d tokens from the cache, the shared prefix is %d",
+                  *order ? "fifo" : "short", o[2].done.cached, lcp);
+    }
+    std::printf("%d checks passed, %d failed\nRESULT %s\n", ck.passed, ck.failed, ck.failed ? "FAIL" : "PASS");
+    return ck.failed ? 1 : 0;
+}
+
 int run_cache(std::vector<std::string> args) {
     if (!args.empty() && args[0] == "speed") return run_cache_speed();
     return run_cache_identity(!args.empty() && args[0] == "k8");
@@ -818,6 +925,7 @@ int run_parallel(std::vector<std::string> args) {
     if (!args.empty() && args[0] == "speed") return run_parallel_speed(std::vector<std::string>(args.begin() + 1, args.end()));
     if (!args.empty() && args[0] == "interleave") return run_parallel_interleave(std::vector<std::string>(args.begin() + 1, args.end()));
     if (!args.empty() && args[0] == "rounds") return run_parallel_rounds(std::vector<std::string>(args.begin() + 1, args.end()));
+    if (!args.empty() && args[0] == "order") return run_parallel_order();
     return run_parallel_identity();
 }
 

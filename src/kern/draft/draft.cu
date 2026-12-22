@@ -37,12 +37,13 @@ constexpr float kEps = 1e-6f;
 constexpr int kCellElems = 2 * kDraftKvHeads * D;                // 512 bf16 per layer and position
 constexpr int kQkv = N + 512;                                    // row of the fused q | k | v product (NVFP4)
 constexpr int kRowsCounters = 256;                               // draft_prod_rows: one per 8 tiles (gate|up: 96)
+constexpr int kPickBound = 64 * 32;                              // hot screen at 9..64 rows: 32 running chunk maxima per row
 
 // ---------------------------------------------------------------------------------------------- scratch layout
 struct Layout {
     size_t cnt, r, a, dA, a1, q, kraw, vraw, Q, kvb, part, att, o, m, dM, m1, gt, up, sg, f, h, h7, g, logits, argmax,
         mx, lse, tid, tlogit, tlogprob, sid, sval, slp, qkv, head, lattice, path, ce, cc, ckv, a16, a1_16, att16, m16, m1_16, sg16, h7_16, c16,
-        h7h, xid, xn, xz, rope, total;
+        h7h, xid, xn, xz, rope, ck, total;
     int slots, rows;          // capacity: slots of a pass and their 8 rows each
 };
 constexpr size_t al(size_t x) { return (x + 255) & ~size_t(255); }
@@ -55,7 +56,8 @@ Layout layout(int slots) {
     size_t o = 0;
     auto put = [&](size_t& f, size_t bytes) { f = o; o = al(o + bytes); };
     const size_t row = size_t(kMaxRows) * N * 4;
-    put(L.cnt, 64 + 4 * kRowsCounters);   // the counts below, then draft_prod_rows' counters (cnt + 16)
+    put(L.cnt, 64 + 4 * kRowsCounters + 4 * kPickBound);   // the counts, draft_prod_rows' counters (cnt + 16), the
+                                                           // hot screen's running maxima (cnt + 16 + kRowsCounters)
     put(L.r, row);
     put(L.a, row);
     put(L.dA, size_t(kMaxRows) * 512 * 4);
@@ -107,6 +109,7 @@ Layout layout(int slots) {
     put(L.xn, size_t(kMaxRows7) * 4);
     put(L.xz, size_t(kMaxRows7) * kDraftExtra * 4);
     put(L.rope, size_t(kMaxRows) * 128 * 4);         // RoPE (cos | sin) of each block row's position: embed_norm_kernel
+    put(L.ck, size_t(kMaxRows7) * 2048 * 4);         // hot screen from 9 rows: the largest key of each 128 ids (draft_hot_pick)
     L.total = o;
     return L;
 }
@@ -115,9 +118,10 @@ template <class T>
 T* at(void* s, size_t off) { return reinterpret_cast<T*>(static_cast<uint8_t*>(s) + off); }
 
 // cnt[0] = rows of the pass (8 n), cnt[1] = rows 1..7 (7 n), cnt[2] = slots n, cnt[4 + g] = live rows of group g of
-// rows 1..7 (rows 32 g .. 32 g + 31; the head selection and rescoring take 32 rows per call). Written by the pass's
-// first kernel, which also zeroes cnt[16 ..] (kRowsCounters, draft_prod_rows' tile-group counters; every product
-// leaves them zero, so this only matters for a fresh scratch).
+// rows 1..7 (rows 32 g .. 32 g + 31; the head selection and rescoring take 32 rows per call), cnt[8 + g] = live rows of
+// group g of the pass's rows (the block's 512-row products per 32 rows). Written by the pass's first kernel, which
+// also zeroes cnt[16 ..] (kRowsCounters, draft_prod_rows' tile-group counters; every product leaves them zero, so this
+// only matters for a fresh scratch) and the hot screen's running maxima after them (kPickBound; draft_screen_rows).
 
 // ---------------------------------------------------------------------------------------------- device helpers
 __device__ __forceinline__ float bf(uint16_t b) { return __uint_as_float(uint32_t(b) << 16); }
@@ -305,9 +309,10 @@ __global__ void __launch_bounds__(256) embed_norm_kernel(const DraftSlot* slots,
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         cnt[0] = B * n, cnt[1] = kDraftDrafts * n, cnt[2] = n;
         for (int g = 0; g < kGroups; ++g) cnt[4 + g] = min(kProdRows, max(0, kDraftDrafts * n - kProdRows * g));
+        for (int g = 0; g < 4; ++g) cnt[8 + g] = min(kProdRows, max(0, B * n - kProdRows * g));
     }
     if (blockIdx.x == 0)
-        for (int i = threadIdx.x; i < kRowsCounters; i += blockDim.x) cnt[16 + i] = 0;
+        for (int i = threadIdx.x; i < kRowsCounters + kPickBound; i += blockDim.x) cnt[16 + i] = 0;
     const int row = blockIdx.x, s = row / B, i = row % B;
     if (s >= n) return;
     const DraftSlot sl = slots[s];
@@ -1610,6 +1615,173 @@ cudaError_t hot_select(const float* z, int T, int rows, const int* nrows, const 
     return cudaLaunchKernelEx(&cfg, hot_select_kernel<64>, z, T, hot, nrows, sid, xz, xid, xn);
 }
 
+// The hot screen's selection from its chunk keys (lever 18b): at 9..64 rows the screen (draft_screen_rows) also writes
+// per row the largest key of every 128 ids. kappa = the 32nd largest of these: the 32 chunks with keys >= kappa hold 32
+// ids with keys >= kappa, so an id of a chunk whose key is below kappa has 32 better ones and is not among the row's 32
+// best (nor among the 32 best of the row and its extras). So the kernel reads only the chunks with keys >= kappa (32 of
+// 1,024 at 131,072 ids; more only when chunk maxima tie at kappa) and the extras, in passes of 32 chunks that carry the
+// best 32 so far, each pass a radix select as in hot_select_kernel (the 32nd largest key, then the lowest columns of
+// its ties). The order (key desc, column asc) is strict, so the 32 ids, ranked, are hot_select_kernel's for any values.
+// One CTA of 512 threads per row.
+constexpr int kPickChunk = 128, kPickMaxChunks = 2048;   // ids per chunk key (a CTA of the screen); T <= 262,144
+constexpr int kPickE = 9;   // per thread: 8 of a pass's 4,096 ids, and one extra (first pass) or carried id
+struct PickShared {
+    unsigned hist[256];
+    uint32_t prefix, eq;
+    int need, n, nq;
+    uint32_t lk[kDraftScreenK];   // the best so far (any order)
+    int li[kDraftScreenK];
+    int qual[kPickMaxChunks];     // the chunks with keys >= kappa
+};
+// The n-th largest of this CTA's elements v[k] with ok[k] (at least n of them), a byte at a time from the top: hot_nth's
+// histogram, digit scan and early stop, the elements given explicitly.
+template <int E>
+__device__ __forceinline__ void pick_nth(const uint32_t (&v)[E], const bool (&ok)[E], int n, PickShared& sh,
+                                         uint32_t& prefix, uint32_t& mask, int& need, uint32_t& eq) {
+    const int t = threadIdx.x, lane = t & 31;
+    mask = 0, prefix = 0, need = n;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (t < 256) sh.hist[t] = 0;
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < E; ++k) {
+            const bool m = ok[k] && (v[k] & mask) == prefix;
+            const unsigned act = __ballot_sync(0xffffffffu, m);
+            if (act) {   // the first active lane's digit takes one atomic for all lanes that share it
+                const unsigned bin = (v[k] >> shift) & 255u;
+                const int ref = __ffs(act) - 1;
+                const unsigned rb = __shfl_sync(0xffffffffu, bin, ref);
+                const unsigned same = __ballot_sync(0xffffffffu, m && bin == rb);
+                if (lane == ref) atomicAdd(&sh.hist[rb], unsigned(__popc(same)));
+                else if (m && bin != rb) atomicAdd(&sh.hist[bin], 1u);
+            }
+        }
+        __syncthreads();
+        if (t < 32) {   // lane l: digits 255 - 8 l .. 248 - 8 l; the digit d with #(> d) < need <= #(>= d)
+            unsigned c[8], s = 0;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) c[u] = sh.hist[255 - 8 * lane - u], s += c[u];
+            unsigned inc = s;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const unsigned w = __shfl_up_sync(0xffffffffu, inc, o);
+                if (lane >= o) inc += w;
+            }
+            const unsigned exc = inc - s;
+            if (exc < unsigned(need) && unsigned(need) <= inc) {
+                unsigned cc = exc, cu = 0;
+                int du = 7;
+                bool found = false;
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    if (!found && (u == 7 || cc + c[u] >= unsigned(need))) found = true, du = u, cu = c[u];
+                    else if (!found) cc += c[u];
+                }
+                sh.prefix = prefix | uint32_t(255 - 8 * lane - du) << shift;
+                sh.need = need - int(cc);
+                sh.eq = cu;
+            }
+        }
+        __syncthreads();
+        prefix = sh.prefix, need = sh.need, eq = sh.eq, mask |= 255u << shift;
+        if (eq == uint32_t(need)) break;   // the same in every thread
+    }
+}
+__global__ void __launch_bounds__(kHotThreads) hot_pick_kernel(const float* z, int T, const uint32_t* ck, int ldc,
+                                                               const int* hot, const int* nrows, int* sid, const float* xz,
+                                                               const int* xid, const int* xn) {
+    __shared__ PickShared sh;
+    pdl_trigger();
+    pdl_wait();
+    const int row = blockIdx.x, t = threadIdx.x;
+    if (row >= *nrows) return;
+    const int G = T / kPickChunk;
+    {   // kappa; the chunks with keys >= kappa are those with (key & mask) >= prefix: with the early stop the chosen
+        // digit's chunks are all needed (exactly the 32 best), else prefix is kappa itself
+        constexpr int EC = kPickMaxChunks / kHotThreads;
+        uint32_t kc[EC];
+        bool okc[EC];
+#pragma unroll
+        for (int k = 0; k < EC; ++k) {
+            const int j = t + kHotThreads * k;
+            okc[k] = j < G;
+            kc[k] = okc[k] ? ck[size_t(row) * ldc + j] : 0u;
+        }
+        uint32_t p, m, e;
+        int nd;
+        pick_nth<EC>(kc, okc, kDraftScreenK, sh, p, m, nd, e);
+        if (t == 0) sh.nq = 0;
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < EC; ++k)
+            if (okc[k] && (kc[k] & m) >= p) sh.qual[atomicAdd(&sh.nq, 1)] = t + kHotThreads * k;
+        __syncthreads();
+    }
+    const int Q = sh.nq;
+    const int nx = xn ? min(max(xn[row], 0), kDraftExtra) : 0;
+    const float* zr = z + size_t(row) * T;
+    int nc = 0;   // ids carried in lk / li
+    for (int b = 0; b < Q; b += kDraftScreenK) {
+        uint32_t key[kPickE], col[kPickE];
+        bool ok[kPickE];
+#pragma unroll
+        for (int k = 0; k < kPickE - 1; ++k) {   // id e of chunks b .. b + 31 of the list
+            const int e = t + kHotThreads * k, q = b + e / kPickChunk;
+            ok[k] = q < Q;
+            col[k] = ok[k] ? uint32_t(sh.qual[q] * kPickChunk + e % kPickChunk) : 0u;
+            key[k] = ok[k] ? hot_key(zr[col[k]]) : 0u;
+        }
+        if (b == 0) {   // the extras, as columns T .. T + nx - 1
+            ok[kPickE - 1] = t < nx;
+            col[kPickE - 1] = uint32_t(T + t);
+            key[kPickE - 1] = t < nx ? hot_key(xz[size_t(row) * kDraftExtra + t]) : 0u;
+        } else {
+            ok[kPickE - 1] = t < nc;
+            col[kPickE - 1] = t < nc ? uint32_t(sh.li[t]) : 0u;
+            key[kPickE - 1] = t < nc ? sh.lk[t] : 0u;
+        }
+        // taken: (key & m1) > p1, or == p1 and (all of those, or the need1 lowest columns: (~col & m2) >= p2)
+        uint32_t p1, m1, eq1, p2 = 0, m2 = 0, eq2;
+        int need1, need2;
+        pick_nth<kPickE>(key, ok, kDraftScreenK, sh, p1, m1, need1, eq1);
+        const bool all_ties = eq1 == uint32_t(need1);   // else m1 is all 4 bytes: ties of the full key
+        if (!all_ties) {
+            uint32_t nc2[kPickE];
+            bool ok2[kPickE];
+#pragma unroll
+            for (int k = 0; k < kPickE; ++k) nc2[k] = ~col[k], ok2[k] = ok[k] && key[k] == p1;
+            pick_nth<kPickE>(nc2, ok2, need1, sh, p2, m2, need2, eq2);
+        }
+        if (t == 0) sh.n = 0;   // lk / li were read above, before pick_nth's barriers
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < kPickE; ++k) {
+            const uint32_t km = key[k] & m1;
+            if (ok[k] && (km > p1 || (km == p1 && (all_ties || (~col[k] & m2) >= p2)))) {
+                const int p = atomicAdd(&sh.n, 1);
+                sh.lk[p] = key[k], sh.li[p] = int(col[k]);
+            }
+        }
+        __syncthreads();
+        nc = sh.n;
+    }
+    if (t < kDraftScreenK) {
+        const uint32_t kt = sh.lk[t];
+        const int it = sh.li[t];
+        int rank = 0;
+        for (int q = 0; q < kDraftScreenK; ++q) rank += sh.lk[q] > kt || (sh.lk[q] == kt && sh.li[q] < it);
+        sid[row * kDraftScreenK + rank] = it >= T ? xid[size_t(row) * kDraftExtra + it - T] : hot ? hot[it] : it;
+    }
+}
+cudaError_t hot_pick(const float* z, int T, const uint32_t* ck, int ldc, int rows, const int* nrows, const int* hot,
+                     int* sid, cudaStream_t st, bool pdl, const float* xz = nullptr, const int* xid = nullptr,
+                     const int* xn = nullptr) {
+    if (T % kPickChunk || T / kPickChunk < kDraftScreenK || T / kPickChunk > kPickMaxChunks || ldc < T / kPickChunk ||
+        rows < 1 || !z || !ck || !nrows || !sid)
+        return cudaErrorInvalidValue;
+    return launch(hot_pick_kernel, rows, kHotThreads, 0, st, pdl, z, T, ck, ldc, hot, nrows, sid, xz, xid, xn);
+}
+
 Theta theta_of(const DraftModel& m) {
     Theta t;
     for (int d = 0; d < 64; ++d) t.t[d] = m.theta[d];
@@ -1647,9 +1819,15 @@ DraftModel draft_model(const DraftWeights& w) {
 size_t draft_scratch_bytes(int slots) { return slots >= 1 && slots <= kDraftMaxSlots ? layout(slots).total : 0; }
 
 cudaError_t draft_hot_select(const float* z, int T, int rows, const int* nrows, const int* hot, int* sid,
-                             cudaStream_t st, bool pdl) {
-    return hot_select(z, T, rows, nrows, hot, sid, st, pdl);
+                             cudaStream_t st, bool pdl, const float* xz, const int* xid, const int* xn) {
+    return hot_select(z, T, rows, nrows, hot, sid, st, pdl, xz, xid, xn);
 }
+cudaError_t draft_hot_pick(const float* z, int T, const uint32_t* ck, int ldc, int rows, const int* nrows, const int* hot,
+                           int* sid, cudaStream_t st, bool pdl, const float* xz, const int* xid, const int* xn) {
+    return hot_pick(z, T, ck, ldc, rows, nrows, hot, sid, st, pdl, xz, xid, xn);
+}
+int g_draft_hot_pick = -1;
+int g_draft_kp_split = -1;
 
 int draft_hot_rows(int hot) {
     if (hot <= 0) return 0;
@@ -1862,15 +2040,15 @@ cudaError_t draft_commit(const DraftModel& m, const DraftRings& rings, const uin
 
 // Which product takes an NVFP4 matrix of the drafter at R f16 rows (README "Many-row products"; kern_draft_tests
 // rowspeed): draft_prod_rows wherever it measured faster than prod() / the prod_rows tiles: gate|up (768 tiles of 4
-// chains) up to 40 rows, the long-K products (down, fc) at any row count up to 64, the 512-row kernel projections from
-// 33 rows, q|k|v (2,560 rows) from 17 to 56 rows, o and the screen from 17 rows. The choice never changes a bit (both
-// give prod()'s bits).
+// chains) at any row count up to 64 (from 33 rows all chains of a tile in one warp), the long-K products (down, fc) at
+// any row count up to 64, the 512-row kernel projections from 33 rows (but draft_block runs them as prod() per 32 rows,
+// faster in the round: lever 18b), q|k|v (2,560 rows), o and the screen from 17 rows (q|k|v and o at 33..64 rows four
+// chains per CTA, rows.cu). The choice never changes a bit (all give prod()'s bits).
 static bool rows_path(const ProdMatrix& m, int R) {
     if (m.fmt != WFmt::nvfp4 || R > 64) return false;
     if (m.M <= 512) return R > 32;
-    if (m.M >= 8192 && m.chains > 1) return R <= 40;
+    if (m.M >= 8192 && m.chains > 1) return true;
     if (m.K >= 6144) return true;
-    if (m.M > 2048 && m.M < 8192) return R > 16 && R <= 56;
     return R > 16;
 }
 
@@ -1909,6 +2087,16 @@ cudaError_t draft_block(const DraftModel& m, const DraftRings& rings, const Draf
     // (free until the walk), its counters follow the counts
     float* rpart = at<float>(scratch, L.logits);
     auto mp = [&](const ProdMatrix& P, const uint16_t* x, int ldx, float* y, int ldy) {
+        if (P.fmt == WFmt::nvfp4 && P.M <= 512 && R > kProdRows && R <= 64 && g_draft_kp_split != 0) {
+            // the 512-row kernel projections at 33..64 rows: prod() per 32 rows (lever 18b, ktrace at 56 rows: kpa +
+            // kpm of the 5 layers 97 against 134 us per round in draft_prod_rows' 4 groups of 8 chains); the same bits
+            for (int g = 0; g * kProdRows < R; ++g) {
+                const cudaError_t e2 = prod(P, XFmt::x16, x + size_t(g) * kProdRows * ldx, ldx, y + size_t(g) * kProdRows * ldy,
+                                            ldy, std::min(kProdRows, R - g * kProdRows), cnt + 8 + g, st, pdl);
+                if (e2 != cudaSuccess) return e2;
+            }
+            return cudaSuccess;
+        }
         return rows_path(P, R) ? draft_prod_rows(P, x, ldx, y, ldy, R, cnt, rpart, cnt + 16, st, pdl)
                                : prod_rows(P, XFmt::x16, x, ldx, y, ldy, R, cnt, st, pdl);
     };
@@ -2047,8 +2235,16 @@ cudaError_t draft_walk(const DraftModel& m, const DraftSlot* slots, int ncap, co
         // (hot screen: rows of screen.M values, the selection of its own)
         const uint16_t* h7h = at<uint16_t>(scratch, L.h7h);
         const int ldz = m.hot ? m.screen.M : kVocab;
-        if ((e = rows_path(m.screen, R7) ? draft_prod_rows(m.screen, h7h, N, ho.logits, ldz, R7, cnt + 1, nullptr, nullptr, st, pdl)
-                                         : prod_rows(m.screen, XFmt::x16, h7h, N, ho.logits, ldz, R7, cnt + 1, st, pdl)) !=
+        // hot screen on the staged rows kernel: its epilogue also writes each 128 ids' largest key, and the selection
+        // reads only the chunks that can hold one of the 32 best (lever 18b; hot_select read all of z)
+        const bool pick = m.hot && rows_path(m.screen, R7) && m.screen.chains == 1 && m.screen.M % kPickChunk == 0 &&
+                          m.screen.M / kPickChunk >= kDraftScreenK && m.screen.M / kPickChunk <= kPickMaxChunks &&
+                          g_draft_hot_pick != 0;
+        uint32_t* ck = at<uint32_t>(scratch, L.ck);
+        if ((e = pick ? draft_screen_rows(m.screen, h7h, N, ho.logits, ldz, R7, cnt + 1, ck, kPickMaxChunks, st, pdl,
+                                          reinterpret_cast<uint32_t*>(cnt + 16 + kRowsCounters))
+                 : rows_path(m.screen, R7) ? draft_prod_rows(m.screen, h7h, N, ho.logits, ldz, R7, cnt + 1, nullptr, nullptr, st, pdl)
+                                           : prod_rows(m.screen, XFmt::x16, h7h, N, ho.logits, ldz, R7, cnt + 1, st, pdl)) !=
             cudaSuccess)
             return e;
         HeadOut so = ho;
@@ -2077,8 +2273,11 @@ cudaError_t draft_walk(const DraftModel& m, const DraftSlot* slots, int ncap, co
                                        (const int*)xid, (const int*)xn, xz)) != cudaSuccess)
                     return e;
             }
-            if ((e = hot_select(ho.logits, m.screen.M, R7, cnt + 1, m.hot, so.top_id, st, pdl, ex ? (const float*)xz : nullptr,
-                                ex ? (const int*)xid : nullptr, ex ? (const int*)xn : nullptr)) != cudaSuccess)
+            if ((e = pick ? hot_pick(ho.logits, m.screen.M, ck, kPickMaxChunks, R7, cnt + 1, m.hot, so.top_id, st, pdl,
+                                     ex ? (const float*)xz : nullptr, ex ? (const int*)xid : nullptr, ex ? (const int*)xn : nullptr)
+                          : hot_select(ho.logits, m.screen.M, R7, cnt + 1, m.hot, so.top_id, st, pdl,
+                                       ex ? (const float*)xz : nullptr, ex ? (const int*)xid : nullptr,
+                                       ex ? (const int*)xn : nullptr)) != cudaSuccess)
                 return e;
         } else {
             for (int gi = 0; gi < groups; ++gi)
@@ -2112,7 +2311,14 @@ cudaError_t draft_walk(const DraftModel& m, const DraftSlot* slots, int ncap, co
             if (e != cudaSuccess) return e;
         }
     }
-    if ((e = prod_rows(m.hidden_proj, XFmt::x16, h7, N, g, kDraftRank, R7, cnt + 1, st, pdl)) != cudaSuccess) return e;   // S3
+    // S3, per group of 32 rows as prod() (lever 18b: above 32 rows prod_rows' tiles ran 4 CTAs, 23 us at 56 rows;
+    // prod_rows has prod()'s bits per row, so the split changes none)
+    for (int gi = 0; gi < groups; ++gi) {
+        const size_t r0 = size_t(kProdRows) * gi;
+        if ((e = prod(m.hidden_proj, XFmt::x16, h7 + r0 * N, N, g + r0 * kDraftRank, kDraftRank, grows(gi), glive(gi), st, pdl)) !=
+            cudaSuccess)
+            return e;
+    }
     Lattice la{slots, ho.top_id, ho.top_logit, g, m.w.pred_codebook, m.w.succ_codebook, cnt,
                at<float>(scratch, L.lattice), at<float>(scratch, L.path), out};
     {
@@ -2142,7 +2348,7 @@ DraftDebug draft_debug(const void* scratch, int slots) {
     void* s = const_cast<void*>(scratch);
     return DraftDebug{at<float>(s, L.h),  at<int>(s, L.tid),  at<float>(s, L.tlogit), at<float>(s, L.g),
                       at<float>(s, L.path), at<float>(s, L.a1), at<float>(s, L.Q), at<float>(s, L.att),
-                      at<float>(s, L.cc), at<float>(s, L.lattice)};
+                      at<float>(s, L.cc), at<float>(s, L.lattice), at<float>(s, L.logits)};
 }
 
 }  // namespace fp4::kern

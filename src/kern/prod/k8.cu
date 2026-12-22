@@ -8,6 +8,7 @@
 #include "src/kern/prod/tile_core.cuh"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace fp4::kern {
 namespace {
@@ -157,6 +158,267 @@ cudaError_t go8g_g(const K8Matrix& m, const int8_t* q, int ldq, const float* xs,
     if (L.G == 8) return go8g<NT, 8>(m, q, ldq, xs, y, ldy, ncap, n_live, st, pdl, row0, L);
     return go8g<NT, 4>(m, q, ldq, xs, y, ldy, ncap, n_live, st, pdl, row0, L);
 }
+
+// ---------------------------------------------------------------------------------------- W8A8 groups, staged rows
+// 16..32 rows (lever 15, 2026-12-22). In the loop above every warp reads its chain's activation rows from L1/L2 again
+// for each tile: at 32 rows a warp moves 2.25x its weight bytes in activations (64 KB of codes and 8 KB of group scales
+// for the 32 KB of a 2048 x 4096 tile's chain). As prod.cu's stg does for NVFP4: a CTA = 8 warps on 8 tiles of ONE
+// chain c, the C CTAs of a group of 8 tiles a thread-block cluster (CTA rank = chain). Each CTA copies its chain's
+// slice of the rows (codes and group scales) into shared memory once (cp.async, 4 commit groups, the scales with the
+// first) and runs persistently over tile groups j, j + clusters, ..; per group the chain sums meet over the cluster's
+// shared memory in run()'s pairwise tree, then times the row scale. Same mma, same groups in the same order per chain,
+// same tree: the bits of the loop (k8_tests stg).
+namespace stg8 {
+
+constexpr int kW = 8;   // warps (tiles) per CTA
+
+struct Args {
+    const uint8_t* w;
+    const float* scale;
+    int M, K, C;
+    const int8_t* q;
+    int ldq;
+    const float* xs;
+    int kg;   // group scales per row (K / 32)
+    float* y;
+    int ldy;
+    int ncap;
+    const int* n_live;
+    int row0;
+};
+
+// Shared memory per slice row: the codes of the chain's S steps plus 64 bytes (an odd multiple of 64 for even S, so the
+// rows 2i and 2i + 1 a quarter warp reads together sit on the two halves of the 128-byte bank row: conflict-free
+// 16-byte loads), then the 2 S group scales plus 16 bytes (the rows 2t, t = 0..3, one float2 load reads land on
+// different banks); then the warps' partial sums for the cluster's tree.
+__host__ __device__ constexpr int code_row(int S) { return 64 * S + 64; }
+__host__ __device__ constexpr int scale_row(int S) { return 8 * S + 16; }
+__host__ __device__ constexpr int smem_bytes(int nt, int S) {
+    return nt * 8 * (code_row(S) + scale_row(S)) + kW * nt * 4 * 32 * 4;
+}
+
+template <int NT, int kG>   // kG: steps per weight load
+__global__ void __launch_bounds__(32 * kW, 2) kernel(const Args a, const int nclus) {
+    extern __shared__ __align__(16) uint8_t sm[];
+    constexpr int T = 32 * kW, E = NT * 4;
+    constexpr uint32_t kX = 0x80808080u;   // excess-128 codes -> two's complement
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+    const int C = a.C, clus = static_cast<int>(blockIdx.x) / C, c = static_cast<int>(blockIdx.x) - clus * C;
+    const int tiles = a.M >> 4, groups = (tiles + kW - 1) / kW;
+    const int S = (a.K >> 6) / C, s0 = c * S, U = S / kG, SC = S >> 2;   // SC: steps per commit group
+    const int RB = code_row(S), SB = scale_row(S);
+    const int mine = (groups - 1 - clus) / nclus + 1;   // groups of this cluster (nclus <= groups)
+    const int total = mine * U;                         // units of every warp of the CTA
+    uint8_t* const ssm = sm + NT * 8 * RB;              // the group scales
+    float* part = reinterpret_cast<float*>(ssm + NT * 8 * SB) + warp * (E * 32) + lane;
+    const size_t tw = static_cast<size_t>(a.K >> 6) * 1024;
+    const uint8_t* wb = a.w + static_cast<size_t>(s0) * 1024 + static_cast<size_t>(lane) * 32;
+    auto tile_of = [&](int k) { return (clus + k * nclus) * kW + warp; };
+
+    ptx::pdl_trigger();
+    k8core::Unit<kG> ua, ub;
+    auto load = [&](k8core::Unit<kG>& u, int k, int j) {   // unit j of group k: kG steps, 2 x 16 bytes per lane each
+        const int tile = tile_of(k);
+        if (tile >= tiles) return;
+        const uint8_t* wc = wb + tile * tw + static_cast<size_t>(j) * (kG * 1024);
+#pragma unroll
+        for (int jj = 0; jj < kG; ++jj) {
+            u.w[2 * jj] = ptx::ldw(wc + 1024 * jj);
+            u.w[2 * jj + 1] = ptx::ldw(wc + 1024 * jj + 16);
+        }
+    };
+    // static weights: the first two units before the wait
+    load(ua, 0, 0);
+    if (total > 1) load(ub, U > 1 ? 0 : 1, U > 1 ? 1 : 0);
+    ptx::pdl_wait();
+    const int n = a.n_live ? max(0, min(a.ncap, *a.n_live - a.row0)) : a.ncap;
+    // The chain's slice of rows 0..n-1 (rows n.. stay as they are: they reach only columns that are not stored, the
+    // mma's columns being independent).
+    {
+        const int8_t* src = a.q + static_cast<size_t>(a.row0) * a.ldq + static_cast<size_t>(s0) * 64;
+        const float* ssrc = a.xs + static_cast<size_t>(a.row0) * a.kg + 2 * s0;
+        const int ps = S / 2;   // 16-byte pieces of a row's group scales
+        for (int i = tid; i < n * ps; i += T) {
+            const int r = i / ps, p = i - r * ps;
+            ptx::cp_async16(ssm + r * SB + p * 16, ssrc + static_cast<size_t>(r) * a.kg + 4 * p);
+        }
+        const int q4 = SC * 4;   // 16-byte pieces of one row's codes per commit group
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            for (int i = tid; i < n * q4; i += T) {
+                const int r = i / q4, p = i - r * q4 + h * q4;
+                ptx::cp_async16(sm + r * RB + p * 16, src + static_cast<size_t>(r) * a.ldq + p * 16);
+            }
+            ptx::cp_commit();
+        }
+    }
+
+    float d[NT][4];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) d[nt][0] = d[nt][1] = d[nt][2] = d[nt][3] = 0.f;
+
+    // The kG steps of unit j: the loop's G32 work (k8core::run) with the B words and the group scales from the slice.
+    auto unit = [&](const k8core::Unit<kG>& u, int k, int j, bool has) {
+        prodcore::sfor<kG>([&](auto J) {
+            constexpr int jj = decltype(J)::value;
+            const int st = kG * j + jj;
+            if (k == 0 && st % SC == 0) {   // the first group waits for the slice's commit groups one by one
+                switch (st / SC) {
+                case 0: ptx::cp_wait<3>(); break;
+                case 1: ptx::cp_wait<2>(); break;
+                case 2: ptx::cp_wait<1>(); break;
+                default: ptx::cp_wait<0>(); break;
+                }
+                __syncthreads();
+            }
+            if (!has || FP4_PROBE(::fp4::gpu::probe::kNoMath)) return;
+            const uint4 ga = k8core::g32_pairs(u.w[2 * jj], t), gb = k8core::g32_pairs(u.w[2 * jj + 1], t);
+            const uint32_t A0[4] = {ga.x ^ kX, gb.x ^ kX, ga.y ^ kX, gb.y ^ kX};
+            const uint32_t A1[4] = {ga.z ^ kX, gb.z ^ kX, ga.w ^ kX, gb.w ^ kX};
+            const uint8_t* xr = sm + st * 64 + 16 * t;
+            const uint8_t* sr = ssm + st * 8;
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                if (nt > 0 && 8 * nt >= n) break;
+                const uint4 xv = *reinterpret_cast<const uint4*>(xr + (8 * nt + g) * RB);
+                const float2 sa = *reinterpret_cast<const float2*>(sr + (8 * nt + 2 * t) * SB);
+                const float2 sb = *reinterpret_cast<const float2*>(sr + (8 * nt + 2 * t + 1) * SB);
+                const uint32_t B0[2] = {xv.x, xv.y}, B1[2] = {xv.z, xv.w};
+                k8core::mma_s8g(d[nt], A0, B0, sa.x, sb.x);
+                k8core::mma_s8g(d[nt], A1, B1, sa.y, sb.y);
+            }
+        });
+    };
+    // value e = 4 nt + i of a lane: tile row g (i < 2) or g + 8, column 8 nt + 2 t + (i & 1) (run()'s store order)
+    auto put = [&](int tile, int e, float v) {
+        const int col = 8 * (e >> 2) + 2 * t + (e & 1), row = tile * 16 + g + ((e & 2) ? 8 : 0);
+        if (col < n) a.y[static_cast<size_t>(a.row0 + col) * a.ldy + row] = v * a.scale[row];
+    };
+    auto finish = [&](int k, int tile, bool has) {
+        if (C == 1) {
+            if (has)
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) put(tile, 4 * nt + i, d[nt][i]);
+        } else {
+            if (k > 0) ptx::cluster_wait();   // the peers have read this CTA's partial sums of group k - 1
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) part[(4 * nt + i) * 32] = d[nt][i];
+            ptx::cluster_arrive_publish();
+            ptx::cluster_wait();
+            if (has)
+                for (int e = c; e < E; e += C) {
+                    if (8 * (e >> 2) >= n) break;
+                    float v[prodcore::kMaxChains];
+#pragma unroll
+                    for (int cc = 0; cc < prodcore::kMaxChains; ++cc) v[cc] = cc < C ? ptx::ld_cluster(part + e * 32, cc) : 0.f;
+#pragma unroll
+                    for (int s = 1; s < prodcore::kMaxChains; s *= 2)
+#pragma unroll
+                        for (int qq = 0; qq + s < prodcore::kMaxChains; qq += 2 * s)
+                            if (qq + s < C) v[qq] += v[qq + s];
+                    put(tile, e, v[0]);
+                }
+            ptx::cluster_arrive_relaxed();
+        }
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) d[nt][0] = d[nt][1] = d[nt][2] = d[nt][3] = 0.f;
+    };
+
+    // Two units in registers along the warp's sequence (group k, unit j): A holds unit q, B unit q + 1.
+    int ka = 0, ja = 0;
+    for (int q = 0;;) {
+        int kb = ka, jb = ja + 1;
+        if (jb == U) jb = 0, ++kb;
+        {
+            const int tile = tile_of(ka);
+            unit(ua, ka, ja, tile < tiles);
+            int k2 = kb, j2 = jb + 1;   // unit q + 2
+            if (j2 == U) j2 = 0, ++k2;
+            if (q + 2 < total) load(ua, k2, j2);
+            if (ja == U - 1) finish(ka, tile, tile < tiles);
+            ka = k2, ja = j2;
+        }
+        if (++q >= total) break;
+        {
+            const int tile = tile_of(kb);
+            unit(ub, kb, jb, tile < tiles);
+            int k3 = ka, j3 = ja + 1;   // unit q + 2, the one after A's new unit
+            if (j3 == U) j3 = 0, ++k3;
+            if (q + 2 < total) load(ub, k3, j3);
+            if (jb == U - 1) finish(kb, tile, tile < tiles);
+        }
+        if (++q >= total) break;
+    }
+    if (C > 1) ptx::cluster_wait();   // no CTA leaves while another may still read its shared memory
+}
+
+// Whether the staged product can run this matrix at ncap rows: 4 commit groups of whole steps, whole units, and the
+// slice and the partial sums in 99 KB.
+bool fits(const K8Matrix& m, int ncap) {
+    const int S = m.K / 64 / m.chains;
+    return S % 4 == 0 && smem_bytes((ncap + 7) / 8, S) <= 99 * 1024;
+}
+
+template <int NT, int G>
+cudaError_t go(const Args& a, cudaStream_t st, bool pdl, int cap) {
+    const int S = (a.K >> 6) / a.C, smem = smem_bytes(NT, S);
+    static bool big = false;
+    if (smem > 48 * 1024 && !big) {
+        const cudaError_t e = cudaFuncSetAttribute(kernel<NT, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024);
+        if (e != cudaSuccess) return e;
+        big = true;
+    }
+    cudaLaunchConfig_t cfg{};
+    cfg.blockDim = dim3(32 * kW);
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = st;
+    cudaLaunchAttribute at[2];
+    at[0].id = cudaLaunchAttributeClusterDimension;
+    at[0].val.clusterDim.x = a.C;
+    at[0].val.clusterDim.y = 1;
+    at[0].val.clusterDim.z = 1;
+    at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[1].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = at;
+    // the clusters resident at once (occupancy API; cached per chain count and shared-memory size)
+    static int occ[prodcore::kMaxChains + 1] = {}, occ_smem[prodcore::kMaxChains + 1] = {};
+    if (occ_smem[a.C] != smem) {
+        cfg.gridDim = dim3(a.C * 64);
+        cfg.numAttrs = 1;
+        int nc = 0;
+        const cudaError_t e = cudaOccupancyMaxActiveClusters(&nc, kernel<NT, G>, &cfg);
+        if (e != cudaSuccess) return e;
+        occ[a.C] = nc > 0 ? nc : 1, occ_smem[a.C] = smem;
+    }
+    const int groups = ((a.M >> 4) + kW - 1) / kW;
+    int nclus = std::min(groups, occ[a.C]);
+    if (cap > 0) nclus = std::min(nclus, cap);
+    cfg.gridDim = dim3(nclus * a.C);
+    cfg.numAttrs = pdl ? 2 : 1;
+    return cudaLaunchKernelEx(&cfg, kernel<NT, G>, a, nclus);
+}
+
+// cap: at most this many clusters (tests: several groups per cluster), 0 = as many as are resident
+cudaError_t run(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
+                const int* n_live, cudaStream_t st, bool pdl, int row0, int cap, int G) {
+    const Args a{m.w, m.scale, m.M, m.K, m.chains, q, ldq, xs, m.K / 32, y, ldy, ncap, n_live, row0};
+    auto by_nt = [&](auto g_c) {
+        constexpr int GG = decltype(g_c)::value;
+        switch ((ncap + 7) / 8) {
+        case 1: return go<1, GG>(a, st, pdl, cap);
+        case 2: return go<2, GG>(a, st, pdl, cap);
+        case 3: return go<3, GG>(a, st, pdl, cap);
+        default: return go<4, GG>(a, st, pdl, cap);
+        }
+    };
+    return G == 4 ? by_nt(std::integral_constant<int, 4>{}) : by_nt(std::integral_constant<int, 2>{});
+}
+
+}  // namespace stg8
 
 bool valid(const K8Matrix& m) {
     if (m.M <= 0 || m.K <= 0 || !m.w || !m.scale || m.M % 16 || m.K % 256) return false;
@@ -783,11 +1045,32 @@ int prod8g_default_shape(const K8Matrix& m, int ncap) {
     return m.M >= 512 && m.chains <= 4 && ncap >= 1024 ? 4 : 1;
 }
 
+bool prod8g_staged_fits(const K8Matrix& m, int ncap) { return valid(m) && stg8::fits(m, ncap); }
+
+// From k8_tests stg and the engine's rounds (README "W8A8 groups at 16-32 rows"): the matrices of 2,048 rows and more
+// from 24 rows (out_proj / o_proj 2048 x 4096 at 32 rows 54 -> 38 us, in_proj_qkv 85 -> 74; at 16 rows -6 .. 0 % in
+// k8_tests but +3.7 % in the engine's 16-row rounds); below and for small matrices (k_proj 512 x 2048, 8 chains: +14-30
+// %) the loop. NIBBLER_K8_STG=0 keeps the loop at every row count (comparisons; read once).
+bool prod8g_staged_default(const K8Matrix& m, int ncap) {
+    static const bool env_on = [] {
+        const char* e = std::getenv("NIBBLER_K8_STG");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    return env_on && ncap >= 24 && m.M >= 2048 && prod8g_staged_fits(m, ncap);
+}
+
 cudaError_t prod8g(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
                    const int* n_live, cudaStream_t stream, bool pdl, int row0, Prod8Launch L) {
     if (!valid(m) || !q || !xs || !y || ncap < 1 || ncap > prodcore::kMaxRows || ldq < m.K || ldq % 16 || ldy < m.M ||
         row0 < 0)
         return cudaErrorInvalidValue;
+    // the staged rows: cp.async needs 16-byte aligned rows and group scales
+    const bool aligned = reinterpret_cast<uintptr_t>(q) % 16 == 0 && reinterpret_cast<uintptr_t>(xs) % 16 == 0;
+    if (L.staged == 0) L.staged = aligned && prod8g_staged_default(m, ncap) ? 1 : -1;
+    if (L.staged > 0) {
+        if (!stg8::fits(m, ncap) || !aligned) return cudaErrorInvalidValue;
+        return stg8::run(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl, row0, L.ctas, L.G);
+    }
     const Prod8Launch D = prod8_default_launch(m, ncap);
     if (L.G == 0) L.G = D.G;
     if (L.groups == 0) L.groups = D.groups;

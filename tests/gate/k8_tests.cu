@@ -8,6 +8,9 @@
 //   k8_tests speed      speed only
 //   k8_tests occ [rounds]   1..32 rows: launch shapes and CTAs per SM (Prod8Launch) against one CTA per SM, interleaved
 //   k8_tests a8g [N ..]     W8A8 groups (prod8g_*): checks against the host, then speed (a8gcheck: checks only)
+//   k8_tests stg [rounds]   W8A8 groups, the staged kernel (Prod8Launch::staged) == the loop bit for bit (caps, G4,
+//                       n_live, row0, PDL graph), then loop / staged / staged G4 at 8-32 rows (stgcheck: checks only;
+//                       stg3: GDN out_proj only)
 //   k8_tests tiles [N ..]   prompt-chunk speed (default N = 1,024 and 4,096): K8 int8 tiles in shapes 1-3 against
 //                       stage 1 (K0 tiles on the BF16 weights, the stage-1 K-plan and default shape) and the old K8
 //                       form (expansion to bf16 + K0 tiles of shape 1); median of 10 graph runs, TFLOPS = 2 M K N / t
@@ -718,7 +721,9 @@ void a8g(Mat& m, const std::vector<int>& ns, bool check_only) {
                 if (bad || extra) ++bad_shapes, std::printf("  %s, %d rows: %zu differ, %zu written beyond\n", what, rows, bad, extra);
             };
             for (int n : {1, 3, 8, 13, 16, 24, 32})
-                for (Prod8Launch L : {Prod8Launch{}, Prod8Launch{1, 2, 2}, Prod8Launch{0, 4, 1}, Prod8Launch{0, 8, 2}}) {
+                // (the default takes the staged rows from 24 rows; the explicit loop shapes keep the loop)
+                for (Prod8Launch L : {Prod8Launch{}, Prod8Launch{1, 2, 2, -1}, Prod8Launch{0, 4, 1, -1},
+                                      Prod8Launch{0, 8, 2, -1}, Prod8Launch{0, 0, 0, -1}}) {
                     if (L.G && (m.K / 64 / k.chains) % L.G) continue;
                     CK(cudaMemset(y, 0xff, static_cast<size_t>(nmax) * m.M * 4));
                     CK(prod8g(k, q2, m.K, xs2, y, m.M, n, nullptr, nullptr, false, 0, L));
@@ -834,6 +839,122 @@ void a8g(Mat& m, const std::vector<int>& ns, bool check_only) {
     CK(cudaFree(xs));
     CK(cudaFree(xs1));
     CK(cudaFree(y));
+}
+
+// W8A8 groups at 1..32 rows with the staged rows (k8.cu stg8, lever 15) against the per-tile loop: every value bit for
+// bit (n = 1..32, caps of 1 and 3 clusters, so a cluster runs several tile groups, n_live, row0, a PDL graph), rows past
+// n untouched; then (unless check_only) the time per call of both in a PDL graph over >= 512 MB of weight copies, the
+// forms interleaved over `rounds` rounds, median of each round's best of 5 graph runs.
+void stg(Mat& m, int rounds, bool check_only) {
+    const int kg = m.K / 32, N = 64;
+    const K8Matrix k = m.k8();
+    std::vector<uint16_t> hx(static_cast<size_t>(N) * m.K);
+    kt::Rng rng{4242};
+    for (auto& v : hx) v = kt::f_to_bf16(static_cast<float>(rng.gauss() * (rng.uni() < 0.01 ? 8.0 : 1.0)));
+    for (int c = 32; c < 64; ++c) hx[static_cast<size_t>(6) * m.K + c] = 0;   // an all-zero group
+    uint16_t* x = kt::dev_upload(hx);
+    int8_t* q;
+    float *xs, *yr, *yt;
+    int* nl;
+    CK(cudaMalloc(&q, static_cast<size_t>(N) * m.K));
+    CK(cudaMalloc(&xs, static_cast<size_t>(N) * kg * 4));
+    CK(cudaMalloc(&yr, static_cast<size_t>(N) * m.M * 4));
+    CK(cudaMalloc(&yt, static_cast<size_t>(N) * m.M * 4));
+    CK(cudaMalloc(&nl, 4));
+    CK(prod8g_quantize(XFmt::x16, x, m.K, m.K, q, m.K, xs, N, nullptr, nullptr, false));
+    const Prod8Launch loop{0, 0, 0, -1};
+    if (!prod8g_staged_fits(k, 32)) {
+        std::printf("STG %-44s C%d: the staged form does not fit (K / 64 / chains = %d)\n", m.name.c_str(), k.chains,
+                    m.K / 64 / k.chains);
+    } else {
+        // reference: the loop on all 64 rows as two 32-row calls
+        CK(cudaMemset(yr, 0xff, static_cast<size_t>(N) * m.M * 4));
+        CK(prod8g(k, q, m.K, xs, yr, m.M, 32, nullptr, nullptr, false, 0, loop));
+        CK(prod8g(k, q, m.K, xs, yr, m.M, 32, nullptr, nullptr, false, 32, loop));
+        CK(cudaDeviceSynchronize());
+        const std::vector<float> ref = kt::dev_download(yr, static_cast<size_t>(N) * m.M);
+        int cases = 0, bad_cases = 0;
+        // rows r0 .. r0 + n - 1 must equal the reference, every other value must stay 0xffffffff
+        auto cmp = [&](int r0, int n, const char* what) {
+            CK(cudaDeviceSynchronize());
+            const std::vector<float> y = kt::dev_download(yt, static_cast<size_t>(N) * m.M);
+            size_t bad = 0, extra = 0;
+            for (size_t i = 0; i < y.size(); ++i) {
+                const size_t row = i / m.M;
+                if (row >= static_cast<size_t>(r0) && row < static_cast<size_t>(r0 + n)) bad += std::memcmp(&y[i], &ref[i], 4) != 0;
+                else {
+                    uint32_t u;
+                    std::memcpy(&u, &y[i], 4);
+                    extra += u != 0xffffffffu;
+                }
+            }
+            ++cases;
+            if ((bad || extra) && ++bad_cases <= 5)
+                std::printf("  %s: %s, rows %d..%d: %zu differ, %zu written beyond\n", m.name.c_str(), what, r0, r0 + n - 1,
+                            bad, extra);
+        };
+        for (int n = 1; n <= 32; ++n)
+            for (int cap : {0, 1, 3, -4}) {   // -4: 4 steps per weight load
+                CK(cudaMemset(yt, 0xff, static_cast<size_t>(N) * m.M * 4));
+                CK(prod8g(k, q, m.K, xs, yt, m.M, n, nullptr, nullptr, false, 0,
+                          Prod8Launch{0, cap < 0 ? 4 : 0, 0, 1, cap < 0 ? 0 : cap}));
+                cmp(0, n, cap > 0 ? "cap" : cap < 0 ? "staged G4" : "staged");
+            }
+        // n_live (read after the wait), row0 (a slice of a larger live count), in stream order and in a PDL graph
+        struct Live {
+            int r0, ncap, live;
+        };
+        for (const Live c : {Live{0, 32, 21}, Live{0, 32, 5}, Live{0, 16, 40}, Live{8, 24, 29}, Live{32, 32, 50}, Live{16, 16, 3}})
+            for (int pdl = 0; pdl < 2; ++pdl) {
+                CK(cudaMemcpy(nl, &c.live, 4, cudaMemcpyHostToDevice));
+                CK(cudaMemset(yt, 0xff, static_cast<size_t>(N) * m.M * 4));
+                auto call = [&](cudaStream_t s) {
+                    CK(prod8g(k, q, m.K, xs, yt, m.M, c.ncap, nl, s, pdl != 0, c.r0, Prod8Launch{0, 0, 0, 1}));
+                };
+                if (pdl) kt::run_graph_once(call);
+                else call(nullptr);
+                cmp(c.r0, std::max(0, std::min(c.ncap, c.live - c.r0)), pdl ? "n_live, PDL graph" : "n_live");
+            }
+        std::printf("CHECK %-48s W8A8 groups, staged rows (C%d): %d cases == the loop: %s\n", m.name.c_str(), k.chains,
+                    cases, bad_cases ? "FAIL" : "ok");
+        if (bad_cases) ++g_fail;
+    }
+    if (!check_only && prod8g_staged_fits(k, 32)) {
+        const size_t b8 = k8_bytes(m.M, m.K);
+        const int P8 = static_cast<int>(std::max<size_t>(2, 512000000 / b8 + 1));
+        uint8_t* p8;
+        CK(cudaMalloc(&p8, b8 * P8));
+        for (int i = 0; i < P8; ++i) CK(cudaMemcpy(p8 + b8 * i, m.w8, b8, cudaMemcpyDeviceToDevice));
+        const double floor_us = static_cast<double>(b8) / 272e3;   // the weight bytes at 272 GB/s
+        for (int n : {8, 16, 24, 32}) {
+            const Prod8Launch forms[3] = {loop, Prod8Launch{0, 0, 0, 1}, Prod8Launch{0, 4, 0, 1}};
+            std::vector<double> t[3];
+            for (int r = 0; r < rounds; ++r)
+                for (int f = 0; f < 3; ++f) {
+                    K8Matrix kk = k;
+                    const kt::Timing tm = kt::time_graph([&](cudaStream_t s) {
+                        for (int i = 0; i < P8; ++i) {
+                            kk.w = p8 + b8 * i;
+                            kk.scale = reinterpret_cast<const float*>(kk.w + static_cast<size_t>(m.M) * m.K);
+                            CK(prod8g(kk, q, m.K, xs, yt, m.M, n, nullptr, s, true, 0, forms[f]));
+                        }
+                    }, 5);
+                    t[f].push_back(1000.0 * tm.best_ms / P8);
+                }
+            for (auto& v : t) std::sort(v.begin(), v.end());
+            const double a = t[0][rounds / 2], b = t[1][rounds / 2], b4 = t[2][rounds / 2];
+            std::printf("STG %-44s C%d N=%-2d loop %.2f us, staged %.2f us (%+.1f %%), staged G4 %.2f us (%+.1f %%); floor "
+                        "%.2f us\n", m.name.c_str(), k.chains, n, a, b, 100.0 * (b / a - 1), b4, 100.0 * (b4 / a - 1), floor_us);
+            std::fflush(stdout);
+        }
+        CK(cudaFree(p8));
+    }
+    CK(cudaFree(x));
+    CK(cudaFree(q));
+    CK(cudaFree(xs));
+    CK(cudaFree(yr));
+    CK(cudaFree(yt));
+    CK(cudaFree(nl));
 }
 
 // Sweep: chains (the K-plan: legal for any fixed choice), steps per load, groups per CTA; us per product.
@@ -961,6 +1082,11 @@ int main(int argc, char** argv) {
         for (int i = 2; i < argc; ++i) ns.push_back(std::atoi(argv[i]));
         if (ns.empty()) ns = {4096, 8192};
         for (size_t i = 0; i < (mode == "a8g1" ? 1 : mats.size()); ++i) a8g(mats[i], ns, mode == "a8gcheck");
+    }
+    if (mode == "stg" || mode == "stgcheck" || mode == "stg3") {   // staged W8A8 groups: stg [rounds]; stg3: out_proj only
+        const int rounds = argc > 2 ? std::atoi(argv[2]) : 5;
+        for (size_t i = 0; i < mats.size(); ++i)
+            if (mode != "stg3" || i == 2) stg(mats[i], rounds, mode == "stgcheck");
     }
     if (mode == "tiles" || mode == "tiles1") {   // tiles1: the first matrix only (profilers)
         std::vector<int> ns;

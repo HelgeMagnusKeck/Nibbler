@@ -6,7 +6,9 @@ a device building block (`prod_core.cuh`, as `src/kern/moe` does) when it needs 
 Row i of the result has the same bits whatever n is and whatever the other rows are (design A1, A4).
 
 Files: `prod.h` (host interface), `prod.cu` (the dense launches), `prod_core.cuh` (decode device loop and policy
-API), `tile_core.cuh` (many-row tensor-core tiles),
+API), `tile_core.cuh` (many-row tensor-core tiles), `rows_core.cuh` (the staged NVFP4 rows kernel of 9..128 rows
+with a pluggable epilogue: src/kern/draft "Many-row products" uses it as `draft_prod_rows`, src/kern/head for the
+approximate head's screen with its chunk maxima; moved here from draft/rows.cu on 2026-12-22, lever 18),
 `ptx.cuh` (mma, conversions, PDL, loads), `layout.cpp` (host reference of the NVFP4 fragment order).
 
 ## Interface (`prod.h`)
@@ -118,6 +120,32 @@ on the SMs that kernel leaves free, instead of after it: the GDN out_proj behind
   publishes them; the gated product behind it, twice in a PDL graph and once in stream order, all rows and part of
   them (`n_live`): every value equal to the 32-row products, rows beyond n untouched, the words zero again.
 
+### The staged rows kernel with 4 of 8 chains per CTA (`rows_core.cuh`, lever 18b, 2026-12-22, branch pr-l18b)
+
+`rows_core.cuh` had two forms: one K-chain per CTA (grid = tile groups x C; each CTA writes its chain's partial sums
+to global memory, counts on the group's counter, and the last of the C adds them in prod_core's pairwise tree), and
+all chains of a tile in one warp (lever 18, 2- and 4-chain matrices). A third sits between them: with template TC
+(0 < TC < C) a CTA runs TC consecutive chains of its 8 tiles one after the other, adds their sums in the lower levels
+of the tree in registers, and C / TC CTAs per group write partial sums; the last adds those in the upper levels. The
+adds are the tree's own, in its order, so every value keeps prod()'s bits. `partial()` launches it with TC = 4 for
+an 8-chain matrix at 33..64 rows (stages of 2 K steps x 4, as the all-chains form); the drafter takes it for o and
+q|k|v (src/kern/draft "The hot screen, o, q|k|v and kp at 33-64 rows").
+
+`kern_draft_tests rowspeed` (us, L2-resident weights, graph of 8 calls; prod_rows / one chain / 4 chains per CTA):
+o 2048x2048 at 48 / 56 / 64 rows 24.0 / 18.3 / 17.0, 24.2 / 20.0 / 19.9, 24.5 / 23.5 / 21.1; q|k|v 2560x2048 24.4 /
+20.9 / 18.5, 24.6 / 23.2 / 19.9, 24.8 / 25.8 / 22.4. The others lose with it: kp 512x2048 (4 tile groups: 8 CTAs in
+all) 9.0 / 15.0 at 48 rows and 11.2 / 18.4 at 64, down 2048x6144 39.7 / 45.7 at 64, fc 2048x10240 56.3 / 74.4.
+2 chains per CTA, and 4 with the one-chain form's stages (3 of 2 steps), were slower than 4 with 4 stages on o and
+q|k|v (an earlier run: q|k|v 26.3 / 22.9 and o 24.2 / 21.2 us at 64 rows for 2 / 4 chains). Not kept.
+
+**Clusters (dropped).** The same reduction through distributed shared memory: the C chain CTAs of a group as a
+cluster, each puts its chain's sums into its own shared memory, a cluster barrier, then CTA c adds tile c of the group
+over the C CTAs' shared memory (`mapa` + `ld.shared::cluster`) in the same tree. Bit-exact, but slower everywhere:
+rowspeed at 64 rows o 41.2 against 23.2 us, q|k|v 51.7 / 26.1, down 57.7 / 39.3, kp 14.2 / 11.1; in the 8-slot round
+o 45 against 28 us per layer, down 70-73 / 54-58, kp 18-19 / 14.4. Occupancy was not the cause (a probe placed 12
+clusters of 8 at 2 CTAs per SM, all 96 CTAs at once). Not pinned down; a guess: every CTA of a cluster waits at the
+barrier for the slowest of the 8, where the counter lets 7 of them leave early. The patch is not kept.
+
 ## K-plan (the only thing besides the weights that decides the bits)
 
 K is cut into `chains` C equal runs of 64-value steps. Warp c of a tile's group sums steps `c S .. c S + S - 1`
@@ -145,11 +173,43 @@ otherwise two kernels could contract the same expression differently.
     E4M3 scales {row g block 4s+lo, row g block 4s+lo+2, row g+8 block 4s+lo, row g+8 block 4s+lo+2}.
   - `M % 16 == 0`, `K % 256 == 0`.
 
+### Scale codes (sc5, `sc5.h`, `sc5.cu`; docs/LEVERS.md 66, 2026-12-22, branch pr-l66)
+
+The NVFP4 scales of one row rarely use more than 32 neighbouring E4M3 codes (all positive, no zeros, and a row's
+blocks are close in size). sc5 stores each 16-row tile's K3 scale bytes as a base byte per row plus a 5-bit offset
+per scale. The decoded byte is the stored byte, so every product keeps its bits. Per tile (`K % 512 == 0`):
+
+- `+0`: header, a u16 per lane group g: base of row g, base of row g + 8.
+- `+16 + 128 q`: the low 4 bits of the offsets of quad q (steps 4q..4q+3). Entry e = 2 g + lo, 8 bytes at `8 e`;
+  each byte holds an offset of the K3 step word, the low nibble the even step.
+- `+16 + 128 Q + 64 o`: bit 4 of the offsets of oct o (steps 8o..8o+7), 4 bytes per entry.
+- A tile in which any row spans more than 31 codes is escaped: all 8 header words are `0x8000 | idx`, and its K3
+  bytes sit unchanged in a side table at `ovf + idx K`.
+
+That is 1,296 bytes per 2048-column tile instead of 2,048 (336 instead of 512 at K = 512). A lane gets its K3 word
+back with one byte permute and eight integer operations (`sc5::expand`). `sc5_encode` codes a matrix on the GPU at load
+(row bases, a scan for the escape indices, the codes). `sc5_verify` decodes every word with the kernels' own device
+functions, in both the register form and the shared-memory form, and counts the words that differ.
+
+Why 5 bits with escapes. A count over every expert row of all 40 layers of both checkpoints (script not kept) gave:
+- No flat width is exact on both. NVIDIA's served checkpoint has 2 gate+up tiles that need 7 bits. RadixArk's codes go
+  down to 1, so its rows span up to 125.
+- At 5 bits, 3.34 % of the gate+up tiles and 0.30 % of the down tiles escape (NVIDIA). RadixArk: 4.30 % and 0.35 %.
+- 4 bits do not fit 82-84 % of the gate and up rows. Bases per quad instead of per row would cut the escapes to about
+  a tenth, but they cost 128 bytes per 2048-column tile. The escapes cost 68 bytes per tile on average.
+
+Only the routed experts use the codes (src/kern/moe README "Scale codes"). Every kernel family that reads them has an
+sc5 form: `prodcore::run` (`policy_sc5`), the decode `a8::dec_kernel`, and the prompt tiles of `tile_core` and
+`a8::expert_kernel` (copied coded into their ring slots, then expanded in place before the barrier that publishes
+them).
+
 ## PDL
 
 Every kernel triggers its dependents at the start. With static weights (`kStaticWeights`) it issues its first two
 units of weight loads, then `griddepcontrol.wait`, then reads `n_live` and x and writes y. Kernels whose weights
-depend on the previous kernel (MoE experts) wait first.
+depend on the previous kernel (MoE experts) wait first. The start is measured best (lever 59, 2026-12-22, src/engine
+README "PDL trigger placement"): triggering after the wait costs a decode round up to 0.9 % for the K8 products
+(0.6 % at 1 x 4) and 0.1-0.4 % for the NVFP4 ones, no trigger 0.3-1.7 %.
 
 ### L2 prefetch before the PDL wait (2026-12-21, branch pr-lv5, lever 5): dropped
 
@@ -179,7 +239,8 @@ already stream their first units before the wait, and the kernel before them is 
 requests. `batch_probe same` (1,536 tokens, 32 KB) agreed: in one adjacent B / A pair 170.3 / 170.3 against
 167.6 / 171.5 tok/s at one request (two runs each), 539.2 against 542.6 at eight. Code not kept. Not repeated
 here: (b) of docs/research/decode-kernel-techniques.md item 4 (a latency-bound kernel prefetching the next product's
-weights) is a different idea and still open.
+weights) was measured as lever 60 on 2026-12-22 and does not pay either: what the product saves, the hc read beside the
+prefetch loses (src/engine README "Warm stream: does not pay", lab/warm).
 
 ## Device building block (`prod_core.cuh`)
 
@@ -681,6 +742,51 @@ swung by up to 20 % this day as the GPU moved between two clock states). 6 round
 
 An earlier 4-round run: 8K +1.8, +1.9, +2.1 % and one round across a clock step (-2.3 %); 32K +2.3, -0.1, -5.5
 (drift inside the round), +2.0 %. Verdict: kept, about +2 % on prompt reads at 8K and 32K, same bits.
+
+### W8A8 groups at 16-32 rows: the staged kernel (2026-12-22, lever 15, branch pr-l15)
+
+Cause: the 1..32-row loop (`k8core::run` with `kG32`) gives a CTA the C chain-warps of one tile, and every tile reads
+all n int8 rows of its K range and their group scales from L1/L2 again. At 32 rows GDN out_proj (2048 x 4096, 2
+chains, 30 layers, the only K8 product left in decode with the default `dense_w4` skip list) took 54 us against a
+floor of 31 (k8_tests: the 8 MB weights at 270 GB/s), the loss growing with the rows.
+
+`k8.cu` namespace `stg8` (`Prod8Launch::staged`, `Prod8Launch::ctas`): the NVFP4 `stg` kernel's plan (README "W4
+decode at 16-32 rows") on the W8A8 group form. A CTA = 8 warps on 8 tiles of one chain, the C CTAs of a group of 8
+tiles a cluster (CTA rank = chain); a CTA stages its chain's code slice (n rows x 64 S bytes) and group scales (n x 8 S
+bytes, f32 pairs) once by cp.async in 4 commit groups (rows padded by 64 and 16 bytes: the LDS.128 of a quarter warp
+and the float2 scale loads fall on distinct banks), runs persistently over tile groups with two weight units of 2
+steps in registers, and per step does what the loop does: `g32_pairs` (now a free function in `k8_core.cuh`, shared
+by both), the excess-128 flip, and two `mma_s8g` in group order. Chain partials meet over the cluster's shared memory
+in the loop's pairwise tree, then x row scale. The cluster helpers (cp.async, the cluster barrier with fence +
+relaxed arrive, `ld_cluster`) moved from `prod.cu` to `ptx.cuh` for both kernels. Same operands, same order: the bits
+of the loop.
+
+- Default (`prod8g_staged_default`): staged with ncap >= 24, M >= 2048, aligned rows and a slice that fits 99 KB;
+  `NIBBLER_K8_STG=0` keeps the loop. The engine needs no change (its out_proj calls take the default; its decode
+  buckets are 16 and 32 rows, so the staged kernel runs in the 32-row bucket, 17-32 rows).
+- Identity: `k8_tests stgcheck` on the five matrices: n 1..32 x caps 0 / 1 / 3 clusters and 4 steps per load, n_live /
+  row0 cases (n_live past ncap, row0 > 0, rows outside untouched), in stream order and in a PDL graph: 108-140 cases
+  per matrix, all equal to the loop; `k8_tests a8gcheck` with the default launch (now staged from 24 rows) passes.
+- Kernel (`k8_tests stg 5`, us per call, median of best-of-5 over >= 512 MB of weight copies; loop -> staged):
+
+| Matrix | N = 8 | N = 16 | N = 24 | N = 32 |
+| --- | --- | --- | --- | --- |
+| GDN out_proj 2048x4096 (C2) | +2.8 % | 35.7 -> 34.6 (-3 %) | 44.0 -> 36.4 (-17 %) | 54.2 -> 37.9 (-30 %) |
+| QSA o_proj 2048x4096 (C2) | +2.9 % | -4.3 % | -18.7 % | 54.1 -> 37.8 (-30 %) |
+| in_proj_qkv 8192x2048 | +2.0 % | -2.0 % | -9.8 % | 84.8 -> 73.9 (-13 %) |
+| fused in_proj 12352x2048 | +4.9 % | +1.0 % | 122.4 -> 108.9 (-11 %) | 124.3 -> 121.1 (-3 %) |
+| QSA k_proj 512x2048 (C8) | +18.5 % | +29.6 % | +24.1 % | +14.3 % |
+
+  Floor of out_proj 30.9 us. k_proj stays on the loop (M >= 2048): 4 groups of 8 CTAs leave most SMs idle. The fused
+  in_proj at 32 rows has 97 groups over 24 resident clusters (imbalance). A second run (`k8_tests stg3 7`, out_proj,
+  a busier GPU) gave -6 / -20 / -35 % at 16 / 24 / 32 rows; 4 steps per load (G4) was equal at 8-24 rows and worse at
+  32 (55.2 against 43.7 us: registers), so units stay at 2 steps.
+- In the engine's rounds (lab/ktrace on `batch_probe rounds 12 slots=4,8 w=4`, NVIDIA checkpoint, served set; two
+  processes whose clocks matched within 1 % by the MoE start kernels): out_proj at 32 rows (8 slots x 4) 43.6 -> 36.4
+  us per call, -0.21 ms per round of 36 ms; at 16 rows (4 x 4) 35.4 -> 36.7 us (+3.7 %), hence the 24-row threshold.
+  Nothing changes at 1-16 rows (the loop runs there). The shared expert's K8 down (K = 512, 1 MB) stays on the loop
+  (at most ~1-2 us per call to gain); its K8 gate+up is in the MoE start (src/kern/moe README "Staged start",
+  lever 16: dropped).
 
 ## W4: the dense K8 groups as NVFP4 (2026-12-09, branch pr-w4, stage-2 modifier `dense_w4`)
 

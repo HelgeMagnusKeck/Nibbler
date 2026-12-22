@@ -15,8 +15,15 @@
 //   kern_moe_tests reala8     decode (speed real, y f16): A16, H4, E2, E1, two rounds
 //   kern_moe_tests promptk4   prompt_k4x2 (MoeLayer::a4): y vs a host emulation of the same arithmetic, layers 0 and 20
 //   kern_moe_tests speedk4    the routed stage and the block, H4 vs k4x2, at 4,096 / 8,192 / 16,384 rows (A B B A)
+//   kern_moe_tests sc5        scale codes (lever 66): the GPU encoder against sc5.h's host reference, every scale back
+//                             bit-equal, moe() / moe_prompt with codes == with K3 scales (A16, H4, E2, E1, k4x2)
+//   kern_moe_tests sc5speed   decode time (speed real, layer 0; sc5speed20: layer 20), K3 vs codes, A16 and H4
+//   kern_moe_tests sc5prompt  the same identity at 4,096 rows and the routed stage's time, K3 vs codes, A16 / H4 / k4x2
+//                             (layer 0; sc5prompt20: layer 20); sc5wide: the same at 64 and 128 rows (wide rounds)
+//                             sc5all: sc5, sc5prompt(20), sc5wide, sc5speed(20) in one run
 #include "src/kern/moe/moe.h"
 #include "src/kern/prod/prod.h"
+#include "src/kern/prod/sc5.h"
 #include "tests/kern/prod/kt.h"
 
 using namespace fp4::kern;
@@ -90,6 +97,64 @@ Weights load_layer(const kt::Ckpt& ck, int layer) {
     w.allocs.push_back(a), w.allocs.push_back(b);
     w.L.gu_scale2 = a, w.L.dn_scale2 = b;
     return w;
+}
+
+// Lever 66: re-codes the layer's routed scales as sc5 (on the device, as the engine does) into new buffers and points
+// w.L at them (sc5 = 1); the K3 scales stay where they were (raw->). Checks the GPU bytes against encode_host and every
+// decoded scale against the K3 bytes. Returns the escaped tiles of gate+up and down.
+struct Sc5Raw {
+    const void* gu = nullptr;
+    const void* dn = nullptr;
+};
+std::pair<int, int> sc5_apply(Weights& w, Sc5Raw* raw, bool host_check) {
+    struct M {
+        const void* src;
+        int K, tiles;
+        size_t bytes;
+    } m[2] = {{w.L.gu_scales, 2048, 256 * 64, 256 * kMoeGuSc5Bytes}, {w.L.dn_scales, 512, 256 * 128, 256 * kMoeDnSc5Bytes}};
+    int esc[2] = {0, 0};
+    void *coded[2], *ovf[2];
+    int *work, *cnt;
+    CK(cudaMalloc(&work, 32768 * 4));
+    CK(cudaMalloc(&cnt, 8));
+    CK(cudaMemset(cnt, 0, 8));
+    for (int i = 0; i < 2; ++i) {
+        CK(cudaMalloc(&coded[i], m[i].bytes));
+        CK(cudaMalloc(&ovf[i], static_cast<size_t>(m[i].tiles) * m[i].K));
+        w.allocs.push_back(coded[i]), w.allocs.push_back(ovf[i]);
+        const auto* src = static_cast<const uint8_t*>(m[i].src);
+        CK(sc5_encode(src, m[i].K, m[i].tiles, static_cast<uint8_t*>(coded[i]), static_cast<uint8_t*>(ovf[i]), work, cnt, nullptr));
+        CK(cudaMemcpy(&esc[i], cnt, 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemset(cnt, 0, 4));
+        CK(sc5_verify(static_cast<const uint8_t*>(coded[i]), static_cast<const uint8_t*>(ovf[i]), src, m[i].K, m[i].tiles, cnt, nullptr));
+        int bad = -1;
+        CK(cudaMemcpy(&bad, cnt, 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemset(cnt, 0, 4));
+        if (bad) std::printf("FAIL sc5 %s: sc5_verify finds %d K3 scale words that do not decode\n", i ? "down" : "gate+up", bad), g_fail = 1;
+        if (host_check) {
+            const std::vector<uint8_t> r = kt::dev_download(src, static_cast<size_t>(m[i].tiles) * m[i].K);
+            const std::vector<uint8_t> gc = kt::dev_download(static_cast<const uint8_t*>(coded[i]), m[i].bytes);
+            const std::vector<uint8_t> go = kt::dev_download(static_cast<const uint8_t*>(ovf[i]), static_cast<size_t>(esc[i]) * m[i].K);
+            std::vector<uint8_t> hc(m[i].bytes), ho(static_cast<size_t>(m[i].tiles) * m[i].K), back(m[i].K);
+            const int he = sc5::encode_host(r.data(), m[i].K, m[i].tiles, hc.data(), ho.data());
+            size_t dec_bad = 0;
+            for (int t = 0; t < m[i].tiles; ++t) {
+                sc5::decode_host(gc.data(), go.data(), m[i].K, t, back.data());
+                dec_bad += std::memcmp(back.data(), &r[static_cast<size_t>(t) * m[i].K], m[i].K) != 0;
+            }
+            const bool same_bytes = he == esc[i] && hc == gc && std::memcmp(ho.data(), go.data(), go.size()) == 0;
+            std::printf("%s sc5 %s: %d of %d tiles escaped (%.2f %%), GPU bytes %s encode_host, %zu tiles decode wrong on the host\n",
+                        same_bytes && !dec_bad ? "ok  " : "FAIL", i ? "down   " : "gate+up", esc[i], m[i].tiles,
+                        100.0 * esc[i] / m[i].tiles, same_bytes ? "==" : "!=", dec_bad);
+            if (!same_bytes || dec_bad) g_fail = 1;
+        }
+    }
+    CK(cudaFree(work));
+    CK(cudaFree(cnt));
+    if (raw) raw->gu = w.L.gu_scales, raw->dn = w.L.dn_scales;
+    w.L.sc5 = 1;
+    w.L.gu_scales = coded[0], w.L.dn_scales = coded[1], w.L.gu_ovf = ovf[0], w.L.dn_ovf = ovf[1];
+    return {esc[0], esc[1]};
 }
 
 struct RefRow {
@@ -869,10 +934,15 @@ void prompt_k4(const kt::Ckpt& ck, int layer, int N, bool check, bool timing) {
 // clustered ("speed real"): the rows of a call share one random vector and come in groups of 4 around a second one
 // (x = 0.6 common + 0.6 group + 0.53 noise, each N(0, 1.16)), like a decode round's slots of 4 draft rows: the
 // expert counts are then the engine's (batch_probe: about 55 experts at 32 rows; random rows use about twice as many).
-void speed(const kt::Ckpt& ck, bool clustered, int a8 = -1, int form = kMoeA8H4) {   // a8 >= 0: y f16, MoeLayer::a8 = a8
-    Weights W = load_layer(ck, 0);
+// sc5: each N timed with the K3 scales and with sc5 codes (lever 66), K3 sc5 sc5 K3 (one session, same rows).
+void speed(const kt::Ckpt& ck, bool clustered, int a8 = -1, int form = kMoeA8H4, bool sc5 = false, int layer = 0) {   // a8 >= 0: y f16, MoeLayer::a8 = a8
+    Weights W = load_layer(ck, layer);
     const int C = 40;
     if (a8 >= 0) W.L.a8 = a8, W.L.a8form = form, W.L.yfmt = kMoeYf16;
+    const MoeLayer Lk3 = W.L;
+    if (sc5) sc5_apply(W, nullptr, false);
+    const MoeLayer Lsc5 = W.L;
+    W.L = Lk3;
     std::vector<MoeLayer> Ls(C, W.L);
     std::vector<void*> extra;
     auto copy = [&](const void* src, size_t bytes) {
@@ -908,7 +978,7 @@ void speed(const kt::Ckpt& ck, bool clustered, int a8 = -1, int form = kMoeA8H4)
     }
     CK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
     for (int N : {1, 2, 4, 8, 16, 32}) {
-        if (clustered && N < 4) continue;
+        if (clustered && N < 4 && !sc5) continue;
         // the expert union of every call, from the jobs of a plain run
         double ex = 0;
         for (int c = 0; c < C; ++c) {
@@ -917,22 +987,137 @@ void speed(const kt::Ckpt& ck, bool clustered, int a8 = -1, int form = kMoeA8H4)
             CK(cudaMemcpy(&nj, s.nexp, 4, cudaMemcpyDeviceToHost));
             ex += nj;
         }
-        const kt::Timing t = kt::time_graph([&](cudaStream_t st) {
-            for (int c = 0; c < C; ++c)
-                CK(moe(Ls[c], x + static_cast<size_t>(c) * 32 * 2048, 2048, out + static_cast<size_t>(c) * 32 * 2048, 2048, N,
-                       nullptr, s, st, true));
-        });
+        const char* tag = a8 > 0 ? (form == kMoeA8E1 ? " a8 E1 (y f16)" : form == kMoeA8E2 ? " a8 E2 (y f16)" : " a8 H4 (y f16)")
+                                 : a8 == 0 ? " a16 (y f16)" : "";
+        auto timed = [&](bool codes) {
+            return kt::time_graph([&](cudaStream_t st) {
+                for (int c = 0; c < C; ++c) {
+                    MoeLayer L = Ls[c];
+                    if (codes) L.sc5 = 1, L.gu_scales = Lsc5.gu_scales, L.dn_scales = Lsc5.dn_scales, L.gu_ovf = Lsc5.gu_ovf, L.dn_ovf = Lsc5.dn_ovf;
+                    CK(moe(L, x + static_cast<size_t>(c) * 32 * 2048, 2048, out + static_cast<size_t>(c) * 32 * 2048, 2048, N,
+                           nullptr, s, st, true));
+                }
+            });
+        };
+        if (sc5) {   // K3 sc5 sc5 K3
+            kt::Timing t[4] = {timed(false), timed(true), timed(true), timed(false)};
+            const double k3 = 1000.0 * std::min(t[0].best_ms, t[3].best_ms) / C, c5 = 1000.0 * std::min(t[1].best_ms, t[2].best_ms) / C;
+            std::printf("SPEED moe%s%s L%d N=%-2d: K3 %7.2f us/layer (%7.2f %7.2f), sc5 %7.2f (%7.2f %7.2f): %+.2f %%, %5.1f experts/layer\n",
+                        clustered ? " real" : "", tag, layer, N, k3, 1000.0 * t[0].best_ms / C, 1000.0 * t[3].best_ms / C, c5,
+                        1000.0 * t[1].best_ms / C, 1000.0 * t[2].best_ms / C, 100.0 * (c5 / k3 - 1), ex / C);
+            std::fflush(stdout);
+            continue;
+        }
+        const kt::Timing t = timed(false);
         const double bytes = C * static_cast<double>(kDenseBytes) + ex * kExpertBytes;
         const double us = 1000.0 * t.best_ms / C, gbs = bytes / t.best_ms / 1e6;
         std::printf("SPEED moe%s%s N=%-2d: %7.2f us/layer (median %7.2f), %5.1f experts/layer, %6.2f MB/layer, %6.1f GB/s; at 280 GB/s "
                     "%6.2f us\n",
-                    clustered ? " real" : "", a8 > 0 ? (form == kMoeA8E1 ? " a8 E1 (y f16)" : form == kMoeA8E2 ? " a8 E2 (y f16)" : " a8 H4 (y f16)") : a8 == 0 ? " a16 (y f16)" : "", N, us, 1000.0 * t.median_ms / C, ex / C, bytes / C / 1e6, gbs, bytes / C / 280e3);
+                    clustered ? " real" : "", tag, N, us, 1000.0 * t.median_ms / C, ex / C, bytes / C / 1e6, gbs, bytes / C / 280e3);
         std::fflush(stdout);
     }
     for (void* p : extra) CK(cudaFree(p));
     CK(cudaFree(smem));
     CK(cudaFree(x));
     CK(cudaFree(out));
+    W.release();
+}
+
+// Lever 66: the codes against the K3 scales on layer `layer`: encoder and decoder (sc5_apply), then moe() of 1..32
+// rows bit-equal with codes and with K3 scales in every decode form (A16 y f32 / f16, H4, E2, E1).
+void sc5_check(const kt::Ckpt& ck, int layer) {
+    Weights W = load_layer(ck, layer);
+    const MoeLayer Lk3 = W.L;
+    const auto esc = sc5_apply(W, nullptr, true);
+    const MoeLayer Lc = W.L;
+    std::printf("INFO sc5 layer %d: expert scale bytes %zu -> %zu codes + %zu escaped (%.2f %% of the expert bytes saved)\n",
+                layer, 256 * (kMoeGuScaleBytes + kMoeDnScaleBytes), 256 * (kMoeGuSc5Bytes + kMoeDnSc5Bytes),
+                static_cast<size_t>(esc.first) * 2048 + static_cast<size_t>(esc.second) * 512,
+                100.0 * (1.0 - (256.0 * (kMoeGuCodeBytes + kMoeDnCodeBytes + kMoeGuSc5Bytes + kMoeDnSc5Bytes) +
+                                esc.first * 2048.0 + esc.second * 512.0) / (256.0 * kExpertBytes)));
+    std::vector<float> X(32 * 2048);
+    kt::Rng r{777u + static_cast<unsigned>(layer)};
+    for (auto& v : X) v = static_cast<float>(r.gauss() * 1.16);
+    std::vector<int> rows(32);
+    for (int i = 0; i < 32; ++i) rows[i] = i;
+    Run run;
+    struct F {
+        const char* name;
+        int a8, form, yf;
+    } forms[] = {{"A16", 0, 0, kMoeYf32}, {"A16 y16", 0, 0, kMoeYf16}, {"H4", 2, kMoeA8H4, kMoeYf16},
+                 {"E2", 2, kMoeA8E2, kMoeYf16}, {"E1", 2, kMoeA8E1, kMoeYf16}};
+    for (const F& f : forms) {
+        MoeLayer a = Lk3, b = Lc;
+        a.a8 = b.a8 = f.a8, a.a8form = b.a8form = f.form, a.yfmt = b.yfmt = f.yf;
+        int bad = 0;
+        for (int N : kNs) {
+            const Result ra = run.go(a, X, std::vector<int>(rows.begin(), rows.begin() + N), N);
+            const Result rb = run.go(b, X, std::vector<int>(rows.begin(), rows.begin() + N), N);
+            if (!same(ra.out.data(), rb.out.data(), static_cast<size_t>(N) * 2048)) ++bad;
+        }
+        std::printf("%s sc5 layer %d moe() %-7s: codes == K3 scales bit for bit at N = 1..32 (%d of %zu N differ)\n",
+                    bad ? "FAIL" : "ok  ", layer, f.name, bad, std::size(kNs));
+        if (bad) g_fail = 1;
+    }
+    W.release();
+}
+
+// Lever 66 in the prompt path: moe_prompt with codes == with K3 scales, every form (A16 y f32 / f16, H4, E2, E1,
+// k4x2), N rows (random and clustered, the routing of real traffic); timing: the routed stage (moe_prompt_routed),
+// K3 sc5 sc5 K3, A16 / H4 / k4x2.
+void sc5_prompt(const kt::Ckpt& ck, int layer, int N, bool timing) {
+    Weights W = load_layer(ck, layer);
+    const MoeLayer Lk3 = W.L;
+    sc5_apply(W, nullptr, false);
+    const MoeLayer Lc = W.L;
+    std::vector<float> hx(static_cast<size_t>(N) * 2048);
+    kt::Rng r{4242u + static_cast<unsigned>(layer)};
+    for (auto& v : hx) v = static_cast<float>(r.gauss() * 1.16);
+    for (int i = N / 2; i < N; ++i)   // the second half in groups of 4 around shared vectors
+        for (int k = 0; k < 2048; ++k)
+            hx[static_cast<size_t>(i) * 2048 + k] = 0.8f * hx[static_cast<size_t>(i & ~3) * 2048 + k] + 0.5f * hx[static_cast<size_t>(i) * 2048 + k];
+    float* x = kt::dev_upload(hx);
+    const size_t no = static_cast<size_t>(N) * 2048;
+    float *oa, *ob;
+    CK(cudaMalloc(&oa, no * 4));
+    CK(cudaMalloc(&ob, no * 4));
+    void* pm;
+    CK(cudaMalloc(&pm, moe_prompt_scratch_bytes(N)));
+    const MoePromptScratch ps = moe_prompt_scratch(pm, N);
+    struct F {
+        const char* name;
+        int a8, form, yf, a4;
+    } forms[] = {{"A16", 0, 0, kMoeYf32, 0},         {"A16 y16", 0, 0, kMoeYf16, 0},       {"H4", 2, kMoeA8H4, kMoeYf16, 0},
+                 {"E2", 2, kMoeA8E2, kMoeYf16, 0},   {"E1", 2, kMoeA8E1, kMoeYf16, 0},     {"k4x2", 0, 0, kMoeYf16, 1}};
+    for (const F& f : forms) {
+        MoeLayer a = Lk3, b = Lc;
+        a.a8 = b.a8 = f.a8, a.a8form = b.a8form = f.form, a.yfmt = b.yfmt = f.yf, a.a4 = b.a4 = f.a4;
+        CK(cudaMemset(oa, 0xFF, no * 4));
+        CK(cudaMemset(ob, 0xFF, no * 4));
+        CK(moe_prompt(a, x, 2048, oa, 2048, N, nullptr, ps, nullptr, false));
+        CK(moe_prompt(b, x, 2048, ob, 2048, N, nullptr, ps, nullptr, false));
+        CK(cudaDeviceSynchronize());
+        const std::vector<float> va = kt::dev_download(oa, no), vb = kt::dev_download(ob, no);
+        size_t d = 0;
+        for (size_t i = 0; i < no; ++i) d += std::memcmp(&va[i], &vb[i], 4) != 0;
+        std::printf("%s sc5 layer %d moe_prompt N=%d %-7s: codes == K3 scales bit for bit (%zu of %zu values differ)\n",
+                    d ? "FAIL" : "ok  ", layer, N, f.name, d, no);
+        if (d) g_fail = 1;
+        if (!timing || f.form == kMoeA8E2 || f.form == kMoeA8E1 || (f.a8 == 0 && f.a4 == 0 && f.yf == kMoeYf32)) continue;
+        // the routed stage again on the routing of the call just made (b's: the same routing as a's)
+        auto timed = [&](const MoeLayer& L) {
+            return kt::time_graph([&](cudaStream_t s) {
+                for (int k = 0; k < 4; ++k) CK(moe_prompt_routed(L, N, ps, s));
+            }, 5);
+        };
+        const kt::Timing t[4] = {timed(a), timed(b), timed(b), timed(a)};
+        const double k3 = 1000.0 * std::min(t[0].best_ms, t[3].best_ms) / 4, c5 = 1000.0 * std::min(t[1].best_ms, t[2].best_ms) / 4;
+        std::printf("SPEED sc5 layer %d moe_prompt routed stage N=%d %-7s: K3 %8.1f us (%8.1f %8.1f), sc5 %8.1f (%8.1f %8.1f): %+.2f %%\n",
+                    layer, N, f.name, k3, 1000.0 * t[0].best_ms / 4, 1000.0 * t[3].best_ms / 4, c5, 1000.0 * t[1].best_ms / 4,
+                    1000.0 * t[2].best_ms / 4, 100.0 * (c5 / k3 - 1));
+        std::fflush(stdout);
+    }
+    for (void* p : {static_cast<void*>(x), static_cast<void*>(oa), static_cast<void*>(ob), pm}) CK(cudaFree(p));
     W.release();
 }
 
@@ -965,6 +1150,17 @@ int main(int argc, char** argv) {
             speed(ck, true, 0), speed(ck, true, 2), speed(ck, true, 2, kMoeA8E2), speed(ck, true, 2, kMoeA8E1);
     if (mode == "promptk4") prompt_k4(ck, 0, 1024, true, false), prompt_k4(ck, 20, 1024, true, false);
     if (mode == "speedk4") prompt_k4(ck, 0, 16384, false, true);
+    const bool sc5all = mode == "sc5all";   // all of the below in one run
+    if (mode == "sc5" || sc5all) sc5_check(ck, 0), sc5_check(ck, 20), sc5_prompt(ck, 0, 1000, false), sc5_prompt(ck, 20, 300, false);
+    if (mode == "sc5prompt" || sc5all) sc5_prompt(ck, 0, 4096, true);
+    if (mode == "sc5prompt20" || sc5all) sc5_prompt(ck, 20, 4096, true);
+    if (mode == "sc5wide" || sc5all)   // wide decode rounds (33..128 rows) run moe_prompt
+        for (int n : {64, 128}) sc5_prompt(ck, 0, n, true), sc5_prompt(ck, 20, n, true);
+    for (int l : {0, 20})
+        if (mode == (l ? "sc5speed20" : "sc5speed") || sc5all) {   // decode, K3 vs codes: A16 (y f32), H4 (y f16)
+            speed(ck, true, -1, kMoeA8H4, true, l);
+            speed(ck, true, 2, kMoeA8H4, true, l);
+        }
     if (mode == "all" || mode == "speed") speed(ck, false);
     if (mode == "all" || mode == "speed" || mode == "real") speed(ck, true);
     std::printf("%s\n", g_fail ? "FAILED" : "all checks ok");

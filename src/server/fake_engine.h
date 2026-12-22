@@ -35,8 +35,13 @@ struct FakeOptions {
 //   fake:think=N    N tokens of thinking (when the prompt thinks)
 //   fake:thinkend   the thinking ends with an end token instead of </think> (S14 2.8)
 //   fake:loop       the thinking repeats one token without end
+//   fake:callname=NAME   the calls it writes (its default call, and the rest of a forced opening without a name) are
+//                   to NAME, offered or not, with no arguments: the model's wish a forced call's name constraint
+//                   overrides (RequestSpec::call_names)
 // A prompt whose last assistant turn holds an unclosed <tool_call> (a forced opening) gets the rest of that call; one
 // that continues an assistant turn after </think> gets the answer (a call, or the counting text).
+// RequestSpec::call_names is honoured as the real engine does: while the name is written, a planned id outside the
+// constraint is never delivered; the fake then writes the first offered name that goes on from the name's text so far.
 class FakeEngine final : public Engine {
 public:
     FakeEngine(const text::Tokenizer& tok, const FakeOptions& options);
@@ -81,6 +86,9 @@ public:
         std::string cache_salt;   // RequestSpec::cache_salt
         bool cache_prompt = true; // RequestSpec::cache_prompt
         std::vector<int32_t> prediction;   // RequestSpec::prediction
+        size_t call_names = 0;             // RequestSpec::call_names: the names it holds (0: none)
+        bool call_names_now = false;
+        int64_t names_overridden = 0;      // planned ids the constraint refused (filled in when the request ends)
     };
     std::vector<Seen> seen() const;
 

@@ -18,6 +18,8 @@ struct Params {
     const uint8_t* dc;
     const uint8_t* ds;
     const float* d2;
+    const uint8_t* gov;   // SC5 (MoeLayer::sc5): gs / ds hold the scale codes, these the escape tables
+    const uint8_t* dov;
     const uint8_t* xq;   // [n][2048] lane order
     const uint8_t* xs;   // [n][64]
     const int* spair;
@@ -32,6 +34,8 @@ struct Prep {
     const uint8_t* bs[kBN];
     const uint8_t* aw[8];
     const uint8_t* as[8];
+    const uint8_t* ao[8];   // SC5: the tiles' escape tables and header words 0 (sc5.h; escaped: bit 15)
+    uint32_t esc[8];
     ExpertTile tile;   // the job's tile ({} for an empty job): read here, not from global memory at the job's start
     Job job;
 };
@@ -56,7 +60,8 @@ __device__ __forceinline__ bool down(const Job& j) { return j.aux >= 0 && (j.aux
 // bit 0 the down weights as int8 + exponent bytes, bit 1 the gate+up weights as E4M3 + UE8M0. Such weights take
 // 2x the code bytes: the kernel loads every A chunk twice (the second time from the neighbouring step) and reads a
 // lane's fragments with two 16-byte loads, and skips the transcode (the values are garbage: timing only).
-template <int YF, int W, int MI, int MINB, int FORM, int SIM = 0>
+// SC5 (MoeLayer::sc5): the weight scales as sc5 codes, copied and expanded in their ring slots as tile_core does.
+template <int YF, int W, int MI, int MINB, int FORM, int SIM = 0, bool SC5 = false>
 __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
     static_assert(W * MI == 8);
     static_assert(FORM != kK4 || MI == 2, "k4x2: a warp's m16 tiles must be one 16-unit block of h");
@@ -96,6 +101,10 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
 
     const uint32_t sbase = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
     Prep* prep = reinterpret_cast<Prep*>(sm + (FORM == kK4 ? kOffPrep4 : kOffPrep));
+    // SC5: thread m's tile header word, loaded by prepare() and stored into prep one phase later (prep_next); job 0's
+    // at once
+    uint32_t hreg = 0;
+    int hpend = 0;
     auto prepare = [&](int j) {
         if (tid >= 64) return;
         Prep& pp = prep[j & 1];
@@ -118,12 +127,19 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
             if (tid < 8) {
                 const size_t e = static_cast<size_t>(q.e);
                 const int m16 = jb.m16_0 + tid;
-                const TileRef tr = jb.aux & 1 ? tile_nvfp4(p.dc + e * kMoeDnCodeBytes, p.ds + e * kMoeDnScaleBytes, kMoeInner, m16)
-                                              : tile_nvfp4(p.gc + e * kMoeGuCodeBytes, p.gs + e * kMoeGuScaleBytes, kMoeHidden, m16);
-                pp.aw[tid] = tr.w, pp.as[tid] = tr.s;
+                const TileRef tr =
+                    jb.aux & 1 ? expert_tile<SC5>(p.dc, p.ds, p.dov, e, kMoeDnCodeBytes, kMoeDnScaleBytes, kMoeDnSc5Bytes, kMoeInner, m16)
+                               : expert_tile<SC5>(p.gc, p.gs, p.gov, e, kMoeGuCodeBytes, kMoeGuScaleBytes, kMoeGuSc5Bytes, kMoeHidden, m16);
+                pp.aw[tid] = tr.w, pp.as[tid] = tr.s, pp.ao[tid] = tr.o;
+                if constexpr (SC5) {
+                    hreg = sc5::ld4(tr.s);
+                    if (j == 0) pp.esc[tid] = hreg;
+                    else hpend = j;
+                }
             }
         } else if (tid < 8) {
-            pp.aw[tid] = nullptr, pp.as[tid] = nullptr;
+            pp.aw[tid] = nullptr, pp.as[tid] = nullptr, pp.ao[tid] = nullptr, pp.esc[tid] = 0;
+            hpend = 0;
         }
         pp.bq[tid] = bq, pp.bs[tid] = bs;
         if (tid == 0) pp.job = jb, pp.tile = empty(jb) ? ExpertTile{0, 0, 0, 0} : p.qt[jb.aux >> 1];
@@ -137,6 +153,8 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
     bool ldup = false;   // SIM: the job's weights count as stored (2x the code bytes)
     const uint8_t *bsrc[NC], *asrc[NC], *sasrc[NSA], *sbsrc = nullptr;
     bool bok[NC], aok[NC], saok[NSA], sbok = false;
+    bool sraw[NSA];       // SC5: the item's tile is escaped (its K3 bytes from the escape table)
+    uint32_t smode = 0;   // SC5: bit slot NSA + i = item i of A ring slot `slot` was copied raw
     auto refresh = [&]() {
         const Prep& pp = prep[lj & 1];
         pq = lj + 1;
@@ -168,7 +186,16 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
             const int q = tid + i * kNT;
             if (q >= 128) break;
             const uint8_t* as = pp.as[q >> 4];
-            saok[i] = as != nullptr, sasrc[i] = saok[i] ? as + (q & 15) * 16 : safe;
+            saok[i] = as != nullptr;
+            if constexpr (SC5) {
+                const uint32_t h = saok[i] ? pp.esc[q >> 4] : 0u;
+                sraw[i] = (h & sc5::kEsc) != 0;
+                sasrc[i] = !saok[i] ? safe
+                         : sraw[i]  ? pp.ao[q >> 4] + static_cast<size_t>(h & 0x7fffu) * (lsteps * 64) + (q & 15) * 16
+                                    : as;
+            } else {
+                sasrc[i] = saok[i] ? as + (q & 15) * 16 : safe;
+            }
         }
         if constexpr (FORM == kK4) {   // column tid / 2, half tid % 2 of its 32 scale bytes per 4 steps
             if (tid < 128) {
@@ -192,11 +219,28 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
                 if (ldup) tilecore::cp16(sb + q * 16, asrc[i] + lst * 512 + (lst + 1 < lsteps ? 512 : -512), aok[i]);
         }
         if ((lst & 3) == 0) {
+            const int qd = lst >> 2;
+            uint32_t mode = 0;
 #pragma unroll
             for (int i = 0; i < NSA; ++i) {
                 const int q = tid + i * kNT;
-                if (q < 128) tilecore::cp16(sbase + kOffRA + (lgA & 1) * 2048 + q * 16, sasrc[i] + (lst >> 2) * 256, saok[i]);
+                if (q >= 128) continue;
+                const uint32_t d = sbase + kOffRA + (lgA & 1) * 2048 + q * 16;
+                if constexpr (SC5) {   // entry e: nibbles, plane word, header word (sc5::expand_entry's form)
+                    const int e = q & 15;
+                    if (sraw[i]) {
+                        tilecore::cp16(d, sasrc[i] + qd * 256, saok[i]);
+                        mode |= 1u << i;
+                    } else {
+                        tilecore::cp8(d, sasrc[i] + sc5::nib_off(qd, e), saok[i]);
+                        tilecore::cp4(d + 8, sasrc[i] + sc5::pl_off(lsteps * 64, qd, e), saok[i]);
+                        tilecore::cp4(d + 12, sasrc[i] + 4 * (e >> 2), saok[i]);
+                    }
+                } else {
+                    tilecore::cp16(d, sasrc[i] + qd * 256, saok[i]);
+                }
             }
+            if constexpr (SC5) smode = (smode & ~(((1u << NSA) - 1u) << ((lgA & 1) * NSA))) | (mode << ((lgA & 1) * NSA));
             if constexpr (FORM == kK4)   // the activations' scales ride in the A ring's slot cadence
                 if (tid < 128) tilecore::cp16(sbase + kOffRB4 + (lgA & 1) * 2048 + tid * 16, sbsrc + (lst >> 2) * 32, sbok);
             ++lgA;
@@ -382,20 +426,37 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
         tilecore::cp_commit();
     }
     auto prep_next = [&]() {
+        if constexpr (SC5)
+            if (hpend > 0) prep[hpend & 1].esc[tid] = hreg, hpend = 0;
         if (pq > 0 && pq < mine) prepare(pq);
         pq = 0;
     };
     prep_next();
     int slot = 0;
-    auto publish = [&]() {
+    // Before step st of the job: its stages landed and published; at a group start (SC5) this thread's coded scale
+    // entries of the group's A ring slot (cgA) expanded to K3 words first.
+    auto publish = [&](int st) {
         tilecore::cp_wait<kLA - kU>();
+        if constexpr (SC5) {
+            if ((st & 3) == 0) {
+                uint8_t* ring = sm + kOffRA + (cgA & 1) * 2048;
+#pragma unroll
+                for (int i = 0; i < NSA; ++i) {
+                    const int q = tid + i * kNT;
+                    if (q < 128 && !((smode >> ((cgA & 1) * NSA + i)) & 1u)) {
+                        uint4* pe = reinterpret_cast<uint4*>(ring + q * 16);
+                        *pe = sc5::expand_entry(*pe, st >> 2, (q & 15) >> 1);
+                    }
+                }
+            }
+        }
         __syncthreads();
     };
     float* wmax = reinterpret_cast<float*>(sm + kOffWmax);
     float* invs = reinterpret_cast<float*>(sm + kOffInv);
     Job prev{0, 0, -1};
     for (int j = 0; j < mine; ++j) {
-        publish();
+        publish(0);
         if (j > 0 && tid == kNT - 32 && !empty(prev) && !(prev.aux & 1))
             asm volatile("red.release.gpu.global.add.s32 [%0], 1;" ::"l"(p.qdone + (prev.aux >> 1)) : "memory");
         const Job jb = prep[j & 1].job;
@@ -417,7 +478,7 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
         }
         const int nst = ksteps(jb);
         for (int st = 0; st < nst; st += kU) {
-            if (st > 0) publish();
+            if (st > 0) publish(st);
 #pragma unroll
             for (int u = 0; u < kU; ++u) {
                 if (lj < mine) load_next();

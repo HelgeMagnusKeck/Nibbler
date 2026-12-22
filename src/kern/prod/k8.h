@@ -50,6 +50,9 @@ struct Prod8Launch {
     int groups = 0;   // groups of `chains` warps per CTA (chains * groups <= 8)
     int G = 0;        // steps per load: 2, 4 or 8; must divide K / 64 / chains
     int sm = 0;       // CTAs per SM: 1 = one, 2 = as many as registers and threads allow (as ProdLaunch::sm)
+    int staged = 0;   // prod8g only: -1 = the per-tile loop, 1 = the rows staged once per CTA, the chains of a tile in a
+                      // cluster (k8.cu stg8; groups / G / sm then unused). Default: prod8g_staged_default
+    int ctas = 0;     // staged: at most this many clusters (tests: several tile groups per cluster); 0 = all resident
 };
 
 // 1..32 rows (decode windows): y[i] = W x[i] for i < n, rows x + (row0 + i) * ldx -> y + (row0 + i) * ldy, where
@@ -129,6 +132,10 @@ cudaError_t prod8g_quantize_gated(const uint16_t* x16, int ldx, int K, int8_t* q
                                   bool pdl = true);
 cudaError_t prod8g(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
                    const int* n_live, cudaStream_t stream, bool pdl = true, int row0 = 0, Prod8Launch launch = {});
+// Whether prod8g runs this matrix at ncap rows with the staged rows by default (README "W8A8 groups at 16-32 rows"),
+// and whether it can at all (the slice in 99 KB of shared memory, K / 64 / chains a multiple of 4).
+bool prod8g_staged_default(const K8Matrix& m, int ncap);
+bool prod8g_staged_fits(const K8Matrix& m, int ncap);
 // Tiles: shape 0 = prod8g_default_shape, 1-5 as prod8a8_rows (128-row shapes 3-5 only for K-plans of <= 4 chains,
 // else shape 1), 6 = the TMA tiles below (matrices of 2 chains; others take the default).
 int prod8g_default_shape(const K8Matrix& m, int ncap);

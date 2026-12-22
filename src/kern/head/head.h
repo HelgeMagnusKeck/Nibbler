@@ -44,8 +44,9 @@ cudaError_t head(const void* lm_head, XFmt xf, const void* h, int ldh, int ncap,
 cudaError_t head_select(int ncap, const int* n_live, int k, const HeadOut& out, void* scratch, cudaStream_t stream,
                         bool pdl = true);
 
-// head_select for the rows j < n with on[j] != 0 only (device int[ncap], read after the PDL wait; nullptr = all
-// rows); the other rows' results are not written. The stage-2 head's fallback rows use it (head2.h).
+// head_select for the rows j < n with on[j] == 1 only (device int[ncap], read after the PDL wait; nullptr = all
+// rows); the other rows' results are not written. The stage-2 head's fallback rows use it (head2.h; its masked rows,
+// on[j] == 2, are left out).
 cudaError_t head_select_rows(int ncap, const int* n_live, const int* on, int k, const HeadOut& out, void* scratch,
                              cudaStream_t stream, bool pdl = true);
 

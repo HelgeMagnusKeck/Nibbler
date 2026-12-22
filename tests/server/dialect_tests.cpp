@@ -1273,4 +1273,129 @@ void test_dialect_curl(const text::Tokenizer& tok) {
     clock.report("Messages and Responses streams, count_tokens");
 }
 
+// A forced call's name constraint (src/engine/README.md "Call names", issue #16): with tool_choice required among
+// several tools the name the model writes is held to the offered ones. The fake wants a tool that is not offered
+// (fake:callname=read_file); the constraint overrides it on every route, thinking off and on, streamed or not, by the
+// server's passes and by the engine's ThinkControl. A named choice, a single tool and auto carry no constraint, and
+// in auto the wish comes through: the fake really asks for the wrong name.
+void test_toolmask(const text::Tokenizer& tok) {
+    SectionClock clock("toolmask");
+    const std::string tools =
+        R"("tools": [{"type": "function", "function": {"name": "zq_lookup_city_weather", "description": "Weather.", )"
+        R"("parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}, )"
+        R"({"type": "function", "function": {"name": "xx_fetch", "description": "Fetch.", "parameters": {"type": )"
+        R"("object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}}])";
+    const std::string anthropic_tools =
+        R"("tools": [{"name": "zq_lookup_city_weather", "input_schema": {"type": "object", "properties": {"city": )"
+        R"({"type": "string"}}, "required": ["city"]}}, {"name": "xx_fetch", "input_schema": {"type": "object", )"
+        R"("properties": {"url": {"type": "string"}}, "required": ["url"]}}])";
+    const std::string responses_tools =
+        R"("tools": [{"type": "function", "name": "zq_lookup_city_weather", "parameters": {"type": "object", )"
+        R"("properties": {"city": {"type": "string"}}, "required": ["city"]}}, {"type": "function", "name": "xx_fetch", )"
+        R"("parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}])";
+    // an offered name with the arguments the fake writes for it
+    auto offered = [](const Reply& x) {
+        if (x.calls.size() != 1) return false;
+        const Reply::Call& c = x.calls[0];
+        return (c.name == "zq_lookup_city_weather" && c.args == R"({"city":"fake"})") ||
+               (c.name == "xx_fetch" && c.args == R"({"url":"fake"})");
+    };
+    auto show = [](const Reply& x) {
+        std::string s = x.why + " stop " + x.stop + " calls";
+        for (const Reply::Call& c : x.calls) s += " " + c.name + c.args;
+        return s;
+    };
+    int masked = 0;
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool engine_ctl = mode == 1;
+        const char* m = engine_ctl ? "engine" : "server";
+        FakeOptions fo;
+        fo.decode_tok_s = 100000;
+        fo.prompt_tok_s = 1e7;
+        fo.tokens_per_round = 8;
+        fo.think_control = engine_ctl;
+        Rig rig(tok, fo);
+        auto post = [&](std::string_view path, const std::string& body, int api, bool stream) {
+            const HttpResult r = rig.post(path, body);
+            Reply x;
+            if (r.status != 200) {
+                x.bad("HTTP " + std::to_string(r.status) + " " + r.body.substr(0, 200));
+                return x;
+            }
+            if (stream) return api == 0 ? from_chat_stream(r.body) : api == 1 ? from_anthropic_stream(r.body) : from_responses_stream(r.body);
+            J b(r.body);
+            return api == 0 ? from_chat(b.root()) : api == 1 ? from_anthropic(b.root()) : from_responses(b.root());
+        };
+        // the pass that wrote the name: the last one; its constraint and how often it overrode the fake
+        auto last = [&] { return rig.engine->seen().back(); };
+        for (int think = 0; think < 2; ++think) {
+            for (int stream = 0; stream < 2; ++stream) {
+                const char* how = think ? "thinking" : "no thinking";
+                const char* st = stream ? ", streamed" : "";
+                const std::string x_stream = stream ? R"(, "stream": true)" : "";
+                Reply x = post("/v1/chat/completions",
+                               chat_body("weather in Oslo fake:callname=read_file fake:think=12",
+                                         tools + R"(, "tool_choice": "required", "reasoning_effort": )" + (think ? "\"high\"" : "\"off\"") +
+                                             x_stream),
+                               0, stream != 0);
+                FakeEngine::Seen s = last();
+                expect(x.ok && offered(x) && x.stop == "tool_calls" && s.call_names == 2 && s.names_overridden >= 1 &&
+                           s.call_names_now == (!think || !engine_ctl),
+                       "%s: chat required, %s%s: %s; names %zu now %d overridden %lld", m, how, st, show(x).c_str(), s.call_names,
+                       s.call_names_now, static_cast<long long>(s.names_overridden));
+                masked += offered(x);
+                x = post("/v1/messages",
+                         R"({"max_tokens": 2000, "tool_choice": {"type": "any"}, )" + anthropic_tools +
+                             (think ? R"(, "thinking": {"type": "enabled", "budget_tokens": 400})" : R"(, "thinking": {"type": "disabled"})") +
+                             R"(, "messages": [{"role": "user", "content": "weather in Oslo fake:callname=read_file fake:think=12"}])" + x_stream + "}",
+                         1, stream != 0);
+                s = last();
+                expect(x.ok && offered(x) && x.stop == "tool_use" && s.call_names == 2 && s.names_overridden >= 1,
+                       "%s: messages any, %s%s: %s; names %zu overridden %lld", m, how, st, show(x).c_str(), s.call_names,
+                       static_cast<long long>(s.names_overridden));
+                masked += offered(x);
+                x = post("/v1/responses",
+                         R"({"max_output_tokens": 2000, "tool_choice": "required", )" + responses_tools +
+                             (think ? R"(, "reasoning": {"effort": "high"})" : R"(, "reasoning": {"effort": "none"})") +
+                             R"(, "input": "weather in Oslo fake:callname=read_file fake:think=12")" + x_stream + "}",
+                         2, stream != 0);
+                s = last();
+                expect(x.ok && offered(x) && s.call_names == 2 && s.names_overridden >= 1,
+                       "%s: responses required, %s%s: %s; names %zu overridden %lld", m, how, st, show(x).c_str(),
+                       s.call_names, static_cast<long long>(s.names_overridden));
+                masked += offered(x);
+            }
+        }
+        // the budget reached first: wrap-up, opening, then the name (engine: the opening is ThinkControl::after)
+        Reply x = post("/v1/chat/completions",
+                       chat_body("weather fake:callname=read_file fake:think=2000",
+                                 tools + R"(, "tool_choice": "required", "reasoning_effort": "high", "max_tokens": 600)"),
+                       0, false);
+        expect(x.ok && offered(x) && x.reasoning.ends_with(kWrapText) && last().names_overridden >= 1,
+               "%s: required after the wrap-up: %s", m, show(x).c_str());
+        masked += offered(x);
+        // no constraint where the opening holds the name, or nothing is forced
+        x = post("/v1/chat/completions",
+                 chat_body("weather fake:callname=read_file", tools + R"(, "reasoning_effort": "off", "tool_choice": )"
+                                                                    R"({"type": "function", "function": {"name": "xx_fetch"}})"),
+                 0, false);
+        expect(x.ok && x.calls.size() == 1 && x.calls[0].name == "xx_fetch" && last().call_names == 0,
+               "%s: named choice, no constraint: %s names %zu", m, show(x).c_str(), last().call_names);
+        x = post("/v1/chat/completions",
+                 chat_body("weather fake:callname=read_file",
+                           R"("tools": [{"type": "function", "function": {"name": "xx_fetch", "parameters": {"type": )"
+                           R"("object", "properties": {"url": {"type": "string"}}}}}], "tool_choice": "required", )"
+                           R"("reasoning_effort": "off")"),
+                 0, false);
+        expect(x.ok && x.calls.size() == 1 && x.calls[0].name == "xx_fetch" && last().call_names == 0,
+               "%s: required with one tool, the name in the opening: %s names %zu", m, show(x).c_str(), last().call_names);
+        x = post("/v1/chat/completions", chat_body("weather fake:callname=read_file", tools + R"(, "reasoning_effort": "off")"), 0, false);
+        expect(x.ok && x.calls.size() == 1 && x.calls[0].name == "read_file" && last().call_names == 0,
+               "%s: auto, no constraint: the fake's own wish comes through: %s", m, show(x).c_str());
+    }
+    clock.report("required / any among 2 odd tools, the fake wanting read_file: " + std::to_string(masked) +
+                 " of 26 calls to an offered name; chat, messages, responses, thinking off and on, streamed, by the server "
+                 "and the engine; named, one tool and auto unconstrained");
+}
+
 }  // namespace fp4::server::test

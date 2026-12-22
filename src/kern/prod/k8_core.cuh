@@ -55,6 +55,24 @@ __device__ __forceinline__ void mma_s8g(float (&acc)[4], const uint32_t (&a)[4],
     acc[3] = __fmaf_rn(__int2float_rn(d[3]), s1, acc[3]);
 }
 
+// W8A8 groups: lane t holds 8-byte pairs 2 t, 2 t + 1 of a row's step (values 16 t .. 16 t + 15, the K8 load) and needs
+// pairs t and 4 + t (values 8 t .. + 7 of both groups). Pair p = (p2 p1 p0) sits in lane (p2 p1) slot p0 and goes to
+// lane (p1 p0) slot p2: two exchanges, each lane sends one slot and receives into the same slot (lane bit 0, then lane
+// bit 1). Shuffles instead of 8-byte global loads (those cost +13 % per 1-row decode round). run() and the staged
+// kernel (k8.cu stg8) both call it.
+__device__ __forceinline__ uint4 g32_pairs(const uint4& v, int t) {
+    uint32_t s0x = v.x, s0y = v.y, s1x = v.z, s1y = v.w;
+    auto xchg = [&](bool hi, int m) {   // send and receive slot !hi (hi: this lane's bit)
+        const uint32_t ox = hi ? s0x : s1x, oy = hi ? s0y : s1y;
+        const uint32_t rx = __shfl_xor_sync(0xffffffffu, ox, m), ry = __shfl_xor_sync(0xffffffffu, oy, m);
+        if (hi) s0x = rx, s0y = ry;
+        else s1x = rx, s1y = ry;
+    };
+    xchg(t & 1, 1);
+    xchg(t >> 1, 2);
+    return make_uint4(s0x, s0y, s1x, s1y);
+}
+
 // A unit: G steps of one tile, 2 x 16 bytes per lane and step.
 template <int G>
 struct Unit {
@@ -120,22 +138,7 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
     const float* sp[G32 ? NT : 1][2];   // G32: the group scales of columns 8 nt + 2 t, + 1
     int ncol = 0;
 
-    // G32: lane t holds 8-byte pairs 2 t, 2 t + 1 of a row's step (values 16 t .. 16 t + 15, the K8 load) and needs
-    // pairs t and 4 + t (values 8 t .. + 7 of both groups). Pair p = (p2 p1 p0) sits in lane (p2 p1) slot p0 and goes
-    // to lane (p1 p0) slot p2: two exchanges, each lane sends one slot and receives into the same slot (lane bit 0,
-    // then lane bit 1). Shuffles instead of 8-byte global loads (those cost +13 % per 1-row decode round).
-    auto pairs = [&](const uint4& v) {
-        uint32_t s0x = v.x, s0y = v.y, s1x = v.z, s1y = v.w;
-        auto xchg = [&](bool hi, int m) {   // send and receive slot !hi (hi: this lane's bit)
-            const uint32_t ox = hi ? s0x : s1x, oy = hi ? s0y : s1y;
-            const uint32_t rx = __shfl_xor_sync(0xffffffffu, ox, m), ry = __shfl_xor_sync(0xffffffffu, oy, m);
-            if (hi) s0x = rx, s0y = ry;
-            else s1x = rx, s1y = ry;
-        };
-        xchg(t & 1, 1);
-        xchg(t >> 1, 2);
-        return make_uint4(s0x, s0y, s1x, s1y);
-    };
+    auto pairs = [&](const uint4& v) { return g32_pairs(v, t); };   // G32 (above)
 
     auto work = [&](const Unit<G>& u, int item, int j) {
         if (j == 0) {

@@ -29,8 +29,8 @@ Interface: `hc.h`. Three paths, the same bits per row in all of them (tested):
 - `nrows` is a device/mapped pointer read after the PDL wait, clamped to the call's cap (8 for `read`, `ncap`
   otherwise; 0 writes nothing), so a captured graph per bucket serves every live count up to it.
 - `work` for `read` / `read_window`: `workspace_bytes()` (now about 1.0 MB: the window kernel's exchange area
-  follows M1's 37 KB), zeroed once; it holds the grid barrier and the window kernel's launch counter. One per
-  chain of reads that may run at the same time.
+  follows M1's 37 KB), zeroed once; it holds the grid barrier, the window kernel's launch counter and the M1 kernel's
+  segment counters and shared B operand ("M1: shared B operand"). One per chain of reads that may run at the same time.
 - `work` for `read_chunk`: its own `chunk_workspace_bytes(ncap)` (7.5 MB, fixed by the 256-row sub-chunk; no
   zeroing needed), never the window workspace.
 - `setup()` once before capture: dynamic shared memory of all kernels, checks that 48 CTAs of 512 threads of the
@@ -224,6 +224,50 @@ rows and 1.8-3 us for M1 at 8 rows in three sessions, the engine graph shows it 
 hot GPU. The lever's +1-3 % did not come: the down product is no longer L2-bound, but at 32 rows it was 7.2 of 36 us
 and phases 0, 2 and 3 are unchanged. Worth a quiet-GPU A B B A before release; if it shows nothing, M1's prefetch
 (a few lines in hc.cu) is the part to keep and the window form can go.
+
+### M1: shared B operand (2026-12-22, lever U25, branch pr-u25)
+
+The B operand of the down product (xg = bf16(R' gain) of the CTA's K segment for every row) was built by each of the
+16 tile CTAs of a segment from R and y: 8 bytes per value per CTA, 176 KB per CTA at 8 rows. Now CTA T of segment s
+builds a 16th of the segment for every row (the same `source4` / `pack_x` operations) into the workspace (`kWsXg`,
+inside the window kernel's untagged xg area), arrives on the segment's counter (CTA barrier, `__threadfence`,
+`atomicAdd`; the counter grows by 16 per launch and is never reset), computes phase 1 (b) meanwhile, waits for the
+counter to reach the launch's multiple of 16, and copies the whole segment back into shared memory (cp.async, 16-byte
+pieces at L2): 2 bytes per value. Same values in the B operand, so the same bits: `cmpdump` against a dump of master
+(87c4fe2's kernel), 0 of 163,904,000 bytes differ in BF16 and in E4M3; `kern_hc_tests quick` 53 (BF16) / 49 (E4M3)
+checks, 0 failed. Engine (RadixArk checkpoint): `forward_tests golden` 3/3, `parallel identity` 22/22,
+`drafted code` 1/1, `engine_wide_tests single` 22/22; `forward_tests window short` 13,237 of 13,238 in the first run (one
+GDN state fingerprint at W = 27, tokens, KV, rings and drafts equal: the rare race of docs/LEVERS.md lever 48), then
+13,238/13,238 twice.
+
+Kernel, `kern_hc_tests quick nochunk e4m3 nocheck`, best us per read (graph of 32 reads, PDL), the old and the new
+kernel in one binary by a temporary switch, three sets of alternating runs in one session (old new new old, and two
+sets with other variants between), plus the final build:
+
+| E4M3 | M1 1 row | M1 4 rows | M1 8 rows |
+|---|---|---|---|
+| old (5 runs) | 17.5-17.8 | 18.0-18.4 | 22.3-22.6 |
+| new (4 runs) | 16.7-17.0 | 17.1-17.3 | 18.9-19.3 |
+| change | -0.8 | -1.0 | -3.3 |
+
+BF16 (not served), final build: M1 1 / 4 / 8 rows 30.6 / 31.1 / 32.9 us (before: 29.9 / - / 35.1, README above, other
+session). The window kernel (16-32 rows) is unchanged: 25.9 us at 16 rows, 33.4 at 32. With 81 reads per pass the
+M1 change is -0.07 to -0.08 ms per pass at 1 to 4 live rows and -0.27 ms at 8 (the one-request rounds of 8 rows); the engine
+measurement is the user's.
+
+Measured and not kept (same bits in each; E4M3, best us at 1 / 4 / 8 rows, against the old 17.5-17.9 / 18.0-18.6 /
+22.3-22.7):
+
+- The up prefetch issued before the PDL wait, next to W_down's: 18.8 / 20.3 / 24.8. After the B build: 19.4 / 21.6 /
+  26.2. With the shared B operand, right after it: 19.8 / 21.0 / 22.7. W_up must follow W_down in the DRAM stream; the
+  up prefetch stays where it was (after the down product's fragments are in).
+- The up prefetch issued when 16-byte TMA sentinels of the CTA's W_down rows complete (thread 0 polling an mbarrier
+  in the B build): 19.1 / 20.7 / 22.2.
+- Phase timing of the M1 kernel with `%globaltimer` stamps (thread 0 per CTA) moved every number by 1-5 us: its
+  `asm volatile` stores reorder the loads. Not a usable tool for this kernel; A B B A on the plain kernel is.
+- Not tried: the same for the window kernel (it already builds xg once, in phase 0); its stamps (`HC_WIN_TIMER`, 1 /
+  16 rows) show the slowest SM's W_down landing at 12-13 us at 1 row, and phase 2 (the tagged z words) 4-5 us after
+  the tree at every size.
 
 ## Chunk path (chunk.cu, compute-bound tiles)
 

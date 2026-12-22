@@ -8,14 +8,19 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
 
+#include "src/chat/call_names.h"
 #include "src/engine/core.h"
+#include "src/engine/edit_copy.h"
 #include "src/engine/lookup.h"
 
 namespace fp4::engine {
+
+class CopyCorpus;
 
 // The ends of the thinking the engine writes itself (src/server/engine_api.h ThinkControl, M8). Inside the thinking
 // (from the start when `thinking`, until a </think> 248069 is written): after `budget` thinking tokens `wrap`, after
@@ -50,6 +55,19 @@ struct GenConfig {
                                         // Greedy requests are the same in both
     std::vector<int32_t> prediction;    // RequestSpec::prediction: a side text for the lookup drafts (lookup.h
                                         // set_side), right after the prompt; empty: none
+    std::vector<int32_t> unnumbered;    // RequestSpec::unnumbered: the lookup's copies (lookup.h set_side), pieces
+                                        // separated by PromptLookup::kPieceEnd; empty: none
+    int edit_copy = -1;                 // edit copy (edit_copy.h, docs/LEVERS.md 44): replacements the model made while
+                                        // copying are carried into later lookup drafts. 1 on, 0 off, -1: off when
+                                        // NIBBLER_EDIT_COPY=0, else on (drafts only: the same tokens either way)
+    const CopyCorpus* corpus = nullptr; // the cross-request copy corpus (corpus.h, docs/LEVERS.md 12): lookup drafts may
+                                        // also copy from earlier requests; set by the Batch (--copy-corpus, no salt)
+    // A forced call's name (README "Call names"; needs Core::masks()): after the opening "<tool_call>\n<function" the
+    // rows that may write the name are masked (WindowIn::allow) to the ids that keep it on the way to one of these
+    // names. names_now: the prompt ends with the opening; else it is think.after, and the mask starts once that has
+    // been written. Null or empty: no mask.
+    std::shared_ptr<const chat::CallNames> names;
+    bool names_now = false;
 };
 
 // Where a round's drafts came from.
@@ -120,6 +138,9 @@ public:
     int64_t drafts_offered() const { return offered_; }
     int64_t drafts_accepted() const { return accepted_; }
     int64_t prediction_accepted() const { return pred_kept_; }   // of those: drafts proposed from GenConfig::prediction
+    int64_t edit_accepted() const { return edit_kept_; }         // ... from proposals edit copy built (edit_copy.h)
+    int64_t corpus_accepted() const { return corpus_kept_; }     // ... from the copy corpus (corpus.h)
+    int64_t edit_learnt() const { return edit_.learnt(); }       // replacements edit copy learnt
     int rounds_of(int source) const { return by_source_[source]; }
     std::span<const int32_t> sequence() const { return lookup_.tokens(); }
 
@@ -134,6 +155,7 @@ private:
     AltCalibration alt_cal_;
     int tree_ = 0;                      // GenConfig::tree resolved
     bool rs_ = false;                   // speculative sampling for this request (GenConfig::spec, sampled, DFlash)
+    bool passive_ = true;               // long lookup matches learn from undrafted rounds (generate.cpp kPassiveMatch)
     bool dflash_ = false;               // cfg.dflash and the core has the drafter
     bool have_drafts_ = false;          // drafts_ belong to the current anchor and position
     int32_t drafts_[kDraftCount]{};
@@ -142,6 +164,7 @@ private:
     int wide_ = 0;                      // Core::wide_rows(): rows a wide copy round may have (0: off)
     bool confirmed_ = false;            // the last round was a lookup round that kept all of >= kConfirmDrafts drafts
     bool plan_confirmed_ = false;       // the round in flight judged its lookup drafts by the confirmed class
+    bool plan_edit_class_ = false;      // ... by edit copy's class (WindowPolicy::kEdit, when 16+)
     CopyRuns runs_;                     // wide copy rounds: the copy runs this request has finished
     int run_age_ = 0;                   // tokens of the current copy run (full lookup rounds since the last break)
     int32_t alt_[kDraftAlt]{};          // the first draft's alternatives (WindowOut::alt) for the same anchor
@@ -152,6 +175,11 @@ private:
     int by_source_[3]{};
     int64_t offered_ = 0, accepted_ = 0;
     int64_t pred_kept_ = 0;             // kept drafts that came from the prediction (a lookup match in the side text)
+    EditCopy edit_;                     // edit copy (GenConfig::edit_copy)
+    bool edit_on_ = false;
+    const CopyCorpus* corpus_ = nullptr;   // GenConfig::corpus
+    int64_t edit_kept_ = 0, corpus_kept_ = 0;
+    bool plan_edit_ = false;            // the round in flight drafts from a proposal edit copy built
     std::vector<int32_t> rows_;
     // the plan of the round in flight (plan -> finish)
     Proposal plan_{};
@@ -159,6 +187,14 @@ private:
     bool plan_alt_ = false;             // the round's anchor had alternatives (alt calibration after the round)
     PromptLookup::Match match_{};
     DecodeParams dp_{};
+    // NIBBLER_SOURCE_TRACE (measurement, README "Both draft sources in one round"): both sources' offers of the
+    // round in flight, written with the round's outcome by finish()
+    struct SourceTrace {
+        int pos0 = 0;                   // the anchor's position
+        int d_flash = 0, d_look = 0;
+        double v_flash = 0, v_look = 0;
+    } trace_{};
+    void write_source_trace(const Round& out);
     // ThinkControl (M8): the state of the thinking and the ids still to be forced
     bool in_think_ = false;
     int thought_ = 0, run_n_ = 0;
@@ -172,6 +208,15 @@ private:
     void think_tokens(Round* out, bool ended_by_end_token);
     void force(const std::vector<int32_t>& a, const std::vector<int32_t>& b);
     void take_forced(Round* out, bool want_info);
+    // GenConfig::names: the automaton's state after the name tokens written so far (kNameOff: no name being written);
+    // armed: the forced queue ends with the opening, the mask starts when it drains. allow_: the round in flight's lists
+    // (spans into *names), the WindowIn's allow.
+    static constexpr int kNameOff = -3;
+    const chat::CallNames* names_ = nullptr;
+    int name_ = kNameOff;
+    bool name_armed_ = false;
+    std::vector<std::span<const int32_t>> allow_;
+    void feed_name(std::span<const int32_t> tokens);
 };
 
 }  // namespace fp4::engine

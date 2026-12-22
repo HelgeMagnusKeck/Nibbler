@@ -68,6 +68,17 @@
 #   start-nibbler.ps1 -Hc2Level 2      --no-qfuse, --hc2-level 2, --sel8 v1, --no-pick-parts (writing beyond 256K
 #   start-nibbler.ps1 -Sel8 v1         tokens of context); installed: settings.json "k8Tma": false, "qfuse": false,
 #   start-nibbler.ps1 -NoPickParts     "hc2Level": 2, "sel8": "v1", "pickParts": false
+#   start-nibbler.ps1 -Ultra           Ultra mode (--ultra): speed levers that change the written text a little (lossy
+#                                      draft acceptance on greedy requests); default off;
+#                                      installed: settings.json "ultra": true
+#   start-nibbler.ps1 -BlockVerify     block verification of sampled drafts (--block-verify; exact, default off);
+#                                      installed: settings.json "blockVerify": true
+#   start-nibbler.ps1 -CopyCorpusMib 64  earlier requests' new prompt text and replies as lookup drafts for later ones
+#                                      (--copy-corpus N MiB, 1..4096; exact; default 0, off: a timing side channel
+#                                      between the server's users); installed: settings.json "copyCorpusMib": 64
+#   start-nibbler.ps1 -NoSc5           the routed experts' block scales as loaded instead of 5-bit codes (--no-sc5; the
+#                                      same tokens, ~4 % more expert bytes per round; the server's default is the
+#                                      codes); installed: settings.json "sc5": false
 # Installed by installer\install.ps1 (bin\nibbler.exe next to this script): that nibbler.exe, the model files in
 # models\, the defaults from settings.json (the options above still win), the log in logs\nibbler-<port>.log.
 # settings.json keys, as the Nibbler app's settings page writes them: port, ctx, slots, listen, apiKey, kvGib, w4File,
@@ -83,9 +94,11 @@
 # absent: the server's 4,096), copyWide (rows, --copy-wide; 0 off; absent: the server's 128), snapStride (tokens,
 # --snap-stride; 0 off; absent: the server's 8,192), promptSliceMs (ms, --prompt-slice-ms; absent or 0: the server's default), hostCacheGib (GiB of Windows RAM, --host-cache-gib; absent or 0: off),
 # qsaKey16 (false: --no-qsa-key16), tablesGpu (true: --tables-gpu, experimental, for 64 GB machines), ngramSsd (true:
-# --ngram-ssd) and ngramCacheMib (MiB, --ngram-cache-mib; with ngramSsd only),
+# --ngram-ssd) and ngramCacheMib (MiB, --ngram-cache-mib; with ngramSsd only), gdn16 (true: --gdn16, Ultra mode),
 # snapshots (entries, --snapshots; absent: auto); the kernel forms of 2026-12-21, on by default: k8Tma, qfuse and
 # pickParts (false: --no-k8-tma, --no-qfuse, --no-pick-parts), hc2Level (2: --hc2-level 2), sel8 ("v1": --sel8 v1);
+# ultra (true: --ultra, Ultra mode; absent or false: off); blockVerify (true: --block-verify; false:
+# --no-block-verify); copyCorpusMib (MiB, --copy-corpus; absent or 0: off); sc5 (false: --no-sc5; on by default);
 # a key that is absent leaves the server default.
 param(
     [string]$Build = '',        # a folder under build\; empty: the newest build that has bin\nibbler.exe
@@ -142,6 +155,8 @@ param(
     [switch]$NgramSsd,          # the n-gram table on the SSD behind a page cache (--ngram-ssd); installed: settings.json
                                 # "ngramSsd": true
     [int]$NgramCacheMib = 0,    # its page cache in MiB (--ngram-cache-mib, 64..65536); 0: the server's 1024
+    [switch]$Gdn16,             # the GDN state in 16 bits (--gdn16; Ultra mode, lossy); installed: settings.json "gdn16": true
+    [switch]$NoGdn16,           # the 32-bit GDN state also under Ultra mode (--no-gdn16); settings.json "gdn16": false
     # The kernel forms of 2026-12-21 are on by default and give the same tokens; the -No switches (settings.json false)
     # go back to the forms before them on a machine where one misbehaves
     [switch]$K8Tma,             # long prompts' 8-bit dense products on TMA-fed tiles (--k8-tma); the server's default
@@ -154,6 +169,15 @@ param(
                                 # server's (v3); installed: settings.json "sel8"
     [switch]$PickParts,         # deep decode windows pick in several blocks per row (--pick-parts); the server's default
     [switch]$NoPickParts,       # one block per row (--no-pick-parts); installed: settings.json "pickParts": false
+    [switch]$Ultra,             # Ultra mode (--ultra; lossy speed levers, default off); installed: settings.json "ultra": true
+    [switch]$NoUltra,           # Ultra mode off (--no-ultra), over settings.json
+    [switch]$BlockVerify,       # block verification of sampled drafts (--block-verify; exact, default off);
+                                # installed: settings.json "blockVerify": true
+    [switch]$NoBlockVerify,     # off (--no-block-verify), over settings.json
+    [int]$CopyCorpusMib = -1,   # the copy corpus in MiB (--copy-corpus, 1..4096; 0 off; exact; a timing side channel
+                                # between users); -1: settings.json "copyCorpusMib", else the server's (off)
+    [switch]$Sc5,               # the routed experts' block scales as 5-bit codes (--sc5); the server's default
+    [switch]$NoSc5,             # the scales as loaded (--no-sc5; the same tokens); installed: settings.json "sc5": false
     [switch]$Fake,              # tests only: the fake engine (no GPU, no weights; it still reads the tokenizer)
     [switch]$Minimized,         # the server window starts minimized
     [switch]$PrintOnly          # tests only: print nibbler.exe's arguments, start nothing
@@ -211,6 +235,7 @@ if ($Installed) {
         if (-not (& $given 'QsaKey16' 'NoQsaKey16')) { if ($s.qsaKey16 -eq $true) { $QsaKey16 = $true } elseif ($s.qsaKey16 -eq $false) { $NoQsaKey16 = $true } }
         if (-not $PSBoundParameters.ContainsKey('TablesGpu') -and $s.tablesGpu -eq $true) { $TablesGpu = $true }
         if (-not $PSBoundParameters.ContainsKey('NgramSsd') -and $s.ngramSsd -eq $true) { $NgramSsd = $true }
+        if (-not (& $given 'Gdn16' 'NoGdn16')) { if ($s.gdn16 -eq $true) { $Gdn16 = $true } elseif ($s.gdn16 -eq $false) { $NoGdn16 = $true } }
         if (-not $PSBoundParameters.ContainsKey('NgramCacheMib') -and "$($s.ngramCacheMib)".Trim() -ne '') { $NgramCacheMib = [int]$s.ngramCacheMib }
         if (-not $PSBoundParameters.ContainsKey('Snapshots') -and "$($s.snapshots)".Trim() -ne '') { $Snapshots = [int]$s.snapshots }
         if (-not $PSBoundParameters.ContainsKey('PromptK8Min') -and "$($s.promptK8Min)".Trim() -ne '') { $PromptK8Min = [int]$s.promptK8Min }
@@ -220,6 +245,10 @@ if ($Installed) {
         if (-not $PSBoundParameters.ContainsKey('Hc2Level') -and "$($s.hc2Level)".Trim() -ne '') { $Hc2Level = [int]$s.hc2Level }
         if (-not $PSBoundParameters.ContainsKey('Sel8') -and $s.sel8 -in 'v3', 'v1') { $Sel8 = [string]$s.sel8 }
         if (-not (& $given 'PickParts' 'NoPickParts')) { if ($s.pickParts -eq $true) { $PickParts = $true } elseif ($s.pickParts -eq $false) { $NoPickParts = $true } }
+        if (-not (& $given 'Ultra' 'NoUltra') -and $s.ultra -eq $true) { $Ultra = $true }
+        if (-not (& $given 'BlockVerify' 'NoBlockVerify')) { if ($s.blockVerify -eq $true) { $BlockVerify = $true } elseif ($s.blockVerify -eq $false) { $NoBlockVerify = $true } }
+        if (-not $PSBoundParameters.ContainsKey('CopyCorpusMib') -and "$($s.copyCorpusMib)".Trim() -ne '') { $CopyCorpusMib = [int]$s.copyCorpusMib }
+        if (-not (& $given 'Sc5' 'NoSc5')) { if ($s.sc5 -eq $true) { $Sc5 = $true } elseif ($s.sc5 -eq $false) { $NoSc5 = $true } }
     }
     if ($Build) { Write-Host "-Build is for the repository; this is an installation ($PSScriptRoot)." -ForegroundColor Red; exit 1 }
     $exe = Join-Path $PSScriptRoot 'bin\nibbler.exe'
@@ -290,6 +319,7 @@ if ($PromptSliceMs -gt 0) { $serverArgs += ' --prompt-slice-ms ' + $PromptSliceM
 if ($NoQsaKey16) { $serverArgs += ' --no-qsa-key16' } elseif ($QsaKey16) { $serverArgs += ' --qsa-key16' }
 if ($TablesGpu) { $serverArgs += ' --tables-gpu' }
 if ($NgramSsd) { $serverArgs += ' --ngram-ssd'; if ($NgramCacheMib -gt 0) { $serverArgs += ' --ngram-cache-mib ' + $NgramCacheMib } }
+if ($NoGdn16) { $serverArgs += ' --no-gdn16' } elseif ($Gdn16) { $serverArgs += ' --gdn16' }
 if ($Snapshots -ge 0) { $serverArgs += ' --snapshots ' + $Snapshots }
 if ($PromptK8Min -ge 0) { $serverArgs += ' --prompt-k8-min ' + $PromptK8Min }
 if ($HostCacheGib -gt 0) { $serverArgs += ' --host-cache-gib ' + $HostCacheGib.ToString([Globalization.CultureInfo]::InvariantCulture) }
@@ -299,6 +329,11 @@ if ($Hc2Level -in 2, 3) { $serverArgs += ' --hc2-level ' + $Hc2Level }
 elseif ($Hc2Level) { Write-Host "Note: hc2Level $Hc2Level is not 2 or 3; the server's default is used." -ForegroundColor Yellow }
 if ($Sel8) { $serverArgs += ' --sel8 ' + $Sel8 }
 if ($NoPickParts) { $serverArgs += ' --no-pick-parts' } elseif ($PickParts) { $serverArgs += ' --pick-parts' }
+if ($Ultra -and -not $NoUltra) { $serverArgs += ' --ultra' }
+if ($NoBlockVerify) { $serverArgs += ' --no-block-verify' } elseif ($BlockVerify) { $serverArgs += ' --block-verify' }
+# off is the server's default: 0 passes nothing, as the Nibbler app does
+if ($CopyCorpusMib -gt 0) { $serverArgs += ' --copy-corpus ' + $CopyCorpusMib }
+if ($NoSc5) { $serverArgs += ' --no-sc5' } elseif ($Sc5) { $serverArgs += ' --sc5' }
 # the fake engine takes only the tokenizer's folder (the checkpoint's: the model folder when there is one); the real
 # one the models root (qwen4-nvfp4, dflash2, w4)
 if ($Fake) {

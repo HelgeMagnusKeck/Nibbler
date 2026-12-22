@@ -8,7 +8,7 @@
 # The Linux twin of package.ps1.
 #   tools/release/package.sh                     the build relbuild (tools/release/build-release.sh), into
 #                                                <build root>/release
-#   tools/release/package.sh --build srve --version 0.4.11 --out ~/release
+#   tools/release/package.sh --build srve --version 0.4.12 --out ~/release
 #   --tokenizer-dir <folder>   the checkpoint folder for the smoke test (the fake engine reads tiktoken.model);
 #                              default: NIBBLER_MODEL_DIR, else NIBBLER_MODELS/qwen4-nvfp4
 #   --smoke-port 8089          the smoke test's port;  --no-smoke: no smoke test;  --no-tar: stage only
@@ -69,8 +69,18 @@ add_word "${SUDO_USER:-}"
 add_word "$HOME"
 if [[ $root =~ ^/mnt/[a-z]/Users/([^/]+)/ ]]; then add_word "${BASH_REMATCH[1]}"; fi
 host=$(uname -n)
-add_word "$host"
-add_word "${host%%.*}"
+# A host name that is a word of the program itself would be found in every package (a machine named after one of the
+# server's options, or "spark" and the DGX Spark): such a word is left out, and said so. The user names, the home
+# folder, the e-mail address and the network addresses are always scanned for.
+hosts=("$host")
+if [ "${host%%.*}" != "$host" ]; then hosts+=("${host%%.*}"); fi
+for h in "${hosts[@]}"; do
+    if [ ${#h} -ge 3 ] && grep -rqiwF -- "$h" "$root/src" "$root/installer" 2> /dev/null; then
+        say "  note: the host name's word $h is also a word of the program (src/, installer/): not scanned for"
+    else
+        add_word "$h"
+    fi
+done
 email=$(git -C "$root" config user.email 2> /dev/null || git config --global user.email 2> /dev/null || true)
 if [ -n "$email" ]; then
     add_word "$email"

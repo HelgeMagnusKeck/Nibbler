@@ -20,6 +20,7 @@
 #include "src/server/job.h"
 #include "src/server/util.h"
 #include "src/server/writers.h"
+#include "src/text/line_numbers.h"
 #include "src/text/utf8.h"
 
 namespace fp4::server {
@@ -410,6 +411,9 @@ struct PassBase {
     std::string cache_salt;                    // Params::cache_salt, for every pass
     bool cache_prompt = true;                  // Params::cache_prompt, for every pass
     std::vector<int32_t> prediction;           // Params::prediction tokenized, for every pass (empty: none)
+    std::vector<int32_t> unnumbered;           // RequestSpec::unnumbered, for every pass (empty: none)
+    std::shared_ptr<const chat::CallNames> call_names;   // RequestSpec::call_names, for every pass (null: none)
+    std::vector<int32_t> opening;              // the forced call's opening: a pass whose ids end with it starts the name
     std::vector<MediaRows> media;              // the tower's rows of the images and video groups; their owners keep
                                                // the rows alive while the request runs (every pass reads them)
 };
@@ -467,6 +471,8 @@ public:
         spec.cache_salt = base_.cache_salt;
         spec.cache_prompt = base_.cache_prompt;
         spec.prediction = base_.prediction;
+        spec.unnumbered = base_.unnumbered;
+        names(spec);
         if (engine_ctl_ && think_.thinking) {
             spec.think.thinking = true;
             spec.think.budget = static_cast<int32_t>(think_.budget);
@@ -529,6 +535,8 @@ public:
             spec.cache_salt = base_.cache_salt;
             spec.cache_prompt = base_.cache_prompt;
             spec.prediction = base_.prediction;
+            spec.unnumbered = base_.unnumbered;
+            names(spec);
             if (think_live_ && !think_.after.empty()) spec.stop_ids = stop_think_;
             ++passes_;
             job = std::make_unique<Job>();
@@ -555,6 +563,17 @@ private:
         std::string id, name, args;
         bool complete = false, ended = false;
     };
+
+    // A forced call's name (README "Call names"): every pass carries the constraint; it starts at once in a pass whose
+    // prompt ends with the opening (thinking off, or the opening the server wrote after </think>), else after the
+    // engine wrote ThinkControl::after.
+    void names(RequestSpec& spec) const {
+        if (!base_.call_names) return;
+        spec.call_names = base_.call_names;
+        const size_t n = base_.opening.size();
+        spec.call_names_now = n > 0 && spec.ids.size() >= n &&
+                              std::equal(base_.opening.begin(), base_.opening.end(), spec.ids.end() - static_cast<ptrdiff_t>(n));
+    }
 
     void enlist(SlotId sid) {
         std::lock_guard lock(s_.active_mu);
@@ -1528,6 +1547,23 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     base.cache_salt = std::move(p.cache_salt);
     base.cache_prompt = p.cache_prompt;
     if (!p.prediction.empty()) tok.encode(p.prediction, base.prediction);   // plain text: special-token names stay text
+    // tool_choice required among several tools: the opening stops at "<function" and the model writes the name, held
+    // to the offered ones (README "Call names"). A named choice (or a single tool) has its name in the opening.
+    if (forced && prompt.forced_tool.empty()) {
+        std::vector<std::string_view> names;
+        names.reserve(prompt.tools.size());
+        for (const chat::ToolSpec& t : prompt.tools) names.push_back(t.name);
+        auto cn = std::make_shared<chat::CallNames>();
+        if (cn->build(token_index(), names)) base.call_names = std::move(cn), base.opening = opening;
+    }
+    {   // lever 10: the prompt's line-numbered file views without their numbers, for the lookup drafts
+        std::string shown;
+        tok.decode(base.ids, shown);
+        for (const std::string& run : fp4::text::strip_line_numbers(shown)) {
+            if (!base.unnumbered.empty()) base.unnumbered.push_back(-1);
+            tok.encode(run, base.unnumbered);
+        }
+    }
     const int64_t prompt_n = static_cast<int64_t>(base.ids.size());
     std::unique_ptr<Writer> writer;
     if (api == Api::messages) writer = make_anthropic_writer(cfg.model_id, prompt_n);
@@ -1543,6 +1579,11 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
         return;
     }
     gen.run(std::move(job), *sid);
+}
+
+const chat::TokenIndex& ApiServer::Impl::token_index() {
+    std::call_once(names_once, [this] { names_index = std::make_unique<chat::TokenIndex>(tok); });
+    return *names_index;
 }
 
 void ApiServer::Impl::count_tokens(net::Request& req, net::Response& res) {

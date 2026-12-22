@@ -61,7 +61,7 @@ FakeEngine checks it again.
 | `GET /api/agents?window=S` | The monitor's requests as agents (agents.h, for the dashboard page), conversations active in the last S seconds (default 10800): `{"now", "agents": [{key, title, state, kind, requests, tools, ctx_tokens, slot, started_at, last_at, active}]}`, working ones first. 400 for a window that is not a number >= 0. |
 | `GET /api/agents/detail?key=K` | One agent's task, latest instruction, error, and its latest request's thinking, answer and tool calls (main argument), unwrapped: `{"key", "lines": [{"kind": "text\|thinking\|answer\|call\|info", "s"}]}`; `info` lines head the sections. 404 for an unknown key, 400 without one. |
 | `GET /api/routes?since=N` | The model view (below): the routed experts of the tokens the engine ran after record N, `{"layers": 40, "experts": 256, "next", "dropped", "tokens": [{"seq", "request", "slot", "id", "text", "experts": [320 ints]}]}`. since 0 or absent: the newest 64. At most 512 tokens per answer. 400 for a since that is not a number. |
-| `POST /v1/chat/completions` | Plain and streamed; `image_url` / `video_url` parts with data: URLs (below); reasoning_effort, tools/tool_choice (forced call), stop strings, logprobs/top_logprobs, return_progress, stream_options.include_usage, seed, sampling ranges as Basalt; keep-alive comments while the prompt is read. |
+| `POST /v1/chat/completions` | Plain and streamed; `image_url` / `video_url` parts with data: URLs (below); reasoning_effort, tools/tool_choice (forced call; required among several tools holds the name to the offered ones), stop strings, logprobs/top_logprobs, return_progress, stream_options.include_usage, seed, sampling ranges as Basalt; keep-alive comments while the prompt is read. |
 | `POST /v1/completions` | Raw prompt (special tokens parsed), plain and streamed; `<\|image_pad\|>` / `<\|video_pad\|>` refused (a raw prompt has no pictures). `logprobs: true` / `top_logprobs` (since lever 46) in the chat form, `"logprobs": {"content": [...]}` in the choice and the stream chunks (not OpenAI's legacy `logprobs: <n>` form, which stays a 400). |
 | `POST /v1/messages` (also `/v1/v1/...`) | Anthropic Messages as Basalt 0.7.1 (dialects.cpp rewrites it as a chat request, writers.cpp answers): system blocks, text/image (base64 source)/thinking/tool_use/tool_result blocks, tools with `input_schema`, `tool_choice` auto/any/tool/none, `thinking` disabled/enabled with `budget_tokens`, `output_config.effort`, `stop_sequences` (no limit; `stop_reason` `stop_sequence` with the string), typed SSE events (`message_start`, `content_block_*`, `message_delta` with usage and timings, `message_stop`, `error`). Unknown model 404 `not_found_error`. |
 | `POST /v1/messages/count_tokens` | `{"input_tokens": N}`: the prompt the same request would get (tool order included), without the engine. |
@@ -141,6 +141,19 @@ Beyond the route table (S14 2.2, 2.8):
   token for the model ("=read"), and a lone "=" pushed it to other tools. Measured: the four worst prompts 80/80
   readable calls with the right tool and argument (31/80 without); +70-80 ms per guarded call, nothing when it does
   not fire. Tests: server_tests `stream` ("call guard", "call guard off").
+
+- **Forced call names** (2026-12-22, pr-toolmask, GitHub issue #16): `tool_choice` "required" among several tools
+  (Chat and Responses; Messages `{"type":"any"}`) opens the call with `<tool_call>\n<function` and the model writes
+  `=NAME>`. That name is now held to the request's tool names: the server builds a `chat::CallNames` automaton from
+  them (0.3-0.9 ms per request; the vocabulary's byte index once per server on first use, 46-97 ms) and hands it to the
+  engine with every pass of the request (`RequestSpec::call_names`; `call_names_now` when the pass's prompt ends with
+  the opening, i.e. thinking off, or the server's pass after `</think>`; with ThinkControl the engine starts it after
+  `after`). The engine masks the rows that may write the name to the allowed ids, drafts and verification included
+  (src/engine README "Call names"). A named choice and "required" with one tool write `=NAME>\n` in the opening and
+  carry no constraint; neither do auto, the call guard's pass (it writes `\n<function` only where the model opened a
+  call itself), the arguments and `response_format`. Request-driven, no option: requests without a forced choice
+  hand the engine nothing and get the same bits. Tests: server_tests `toolmask` (FakeEngine), `toolmask_real.py`
+  (real model, below).
 
 Refusals as Basalt: JSON errors with line/column, unknown model 404 `model_not_found`, prompt + max_tokens + 8 over
 the context 400 `context_length_exceeded` (the widened prompt, every image row counted), `logit_bias` and non-text
@@ -446,6 +459,48 @@ without an option. Past 256K, pick's partitions are covered by `kern_qsa_tests` 
 here only show the switch in effect. The installers' tests (tests/installer/install_w4_tests.ps1 G,
 tests/installer/linux/install_tests.sh H) cover settings.json and the command line.
 
+**Block verification** (2026-12-22, branch pr-l67; docs/LEVERS.md 67): `--block-verify` (settings.json
+`"blockVerify": true`, `start-nibbler.ps1 -BlockVerify`, off by default, `--no-block-verify`) lets sampled requests
+(temperature > 0, also the default 1.0) check a drafted block as a whole instead of token by token (Sun et al.,
+arXiv 2403.10444): the text keeps exactly the model's distribution and at least as many drafts are kept on
+average. Greedy requests are not touched. It costs no memory. With `--ultra` the sampled lossy acceptance (U2) acts
+on top of it. The start log says `engine: block verification of sampled drafts ...`. Details and measurements:
+src/engine README "Block verification (lever 67)".
+
+**Copy corpus** (2026-12-22, branch pr-l44; docs/LEVERS.md 12): `--copy-corpus N` (MiB, 1..4096; settings.json
+`"copyCorpusMib": N`, `start-nibbler.ps1 -CopyCorpusMib N`, installer/linux/start-nibbler.sh; off by default,
+`--copy-corpus 0` or `--no-copy-corpus`) keeps earlier requests' new prompt text and replies in a ring of N MiB of
+Windows RAM (16 bytes a token, 64 MiB = 4M tokens) and lets a later request draft from them where they match longer
+than its own text: a retry, a subagent's file the parent writes again, the same edit in another conversation. Drafts
+only, so the text is the same. Off by default because it is a timing side channel between users (one request's speed
+shows whether another's text continued the same way); requests with a `cache_salt` neither add to it nor read from
+it, `cache_prompt: false` requests add nothing. The start scripts pass nothing for 0, as the Nibbler app does, which
+passes the key where the server's `--help` names `--copy-corpus` (no switch on its settings page). The start log says
+`engine: copy corpus N MiB ...`. Details and measurements: src/engine README "Copy corpus".
+
+Edit copy (lever 44, src/engine README "Edit copy") has no option: drafts that carry a replacement the model already
+made while copying (a rename) to its later places; always on, the same text (`NIBBLER_EDIT_COPY=0` turns it off for
+tests).
+
+**Expert scale codes** (2026-12-22, branch pr-l66; docs/LEVERS.md 66): on by default. At start the routed experts'
+8-bit block scales are re-coded in place as 5-bit offsets from a base per row, which gives the same tokens with
+3.73 % fewer routed expert bytes per decode round. Decode windows and wide rounds are 0.3-2.2 % faster per MoE
+layer. Long prompt chunks are 1-3 % slower in their routed stage, about 0.2-0.5 % of a long read.
+`--no-sc5` (`NIBBLER_SC5=0`; the option wins over the variable) keeps the scales as loaded. The start log says
+`expert scales: sc5 codes in 40 of 40 layers, 2013.3 MB -> 1336.5 MB (...)`. The 677 MB saved stay unused in the
+scale region. settings.json `"sc5": false` (`start-nibbler.ps1 -NoSc5`, installer/linux/start-nibbler.sh; `true` and
+`-Sc5` pass `--sc5`) turns it off; the Nibbler app passes `--no-sc5` for `false` where the server's `--help` names it
+and nothing while on (no switch on its settings page). Details: src/kern/moe README "Scale codes".
+
+**Ultra mode** (2026-12-22, branch pr-ultra-a; docs/LEVERS.md "Ultra mode"): `--ultra` (settings.json `"ultra": true`,
+`start-nibbler.ps1 -Ultra`, off by default, `--no-ultra`) turns on lossy speed levers, U1 and U2: greedy requests
+keep a drafted token that is among the model's top 3 with at least a tenth of the best one's probability (never at
+special or stop tokens); new code +5.6 % at one request, +11-13 % at four and eight. Sampled requests (temperature >
+0, also the default 1.0 when a client sends none, as the App's tests do) keep a drafted token the exact test refused by
+the same rule on their own temperature / top-p distribution (U2; tokens per round +18 % on the App's tests at 1.0).
+`--ultra` also keeps the linear attention state in 16 bits (`--gdn16`; `--no-gdn16` keeps 32 bits). `--ultra-accept
+K,A` and `--ultra-accept-sampled K,A` tune the two acceptances and act only with `--ultra`. The start log says `engine: ultra mode: ...`. Measurements: src/engine README "Ultra mode".
+
 `--snapshots N|auto` (2026-12-19): the snapshot pool's entries, the conversation cache's resume points (74.4 MiB of
 pinned RAM each); auto (no option) is the choice it always was (32, 64 with room, fewer when short), 0 turns the
 conversation cache off. It wins over `NIBBLER_SNAPSHOTS`. settings.json `"snapshots": N`, `start-nibbler.ps1
@@ -600,7 +655,10 @@ conversations (cancelled ones kept). Replies: thinking text when the prompt ends
 first offered tool when the last turn is the user's; else "Fake reply to a prompt of N tokens. " and a repeating
 paragraph. Directives in the prompt text: `fake:tokens=N`, `fake:nocall`, `fake:fail=N`, `fake:think=N`,
 `fake:thinkend` (the thinking ends with an end token), `fake:loop` (one token forever inside the thinking). A prompt
-whose turn holds an unclosed `<tool_call>` (a forced opening) gets the rest of that call. With
+whose turn holds an unclosed `<tool_call>` (a forced opening) gets the rest of that call. `fake:callname=NAME`: the
+call it writes names NAME (offered or not). It honours `RequestSpec::call_names` as the real engine does: a planned
+token the automaton refuses is replaced by the rest of the first offered name that fits what it wrote so far, and
+`seen()` records the constraint (`call_names`, `call_names_now`, `names_overridden`). With
 `FakeOptions::think_control` (`--fake-think-control`) it honours `RequestSpec::think` as described above.
 `script(prompt, reply, info)` replays exact ids and logprobs (the golden tests). It checks `RequestSpec::media` by
 the rules above (an invalid spec is refused like a bad prompt), hashes every span's rows, keeps the owners until the
@@ -609,7 +667,16 @@ request is done, and `seen()` gives the last 64 submissions (prompt length, pads
 conversations with the same salt), and `cache_prompt` false (no match, nothing kept). Its `Finish::prediction_accepted`
 is the prefix of its reply that equals `RequestSpec::prediction`.
 
-## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard|vision|fetch|modelview|salt|nocache|prediction|divergence]`, 12 s)
+## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard|vision|fetch|modelview|salt|nocache|prediction|divergence|toolmask]`, 24 s)
+
+- toolmask (`dialect_tests.cpp` `test_toolmask`, 2026-12-22, 32 checks): two tools nobody would pick
+  (`zq_lookup_city_weather`, `xx_fetch`) and a fake that wants `read_file` (`fake:callname=read_file`). Chat
+  required, Messages any and Responses required, thinking off and on, plain and streamed, once with the server's
+  passes and once with the engine's ThinkControl, plus a required call after the thinking's wrap-up: 26 of 26 calls
+  name an offered tool with its arguments, each pass carries the two names (`call_names_now` as expected) and the fake
+  was overridden at least once. A named choice and required with one tool carry no constraint (the name is in the
+  opening); auto carries none, and there the fake's `read_file` comes through (so it really wants the wrong name). All
+  sections 3,895 checks, 0 failed, 23.9 s.
 
 - modelview (`routes_view_tests.cpp`): `/api/routes` with the FakeEngine: the form (40 x 8 distinct ids < 256 per
   record), one request's records against its written text (the prompt's last token first, then every written token
@@ -708,10 +775,24 @@ is the prefix of its reply that equals `RequestSpec::prediction`.
   engine's prompt_ms and the client time per request (table in src/engine/README.md "Snapshots along long reads").
   `cold=N`: only N cold reads (a fresh salt each), for A B B A runs of a read option.
 
+- `toolmask_real.py nibbler.exe default|bv [model dir]` (2026-12-22; GPU, through tools\gpu.ps1 with `-Is`, port
+  8094, started and stopped by the script; `bv` adds `--block-verify --ultra` and `NIBBLER_THINK_CONTROL=0`): forced
+  calls on the REAL model with two tools it would not pick (`zq_lookup_city_weather`, `xx_fetch`) in a conversation
+  that called `read_file` (not offered) before and asks for it again. 2026-12-22, NVIDIA's checkpoint, both modes
+  PASS (21 checks each, 20-25 s of requests after a 10 s start): chat required at T = 0 and T = 1 (4 seeds) thinking
+  off, T = 0 and T = 1 (2 seeds) thinking high, Messages any and Responses required at T = 1 (2 seeds each): all
+  `xx_fetch` with `{"url": "src/main.cpp"}`; named `xx_fetch` at T = 0 and 1. At T = 3 the unconstrained raw
+  completion after the opening names no offered tool in 8 (default) / 9 (bv) of 16 seeds (`read_file`, `fetch`,
+  `xxxx_fetch`, `zz_browse_file`, `xs_fetch<xs_url`, ...); forced and streamed, the same 16 seeds name an offered tool
+  in 16 of 16 (15 `xx_fetch`, 1 `zq_lookup_city_weather`), and so do 4 more with thinking high (the wrap-up, then the
+  opening) and 4 + 4 on Messages and Responses. Logprobs (top 20) of a forced call at T = 1 and T = 3: all finite;
+  the name's rows `=`, `xx`, `_fetch` list 3, 3 and 4 alternatives (the masked distribution), each on the way to an
+  offered name; the `>` row lists 20.
+
 ## Known limits
 
 - Not implemented: grammar (`response_format` / `text.format` JSON, custom tools with a grammar get it only as
-  description text), `logit_bias`, local files and file ids as images, logprobs on Messages and Responses, `OPTIONS` (CORS preflight), Anthropic
+  description text; a forced call's name is held to the offered names, its arguments are not), `logit_bias`, local files and file ids as images, logprobs on Messages and Responses, `OPTIONS` (CORS preflight), Anthropic
   `signature` checks (we send ""), Responses `store` (always false) and stored responses.
 - Without `Engine::think_control()` the thinking's ends cost a second pass, i.e. a new prompt read of the kept ids
   unless the engine reuses its cache. Only the FakeEngine without `--fake-think-control` and the real engine with

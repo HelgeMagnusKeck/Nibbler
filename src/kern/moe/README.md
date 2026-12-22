@@ -58,6 +58,9 @@ Built with `--fmad=false`; the fma steps are explicit `__fmaf_rn`.
   The 256 experts contiguous (`kMoeGuCodeBytes` etc. per expert), plus `gu_scale2[256]`, `dn_scale2[256]` as f32
   on the device. gate_proj and up_proj share weight_scale_2 in this checkpoint (spec 04 3.2; the test checks all
   256 experts of the layers it loads).
+- With `MoeLayer::sc5` (the engine's default since lever 66) the routed scales are sc5 codes instead
+  (`kMoeGuSc5Bytes` / `kMoeDnSc5Bytes` per expert), with the escaped tiles' K3 bytes in `gu_ovf` / `dn_ovf`; below
+  "Scale codes".
 
 ## Scratch
 
@@ -83,7 +86,7 @@ the 40 layers its own column of one [rows][40][8] buffer, so after a round the h
 a copy node (src/engine/README.md "Model view"). One byte store per (row, rank) that no thread waits on; nothing else
 changes (the arithmetic and every other output keep their bits).
 
-## Tests (`tests/kern/moe`, `kern_moe_tests [all|check|speed|real|prompt|prompt16]`)
+## Tests (`tests/kern/moe`, `kern_moe_tests [all|check|speed|real|prompt|prompt16|sc5|sc5all ...]`)
 
 `gen_moe.py` (numpy, float64, `python -I`) first reproduces the spec 04 4.7 check values of layers 0 and 20, then
 writes 32 rows per layer in the engine's form (`data/moe_L0.bin`, `moe_L20.bin`, 0.86 MB each; identical and
@@ -174,6 +177,85 @@ its bytes (router 1 MiB + shared 2.1 MB K8 / 4.2 MB BF16: 13-21 us at 250 GB/s).
 
 Tried and dropped: the start kernel with a constant barrier id (several CTAs per SM, so the 81 CTAs fit in one wave):
 start + quantization 0.81 -> 0.92 ms per round.
+
+### Staged start at 16-32 rows (lever 16, 2026-12-22, branch pr-l15): dropped, code not kept
+
+Idea: every start_kernel CTA is one tile with its 8 chains, so each of the 81 reads all n rows of f32 x from L2 (at
+32 rows 256 KB per CTA, ~21 MB per call, for 3-5 MB of weights). Staged: a CTA = 8 warps on 8 tiles of ONE chain
+(src/kern/prod's staged products), its chain's 256 values of the rows rounded to bf16 once into shared memory (RN,
+ldx8's values), all 4 steps of weights in registers before the PDL wait; 3 router groups (17 tiles) + 8 shared groups
+(64 tiles) = 88 CTAs, two per SM. Both versions below were bit-equal to start_kernel (moe8_tests, BF16 and K8 shared,
+A16 and H4 routed: n 1..32, n_live, a PDL graph of two calls; out, logits, idx, w: 156 cases, 0 differ). Times: ktrace
+exclusive us per call (graph of 40 moe() calls, random rows, K8 shared unless noted; start_kernel first):
+
+- Clusters of 8 (CTA rank = chain), the chain sums over DSMEM in run()'s tree: 16 rows 12.4 -> 20.8, 32 rows 23.1 ->
+  30.8. Diagnostics (results wrong, timing only): no cluster launch and no cluster sync 11.1 / 17.2; the cluster
+  launch without its barriers 16.5 / 22.7. The cluster launch alone costs ~5 us here, the barriers and DSMEM reads
+  ~4-8 more; the top-k of the last router CTA is ~4 us of it either way.
+- No clusters: partials through L2 (16 KB per CTA), the last of each group's 8 CTAs (atomic counter) adds them in the
+  same tree, the last of the 3 router groups routes: the start itself 9.5 -> 8.4 (4 rows), 12.6 -> 13.7 (16), 23.8 ->
+  22.9 (32); BF16 shared 13.4 -> 10.2 (4), 24.0 -> 15.1 (16), 29.9 -> 28.1 (32). But the next kernels lose it: 88
+  resident CTAs of 128 registers fill the register file, and the shared down of the call lands behind them (up to +6
+  us). Per layer: K8 -0.3 to +1.8 us, BF16 -6 to +2 us. In the engine's rounds (`batch_probe rounds 12 slots=4,8
+  w=4`, served set): the 40 starts per round 1,008 -> 1,067 us at 16 rows and 1,421 -> 1,520 us at 32 rows, slower.
+
+Not tried: the bf16 / f16 rows from the hc read (`hc::Read::mixed_bf16 / mixed_f16`, as the attention reads get) as
+start_kernel's input: half the L2 bytes of x and no XHalf pass. The staged form read 8x fewer bytes of x and still
+grew almost as much from 16 to 32 rows (13.7 -> 22.9 us against 12.6 -> 23.8), so x's L2 bytes are not what makes 32
+rows slow.
+
+### Routed grids at decode sizes (lever 17, 2026-12-22, branch pr-l17)
+
+Question: the routed kernels launch one 4-warp item per CTA (up to 1,536 CTAs, `njobs x 16` gate+up items, `x 32`
+down items). Do balanced or persistent grids get them closer to the memory bound? Measured on the served form (H4, y
+f16, sc5 codes) with `speed real` rows, RadixArk layers 0 and 20. Each form ran in one process against today's,
+interleaved A B .. B A, best of each, with a bit check against today's output first (a test mode, not kept).
+
+Where it stood (`sc5speed`, layer 0, the layer time with router and BF16 shared expert against its bytes at 272 GB/s:
+7.34 MB dense + 1.70 MB per distinct expert with codes):
+
+| rows | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| us per layer | 78.0 | 104.0 | 135.0 | 194.7 | 278.1 | 404.9 |
+| at 272 GB/s | 77.0 | 100.1 | 130.7 | 191.3 | 270.0 | 371.1 |
+
+That is 96-99 % of the bound up to 16 rows and 92 % at 32. Per kernel (lab/ktrace, exclusive us per layer), gate+up
+reads 257-264 GB/s at every size. The down product's exclusive time also carries the next kernels' weight prefetch
+under PDL. It reached 251 GB/s at 16 rows but 211 GB/s at 32 rows (148 us for 31.2 MB). At NI = 4 ptxas gives that
+kernel 255 registers, so 2 CTAs per SM.
+
+Tried, all exact:
+- **Persistent grids** (as many CTAs as the occupancy query allows, items in the existing loop): -0.2 to +3.8 % per
+  layer in two runs. They were slower or equal at every size, as in the Mistral fork.
+- **The CTA's next item into L2** (`cp.async.bulk.prefetch.L2` of its tiles and codes at each item's start) on top:
+  +0.7 to +6.2 %. Today's grid with a prefetch of item `it + resident CTAs` lost 0 to +5 %.
+- **A minimum of CTAs per SM** (`__launch_bounds__(128, m)`):
+  - gate+up at m = 3 / 4: -1.8 to +2.7 %, no consistent gain; m = 5 spills, up to +17 %;
+  - down at m = 4: -2.7 to +2.2 %, never better than m = 3; m = 5 spills, up to +24 %;
+  - down at m = 3: kept from 9 rows (below).
+- **The group's scale bytes per column in one 8-byte load** (instead of 4 x 2 bytes; `mma8`'s byte selectors or `sbyte`
+  read the word): the kernels alone were 0-3 % faster. On top of the down's m = 3 the layer moved -0.9 to +0.5 %, so it
+  was not kept.
+
+Kept: the H4 down at 9..32 rows (NI 2-4) launches as `dec_dn3_kernel`, the same body with `__launch_bounds__(128, 3)`.
+That is 168 registers (8 / 16 / 32 bytes of stack at NI 2 / 3 / 4) and 3 CTAs per SM. At NI = 3 it was 3 CTAs per SM
+before too (136 registers): there the gain is ptxas's schedule, not occupancy. Same bits: the body is unchanged.
+
+| rows (NI) | layer time, four runs (L0, L20, L0, L20) | down kernel alone (ktrace, L0, two runs) |
+|---|---|---|
+| 12 (2) | -0.9 to -1.2 % | |
+| 16 (2) | -0.8 to -1.1 % | 90.0 / 90.5 -> 89.1 / 89.5 us |
+| 17 (3) | -0.4 to -0.9 % | 96.0 / 99.7 -> 92.5 / 93.4 |
+| 24 (3) | -0.9 to +0.2 % | 113.6 / 116.0 -> 109.3 / 110.1 |
+| 27 (4) | -2.5 to -3.2 % | 126.6 / 139.8 -> 118.3 / 127.1 |
+| 30 (4) | -2.8 to -3.2 % | |
+| 32 (4) | -2.5 to -3.8 % | 143.6 / 160.2 -> 130.8 / 135.8 |
+
+At NI = 1 (1-8 rows) the cap takes the down kernel from 126 to 161 registers, 4 -> 3 CTAs per SM, and changed the
+layer by -0.9 to +1.3 %. So 1-8 rows keep `dec_kernel`. In the engine (rows per call, README "Decode against the memory
+bound"), 1 at once runs about 5.5 rows (unchanged), 2 at once 10 (NI 2, about -1 % of the MoE layer), 4 at once 17
+(NI 3) and 8 at once 27 (NI 4). The 27-row kernel numbers give -8 to -13 us per layer, about -0.3 to -0.5 ms per round
+at 8 at once. The lever's estimate was -0.7 ms.
 
 ## Prompt chunks: `moe_prompt` (design A16)
 
@@ -477,7 +559,8 @@ Kernels:
   nothing.
 - Decode: `a8::dec_kernel<NI, DOWN, FULL>`, items of 4 m16 tiles of a job (one 32-unit h block), each warp its 16 rows
   over the whole K; the weights in double-buffered groups of 4 steps (`ld.global.nc`), the 8-bit x/h from L2. E2:
-  the gate+up kernel stores f16 h by pair and the A16 down stage (`ExpertDnP`) follows, as in A16.
+  the gate+up kernel stores f16 h by pair and the A16 down stage (`ExpertDnP`) follows, as in A16. The H4 down at
+  9..32 rows launches the same body as `dec_dn3_kernel`, at least 3 CTAs per SM ("Routed grids at decode sizes").
 
 Tests (`kern_moe_tests prompta8q`, `prompta8`, `reala8`; first written for E1, the E2 numbers below): y of the 128 pairs of 16 rows against a host emulation
 (float64 sums of the emulated operands): rel. rms 2.1e-4 (layers 0 and 20; the f16 y and h flips); `moe()` in 61
@@ -810,3 +893,74 @@ library was changed.
   does here: the variant changed 8 of 5,096 SASS lines of this kernel (248 registers either way). Not kept.
 
 Table, diagnosis and the forms tried: lab/moetma/README.md.
+
+## Scale codes (sc5, docs/LEVERS.md 66, 2026-12-22, branch pr-l66)
+
+The routed experts' E4M3 block scales are 2,013 MB of the 18.1 GB of expert bytes, and a decode round reads them with
+every expert it touches. At load the engine re-codes them in place as sc5 codes (src/kern/prod README "Scale codes
+(sc5)"): a base byte per row and tile, 5-bit offsets, and the K3 bytes of the few tiles whose rows span more than 31
+codes in a side table behind the codes. `Core::Impl::sc5_layer` runs after `relayout_experts`. It encodes into the KV
+pool (scratch), copies codes and side table back over the E4M3 bytes (one copy), and decodes every word against the
+loaded bytes with the kernels' device functions. A layer that does not decode exactly keeps its E4M3 scales. Start log
+with the NVIDIA checkpoint: `expert scales: sc5 codes in 40 of 40 layers, 2013.3 MB -> 1336.5 MB (3.34 % of the
+gate+up tiles and 0.30 % of the down tiles kept as E4M3 beside them; the same bits, 3.73 % fewer routed expert bytes
+per read; 677 MB of the scale region unused)`. The start's re-layout step (the expert permutation and the codes) took 0.37 s. The 677 MB stay in the region:
+the loader plans it before the codes exist. Handing them back to the share would need the plan to know the coded
+size first. Server `--no-sc5` (`NIBBLER_SC5=0`, `CoreOptions::expert_sc5`) keeps the scales as loaded.
+
+Every form reads the codes, and each has a test that equals its K3 form bit for bit (`kern_moe_tests sc5`, RadixArk
+layers 0 and 20; layer 0 is the worst case, 9.07 % of its gate+up tiles escape):
+- `moe()`: A16, A16 y16, H4, E2, E1 at n = 1..32.
+- `moe_prompt`: the same and k4x2 at 1,000 and 300 rows, and at 4,096 rows in `sc5prompt`.
+- The encoder: GPU bytes equal `sc5::encode_host`'s, and every tile decodes on the host.
+
+How each kernel reads them:
+- **Decode, `dec_kernel` (served, H4).** The header loads once per tile with group 0, the nibbles every group and
+  the plane word every other group, two groups ahead. A group's words are expanded at the end of the group before it,
+  so the expansion is off the path from its loads to its mma. An escaped tile is warp-uniform: it waits once at group
+  0, reloads groups 1 and 2 raw, and loads raw from then on.
+- **Decode, `prodcore::run` (A16).** The coded words, header included, load with their unit's weights and expand
+  when they arrive. On an escaped tile the word and the tile's next unit reload raw.
+- **Prompt tiles (`a8::expert_kernel`, `tile_core`).** A ring slot entry gets nibbles, plane word and header word
+  (3 copies instead of one 16-byte copy). At a group's first step each copying thread expands its own entries in place,
+  before the barrier that publishes the slot.
+
+Speed. `kern_moe_tests sc5speed`, `sc5speed20`, `sc5wide`, `sc5prompt(20)`, RadixArk layers 0 / 20 (the codes save 3.29 /
+3.94 % of their expert bytes). Each line is K3, codes, codes, K3 in one process, best of each, on a GPU shared with
+other agents' jobs. Decode is the layer time with router and shared expert, so the routed part's gain is larger than the
+column:
+
+| decode (moe(), layer time) | 1 row | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| H4 (served), L0, two runs | -1.1 / -1.4 % | -0.6 / -1.5 | -0.7 / -0.6 | -1.0 / 0.0 | -1.6 / -1.6 | -0.4 / -0.3 |
+| H4 (served), L20, two runs | -2.0 / -1.9 | -1.3 / -1.0 | -1.1 / -0.8 | -1.7 / -1.8 | -2.1 / -2.2 | +0.6 / -1.2 |
+| A16, L0 | -2.8 | -1.8 | -2.5 | -2.7 | -1.6 | -1.0 |
+| A16, L20 | -2.4 | -3.6 | -2.6 | -3.5 | -2.7 | -2.3 |
+
+| moe_prompt routed stage | H4 (served) | k4x2 (K8 chunks) | A16 y16 |
+|---|---|---|---|
+| 64 rows (wide rounds), L0 / L20 | -1.9 / -1.7 % | -1.9 / -2.7 | -2.0 / -2.4 |
+| 128 rows, L0 / L20 | -1.0 / -1.2 | -2.0 / -1.8 | -2.5 / -2.3 |
+| 4,096 rows, L0 / L20, three runs | +0.7 / -1.6, +3.5 / +2.3, +3.8 / (noise) | +1.1 / +0.7, +1.7 / +1.4, +3.4 / -0.5 | (noise) |
+
+What the numbers say:
+- **Decode.** At one row the routed experts are about two thirds of the layer time, so the A16 form gets the bytes'
+  share or a little more (-2.4 to -2.8 %). The served H4 form gets
+  about half of it, -0.3 to -2.2 %, and at 32 rows it is close to even.
+- **Long prompt chunks** are bound by the tensor pipe, not by bytes. There the three copies and the expansion cost
+  +1 to +3 % of the routed stage, which is about 15 % of a K8 read, so about 0.2-0.5 % of a long read.
+- **Rounds.** The MoE layers are about 6.4 ms of a 22 ms one-slot round (40 layers at 5-6 rows; `batch_probe`: 22.2
+  ms per round). So the decode gain is about 0.3-0.4 % per round, below the lever's estimate of 1-1.6 %, which counted the bytes alone.
+
+Tried and dropped:
+- **Expanding in `dec_kernel` when the words arrive**, with the header and plane loaded every group. H4 changed by
+  -1.4 to +0.5 % at 1-16 rows and lost +0.1 to +2.8 % at 32.
+- **Expanding at the end of the group before, but still loading the header and plane every group.** 1-16 rows -0.9 to
+  -2.2 %, 32 rows +1.5 / +2.7 %. The gate+up kernel for 32 rows went from 133 to 168 registers, the same 3 CTAs per
+  SM.
+- **Coded tiles padded to 128-byte lines** (1,408 / 384 bytes). No gain at any row count (H4 +2.3 to -1.3 %), and the
+  saving falls from 3.3 to 2.5 % of the expert bytes.
+
+Not tried:
+- Copying the prompt tiles' codes with 16-byte copies into a staging area, which would need fewer copies than K3.
+- The header words in the job's Prep slot instead of the ring.

@@ -19,10 +19,16 @@
 # promptChunk, kv8, promptR16, promptHc2, promptGdnc, promptK4x2, promptA16 and qsaKey16 (false: --no-prompt-r16 ..
 # --no-qsa-key16; the server's default is on for all six since 2026-12-20), promptK8Min, copyWide and snapStride (0:
 # off; absent: the server's 128 rows and 8,192 tokens), promptSliceMs, hostCacheGib, tablesGpu (experimental, for 64 GB
-# machines), ngramSsd (true: --ngram-ssd, the n-gram table on the SSD) and ngramCacheMib (MiB, with ngramSsd), snapshots (entries; absent: auto), w4 (false: --no-w4, the dense W4 side file is not read; absent or true:
+# machines), ngramSsd (true: --ngram-ssd, the n-gram table on the SSD) and ngramCacheMib (MiB, with ngramSsd), gdn16
+# (true: --gdn16, the linear attention state in 16 bits, lossy; false: --no-gdn16, 32 bits also under Ultra mode),
+# snapshots (entries; absent: auto), w4 (false: --no-w4, the dense W4 side file is not read; absent or true:
 # it is used), and the kernel forms of 2026-12-21, on by default: k8Tma, qfuse and pickParts (false: --no-k8-tma,
-# --no-qfuse, --no-pick-parts), hc2Level (2: --hc2-level 2), sel8 ("v1": --sel8 v1). A key that is absent leaves the
-# server's default.
+# --no-qfuse, --no-pick-parts), hc2Level (2: --hc2-level 2), sel8 ("v1": --sel8 v1), ultra (true: --ultra, Ultra
+# mode: lossy speed levers, off by default), blockVerify (true: --block-verify, block verification of sampled drafts,
+# exact, off by default; false: --no-block-verify), copyCorpusMib (MiB: --copy-corpus, earlier requests' text as
+# lookup drafts for later ones, exact, off by default: a timing side channel between users; absent or 0: off), sc5
+# (false: --no-sc5, the routed experts' block scales as loaded instead of 5-bit codes, the same tokens; on by
+# default). A key that is absent leaves the server's default.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -107,6 +113,11 @@ if s.get('ngramSsd') is True:
     a += ['--ngram-ssd']
     cache_mib = number(s.get('ngramCacheMib'), int)
     if cache_mib and cache_mib > 0: a += ['--ngram-cache-mib', cache_mib]
+# after the n-gram options, where start-nibbler.ps1 puts it
+if s.get('gdn16') is True:
+    a += ['--gdn16']
+elif s.get('gdn16') is False:
+    a += ['--no-gdn16']   # keeps the 32-bit state under Ultra mode
 snaps = number(s.get('snapshots'), int)
 if snaps is not None and snaps >= 0: a += ['--snapshots', snaps]
 k8min = number(s.get('promptK8Min'), int)
@@ -121,6 +132,11 @@ if hc2_level in (2, 3): a += ['--hc2-level', hc2_level]
 elif hc2_level: notes.append('Note: hc2Level %s is not 2 or 3; the server\'s default is used.' % hc2_level)
 if s.get('sel8') in ('v3', 'v1'): a += ['--sel8', s['sel8']]
 switch('pickParts', '--pick-parts')
+if s.get('ultra') is True: a += ['--ultra']   # Ultra mode (lossy speed levers; off by default)
+switch('blockVerify', '--block-verify')       # block verification of sampled drafts (exact; off by default)
+corpus_mib = number(s.get('copyCorpusMib'), int)   # the copy corpus (exact; off by default: a side channel between users)
+if corpus_mib and corpus_mib > 0: a += ['--copy-corpus', corpus_mib]   # 0 is the server's off: nothing, as the app
+switch('sc5', '--sc5')   # the experts' 5-bit scale codes (on by default, the same tokens): false gives --no-sc5
 # the fake engine takes only the tokenizer's folder (the checkpoint's: the model folder when there is one); the real
 # one the models root (qwen4-nvfp4, dflash2, w4)
 if fake:

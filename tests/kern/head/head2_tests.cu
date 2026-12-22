@@ -9,6 +9,11 @@
 //     C = 32, 64, 128: screened rows == full rows (masked) bit for bit, the masked full rows' finite logits == the exact
 //     full pass, top-K against the exact head (rows: the h.f32 file's rows, f32 [n][2048], e.g. gate_run with
 //     NIBBLER_DUMP_H, every n/rows-th; else make_rows), rows identical to the row alone, and speed against head2.
+//   kern_head2_tests mask                          masked rows (kHead2Masked, the forced tool call's name constraint),
+//     exact head and approximate head C = 128 with exact_full (the engine's): top-K, argmax, lse and log-probabilities
+//     of the listed ids against the exact full pass restricted to them (1 to 2048 ids, with and without the row's own
+//     argmax), the same bits twice and for the row alone, every other row (screened and full) bit-identical to a call
+//     without masks; then the cost of a masked row against none.
 #include "src/kern/draft/draft.h"
 #include "src/kern/head/head2.h"
 #include <cstdarg>
@@ -226,7 +231,7 @@ int main(int argc, char** argv) {
     // ---- the approximate head's NVFP4 screen, from the BF16 head (before the conversion) ----
     ProdMatrix screen{};
     void* screen_buf = nullptr;
-    if (mode == "approx") {
+    if (mode == "approx" || mode == "mask") {
         CK(cudaMalloc(&screen_buf, draft_screen_bytes(0)));
         DraftModel tmp{};
         tmp.w.lm_head = dW;
@@ -629,21 +634,31 @@ int main(int argc, char** argv) {
             CK(cudaMalloc(&nl, 4));
             const int thirteen = 13;
             CK(cudaMemcpy(nl, &thirteen, 4, cudaMemcpyHostToDevice));
+            // From 17 rows the screen is the staged product with the chunk maxima in its epilogue (lever 18), alone the
+            // prod() loop and chunkmax_kernel: tau and the candidate count of every row are compared too (bits).
             CK(head2(ma, XFmt::f32, dh, H, 32, nullptr, K, nullptr, nullptr, d.out(), d.full, scr, nullptr, true));
             CK(cudaDeviceSynchronize());
             const Res r32 = fetch(d, 32, K);
+            const std::vector<float> tau32 = kt::dev_download(head2_debug_tau(scr), 32);
+            const std::vector<int> cnt32 = kt::dev_download(head2_debug_counts(scr), 32);
             CK(head2(ma, XFmt::f32, dh, H, 32, nl, K, nullptr, nullptr, d.out(), d.full, scr, nullptr, true));
             CK(cudaDeviceSynchronize());
             const Res r13 = fetch(d, 13, K);
-            int ibad = 0;
+            const std::vector<float> tau13 = kt::dev_download(head2_debug_tau(scr), 13);
+            int ibad = 0, tbad = 0;
             for (int j = 0; j < 32; ++j) {
                 CK(head2(ma, XFmt::f32, dh + size_t(j) * H, H, 1, nullptr, K, nullptr, nullptr, d.out(), d.full, scr, nullptr, true));
                 CK(cudaDeviceSynchronize());
                 const Res r1 = fetch(d, 1, K);
+                const float tau1 = kt::dev_download(head2_debug_tau(scr), 1)[0];
+                const int cnt1 = kt::dev_download(head2_debug_counts(scr), 1)[0];
                 ibad += !same_top(r32, j, r1, 0);
-                if (j < 13) ibad += !same_top(r13, j, r1, 0);
+                tbad += std::memcmp(&tau32[j], &tau1, 4) != 0 || cnt32[j] != cnt1;
+                if (j < 13) ibad += !same_top(r13, j, r1, 0), tbad += std::memcmp(&tau13[j], &tau1, 4) != 0;
             }
-            check(ibad == 0, "approx C = 128: rows of n = 32 and n_live 13 of 32 equal the row alone (%d differ)", ibad);
+            check(ibad == 0 && tbad == 0,
+                  "approx C = 128: rows of n = 32 and n_live 13 of 32 equal the row alone (%d differ; tau and candidates "
+                  "%d differ)", ibad, tbad);
             CK(cudaFree(nl));
         }
         {   // speed: head2 exact vs approx, N = 1..32, k = 20 and 1
@@ -668,6 +683,129 @@ int main(int argc, char** argv) {
             }
         }
         CK(cudaFree(dh));
+        CK(cudaFree(screen_buf));
+    }
+    if (mode == "mask") {
+        float* dh = kt::dev_upload(std::vector<float>(hs.begin() + 34 * H, hs.begin() + 66 * H));
+        Dev d, d2, b, f;
+        CK(head2_full(m, XFmt::f32, dh, H, 32, nullptr, 20, f.out(), scr, nullptr, true));
+        CK(cudaDeviceSynchronize());
+        const Res rf = fetch(f, 32, 20, true);
+        // rows 1, 5, ..., 29 masked: 1 to 2048 ascending distinct ids, every other list with the row's own argmax
+        const int sizes[8] = {1, 7, 20, 50, 203, 600, 2048, 3};
+        std::vector<int> masks(size_t(32) * kHead2MaskLd, 0), fr(32, 0), frb(32, 0);
+        std::vector<std::vector<int>> lists(32);
+        kt::Rng rg{1222};
+        for (int q = 0; q < 8; ++q) {
+            const int j = 4 * q + 1;
+            std::vector<int>& L = lists[j];
+            std::vector<char> in(V, 0);
+            if (q % 2 == 0) in[rf.argmax[j]] = 1, L.push_back(rf.argmax[j]);
+            while (int(L.size()) < sizes[q]) {
+                const int v = rg.below(V);
+                if (!in[v]) in[v] = 1, L.push_back(v);
+            }
+            std::sort(L.begin(), L.end());
+            masks[size_t(j) * kHead2MaskLd] = int(L.size());
+            std::copy(L.begin(), L.end(), masks.begin() + size_t(j) * kHead2MaskLd + 1);
+            fr[j] = kHead2Masked;
+        }
+        fr[6] = fr[20] = frb[6] = frb[20] = 1;   // full rows (logprobs) beside the masked ones
+        int* dmask = kt::dev_upload(masks);
+        int* dfr = kt::dev_upload(fr);
+        int* dfrb = kt::dev_upload(frb);
+        // the row alone: row 17's list (203 ids) as row 0 of a call with n = 1
+        std::vector<int> mask1(kHead2MaskLd, 0);
+        std::copy(masks.begin() + size_t(17) * kHead2MaskLd, masks.begin() + size_t(18) * kHead2MaskLd, mask1.begin());
+        int* dmask1 = kt::dev_upload(mask1);
+        int* dfr1 = kt::dev_upload(std::vector<int>{kHead2Masked});
+        const int K = 20;
+        for (int a = 0; a < 2; ++a) {
+            Head2 mh = m;
+            if (a) mh.screen = screen, mh.approx = 128, mh.exact_full = true;
+            CK(head2(mh, XFmt::f32, dh, H, 32, nullptr, K, nullptr, dfr, d.out(), d.full, scr, nullptr, true, false, dmask));
+            CK(cudaDeviceSynchronize());
+            const Res ra = fetch(d, 32, K, true);
+            CK(head2(mh, XFmt::f32, dh, H, 32, nullptr, K, nullptr, dfr, d2.out(), d2.full, scr, nullptr, true, false, dmask));
+            CK(cudaDeviceSynchronize());
+            const Res ra2 = fetch(d2, 32, K);
+            CK(head2(mh, XFmt::f32, dh, H, 32, nullptr, K, nullptr, dfrb, b.out(), b.full, scr, nullptr, true));
+            CK(cudaDeviceSynchronize());
+            const Res rb = fetch(b, 32, K, true);
+            CK(head2(mh, XFmt::f32, dh + size_t(17) * H, H, 1, nullptr, K, nullptr, dfr1, d2.out(), d2.full, scr, nullptr, true,
+                     false, dmask1));
+            CK(cudaDeviceSynchronize());
+            const Res r1 = fetch(d2, 1, K);
+            int mbad = 0, lpbad = 0, again = 0, ubad = 0, with_arg = 0;
+            double lerr = 0;
+            for (int j = 0; j < 32; ++j) {
+                const size_t o = size_t(j) * K;
+                if (fr[j] != kHead2Masked) {   // every other row: the bits of the call without masks
+                    ubad += !same_top(ra, j, rb, j) || ra.full[j] != rb.full[j] || std::memcmp(&ra.lse[j], &rb.lse[j], 4) != 0 ||
+                            std::memcmp(&ra.top_lp[o], &rb.top_lp[o], K * 4) != 0;
+                    if (fr[j] == 1) ubad += std::memcmp(&ra.logits[size_t(j) * V], &rb.logits[size_t(j) * V], size_t(V) * 4) != 0;
+                    continue;
+                }
+                std::vector<int> L = lists[j];
+                const float* z = &rf.logits[size_t(j) * V];
+                std::sort(L.begin(), L.end(), [&](int x, int y) { return z[x] > z[y] || (z[x] == z[y] && x < y); });
+                with_arg += L[0] == rf.argmax[j];
+                const int kk = std::min(int(L.size()), K);
+                for (int r = 0; r < K; ++r) {
+                    const int id = r < kk ? L[r] : -1;
+                    const float zw = r < kk ? z[id] : -INFINITY;
+                    const float lw = r < kk ? ra.top_logit[o + r] - ra.lse[j] : -INFINITY;
+                    mbad += ra.top_id[o + r] != id || std::memcmp(&ra.top_logit[o + r], &zw, 4) != 0;
+                    lpbad += std::memcmp(&ra.top_lp[o + r], &lw, 4) != 0;
+                }
+                mbad += ra.argmax[j] != L[0] || std::memcmp(&ra.max_logit[j], &z[L[0]], 4) != 0 || ra.full[j] != 0;
+                double mx = -1e30, sum = 0;
+                for (int v : L) mx = std::max(mx, double(z[v]));
+                for (int v : L) sum += std::exp(double(z[v]) - mx);
+                lerr = std::max(lerr, std::fabs(double(ra.lse[j]) - (mx + std::log(sum))));
+                again += !same_top(ra, j, ra2, j) || std::memcmp(&ra.lse[j], &ra2.lse[j], 4) != 0 ||
+                         std::memcmp(&ra.top_lp[o], &ra2.top_lp[o], K * 4) != 0;
+            }
+            again += !same_top(ra, 17, r1, 0) || std::memcmp(&ra.lse[17], &r1.lse[0], 4) != 0 ||
+                     std::memcmp(&ra.top_lp[size_t(17) * K], &r1.top_lp[0], K * 4) != 0;
+            check(mbad == 0 && lpbad == 0 && lerr < 1e-4 && again == 0 && ubad == 0,
+                  "%s head, 8 masked rows of 1-2048 ids (%d of them led by the row's own argmax), rows 6 and 20 full, k = 20: "
+                  "masked top-K and argmax == the exact full pass restricted to the list, ranks past the list -1 / -inf (%d "
+                  "differ), top_logprob == z - lse (%d differ), lse within %.2g of float64; same bits twice and alone (%d "
+                  "differ); the 24 other rows bit-identical to a call without masks (%d differ)",
+                  a ? "approximate (C = 128, exact_full)" : "exact", with_arg, mbad, lpbad, lerr, again, ubad);
+        }
+        {   // cost: the engine's head (C = 128, exact_full), one masked row of 203 / 2048 ids against none
+            Head2 mh = m;
+            mh.screen = screen, mh.approx = 128, mh.exact_full = true;
+            std::vector<int> m0(size_t(32) * kHead2MaskLd, 0);
+            int* dm0 = kt::dev_upload(m0);
+            for (int n : {1, 4, 32}) {
+                double us[3];
+                for (int c = 0; c < 3; ++c) {
+                    std::vector<int> f0(32, 0);
+                    if (c) f0[0] = kHead2Masked;
+                    std::vector<int> mm(size_t(kHead2MaskLd), 0);
+                    const std::vector<int>& src = lists[c == 1 ? 17 : 25];   // 203 / 2048 ids
+                    mm[0] = int(src.size());
+                    std::copy(src.begin(), src.end(), mm.begin() + 1);
+                    CK(cudaMemcpy(dm0, mm.data(), mm.size() * 4, cudaMemcpyHostToDevice));
+                    int* df0 = kt::dev_upload(f0);
+                    const int Cn = 6;
+                    const kt::Timing t = kt::time_graph([&](cudaStream_t s) {
+                        for (int q = 0; q < Cn; ++q)
+                            CK(head2(mh, XFmt::f32, dh, H, n, nullptr, K, nullptr, df0, d.out(), d.full, scr, s, true, false, dm0));
+                    }, 5);
+                    us[c] = 1000.0 * t.best_ms / Cn;
+                    CK(cudaFree(df0));
+                }
+                std::printf("SPEED mask N=%-2d head2 (C=128) no mask %7.1f us | row 0 masked, 203 ids %7.1f (%+6.1f) | 2048 ids "
+                            "%7.1f (%+6.1f)\n", n, us[0], us[1], us[1] - us[0], us[2], us[2] - us[0]);
+                std::fflush(stdout);
+            }
+            CK(cudaFree(dm0));
+        }
+        for (void* p : {(void*)dh, (void*)dmask, (void*)dfr, (void*)dfrb, (void*)dmask1, (void*)dfr1}) CK(cudaFree(p));
         CK(cudaFree(screen_buf));
     }
     if (mode == "prof") {   // for Nsight Systems: a graph of head2 calls, N = 1 and 32, k = 20

@@ -3,7 +3,9 @@
 // (into registers once the B operand is built), and the down and inject products run on bf16(R * gain) per stream,
 // so they need no norm first (the stream's rsqrt(ms + eps) multiplies their f32 sums after the barrier); as soon as
 // a CTA has its down weights it asks the TMA unit to prefetch its up tiles into L2, so memory streams the up matrix
-// while the barrier, the scales and lo are computed. Arithmetic per row is fixed and independent of the number of rows (design A1, A5): see
+// while the barrier, the scales and lo are computed. The 16 CTAs of a K segment build its B operand together (a 16th
+// each, through the workspace and a counter per segment), so each reads 2 bytes of xg per value instead of 8 bytes of
+// R and y. Arithmetic per row is fixed and independent of the number of rows (design A1, A5): see
 // README.md for every rounding point and reduction order. This is the M1 kernel (read_m1, up to 8 rows); window.cu
 // and chunk.cu compute the same bits for windows and prompt chunks.
 #include "src/kern/hc/common.cuh"
@@ -28,6 +30,12 @@ constexpr size_t kWsPsq = 128;                                            // [48
 constexpr size_t kWsZ = kWsPsq + kCtas * kMaxRows * 4;                    // [3 seg][2 pieces][8 rows][256] partial z
 constexpr size_t kWsU = kWsZ + (size_t)kSegs * 2 * kMaxRows * kRank * 4;  // [48][8][4] partial injection dots
 constexpr size_t kWsBytes = kWsU + (size_t)kCtas * kMaxRows * 4 * 4;
+// The shared B build (phase 1 (a)): one counter per K segment, 128 B apart, below the window kernel's data (64 KB);
+// xg [8 rows][8192] in the window kernel's xg area (plain data there, no tagged words: the M1 kernel never runs on a
+// workspace at the same time as the window kernel).
+constexpr size_t kWsSeg = 57344;
+constexpr size_t kWsXg = 98304;
+static_assert(kWsBytes <= kWsSeg && kWsSeg + kSegs * 128 <= 65536, "M1 workspace below the window kernel's data");
 
 template <bool E4>
 __global__ void __launch_bounds__(kThreads, 1) read_kernel(const Read a) {
@@ -68,17 +76,31 @@ __global__ void __launch_bounds__(kThreads, 1) read_kernel(const Read a) {
     const int W = min(max(*reinterpret_cast<const volatile int32_t*>(a.nrows), 0), kMaxRows);
 
     // ---- Phase 1. -----------------------------------------------------------------------------------------------
-    // (a) The down product's B operand: bf16(R * gain) of this CTA's K segment for every row.
+    // (a) The down product's B operand: bf16(R * gain) of this CTA's K segment for every row. The 16 tile CTAs of
+    // segment s share it (lever U25, README "M1: shared B operand"): CTA T builds a 16th of the segment for every row
+    // into the workspace, the 16 meet on the segment's counter, and each copies the whole segment into shared memory.
+    // The same values as when every CTA built its whole segment from R and y, a quarter of the L2 traffic (2 bytes of
+    // xg per value instead of 8 of R and y).
     uint16_t* xs = reinterpret_cast<uint16_t*>(sm + kSmXs);
-    {
-        const int nk4 = (c1 - c0) * 16;   // groups of 4 values
-        for (int p = tid; p < W * nk4; p += kThreads) {
-            const int j = p / nk4, k = 4 * (p % nk4), i = 64 * c0 + k;
+    unsigned* seg_cnt = reinterpret_cast<unsigned*>(ws + kWsSeg + 128 * s);
+    unsigned seg_old = 0;
+    if (W > 0) {
+        const int nk4 = (c1 - c0) * 16, g0 = (nk4 * T) / 16, ng = (nk4 * (T + 1)) / 16 - g0;   // groups of 4 values
+        uint16_t* xgw = reinterpret_cast<uint16_t*>(ws + kWsXg);
+        for (int p = tid; p < W * ng; p += kThreads) {
+            const int j = p / ng, i = 64 * c0 + 4 * (g0 + p % ng);
             const float4 x = source4(a, j, i);
             const uint2 gw = __ldg(reinterpret_cast<const uint2*>(a.m.norm + i));
             const uint2 o = make_uint2(pack_x<E4>(__fmul_rn(x.x, gain(gw.x & 0xFFFFu)), __fmul_rn(x.y, gain(gw.x >> 16))),
                                        pack_x<E4>(__fmul_rn(x.z, gain(gw.y & 0xFFFFu)), __fmul_rn(x.w, gain(gw.y >> 16))));
-            *reinterpret_cast<uint2*>(xs + j * kXsStride + k) = o;
+            *reinterpret_cast<uint2*>(xgw + (size_t)j * kWidth + i) = o;
+        }
+        // Arrival (the grid barrier's scheme: CTA barrier, release fence, atomic); the wait comes after (b). The
+        // counter grows by 16 per launch and is never reset: launches of one workspace never overlap (PDL wait).
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence();
+            seg_old = atomicAdd(seg_cnt, 1u);
         }
     }
     // (b) The norm slice (warp j = row j, lane l = octet o0 + l): streams stored back, sum of squares, and the
@@ -111,6 +133,24 @@ __global__ void __launch_bounds__(kThreads, 1) read_kernel(const Read a) {
                 const float v = warp_sum(u[c]);
                 if (lane == 0) upart[(b * kMaxRows + j) * 4 + c] = v;
             }
+    }
+    if (W > 0) {   // all 16 parts of the segment are in: copy them (16-byte pieces, at L2) into the B operand
+        if (tid == 0) {
+            const unsigned target = (seg_old & ~15u) + 16u;
+            unsigned now;
+            do {
+                asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(now) : "l"(seg_cnt) : "memory");
+            } while ((int)(now - target) < 0);
+        }
+        __syncthreads();
+        const uint8_t* src = ws + kWsXg + 2 * (size_t)(64 * c0);
+        const int per = (c1 - c0) * 8;   // 16-byte pieces per row
+        for (int p = tid; p < W * per; p += kThreads) {
+            const int j = p / per, q = p % per;
+            cp_async16(sm + kSmXs + (size_t)j * kXsStride * 2 + 16 * q, src + (size_t)j * kWidth * 2 + 16 * q);
+        }
+        cp_async_commit();
+        cp_async_wait_all();
     }
     __syncthreads();
     // (c) Down product partials, one accumulator per stream piece of the segment (a segment spans two streams).

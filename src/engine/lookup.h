@@ -15,7 +15,9 @@ namespace fp4::engine {
 class PromptLookup {
 public:
     static constexpr int kMaxMatch = 64;      // suffix lengths are counted up to this
-    static constexpr int kMaxTries = 4096;    // earlier occurrences of the last token looked at (newest first)
+    static constexpr int kMaxTries = 4096;    // earlier occurrences of the last token looked at (newest first), in the
+                                              // sequence and, apart, in the side text: a large side text (the copies)
+                                              // never uses up the prompt's tries
 
     void clear();
     void push(int32_t token);
@@ -25,23 +27,39 @@ public:
     // prompt: its places count as newer than the prompt's and older than the tokens pushed after it, so the newest-first
     // walk reaches it before the prompt's many repeats of common tokens and ties go to it. A match never runs across its
     // ends and proposes only its own next tokens. It is not part of tokens(): the sequence stays prompt + written.
-    void set_side(std::span<const int32_t> side);
+    // copies: more side text, older than the prediction (README "Line-numbered views": the prompt's line-numbered file
+    // views without their numbers, tokenized by the server): pieces separated by kPieceEnd; a match never runs across a
+    // piece's ends either.
+    static constexpr int32_t kPieceEnd = -1;
+    void set_side(std::span<const int32_t> side, std::span<const int32_t> copies = {});
 
     // The longest suffix of the sequence that also ends at an earlier position j (newest j on ties), and the tokens
     // that followed it there: seq[j + 1 .. n - 1] (avail of them; they may overlap the suffix itself), or with `side`,
-    // side[j + 1 .. end].
+    // side[j + 1 .. the end of its piece].
     struct Match {
         int length = 0;    // 0: the last token never occurred before
-        int start = 0;     // index of the first proposed token (in the side text when `side`)
+        int start = 0;     // index of the first proposed token (in the side text when `side`, in built() when `built`)
         int avail = 0;
         bool side = false; // found in the side text
+        bool copy = false; // found in the copies (side is true too)
+        bool built = false;   // the proposal was made apart (edit copy, the copy corpus) and sits in built()
+        bool corpus = false;  // from the cross-request copy corpus (corpus.h; built is true too)
     };
     Match find() const;
     // The tokens a match proposes (avail of them).
     std::span<const int32_t> proposal(const Match& m) const {
-        const std::vector<int32_t>& v = m.side ? side_ : seq_;
+        const std::vector<int32_t>& v = m.built ? built_ : m.side ? side_ : seq_;
         return std::span<const int32_t>(v).subspan(static_cast<size_t>(m.start), static_cast<size_t>(m.avail));
     }
+    // The buffer of built proposals (Match::built): edit copy (edit_copy.h) and the copy corpus (corpus.h) write their
+    // proposals here; its capacity is kept, so a round allocates nothing.
+    std::vector<int32_t>& built() { return built_; }
+    // A token of the sequence (side false) or the side text at index i; -1 outside it and at a side piece's end.
+    int32_t at(bool side, int32_t i) const {
+        const std::vector<int32_t>& v = side ? side_ : seq_;
+        return i >= 0 && static_cast<size_t>(i) < v.size() ? v[static_cast<size_t>(i)] : kPieceEnd;
+    }
+    int32_t copies_end() const { return copies_end_; }
 
 private:
     // Places are indices into seq_ (>= 0) or side places k coded as -2 - k; -1: none.
@@ -49,7 +67,11 @@ private:
     std::vector<int32_t> prev_;                   // previous place with the same token, -1 if none
     std::vector<int32_t> side_;
     std::vector<int32_t> side_prev_;              // the same for the side text's places
+    std::vector<int32_t> side_ends_;              // each side piece's end (index of its kPieceEnd, or the size), ascending
+    int32_t copies_end_ = 0;                      // side places below this are the copies'
+    std::unordered_map<int32_t, int32_t> behind_side_;   // token -> its newest prompt place behind the side's places
     std::unordered_map<int32_t, int32_t> last_;   // token -> its newest place
+    std::vector<int32_t> built_;
 };
 
 // How many drafts to offer: maximise the expected tokens per millisecond of the round,
@@ -62,17 +84,27 @@ private:
 // geometric rate says, and only that class lets a round grow past 32 rows.
 class WindowPolicy {
 public:
-    static constexpr int kClasses = 8;
+    static constexpr int kClasses = 9;
     static constexpr int kConfirmed = 7;
+    // A 16+ proposal of edit copy's (edit_copy.h: the source followed across an edit, a learnt replacement carried):
+    // a class of its own, so the refusals that a rename's places cost the plain 16+ class before it was learnt (each
+    // place breaks a copy) do not keep its proposals from being offered once it is.
+    static constexpr int kEdit = 8;
     WindowPolicy();
-    static int length_class(int match_length, bool confirmed = false);
+    static int length_class(int match_length, bool confirmed = false, bool edit = false);
     // The best D and its E/T (tokens per ms) in *value; drafter: the round also runs the DFlash 2 block.
     int drafts(int match_length, int max_drafts, const RoundCost& cost, bool drafter, double* value = nullptr,
-               bool confirmed = false) const;
+               bool confirmed = false, bool edit = false) const;
     // A round that offered `offered` drafts of a match of `match_length` and kept `accepted` of them; `rejected`:
     // draft accepted + 1 was seen and refused (false when the round ended at a stop token or the budget).
-    void update(int match_length, int offered, int accepted, bool rejected, bool confirmed = false);
-    double acceptance(int match_length, bool confirmed = false) const;
+    void update(int match_length, int offered, int accepted, bool rejected, bool confirmed = false, bool edit = false);
+    // A round that did not draft from a match of `match_length` (src/engine/README.md "Both draft sources in one
+    // round"): its proposal is judged against the tokens the round wrote as if it had drafted them, kept while equal
+    // and refused at the first difference (no refusal when the proposal or the written tokens end first). `edit`: the
+    // proposal was edit copy's, so it counts in kEdit as its own rounds would.
+    void judge(int match_length, std::span<const int32_t> proposal, std::span<const int32_t> written,
+               bool edit = false);
+    double acceptance(int match_length, bool confirmed = false, bool edit = false) const;
 
 private:
     std::array<double, kClasses> ok_{}, bad_{};

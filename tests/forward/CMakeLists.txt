@@ -15,7 +15,8 @@ target_link_libraries(tree_tests PRIVATE fp4_engine fp4_json fp4_text)
 target_compile_definitions(tree_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
 
 # spec_tests: speculative sampling (design A14 "rs", src/engine/README "Speculative sampling") - the accept rule's
-# token frequencies against the target's distribution on synthetic rows (stat, no model), the drafter's draws against
+# token frequencies against the target's distribution on synthetic rows (stat, no model), block verification's (lever
+# 67) completed sequences against the target (block, no model), the drafter's draws against
 # its q (draw), the option through Batch with the cache (engine).
 add_executable(spec_tests spec_tests.cpp common.h)
 target_link_libraries(spec_tests PRIVATE fp4_engine fp4_json fp4_text)

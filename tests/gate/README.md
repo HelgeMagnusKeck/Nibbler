@@ -365,4 +365,5 @@ no option).
 
 ## k8_tests
 
-`k8_tests [check|speed|sweep]` - see src/kern/prod/README.md, section K8.
+`k8_tests [check|speed|sweep|a8g|stg|stgcheck ...]` - see src/kern/prod/README.md, sections K8, W8A8 groups and "W8A8
+groups at 16-32 rows" (stg: the staged kernel against the loop, lever 15).

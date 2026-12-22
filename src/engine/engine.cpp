@@ -48,6 +48,16 @@ constexpr int kDefaultSnapshots = -1;
 // a 104K document then reads 6K tokens instead of all of it (README "Snapshots along long reads").
 constexpr int kDefaultSnapStride = 8192;
 
+// Ultra mode's defaults (README "Ultra mode", docs/LEVERS.md U1): lossy acceptance of a greedy row's draft in its
+// top 3 with at least a tenth of the best's probability (the Nibbler-Ultra fork's setting; +5.6 % one request, +11-13 %
+// four and eight, 2026-12-22).
+constexpr int kUltraAcceptK = 3;
+constexpr double kUltraAcceptAlpha = 0.1;
+// U2: the same rule for sampled rows' drafts the exact test refused (README "Ultra mode", "U2"), on the row's own
+// (temperature, top-p) distribution.
+constexpr int kUltraAcceptSampledK = 3;
+constexpr double kUltraAcceptSampledAlpha = 0.1;
+
 // A start that runs out of memory with auto pools tries again with smaller ones, at most this many times: the memory
 // plan works from what Windows says, and a machine can still have less than it says (2026-12-18: a 128 GB machine
 // with an 80 GiB share failed at the first kernel after the pinned allocations with 64 snapshots and ran with 32).
@@ -86,6 +96,7 @@ engine::CoreOptions core_options(const Settings& s) {
     // the kernel forms of 2026-12-21 (on, the same bits): the settings turn them off; -1 leaves them to the variables
     if (s.prompt_qfuse >= 0) o.prompt_qfuse = s.prompt_qfuse;
     o.k8_tma = s.k8_tma;
+    o.expert_sc5 = s.expert_sc5;
     o.sel8 = s.sel8;
     o.pick_parts = s.pick_parts;
     o.prompt_gdnc = server_default(s.prompt_gdnc, "NIBBLER_PROMPT_GDNC", 1);
@@ -97,6 +108,7 @@ engine::CoreOptions core_options(const Settings& s) {
     if (s.tables_gpu) o.tables_gpu = 1;   // else -1: NIBBLER_TABLES_GPU decides (off by default)
     o.ngram_ssd = s.ngram_ssd;            // the n-gram table on the SSD (off by default)
     o.ngram_cache_mib = s.ngram_cache_mib;
+    o.gdn16 = s.gdn16;                    // 16-bit GDN state (Ultra mode, off by default)
     if (s.prompt_k8_min >= 0) o.prompt_k8_min = s.prompt_k8_min;   // else NIBBLER_PROMPT_K8_MIN / 4,096
     // stage-2 groups: the gated set (core.h kStageServe) with kv8, the server's default since 2026-12-20 (docs/LEVERS.md
     // 40; serve_stage2() applies NIBBLER_KV8 when the setting leaves it to the variable), unless NIBBLER_STAGE2 /
@@ -119,6 +131,18 @@ engine::CoreOptions core_options(const Settings& s) {
     }
     o.chunk_parts = o.slots > 1;
     o.multi_draft = o.slots > 1;
+    o.block_verify = s.block_verify;   // lever 67: exact, off by default
+    // Ultra mode (README "Ultra mode"): the master switch with its defaults, each tuning -1 = default, 0 = off
+    if (s.ultra) {
+        o.ultra_accept_k = s.ultra_accept_k >= 0 ? s.ultra_accept_k : kUltraAcceptK;
+        o.ultra_accept_alpha = s.ultra_accept_alpha > 0 ? s.ultra_accept_alpha : kUltraAcceptAlpha;
+        o.ultra_accept_sampled_k = s.ultra_accept_sampled_k >= 0 ? s.ultra_accept_sampled_k : kUltraAcceptSampledK;
+        o.ultra_accept_sampled_alpha =
+            s.ultra_accept_sampled_alpha > 0 ? s.ultra_accept_sampled_alpha : kUltraAcceptSampledAlpha;
+        // 16-bit GDN state (U10): within the KLD runs' error bars, -31.5 MB per slot and snapshot, rounds -2 to -7 %
+        // with several requests; --no-gdn16 (0) keeps the 32-bit state
+        if (s.gdn16 < 0) o.gdn16 = 1;
+    }
     return o;
 }
 
@@ -157,9 +181,11 @@ public:
     void request(const engine::BatchDone& d) {
         if (!on_) return;
         notes_.push_back({rows_.size(), std::format("# request prompt {} cached {} read {} generated {} rounds {} prompt_ms {:.1f} "
-                                                    "decode_ms {:.1f} finish {}",
+                                                    "decode_ms {:.1f} finish {} drafts {} kept {} edit_kept {} "
+                                                    "edit_learnt {} corpus_kept {}",
                                                     d.prompt_tokens, d.cached, d.prompt_tokens - d.cached, d.generated,
-                                                    d.rounds, d.prompt_ms, d.decode_ms, d.finish)});
+                                                    d.rounds, d.prompt_ms, d.decode_ms, d.finish, d.drafts_offered,
+                                                    d.drafts_accepted, d.edit_accepted, d.edit_learnt, d.corpus_accepted)});
     }
     void sink(Clock::time_point since, int tokens) {
         if (!on_) return;
@@ -227,6 +253,9 @@ struct Request {
     std::string salt;                        // RequestSpec::cache_salt
     bool cache = true;                       // RequestSpec::cache_prompt
     std::vector<int32_t> prediction;         // RequestSpec::prediction, at most the context's length
+    std::vector<int32_t> unnumbered;         // RequestSpec::unnumbered
+    std::shared_ptr<const chat::CallNames> names;   // RequestSpec::call_names
+    bool names_now = false;
     Sink* sink = nullptr;
     std::atomic<bool> cancel{false};
     Clock::time_point submitted;
@@ -278,6 +307,8 @@ public:
         // the prediction (lookup drafts copy from it): more than the context holds could never be written
         r->prediction.assign(spec.prediction.begin(),
                              spec.prediction.begin() + std::min<ptrdiff_t>(std::ssize(spec.prediction), settings_.max_context));
+        r->unnumbered.assign(spec.unnumbered.begin(), spec.unnumbered.end());   // drawn from the prompt, so it fits
+        r->names = spec.call_names, r->names_now = spec.call_names_now;
         if (think_control_ && spec.think.thinking) {
             engine::ThinkConfig& t = r->think;
             t.thinking = true;
@@ -355,6 +386,23 @@ private:
         n_ctx_ = std::min(core_->max_context(), core_->kv_tokens());
         dense_w4_ = (core_->stage2() & engine::kStageDenseW4) != 0;
         cache_ = std::make_unique<engine::ConvCache>(*core_);
+        const bool ultra_gdn16 = settings_.ultra && o.gdn16 > 0;
+        if (o.ultra_accept_k > 0 || o.ultra_accept_sampled_k > 0 || ultra_gdn16) {
+            std::string u;
+            if (o.ultra_accept_k > 0)
+                u += std::format("lossy acceptance (greedy rows keep a draft in their top {} with p >= {:g} x the best's)",
+                                 o.ultra_accept_k, o.ultra_accept_alpha);
+            if (o.ultra_accept_sampled_k > 0)
+                u += std::format("{}lossy acceptance of sampled rows (top {}, p >= {:g} x the best's)",
+                                 u.empty() ? "" : ", ", o.ultra_accept_sampled_k, o.ultra_accept_sampled_alpha);
+            if (ultra_gdn16) u += std::format("{}16-bit GDN state", u.empty() ? "" : ", ");
+            std::printf("engine: ultra mode: %s\n", u.c_str());
+        } else if (settings_.ultra) {
+            std::printf("engine: ultra mode on with every Ultra lever off\n");
+        }
+        if (o.block_verify)
+            std::printf("engine: block verification of sampled drafts (the drafted block's kept length decided jointly; "
+                        "exact)\n");
         engine::BatchConfig bc;
         bc.snap_stride = o.snap_stride;   // core_options: the setting, else NIBBLER_SNAP_STRIDE, else 8,192
         if (bc.snap_stride > 0 && core_->prompt_chunk() > 0)
@@ -372,7 +420,13 @@ private:
             std::printf("engine: prompt_slice_ms %.0f (while others write, a prompt read goes on for up to %.0f ms "
                         "between two decode rounds)\n",
                         bc.prompt_slice_ms, bc.prompt_slice_ms);
+        // the cross-request copy corpus (README "Copy corpus"; off by default)
+        bc.copy_corpus_mib = std::clamp(settings_.copy_corpus_mib, 0, 4096);
         batch_ = std::make_unique<engine::Batch>(*core_, cache_.get(), bc);
+        if (const engine::CopyCorpus* c = batch_->corpus())
+            std::printf("engine: copy corpus %.0f MiB (%lld tokens of earlier requests' new prompt text and replies as "
+                        "lookup drafts for later ones; not for requests with a cache_salt)\n",
+                        static_cast<double>(c->memory()) / 1048576.0, static_cast<long long>(c->capacity()));
         batch_->set_routes(&routes_);
         trace_.open();
         ready.set_value(std::string());
@@ -424,6 +478,9 @@ private:
         cfg.n_ctx = n_ctx_;
         cfg.think = r->think;
         cfg.prediction = std::move(r->prediction);
+        cfg.unnumbered = std::move(r->unnumbered);
+        // a forced call's name (README "Call names"): the device's masked rows need the stage-2 head
+        if (r->names && !r->names->empty() && core_->masks()) cfg.names = r->names, cfg.names_now = r->names_now;
         // the server samples with speculative sampling (design A14, the user's choice 2026-12-08: about +7 % in think
         // mode, a seed no longer repeats the text); NIBBLER_SPEC=match brings back seed-exact output
         cfg.spec = std::getenv("NIBBLER_SPEC") ? -1 : 1;
@@ -453,8 +510,10 @@ private:
                     info.logprob = -INFINITY;
                     for (int i = 0; i < engine::kTopK; ++i)
                         if (res.top_id[i] == rd.tokens[j]) info.logprob = res.top_logprob[i];
-                    info.n_top = r->top_logprobs;
-                    for (int i = 0; i < info.n_top; ++i) info.top_ids[i] = res.top_id[i], info.top_logprobs[i] = res.top_logprob[i];
+                    // a masked row (README "Call names") may list fewer ids than asked for: its ranks past them are id -1
+                    info.n_top = 0;
+                    for (int i = 0; i < r->top_logprobs && res.top_id[i] >= 0; ++i, ++info.n_top)
+                        info.top_ids[i] = res.top_id[i], info.top_logprobs[i] = res.top_logprob[i];
                     infos_.push_back(info);
                 }
             const auto sent = trace_.on() ? Clock::now() : Clock::time_point();
@@ -471,6 +530,8 @@ private:
             f.predicted_ms = d.decode_ms;
             f.draft_n = static_cast<int32_t>(d.drafts_offered), f.draft_accepted = static_cast<int32_t>(d.drafts_accepted);
             f.prediction_accepted = static_cast<int32_t>(d.prediction_accepted);
+            f.edit_accepted = static_cast<int32_t>(d.edit_accepted);
+            f.corpus_accepted = static_cast<int32_t>(d.corpus_accepted);
             f.divergence = d.divergence;
             switch (d.finish) {
             case engine::kFinishStop: f.reason = FinishReason::stop; break;
