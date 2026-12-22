@@ -27,6 +27,7 @@ made for coding agents, and it runs entirely on your machine, with no cloud and 
 <p align="center">
   <img src="docs/readme/stats.svg" alt="Qwen4 NVFP4 on the RTX Spark (Windows) and DGX Spark (Linux), 64 or 128 GB; 1,305 tok/s rewriting a C++ file, 589 tok/s editing a file, 264 tok/s writing new code, 620 tok/s with 8 requests at once, 9,170 tok/s prefill at its peak, 423 tok/s mean speed of 15 writing tests; nvidia/Qwen4-35B-A3B-NVFP4, NVIDIA&#39;s NVFP4 checkpoint, the one Nibbler runs: GPQA Diamond 86.7 (BF16 86.5), KL divergence to BF16 on code 0.0275 (llama.cpp 0.0299)" width="100%">
 </p>
+<p align="center"><sub>All figures with Ultra mode off.</sub></p>
 
 ## Contents
 
