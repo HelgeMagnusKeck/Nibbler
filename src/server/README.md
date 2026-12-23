@@ -1,6 +1,6 @@
 # src/server - the OpenAI-compatible API server (nibbler)
 
-Library target `fp4_server` (links `fp4_net`, `fp4_chat`, `fp4_json`, `fp4_text`, `fp4_media`, `bcrypt`,
+Library target `fp4_server` (links `fp4_net`, `fp4_chat`, `fp4_json`, `fp4_text`, `fp4_media`, `fp4_grammar`, `bcrypt`,
 `synchronization`) and the executable `nibbler.exe` (also `fp4_engine` and `fp4_vision` when they are in the build). It turns HTTP requests (OpenAI chat and text completions, Anthropic Messages, OpenAI
 Responses) into `RequestSpec`s for an `Engine` and the engine's token ids
 back into Basalt-shaped JSON and SSE (docs/spec/14-api-compat.md). Today the only engine is the `FakeEngine`
@@ -56,16 +56,17 @@ FakeEngine checks it again.
 | `GET /health`, `/api/health` | `{"status": "ok", "max_context", "model", "images": bool, "image_fetch": bool}`, and with the engine `"memory": {"device", "pinned"}` (bytes the server holds by its own count, `gpu::held`; a `--plan` beside it on Linux counts them as free); no API key needed. |
 | `GET /props`, `/v1/models`, `/models`, `/v1/models/<id>` | Model id `qwen4-35b-a3b-nibbler` (`--alias`), n_ctx, slots, `build_info`. `/props`: `modalities: {"vision", "video"}` and `nibbler.capabilities` with `"vision"` / `"video"` when served; `/v1/models`: `architecture.input_modalities` `["text", "image", "video"]` as served. |
 | `GET /slots` | Basalt's field names, one row per slot, from the snapshot. |
-| `GET /metrics` | Basalt's JSON: the 12 newest finished requests and the totals (llmtop reads it because `build_info` starts with "basalt"); `engine.vision` holds the image counters (below), `engine.cache` the conversation cache's (hits, tokens reused, evictions, snapshots; below). |
+| `GET /v1/status` | The part of Basalt's status object that tools read to wait until the server is idle (the shape of a Basalt 0.10.0 capture, the same as the Mistral fork's): `{"engine": "nibbler 0.4.12", "model", "concurrency": {"running", "queued", "serving"}, "activity": {"requests", "in_flight"}, "context": {"native", "max_positions"}, "dialects": [...]}` (below). `/status` is not served (404): Basalt's is another object. API key as `/slots`. |
+| `GET /metrics` | Basalt's JSON: the 12 newest finished requests and the totals (llmtop reads it because `build_info` starts with "basalt"); a request's `decode_tok_s` is the engine's `decoded_n / predicted_ms` (that clock starts before the round that writes the first token, so all n tokens fall inside it; the Mistral fork's starts at the first token and takes n - 1), null for a one-token answer, whose one round is a latency and no writing speed (the fork's issue #8 showed 500,000 tok/s and more there); the answers' final `timings` give `predicted_per_second` and `predicted_per_token_ms` 0 for one token, and the live ones (`timings_per_token`, the monitor record; the server's clock from the first batch of ids) count the ids after that batch, 0 until a later one came; `engine.vision` holds the image counters (below), `engine.cache` the conversation cache's (hits, tokens reused, evictions, snapshots; below), `engine.grammar` the compiled grammars' (structured output, below). |
 | `GET /api/monitor`, `?id=`; `POST /api/monitor/clear` | Last 100 requests; detail with input (indented as Basalt, so llmtop splits the messages), reasoning, answer, tool calls, usage, as they stream. |
 | `GET /api/agents?window=S` | The monitor's requests as agents (agents.h, for the dashboard page), conversations active in the last S seconds (default 10800): `{"now", "agents": [{key, title, state, kind, requests, tools, ctx_tokens, slot, started_at, last_at, active}]}`, working ones first. 400 for a window that is not a number >= 0. |
 | `GET /api/agents/detail?key=K` | One agent's task, latest instruction, error, and its latest request's thinking, answer and tool calls (main argument), unwrapped: `{"key", "lines": [{"kind": "text\|thinking\|answer\|call\|info", "s"}]}`; `info` lines head the sections. 404 for an unknown key, 400 without one. |
 | `GET /api/routes?since=N` | The model view (below): the routed experts of the tokens the engine ran after record N, `{"layers": 40, "experts": 256, "next", "dropped", "tokens": [{"seq", "request", "slot", "id", "text", "experts": [320 ints]}]}`. since 0 or absent: the newest 64. At most 512 tokens per answer. 400 for a since that is not a number. |
-| `POST /v1/chat/completions` | Plain and streamed; `image_url` / `video_url` parts with data: URLs (below); reasoning_effort, tools/tool_choice (forced call; required among several tools holds the name to the offered ones), stop strings, logprobs/top_logprobs, return_progress, stream_options.include_usage, seed, sampling ranges as Basalt; keep-alive comments while the prompt is read. |
-| `POST /v1/completions` | Raw prompt (special tokens parsed), plain and streamed; `<\|image_pad\|>` / `<\|video_pad\|>` refused (a raw prompt has no pictures). `logprobs: true` / `top_logprobs` (since lever 46) in the chat form, `"logprobs": {"content": [...]}` in the choice and the stream chunks (not OpenAI's legacy `logprobs: <n>` form, which stays a 400). |
-| `POST /v1/messages` (also `/v1/v1/...`) | Anthropic Messages as Basalt 0.7.1 (dialects.cpp rewrites it as a chat request, writers.cpp answers): system blocks, text/image (base64 source)/thinking/tool_use/tool_result blocks, tools with `input_schema`, `tool_choice` auto/any/tool/none, `thinking` disabled/enabled with `budget_tokens`, `output_config.effort`, `stop_sequences` (no limit; `stop_reason` `stop_sequence` with the string), typed SSE events (`message_start`, `content_block_*`, `message_delta` with usage and timings, `message_stop`, `error`). Unknown model 404 `not_found_error`. |
+| `POST /v1/chat/completions` | Plain and streamed; `image_url` / `video_url` parts with data: URLs (below); reasoning_effort, tools/tool_choice (forced call; required among several tools holds the name to the offered ones), `parallel_tool_calls` (tool calls, below), `response_format` and strict tools (structured output, below), stop strings, logprobs/top_logprobs, return_progress, stream_options.include_usage, seed, sampling ranges as Basalt; keep-alive comments while the prompt is read. |
+| `POST /v1/completions` | Raw prompt (special tokens parsed), plain and streamed; `<\|image_pad\|>` / `<\|video_pad\|>` refused (a raw prompt has no pictures). `logprobs: true` / `top_logprobs` (since lever 46) in the chat form, `"logprobs": {"content": [...]}` in the choice and the stream chunks (not OpenAI's legacy `logprobs: <n>` form, which stays a 400). `response_format` as in chat, its grammar from the first token. |
+| `POST /v1/messages` (also `/v1/v1/...`) | Anthropic Messages as Basalt 0.7.1 (dialects.cpp rewrites it as a chat request, writers.cpp answers): system blocks, text/image (base64 source)/thinking/tool_use/tool_result blocks, tools with `input_schema` (and `strict`), `tool_choice` auto/any/tool/none (and `disable_parallel_tool_use`), `output_config.format` (and the beta's `output_format`), `thinking` disabled/enabled with `budget_tokens`, `output_config.effort`, `stop_sequences` (no limit; `stop_reason` `stop_sequence` with the string), typed SSE events (`message_start`, `content_block_*`, `message_delta` with usage and timings, `message_stop`, `error`). Unknown model 404 `not_found_error`. |
 | `POST /v1/messages/count_tokens` | `{"input_tokens": N}`: the prompt the same request would get (tool order included), without the engine. |
-| `POST /v1/responses` | OpenAI Responses, stateless (`previous_response_id`, `conversation`, `background`, `prompt` 400): input items (message with `input_text` / `input_image` (data: URL), reasoning with `reasoning_text` or our `encrypted_content`, function_call, custom_tool_call, function_call_output; namespaces flattened), function/custom/namespace tools (hosted ones dropped), `reasoning.effort`, `max_output_tokens`, `include: ["reasoning.encrypted_content"]`; events with `sequence_number`, `response.in_progress` as keep-alive; `incomplete` at the cap. `GET`/`POST /v1/responses/<id>...` 404 `not_found`. |
+| `POST /v1/responses` | OpenAI Responses, stateless (`previous_response_id`, `conversation`, `background`, `prompt` 400): input items (message with `input_text` / `input_image` (data: URL), reasoning with `reasoning_text` or our `encrypted_content`, function_call, custom_tool_call, function_call_output; namespaces flattened), function/custom/namespace tools (hosted ones dropped; function tools' `strict`), `text.format`, `parallel_tool_calls`, `reasoning.effort`, `max_output_tokens`, `include: ["reasoning.encrypted_content"]`; events with `sequence_number`, `response.in_progress` as keep-alive; `incomplete` at the cap. `GET`/`POST /v1/responses/<id>...` 404 `not_found`. |
 | `POST /apply-template`, `/tokenize`, `/detokenize` | As llama.cpp/Basalt (`/apply-template` with the stable tool order). |
 | other known families (`/v1/embeddings`, `/v1/audio`, ...) | 501 with a JSON error. Unknown paths 404, wrong method 405 with `Allow`. |
 
@@ -82,7 +83,7 @@ Beyond the route table (S14 2.2, 2.8):
   `reasoning_budget_tokens`, `thinking_budget_tokens`, `reasoning_budget` or `thinking.budget_tokens` set a smaller
   budget; a value <= 0 opts out. An end token inside the thinking becomes `</think>` and the model answers; 256 equal
   tokens in a row (`--thinking-loop N`) close it too. A forced call (`tool_choice` required or named) with thinking
-  on gets its opening after `</think>`; after a forced call the reply ends (`tool_calls`), as Basalt.
+  on gets its opening after `</think>`; how many calls follow: "Tool calls" below.
 - **Host and Origin** (no API key only): `Host` must be an IP, `localhost`, `*.localhost`, one of the server's names
   (listen address, PC name and `.local`, `host.docker.internal` when bound beyond loopback) or `--allowed-host`
   (`"*"`, `.example.org`), else 403 `forbidden` (also /health). A POST under `/v1/`, `/tokenize` or `/detokenize` with
@@ -90,8 +91,8 @@ Beyond the route table (S14 2.2, 2.8):
   (never an IP), else 403; and must be `application/json`, else 415.
 - **Per-token timings**: `"timings_per_token": true` puts the running `timings` in every streamed chat chunk; the
   monitor record's `timings` is updated with every batch while the request runs (the engine's figures at the end).
-- `response_format` / `text.format` JSON stays refused with 400: S14 marks it OPTIONAL (question 6) and Basalt needs a
-  grammar engine for it.
+- **Structured output** (`response_format`, `text.format`, `output_config.format`, strict tools): its own section
+  below.
 - **`cache_salt`** (2026-12-17, vLLM's name; servers from 2026-12-17): an optional string in a chat, completions,
   Messages or Responses body. The conversation cache shares prompt cells only between requests with the same salt:
   a request with a salt never resumes from an unsalted conversation or one with another salt, and an unsalted request
@@ -113,6 +114,18 @@ Beyond the route table (S14 2.2, 2.8):
   conversation too: rare, the engine ends the thinking itself). Tests: server_tests `nocache` and `vision` (2b),
   `engine_salt_tests`. Benchmarks that send it (the App's speed test, tools/appbench.py, prosebench.py) now read
   every prompt cold, also the parallel streams' identical prompts.
+- **Watched requests** (2026-12-23, docs/LEVERS.md lever 22, pr-lat; `RequestSpec::watched`): the engine is told whether
+  someone reads a request's tokens as they arrive, for the automatic slice (`--agent-slice-ms`, below; src/engine
+  README "The automatic slice"). The rule: a stream (`"stream": true`) without tools is watched, a chat; a request
+  that offers tools (an agent, whatever `tool_choice` says) or has no stream (the client waits for the whole answer)
+  is not. OpenAI's `service_tier` overrides it: `"priority"` is watched, `"flex"` is not (OpenAI's own meanings:
+  fastest answers, and slower ones for less); other values (`auto`, `default`, Anthropic's `standard_only`) and other
+  types leave the rule. Accepted in every family (chat, completions, Messages and Responses pass it on); never
+  refused, a scheduling hint only; every pass of a request carries it. Scheduling only: the tokens are the same
+  either way. While a watched request writes, other requests' prompt reads take one chunk part per decode round as
+  before; while every writer is unwatched, a read goes on for up to `--agent-slice-ms` between rounds (off by
+  default; 600 recommended for coding agents). Test: server_tests
+  `watched` (22 checks).
 - **`prediction`** (2026-12-20, OpenAI's predicted outputs; pr-predict, ported from the Mistral fork's lever 14):
   `{"type": "content", "content": "<text>"}`, or `content` as a list of `{"type": "text", "text": ...}` parts, which
   are joined. The text the answer is expected to repeat largely, such as an edited file. Read in chat completions
@@ -142,6 +155,99 @@ Beyond the route table (S14 2.2, 2.8):
   readable calls with the right tool and argument (31/80 without); +70-80 ms per guarded call, nothing when it does
   not fire. Tests: server_tests `stream` ("call guard", "call guard off").
 
+- **`GET /v1/status`** (2026-12-23, pr-i8q; the Mistral fork's issue #8 finding 10, its pull request #13's shape;
+  counted as on the fork): tools made for Basalt poll it until the server is idle, or to see whether others used it
+  meanwhile. Not `/status` (404), which on Basalt is another object. `concurrency.running`: requests in a slot;
+  `queued`: every other request being handled (still being prepared before the engine: checks, chat encoding, a
+  picture fetched or run through the encoder, a grammar compiled, tokenizing; in the engine's queue; between two
+  passes; or finished by the engine with its end not yet processed by the connection thread); `serving`: the slots;
+  `activity.requests`: every request the engine took, so it only grows (once they have ended, /metrics
+  `totals.requests`, where a request an internal error ended counts with finish `error`); `activity.in_flight`: running + queued, as Basalt's. The server counts them itself (api.h
+  `preparing`, `taken`, `ended`): a request is preparing from its arrival until the hand-off to the engine or until
+  just before its refusal goes out, taken when its first pass is submitted (before it leaves preparing, so it is
+  never in neither), ended before the answer's end goes out (or by `~Generation` after an exception, which first
+  cancels the engine's pass and waits for its end, so none stays running for ever). A client holding its answer
+  never finds it running, which the engine's snapshot, a round behind, could still show; a request whose client went
+  away stays counted until the engine has confirmed the cancel (a round or two). `in_flight` comes from these counts
+  alone; the split into `running` and `queued` takes the busy slots from the engine's snapshot (`running` = the busy
+  slots, at most the requests the engine has), so for a moment after a request enters or leaves a slot it can stand
+  on the other side. A request
+  refused before the engine is queued while it is checked, never in `requests`. `context.native` and
+  `max_positions`: the context in tokens; `dialects`: the chat routes. Basalt's other members (preempted, swap,
+  models, startup) are left out. Idle, 8 slots, 1M context: `{"engine": "nibbler 0.4.12", "model":
+  "qwen4-35b-a3b-nibbler", "concurrency": {"running": 0, "queued": 0, "serving": 8}, "activity": {"requests": 42,
+  "in_flight": 0}, "context": {"native": 1048576, "max_positions": 1048576}, "dialects": ["/v1/chat/completions",
+  "/v1/messages", "/v1/responses"]}`.
+
+- **Tool calls: how many, and to which names** (2026-12-23, pr-i8q; the findings 2-4 of the Mistral fork's GitHub
+  issue #8, the same rules as the fork's pull request #10). How many calls a reply may have:
+  - `tool_choice` auto: any number, as the model writes them.
+  - `tool_choice` required (Messages `{"type": "any"}`): at least one; the server writes the first call's opening
+    (below), the model may write more calls after it (as vLLM's grammar for "required" allows a list). Until
+    2026-12-23 the reply ended after the first call (Basalt's rule), so "read these three files" gave one call.
+  - a named choice (`{"type": "function", "function": {"name": ...}}`, Messages `{"type": "tool", ...}`): exactly
+    one call, then the reply ends (`tool_calls`), as Basalt.
+  - `parallel_tool_calls: false` (chat and Responses; Messages `tool_choice.disable_parallel_tool_use: true`): the
+    reply ends when the first call is complete, with auto and required alike. A value that is not a boolean is a 400
+    (`parallel_tool_calls`; `tool_choice` for `disable_parallel_tool_use`), as OpenAI and Anthropic answer.
+  How: `one_call` (generate.cpp) is a named choice or `parallel_tool_calls` false; at the first complete call
+  (`tool_end`) the pass is cut and the finish reason is `tool_calls` (Messages `tool_use`, Responses `completed`).
+  The engine is cancelled right after the batch that holds the cut (or a stop string), not after the connection
+  thread's next wait, which let it write another round. With tools offered the engine also stops by itself at the
+  answer's first `</tool_call>` (`RequestSpec::one_call`): delivered like an end token and not fed, so the
+  conversation cache holds the reply up to `</function>\n` with `</tool_call>` as the anchor, exactly what the next
+  turn's prompt repeats (`...</tool_call><|im_end|>\n<|im_start|>tool...`), and the next turn continues in place.
+  Before, the cut came a round or more after the call, the cache held the model's further ids (`\n<tool_call>...` or
+  `<|im_end|>`-less text), and the next turn diverged right after the call and resumed from a snapshot (real model,
+  `toolmask_real.py cache`, 39 first turns: 18 next turns diverged, 727 tokens read again; with the stop 39 of 39
+  whole, none read again; src/engine/README.md "One call"). The stop applies
+  outside the thinking only: with ThinkControl the engine knows where the thinking ends (its round stops at
+  `</think>`, the answer's rounds carry the stop id); without it the server asks for it only in a pass whose prompt is
+  past the thinking. Its cost is one more stop id per row. When the `</tool_call>` the engine stopped at closed no
+  call the client gets (a call that went out as text: `--unknown-calls-as-text`, a name that is no function name, a
+  call the parser could not read; or the tag alone), the server goes on in one more pass whose prompt is everything
+  delivered (a cache hit up to that id) and which keeps the stop, so the real call the model writes after it is the
+  reply's one call (before 2026-12-23 it was lost: the reply ended with the text call); with no room left under
+  `max_tokens` the reply ends there with `length`. A call written inside the thinking under `parallel_tool_calls`
+  false (auto: Qwen's rule makes it the reply's call) is still ended by the server's cut alone, since the engine is
+  still in its thinking there. With a grammar the grammar holds the
+  same count (structured output below: `calls` with `max_calls` 1 for a named choice or `parallel_tool_calls` false,
+  else no limit; `one_call` and `answer_or_calls` with `max_calls` 1 when not parallel), and the cut agrees with it;
+  with one call the engine's stop ends the reply at the call's `</tool_call>`, before the grammar's `<|im_end|>`. A
+  request that forces its call (`tool_choice` required or named, by the server's opening or a grammar of calls) gets
+  it in the answer: a call written inside the thinking stays thinking text (`Parser::reset`'s `think_calls` false), so
+  a named choice's reply is neither ended by a call the model only thought about nor given two calls. A forced
+  opening that names the tool (a named choice, or required with one tool) is read by the parser with the engine's
+  first batch of ids, so its call's start reaches a streamed client after the prompt's progress chunks and at the
+  first token's time (it was dropped before 2026-12-23: arguments without a call, Messages "delta outside its
+  block"; on pr-i8q it first went out before the prompt was read). What a call to a name the request does not offer
+  becomes (`chat::Unknown`, decided when the name's `>` arrives; the forced call's name mask below and a grammar's
+  calls never let one through):
+  - a call like the others, by default: an agent answers "unknown tool" and the model corrects itself, where text
+    would end the agent's turn (it was always a call here; the Mistral fork made it text until its 0.4.12);
+  - the text the model wrote (`<tool_call>`, the body, `</tool_call>`, as for a call the parser cannot read) when the
+    request offers no tools (none sent, or `tool_choice` none: the client asked for no calls), when the name is no
+    function name (`chat::tool_name_like`: letters, digits, `_`, `-`, `.` for Responses namespaces, 1 to 128 bytes;
+    the model's thinking written after `<function=` is not one), or with `--unknown-calls-as-text` (the fork's
+    option of the same name). The reply then ends as a text reply (`stop`) unless it has real calls too; the
+    newlines after such a text call stay text (after a real call they go). Inside the thinking a call opened there
+    that turns out to be none (its name refused, no name before `</tool_call>` or `</think>`) is thinking text and
+    the reply is back in the thinking; with no tools and every unknown name text, `<tool_call>` in the thinking opens
+    nothing at all. So the server's thinking budget, loop limit and `reasoning_tokens` keep following the thinking.
+  A Messages answer without streaming writes a complete call whose arguments are no JSON object (a bare value,
+  broken JSON) as the model wrote it (`chat::Event::raw`), in a text block in the call's place, and `stop_reason` is
+  `tool_use` only while a `tool_use` block remains, else `end_turn` (2026-12-23; before, the block was dropped and the
+  client got `"content": []` with `tool_use`, as the Mistral fork showed). Qwen's parser always builds an object from
+  the `<parameter=...>` tags (chat_tests' random streams check it), so here this guards the writer; a call the cap
+  cut off is left out as before (`max_tokens`).
+  Tests: server_tests `toolrules` (FakeEngine with `fake:calls=N`, `fake:thinkcall=NAME`; strict and named with the
+  grammar's limit and the cut each alone, `FakeOptions::ignore_grammar` / `ignore_one_call`; the next turn after a
+  one-call reply without divergence; a cut stopping the engine at once; a text call, then a real call, under one
+  call: two passes on all three APIs, and the cap with no room for the second; the Messages writer fed calls whose
+  arguments are no object), `structured`, `toolmask`, `stream` (a named
+  call's start after the progress chunks); chat_tests `parser` (unknown names and calls in the thinking);
+  `toolmask_real.py cache` (real model, the next turn's cache).
+
 - **Forced call names** (2026-12-22, pr-toolmask, GitHub issue #16): `tool_choice` "required" among several tools
   (Chat and Responses; Messages `{"type":"any"}`) opens the call with `<tool_call>\n<function` and the model writes
   `=NAME>`. That name is now held to the request's tool names: the server builds a `chat::CallNames` automaton from
@@ -156,8 +262,74 @@ Beyond the route table (S14 2.2, 2.8):
   (real model, below).
 
 Refusals as Basalt: JSON errors with line/column, unknown model 404 `model_not_found`, prompt + max_tokens + 8 over
-the context 400 `context_length_exceeded` (the widened prompt, every image row counted), `logit_bias` and non-text
-`response_format` 400; the image refusals of the next section. All refusals happen before `submit`.
+the context 400 `context_length_exceeded` (the widened prompt, every image row counted), `logit_bias` 400; the
+structured output refusals (below) and the image refusals of the section after it. All refusals happen before `submit`.
+
+## Structured output (`structured.h`, lever 45)
+
+A request can hold the reply to JSON (a format) or a tool call's arguments to the tool's schema (a strict tool). The
+server reads the fields, plans what the grammar must allow, has src/grammar write it as one GBNF text, compiles it
+(cached by text) and hands the Program to the engine (`RequestSpec::grammar`), which masks every row the grammar
+covers to the ids its State allows (src/grammar/README.md; the engine's side is src/engine's).
+
+**Fields**, read by `read_answer_format` in all their shapes:
+
+| API | Answer format | Strict tools |
+|---|---|---|
+| Chat | `response_format`: `{"type": "text"}`, `{"type": "json_object"}` (llama.cpp's optional `"schema"` too), `{"type": "json_schema", "json_schema": {"name", "schema", "strict", "description"}}` (also flat, without the `json_schema` box); also on /v1/completions | `tools[i].function.strict`; `parallel_tool_calls` |
+| Responses | `text.format`: `{"type": "json_schema", "name", "schema", "strict", "description"}`, `{"type": "json_object"}`, `{"type": "text"}` | function tools' `strict` (in namespaces too); `parallel_tool_calls` |
+| Messages | `output_config.format`: `{"type": "json_schema", "schema": {...}}` (Anthropic's structured outputs, platform.claude.com docs, build-with-claude/structured-outputs); the deprecated beta's top-level `output_format` | `tools[i].strict` (Anthropic's strict tool use); `tool_choice.disable_parallel_tool_use` |
+
+`strict` on a format: unsupported schema keywords are errors (true) or left out, the grammar looser (false). Chat and
+Responses formats are not strict unless they say so (OpenAI's default for Chat); Messages formats are (Anthropic checks
+every schema). A tool is strict only with `"strict": true`: OpenAI's Responses API treats a function tool without the
+field as strict, here it does not, so agents that send no `strict` see no change.
+
+**What the grammar holds** (`plan_grammar`; the answer begins after `</think>` when the prompt thinks, else at once):
+
+| Request | Shape | Grammar | Start |
+|---|---|---|---|
+| JSON format, no tools (or `tool_choice` none) | answer | white space, one JSON value (the schema; json_object: any object), `<\|im_end\|>` (`response_format_gbnf`) | after_think / now |
+| JSON format with tools, `tool_choice` auto | answer_or_calls | `root ::= root-ws ( answer root-ws \| root-call ( root-ws root-call )* ) <[248046]>`, `root-call ::= <[248058]> call`, `root-ws ::= [ \t\n]{0,16}`, with `answer` from the schema and `call` from `tool_call_rules` (all offered tools); with `parallel_tool_calls` false `root ::= root-ws ( answer \| root-call ) root-ws <[248046]>` | after_think / now |
+| `tool_choice` required or named, a strict tool among those it may call | calls | `tool_choice_gbnf`: 1 or more calls (1 with `parallel_tool_calls` false, and for a named choice) to the offered tools (named: that one), then `<\|im_end\|>`; no forced opening, no name mask | after_think / now |
+| `tool_choice` auto, a strict tool offered | one_call | the body of every call the model opens (`tool_call_rules`, rule `root`); free text before, between and after; with `parallel_tool_calls` false `root ::= call root-ws <[248046]>`, so the first call ends the reply | on_trigger, `<tool_call>` 248058 |
+| anything else | none | no grammar: free text, and for required/named today's forced opening and name mask | |
+
+In the call rules every offered tool is there; a non-strict tool's arguments are any argument text. A format applies to
+the direct answer only, not to the thinking or the calls (as Anthropic's). With a grammar the call guard is off (its
+pass would write the trigger into the prompt; the grammar holds the call's form anyway). A later pass (the server's,
+after it ended the thinking) starts the grammar at once.
+
+**Compiling**: `compile_gbnf` with the server's `TokenIndex` (the one the forced call names use, built once on first
+use), on the request's own thread, before `submit`. `ProgramCache` keeps three maps, each least recently used out
+first: the grammar texts by their inputs (`grammar_key`: the plan's shape and call counts, the format's kind, strict
+and schema, each covered tool's name, strict and parameters, as sent; at most 256 or 64 MiB with the keys), so a
+request that sends the same format or tools again skips the writers (a tool set with length-limited strings takes
+1-5 ms to write, its key and lookup about 2 us); the Programs by text (at most 64 or 256 MiB, the compiler's
+`CompileStats::bytes` plus the text; a request holds its Program after eviction); and the compiler's refusals by text
+(at most 64 or 16 MiB), so a grammar the compiler refused is refused again at once (a refusal takes up to the
+compiler's 1.5 s deadline; one by that deadline alone is not kept, since a busy machine can cause it:
+src/grammar/README.md "Known costs"). One compile per text at a time: requests that need a text another request is
+compiling wait for that compile and share its Program or its refusal (also one by the deadline), so agents that send
+the same new tool set at once compile it once instead of each on every core. Each compile logs a line to stderr:
+`nibbler: grammar (answer, response_format): N bytes of GBNF written or found in X ms, compiled in Y ms (R rules, S
+states, K KiB); P grammars cached, M MiB` (a request that waited logs none). `/metrics` `engine.grammar`: programs,
+bytes, hits, misses, evictions, failures, refusals_again, compiles, waits (requests that waited for a compile in
+flight), compile_ms, texts, text_bytes, text_hits, text_misses, text_evictions.
+
+**Refusals** (400 `invalid_request_error`, before `submit`, `param` naming the field as sent): a format that is not
+an object, an unknown `type`, `json_schema` without a schema object, `name` / `description` not strings, `strict` not a
+boolean (param `response_format`, `text.format`, `output_config.format` or `output_format`); a tool's `strict` not a
+boolean (`tools[1].function.strict`, `tools[0].strict`); `parallel_tool_calls` not a boolean; a schema the writers
+refuse, with the schema's path (`#/properties/a/type`): the format's param, or the strict tool's
+`tools[i].function.parameters` / `tools[i].parameters` / `tools[i].input_schema`; a grammar that does not compile
+("...: its grammar did not compile: ...", e.g. "grammar too large" for tools with long length-limited strings:
+src/grammar/README.md "Known costs").
+
+**The reply** is the family's usual one: the JSON as ordinary content (`message.content`, a Messages text block, a
+Responses `output_text`), calls through the parser (`tool_calls`, `tool_use`, `function_call`). A reply cut by the cap
+is cut JSON with `finish_reason` `length` (Messages `max_tokens`, Responses `incomplete`); nothing checks the JSON
+afterwards.
 
 ## Images and video (`vision.h`, `fetch.h`, `tool_images.h`, `gpu_tower.h`; design docs/design/vision.md sections 4, 5)
 
@@ -165,7 +337,11 @@ Where they come from: OpenAI chat `image_url` parts (`{"url": ...}` or the URL a
 Anthropic `image` blocks with `source: {"type": "base64", "media_type", "data"}` (dialects.cpp makes them data:
 URLs) or `{"type": "url", "url"}`; Responses `input_image` with `image_url`; and pictures in tool results that a
 client's fetch tool read as text (step 0 below). data: URLs, base64 and http(s) URLs are read; a URL that cannot be
-fetched is 400 "image 1 of the request: the URL could not be fetched: <why>". With `--no-image-fetch` a remote URL
+fetched is 400 "image 1 of the request: the URL could not be fetched: <why>"; a URL, or a redirect, to a non-public
+address is such a failure ("... 127.0.0.1 is not a public address; --image-fetch-private allows it", "... a
+redirect leads to 169.254.169.254, not a public address; ...", "... intranet.example does not lead to a public
+address; ..."; the kind of address and the address a name resolves to go to the server's log, not to the client).
+With `--no-image-fetch` a remote URL
 (http, https) is refused with 400 "remote URLs (http, https) are not fetched by this server (it was started with
 --no-image-fetch); send it inline as a data: URL ... or as a base64 source"; local paths and `file:` URLs, file ids
 and Anthropic `file` sources are always refused, each with its own message naming the picture ("image 2 of the
@@ -185,8 +361,10 @@ The flow for a request with media (generate.cpp, on the connection thread):
    plain text may hold several results. Same request, same tree.
 1. The chat template puts one `<|vision_start|><|image_pad|><|vision_end|>` per picture (one `<|video_pad|>` per
    video); `Vision::prepare` reads the bytes (data: URL, base64, or an http(s) URL through `UrlFetcher` in fetch.h:
-   WinHTTP, 20 MiB, about 10 s per wait and 20 s in all, redirects, gzip, the system proxy; the bodies kept by exact
-   URL in a 64 MiB LRU cache, a failure's error kept 60 s (at most 256); `--no-image-fetch` refuses URLs), finds the size (`probe_image`, header only) and
+   WinHTTP, 20 MiB, about 10 s per wait and 20 s in all, redirects followed by the fetcher hop by hop, gzip, the
+   system proxy; public addresses only unless `--image-fetch-private`, checked on every hop as fetch_guard.h
+   describes; the bodies kept by exact URL in a 64 MiB LRU cache, a failure's error kept 60 s (at most 256);
+   `--no-image-fetch` refuses URLs), finds the size (`probe_image`, header only) and
    the grid (`plan_image`), for a video runs src/media's ffmpeg path once (frames, grid, timestamps), and widens the
    prompt with `chat::expand_media` (src/chat): gh x gw pads per picture, per frame group `<t.t seconds>` and its
    own markers. Every span gets its key: `span_hash(kind, content hash, grid, group, first frame, last frame)`
@@ -254,7 +432,8 @@ goes. Status routes never wait for the engine. The monitor records are filled by
 ## What the server costs (measured 2026-12-08, real engine, build srv)
 
 The speed test's tok/s is the final chunk's `timings.predicted_per_second`: the engine's own `decoded_n /
-predicted_ms`, where `predicted_ms` runs from the end of the prompt read to the end of the last round. A client
+predicted_ms`, where `predicted_ms` runs from the end of the prompt read to the end of the last round (the rates,
+`predicted_per_second` and `predicted_per_token_ms`, are 0 for a one-token answer since 2026-12-23). A client
 that times the streamed events itself (`tests/server/stream_speed.py`, the speed test's request) sees the same
 within 0.3 %: C++ new code 131.6 tok/s engine / 131.7 client, C++ think-then-code 98.1 / 98.1, C# 91.5 / 91.5,
 JS 97.8 / 97.8. The same prompt ids and sampling (T 1, top-p 0.95, top-k 20, seed 42) through `nibbler-run` (the
@@ -280,66 +459,65 @@ through tools\gpu.ps1 (`-Is`, because gpu.ps1 takes a bare `-I` for one of its o
 ## nibbler
 
 `nibbler [--fake] [--host 127.0.0.1] [--port 8086] [--alias id] [--models dir] [--model-dir dir] [--drafter-dir dir]
-[--w4-file file] [--no-w4] [--api-key k] [--ctx n] [--slots n] [--kv-gib g] [--build-info text] [--late-system-as-user] [--answer-room n]
-[--thinking-loop n] [--allowed-host name] [--trusted-origin url] [--fake-speed tok/s] [--fake-read tok/s]
+[--w4-file file] [--no-w4] [--api-key k] [--ctx n] [--slots n] [--kv-gib g] [--answer-room n]
+[--thinking-loop n] [--unknown-calls-as-text] [--allowed-host name] [--trusted-origin url] [--fake-speed tok/s] [--fake-read tok/s]
 [--fake-round n] [--fake-reply n] [--fake-think-control] [--no-vision] [--image-max-pixels n] [--image-cache-mib n]
-[--no-image-fetch]`.
+[--no-image-fetch] [--image-fetch-private]`.
 Without `--fake` it runs the real engine (refused in a build without src/engine). The tokenizer comes from the
 checkpoint folder.
 
-**Defaults since 2026-12-20** (the user's decision; docs/LEVERS.md 39, 41, 42): `--prompt-r16`, `--prompt-hc2`,
-`--prompt-gdnc`, `--prompt-a16` (it acts only with `--kv8`, itself on by default: below), `--qsa-key16`, `--copy-wide 128` and `--snap-stride
-8192` are on without being asked for (engine.cpp `core_options`; `Settings` -1 = the server's default). Each is turned
-off with `--no-prompt-r16`, `--no-prompt-hc2`, `--no-prompt-gdnc`, `--no-prompt-a16`, `--no-qsa-key16`, `--copy-wide
-0` and `--snap-stride 0` (settings.json `false` / `0`); the plain flags still say on. Where an option's environment
-variable is set (`NIBBLER_PROMPT_R16`, `_HC2`, `_GDNC`, `_A16`, `NIBBLER_QSA_KEY16`, `NIBBLER_COPY_WIDE`,
-`NIBBLER_SNAP_STRIDE`) and the flag is not given, the variable decides as before. The core's own defaults
-(`CoreOptions`, what the engine's tests open) stay off. What the defaults cost: +0.59 GiB in the GPU share (wide copy
-rounds), ~5 % fewer tokens in the same KV pool (Key16), and the automatic snapshot pool takes 96 entries instead of 64
-when it grows (snap_stride; docs/memory.md). The measurement behind the switch: docs/LEVERS.md rows 39, 41, 42.
+**Defaults since 2026-12-20** (the user's decision; docs/LEVERS.md 39, 41, 42): the 8-bit prompt path's gated forms
+(below), `--qsa-key16`, `--copy-wide 128` and `--snap-stride 8192` are on without being asked for (engine.cpp
+`core_options`; `Settings` -1 = the server's default). Key16, wide copy rounds and the snapshot stride are turned off
+with `--no-qsa-key16`, `--copy-wide 0` and `--snap-stride 0` (settings.json `false` / `0`); the plain flags still say
+on. Where `NIBBLER_QSA_KEY16` or `NIBBLER_SNAP_STRIDE` is set and the flag is not given, the variable decides as
+before. The core's own defaults (`CoreOptions`, what the engine's tests open) stay off. What the defaults cost: +0.59
+GiB in the GPU share (wide copy rounds), ~5 % fewer tokens in the same KV pool (Key16), and the automatic snapshot pool
+takes 96 entries instead of 64 when it grows (snap_stride; docs/memory.md). The measurement behind the switch:
+docs/LEVERS.md rows 39, 41, 42.
 
 **`--kv8` on by default since 2026-12-20** (the user's decision; docs/LEVERS.md 40): the conversation cache as 8-bit
 codes (engine `kStageKv8`, gate-passed, tests/gate README "kv8"): the same pool holds 1.86x the tokens, decode is equal
-(32-row round 28.43 against 28.30-28.92 ms), and `--prompt-a16` acts. `--no-kv8` (settings.json `"kv8": false`,
+(32-row round 28.43 against 28.30-28.92 ms), and the 16-bit prompt attention acts. `--no-kv8` (settings.json `"kv8": false`,
 `tools\start-nibbler.ps1 -NoKv8`) keeps the 16-bit cache; `NIBBLER_KV8=0/1` decides where neither flag is given.
 `engine::kServeKv8` stays false, so nibbler-run and the engine's tests keep their forms.
 
 **The call guard stays on by default** (the user's decision, 2026-12-20; "Call guard" below, `NIBBLER_CALL_GUARD=0`
 off).
 
-`--prompt-r16` (2026-12-16; default on since 2026-12-20, `--no-prompt-r16` off): long prompts' chunks (the K8
-chunks: reads of 4,096 tokens and more) keep the hyper-connection streams in BF16 (engine `prompt_r16`, src/engine
-README "BF16 streams in K8 prompt chunks"): reads +4.9-5.2 %, the gate in the prompt form passes.
-`tools\start-nibbler.ps1 -NoPromptR16`, installed settings.json `"promptR16": false`.
+**The 8-bit prompt path's gated forms** are always on (their server switches `--prompt-r16`, `--prompt-hc2`,
+`--prompt-gdnc`, `--prompt-k4x2`, `--prompt-a16` and the `--no-` forms were removed 2026-12-22; each passed the quality
+gate in the prompt form and makes long reads faster). They act on the K8 chunks, reads of `--prompt-k8-min` tokens
+(4,096) and more, and need dense_w4 (`--no-w4` turns the path off):
 
-`--prompt-gdnc` (2026-12-16; default on since 2026-12-20, `--no-prompt-gdnc` off): long prompts' chunks run the GDN
-scan in chunked form on tensor cores (engine `prompt_gdnc`, src/engine README "GDN scan in chunked form"): reads
-+3.6-5.1 %; `tools\start-nibbler.ps1 -NoPromptGdnc`, installed settings.json `"promptGdnc": false`.
+- BF16 streams (engine `prompt_r16`, 2026-12-16, src/engine README "BF16 streams in K8 prompt chunks"): the
+  hyper-connection streams in BF16, reads +4.9-5.2 %.
+- The chunked GDN scan on tensor cores (engine `prompt_gdnc`, 2026-12-16, src/engine README "GDN scan in chunked
+  form"): reads +3.6-5.1 %.
+- The faster hyper-connection kernels (engine `prompt_hc2`, 2026-12-18, src/engine README "Faster hyper-connection
+  kernels in K8 prompt chunks"): with the BF16 streams, reads +3.9-4.6 % at 8K-16K, the numbers change in the last bits.
+- Two 4-bit terms per routed expert input (engine `prompt_k4x2`, 2026-12-17, src/kern/moe README "k4x2"): closer to
+  16-bit than 8-bit inputs, reads ~4-5 % faster.
+- With kv8, attention with q and P at 16 bits (engine `prompt_a16`, 2026-12-16, src/engine README "Prompt attention at
+  16 bits"): ~1.4 % at 32K; without kv8 it does nothing (the start report says so).
 
-`--prompt-hc2` (2026-12-18; default on since 2026-12-20, `--no-prompt-hc2` off): with `--prompt-r16`, the
-hyper-connection reads of those chunks run the faster kernels (engine `prompt_hc2`, src/engine README "Faster
-hyper-connection kernels in K8 prompt chunks"): reads +3.9-4.6 % at 8K-16K, the numbers change in the last bits (the
-gate in the prompt form passes); `tools\start-nibbler.ps1 -NoPromptHc2`, installed settings.json `"promptHc2": false`.
-Without `--prompt-r16` it does nothing (the start report says so).
-
-`--prompt-a16` (2026-12-16; default on since 2026-12-20, `--no-prompt-a16` off): with `--kv8`, long prompts' chunks
-attend with q and P at 16 bits (engine `prompt_a16`, src/engine README "Prompt attention at 16 bits"): ~1.4 % at 32K;
-without `--kv8` it does nothing (the start report says so). `tools\start-nibbler.ps1 -NoPromptA16`, installed
-settings.json `"promptA16": false`.
+For tests and the quality gate, `NIBBLER_PROMPT_R16`, `_HC2`, `_GDNC`, `_K4X2` and `_A16` (0 / 1) still decide a form
+when set, as in the engine's tests and nibbler-run; `NIBBLER_PROMPT_K8=0` (the Nibbler app's "8-bit prompt path"
+switch) turns the whole path off. settings.json keys of the removed switches (`promptR16`, `promptHc2`, `promptGdnc`,
+`promptK4x2`, `promptA16`) are ignored by the start scripts.
 
 `--copy-wide N` (2026-12-17; default 128 since 2026-12-20, 0 off): after a confirmed copy from the prompt, a round of
 one request may verify up to N rows (64, 128; engine `wide`, src/engine README "Wide copy rounds", "Wide round
 policy"): rewrites and edits +8-61 %, other writing unchanged, greedy output the same; +0.59 GiB of the GPU share.
-`tools\start-nibbler.ps1 -CopyWide 0`, installed settings.json `"copyWide": 0`; without the flag `NIBBLER_COPY_WIDE`
-still sets it.
+`tools\start-nibbler.ps1 -CopyWide 0`, installed settings.json `"copyWide": 0`.
 
 `--prompt-k8-min N` (2026-12-16, for tests): prompts (a request's uncached rest) of N tokens and more read on the
 8-bit path; shorter ones on the 4-bit path, the decode windows' bits (engine `prompt_k8_min`, src/engine README). The
 default stays 4,096 for now. On 2026-12-10 the drafter kept 4.5 % fewer tokens per round after 8-bit short reads. On
 2026-12-16 (readgap15, 16K chunks, R16, GDNC, kv8; the 15 writing tests twice each, A B B A) 0 read their ~1K-token
 prompts 13-21 % faster, kept 2-3 % fewer tokens per round and wrote as fast: +4.4 % on the average of the tests, -0.4 %
-over all tokens and time. 1K-3K reads alone ran 9-11 % faster. `--prompt-r16` and `--prompt-gdnc` act on the 8-bit
-reads, so they follow N. `tools\start-nibbler.ps1 -PromptK8Min 0`, installed settings.json `"promptK8Min": 0`; without
+over all tokens and time. 1K-3K reads alone ran 9-11 % faster. The gated prompt forms act on the 8-bit reads, so they
+follow N. `tools\start-nibbler.ps1 -PromptK8Min 0`, installed settings.json `"promptK8Min": 0`; without
 the flag `NIBBLER_PROMPT_K8_MIN` still sets it.
 
 `--snap-stride N` (2026-12-17; default 8192 since 2026-12-20, 0 off): long prompt reads also keep a snapshot every N
@@ -349,7 +527,7 @@ document's end instead of reading it again (engine `BatchConfig::snap_stride`, s
 long reads"). Measured on a 104K-token document: a new question 15.5 s -> 0.9 s, every further one 0.03 s; the
 continued conversation was already fast (49 ms) and stays so. Reads give the same tokens with the option on and
 off; a read resumed from one of these snapshots rounds like any cache hit (with the 8-bit prompt path a short rest is
-read on the 4-bit path; with `--prompt-gdnc` the fork cut changes the chunking), src/engine README. No extra GPU memory (snapshot entries come from the
+read on the 4-bit path; with the chunked GDN scan the fork cut changes the chunking), src/engine README. No extra GPU memory (snapshot entries come from the
 existing pool; a conversation keeps at most 4; the automatic pool takes half as many entries again, docs/memory.md).
 `tools\start-nibbler.ps1 -SnapStride 0`, installed settings.json `"snapStride": 0`; without the flag
 `NIBBLER_SNAP_STRIDE` still sets it.
@@ -359,8 +537,18 @@ parts until N ms have passed before the next decode round (engine `BatchConfig::
 "Many readers behind writers"); 0 is one chunk part (2 layers of an 8,192-row chunk) per round. Larger values bring
 the first token of long prompts queued behind writers sooner and give the writers fewer rounds meanwhile; the same
 tokens either way. For many agents with long contexts (docs/linux.md "Many agents, long contexts").
-`tools\start-nibbler.ps1 -PromptSliceMs 600`, installed settings.json `"promptSliceMs": 600`; without the flag
-`NIBBLER_PROMPT_SLICE_MS` still sets it. The start log says `engine: prompt_slice_ms N` when it is on.
+`tools\start-nibbler.ps1 -PromptSliceMs 600`, installed settings.json `"promptSliceMs": 600`. The start log says
+`engine: prompt_slice_ms N` when it is on.
+
+`--agent-slice-ms N` (2026-12-23, docs/LEVERS.md lever 22; 0, off, the default; `--agent-slice-ms 600` turns it on,
+recommended for machines that serve coding agents): the same slice,
+but only while no writing request is watched (above, "Watched requests"): agents' reads beside agents' answers get
+up to N ms between two decode rounds, and a chat's stream never waits for more than one chunk part (engine
+`BatchConfig::agent_slice_ms`, src/engine README "The automatic slice"). `--prompt-slice-ms` still applies beside
+every writer; the larger of the two acts while no writer is watched. The same tokens either way. Off by default, as
+every new speed option: an agent's stream a person watches pauses for up to N ms beside another long read (0.7 s
+with 600). `tools\start-nibbler.ps1 -AgentSliceMs 600`, settings.json `"agentSliceMs": 600`
+(installer/linux/start-nibbler.sh too). The start log says `engine: agent_slice_ms N` when it acts.
 
 `/metrics` `engine.cache` (2026-12-20): the conversation cache's counters (engine_api.h `CacheStatus`, from
 `ConvCache::stats()`): `conversations`, `idle`, `lookups` (requests matched), `hits` (those that resumed),
@@ -403,7 +591,7 @@ clear re-read 2.7-5.1K tokens, 300-900 of them only because the restart snapshot
 src/engine README "Host tier"): conversations the GPU pool evicts keep their KV pages and snapshots in N GiB of pinned
 Windows RAM (taken at start) and are copied back when a later request continues them, instead of the whole prompt
 being read again; the same tokens. `tools\start-nibbler.ps1 -HostCacheGib N`, installed settings.json
-`"hostCacheGib": N`; without the flag `NIBBLER_HOST_CACHE_GIB` still sets it.
+`"hostCacheGib": N`.
 
 `--qsa-key16` (2026-12-17; default on since 2026-12-20, `--no-qsa-key16` off): decode windows pick the attended groups of the 10 full-attention layers from
 an f16 copy of the QSA index keys, with exact rescoring of the uncertain ones: the same groups and tokens bit for bit,
@@ -420,7 +608,7 @@ when it is set to 48 GB. The block grows by 20.26 GiB, the pinned memory shrinks
 speed (A B B A on this laptop). A start refused for want of pinned room says when it would fit with it.
 The first start on a 64 GB laptop (0.4.5, issue #4) failed at the CUDA graphs; fixed 2026-12-20 (src/engine README
 "The CUDA graphs", docs/memory.md) and tested here with the share held at 48 GB (`NIBBLER_DEV_SHARE_FREE_GIB`).
-`tools\start-nibbler.ps1 -TablesGpu`, settings.json `"tablesGpu": true`; without the flag `NIBBLER_TABLES_GPU=1`.
+`tools\start-nibbler.ps1 -TablesGpu`, settings.json `"tablesGpu": true`.
 
 `--ngram-ssd` (2026-12-21, default off; pull request #15): the 19.07 GiB n-gram table stays in the checkpoint files,
 and each window's and prompt chunk's rows are read through a page cache of plain RAM (`--ngram-cache-mib N`, 64..65536,
@@ -429,43 +617,41 @@ default 1024). Without `--tables-gpu` it frees 19 GiB of pinned Windows RAM; wit
 15 % slower (src/engine README "N-gram table on the SSD"). `/metrics` `engine.ngram_ssd`: pages, hits, ssd_reads,
 stage_us. `tools\start-nibbler.ps1 -NgramSsd [-NgramCacheMib N]`, settings.json `"ngramSsd": true`, `"ngramCacheMib"`.
 
-**Kernel forms of 2026-12-21, with switches back** (branch pr-offswitch): five kernel paths of that day are on by
-default and give the bits of the forms before them (docs/LEVERS.md 23, 26, 28, 31, 32). Until then only an environment
-variable could turn one off, which neither the Nibbler app nor settings.json can set. If one misbehaves on a machine,
-these turn it off:
+**Kernel forms of 2026-12-21, with switches back** (branch pr-offswitch): kernel paths of that day are on by default
+and give the bits of the forms before them (docs/LEVERS.md 23, 26, 32). Until then only an environment variable could
+turn one off, which neither the Nibbler app nor settings.json can set. If one misbehaves on a machine, these turn it off:
 
 | option (settings.json) | goes back to | variable (the option wins) | the form's gain |
 |---|---|---|---|
-| `--no-k8-tma` (`"k8Tma": false`) | the K8 prompt tiles before the TMA-fed shape 6 (`kern::prod8g_tma_select`, `CoreOptions::k8_tma`) | `NIBBLER_K8_TMA=0` | reads +1 % |
+| `--no-k8-tma` (`"k8Tma": false`) | the K8 prompt tiles before the TMA-fed shape 6 (`kern::prod8g_tma_select`, `CoreOptions::k8_tma`) | - | reads +1 % |
 | `--no-qfuse` (`"qfuse": false`) | the quantization passes in front of out_proj / o_proj (`CoreOptions::prompt_qfuse`) | `NIBBLER_QFUSE=0` | reads +1.8-2.1 % |
-| `--hc2-level 2` (`"hc2Level": 2`) | hc2 level 2, the kernels before the tensor copies (`CoreOptions::prompt_hc2` = 2) | `NIBBLER_PROMPT_HC2=2` | reads +1.7-3.4 % |
-| `--sel8 v1` (`"sel8": "v1"`) | prompt_sel8 v1 (`qsa::set_sel8_form`, `CoreOptions::sel8`) | `NIBBLER_SEL8=v1` | 32K reads +1.7-2.8 % |
-| `--no-pick-parts` (`"pickParts": false`) | pick in one CTA per row in decode windows (`qsa::set_pick_parts(0)`, `CoreOptions::pick_parts`) | `NIBBLER_PICK_PARTS=0` | attention x 0.93-0.98 past 256K |
+| `--no-pick-parts` (`"pickParts": false`) | pick in one CTA per row in decode windows (`qsa::set_pick_parts(0)`, `CoreOptions::pick_parts`) | - | attention x 0.93-0.98 past 256K |
 
-The plain forms (`--k8-tma`, `--qfuse`, `--hc2-level 3`, `--sel8 v3`, `--pick-parts`) are on, also over a variable.
-`--hc2-level` sets the level prompt_hc2 runs at. It does nothing with `--no-prompt-hc2`. The three kernel setters are
+The plain forms (`--k8-tma`, `--qfuse`, `--pick-parts`) are on, also over a variable. The kernel setters are
 process-wide, and `Core::open` applies them before it captures any graph. The start report's line `kernel forms: K8
-prompt tiles on TMA on, prompt_qfuse on, hc2 level 3, prompt_sel8 v3, pick partitions on` shows what runs.
-`tools\start-nibbler.ps1` takes `-NoK8Tma -NoQfuse -Hc2Level 2 -Sel8 v1 -NoPickParts` (and the plain forms), and
-installer/linux/start-nibbler.sh passes the keys. Lever 3 and lever 6 rewrote kernels in place and have no switch.
+prompt tiles on TMA on, prompt_qfuse on, pick partitions on` shows what runs. `tools\start-nibbler.ps1` takes
+`-NoK8Tma -NoQfuse -NoPickParts` (and the plain forms), and installer/linux/start-nibbler.sh passes the keys. Lever 3
+and lever 6 rewrote kernels in place and have no switch. Two more switches of that day, `--hc2-level 2` (hc2 level 2,
+the kernels before the tensor copies of lever 28) and `--sel8 v1` (prompt_sel8 v1, before lever 31), were removed on
+2026-12-22 with the kernels they selected (`NIBBLER_PROMPT_HC2` now takes only 0 and 1, `NIBBLER_SEL8` is gone): hc2
+level 3 and prompt_sel8 v3 are simply what runs.
 
 Tests: `forward_tests prompt switches` opens one engine in the server's prompt set (kv8, r16, hc2, gdnc, a16, k4x2)
 with every form on, then one engine per switch with its form off. Each engine must show its form as asked and read K8
 prompts of 4,096 and 8,192 tokens (in one call, and as 37 + rest) to the same states, the same 6 decode steps and the
-same states after. The run of 2026-12-21 passed all 56 checks, with every read equal to the all-on engine. The server
-itself, started with all five switches, logged `kernel forms: K8 prompt tiles on TMA off, prompt_qfuse off, hc2 level
-2, prompt_sel8 v1, pick partitions off`. `--k8-tma` beat `NIBBLER_K8_TMA=0`, and `NIBBLER_SEL8=v1` still acts
-without an option. Past 256K, pick's partitions are covered by `kern_qsa_tests` (`NIBBLER_AB=parts`); the 8K reads
+same states after. The run of 2026-12-21 (then with five switches) passed all 56 checks, with every read equal to the
+all-on engine; the server itself, started with all five switches, logged every form off.
+Past 256K, pick's partitions are covered by `kern_qsa_tests` (`NIBBLER_AB=parts`); the 8K reads
 here only show the switch in effect. The installers' tests (tests/installer/install_w4_tests.ps1 G,
 tests/installer/linux/install_tests.sh H) cover settings.json and the command line.
 
-**Block verification** (2026-12-22, branch pr-l67; docs/LEVERS.md 67): `--block-verify` (settings.json
-`"blockVerify": true`, `start-nibbler.ps1 -BlockVerify`, off by default, `--no-block-verify`) lets sampled requests
-(temperature > 0, also the default 1.0) check a drafted block as a whole instead of token by token (Sun et al.,
-arXiv 2403.10444): the text keeps exactly the model's distribution and at least as many drafts are kept on
-average. Greedy requests are not touched. It costs no memory. With `--ultra` the sampled lossy acceptance (U2) acts
-on top of it. The start log says `engine: block verification of sampled drafts ...`. Details and measurements:
-src/engine README "Block verification (lever 67)".
+**Block verification** (2026-12-22, branch pr-l67; docs/LEVERS.md 67; always on since the same day's cleanup,
+pr-clean-bv): sampled requests (temperature > 0, also the default 1.0) check a drafted block as a whole instead of
+token by token (Sun et al., arXiv 2403.10444): the text keeps exactly the model's distribution and at least as many
+drafts are kept on average (+0.5 % tokens per round on the App's tests, measured on the served rounds). Greedy
+requests are not touched. It costs no memory. With `--ultra` the sampled lossy acceptance (U2) acts on top of it.
+The option `--block-verify` / `--no-block-verify` and settings.json `blockVerify` are gone. Details and
+measurements: src/engine README "Block verification (lever 67)".
 
 **Copy corpus** (2026-12-22, branch pr-l44; docs/LEVERS.md 12): `--copy-corpus N` (MiB, 1..4096; settings.json
 `"copyCorpusMib": N`, `start-nibbler.ps1 -CopyCorpusMib N`, installer/linux/start-nibbler.sh; off by default,
@@ -486,7 +672,7 @@ tests).
 8-bit block scales are re-coded in place as 5-bit offsets from a base per row, which gives the same tokens with
 3.73 % fewer routed expert bytes per decode round. Decode windows and wide rounds are 0.3-2.2 % faster per MoE
 layer. Long prompt chunks are 1-3 % slower in their routed stage, about 0.2-0.5 % of a long read.
-`--no-sc5` (`NIBBLER_SC5=0`; the option wins over the variable) keeps the scales as loaded. The start log says
+`--no-sc5` keeps the scales as loaded. The start log says
 `expert scales: sc5 codes in 40 of 40 layers, 2013.3 MB -> 1336.5 MB (...)`. The 677 MB saved stay unused in the
 scale region. settings.json `"sc5": false` (`start-nibbler.ps1 -NoSc5`, installer/linux/start-nibbler.sh; `true` and
 `-Sc5` pass `--sc5`) turns it off; the Nibbler app passes `--no-sc5` for `false` where the server's `--help` names it
@@ -514,7 +700,24 @@ no cache: memory and behaviour as before vision, image requests 400. `--image-ma
 2048 x 2048 = 16,384 patch rows, the largest call the tower takes) is the resize limit and sizes the tower's workspace (pixels / 256 patch rows, at least
 4096); `--image-cache-mib` (default 512, 16..65,536). A build without src/vision serves no images and says so.
 `--no-image-fetch`: no downloads; http(s) URLs in image and video parts are refused as before fetching existed, tool
-results stay as sent, and /health says `"image_fetch": false`.
+results stay as sent, and /health says `"image_fetch": false`. `--image-fetch-private`: URLs may lead to any
+address. Without it the fetcher takes public addresses only (fetch_guard.h): loopback, private, shared (100.64/10),
+link-local, unique-local, multicast, the IANA special-purpose ranges and the IPv6 forms that carry such an IPv4
+address are refused, also by way of a name or a redirect, and so are this machine's own interface addresses, the
+on-link networks of its interfaces, the routes it sends without a gateway (prefixes of /8 or longer for IPv4, /32
+for IPv6) and the /64 around each of its IPv6 addresses; while the system gives no list of them (re-read every 5 s,
+a failed read not kept), every URL is refused and the log says why. An internal network with global addresses
+behind a router is not recognised. Hosts are checked in the ASCII form the request carries (international names converted; on Windows
+IPv4 in dotted decimal and other spellings refused, on Linux libcurl rewrites them to dotted decimal first). The
+client gets one sentence ("... does not lead to a public address; --image-fetch-private allows it"); the kind and
+the address go to the log. A refusal for a lookup that timed out or found the lookup limit full (32 at once) is not
+kept in the failure cache. On Windows WinHTTP is kept from fetching a certificate's AIA URLs (they would bypass the
+check; a site without its intermediate certificate fails unless Windows has it, as on Linux). Through a proxy a name
+must resolve here, every address public, and the proxy is given the checked address (plain http in the request line;
+https on Linux as the CONNECT or SOCKS target); on Windows an https request through a proxy names the host, so the
+proxy must refuse private destinations itself (so must a proxy with split-horizon DNS, and a local agent proxy on
+127.0.0.1 that opens a company network). The start line says what happens to picture URLs: refused, fetched from any
+address, or fetched from public addresses.
 
 Model files (src/model/paths.h): `--models <root>` names a models folder that holds `qwen4-nvfp4\` (the checkpoint:
 `config.json`, `tiktoken.model`, `tokenizer_config.json`, the shards `model-0000N-of-00004.safetensors`), `dflash2\`
@@ -522,7 +725,7 @@ Model files (src/model/paths.h): `--models <root>` names a models folder that ho
 because the loader reads every `*.safetensors` of a folder). Without `--models`: `<exe dir>\..\models` when that
 folder exists (the installed layout `<dir>\bin\nibbler.exe` + `<dir>\models\`), else this machine's development
 folders under `<models>`. `--model-dir`, `--drafter-dir` and `--w4-file` override single paths;
-`NIBBLER_W4_FILE` / `NIBBLER_W4_SHA256` in the environment still override the side file and its hash. The first
+`NIBBLER_W4_SHA256` in the environment still overrides the side file's hash. The first
 output line says where the files came from (`nibbler: model files: ...`). Before anything else starts, the files the
 run needs are checked (the fake engine: the tokenizer's two; the real engine: the checkpoint's and the drafter's); a
 missing one stops the start with exit code 1 and a plain message on stderr: the file, the folder it was expected in,
@@ -535,8 +738,8 @@ start log says `dense_w4: off (--no-w4): the dense matrices stay K8 / BF16, the 
 missing file's `WARNING: dense_w4 is OFF`, and nothing goes to stderr. The engine then runs as without a valid file:
 the dense matrices in K8 / BF16 from the checkpoint (with the file, writing was 13-20 % faster: src/kern/prod README
 "W4 defaults", 2026-12-09, one request 154.5 -> 186.0 tok/s, four 350 -> 394), and since the 8-bit prompt path
-(`prompt_k8`) needs dense_w4, `--prompt-r16`, `--prompt-hc2`, `--prompt-gdnc`, `--prompt-k4x2` and `--prompt-a16` have
-nothing to act on. `--no-w4` wins over `--w4-file` (the start log then names no side file) and over `NIBBLER_W4_FILE`.
+(`prompt_k8`) needs dense_w4, its gated forms have nothing to act on. `--no-w4` wins over `--w4-file` (the start log
+then names no side file).
 `--plan` takes it into account (its `plan.w4` says whether dense_w4 would be on; docs/memory.md). settings.json
 `"w4": false` (the Nibbler app's setup, `installer\install.ps1 -NoW4`, `install.sh --no-w4`) makes
 `tools\start-nibbler.ps1` (`-NoW4`) and `installer/linux/start-nibbler.sh` pass it, without `--w4-file`.
@@ -666,8 +869,83 @@ request is done, and `seen()` gives the last 64 submissions (prompt length, pads
 `cache_salt`, `cache_prompt`, `prediction`). Its prefix cache honours `cache_salt` as the real one does (only
 conversations with the same salt), and `cache_prompt` false (no match, nothing kept). Its `Finish::prediction_accepted`
 is the prefix of its reply that equals `RequestSpec::prediction`.
+`fake:say=TEXT` makes TEXT (to the end of its message) the answer, then the end token (structured output's tests).
+It honours `RequestSpec::grammar`: from the grammar's start (now; after_think: once `</think>` and ThinkControl's
+`after` are written; on_trigger: after each trigger until the State is done) every id walks the State: the planned id
+when the State accepts it, else the end token when allowed, else the first allowed id (from the list or the bitmask);
+a State that allows nothing ends the request with an engine error. `seen()` records `grammar`, `grammar_start`,
+`grammar_trigger`, `grammar_refused` (planned ids the grammar did not allow) and `grammar_done`. It honours
+`RequestSpec::one_call` as the real engine does (outside the thinking the first `</tool_call>` written ends the
+request and stays in its cached conversation; without ThinkControl only for a prompt that does not think), and
+`seen()` records `one_call` and `written` (the ids the request wrote, delivered or not). `FakeOptions::ignore_grammar`
+and `ignore_one_call` make it ignore either, so a test can tell the grammar's limit, the engine's stop and the
+server's cut apart. `fake:thinkcall=NAME`: the thinking holds a complete call to NAME on lines of its own. A `+` in
+`fake:callname=NAME` is a space (`look+first`: a name that is no function name). A prompt whose turn already holds
+the start of the calls it would write (the server's pass after a one-call stop at a text call) gets their rest.
 
-## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard|vision|fetch|modelview|salt|nocache|prediction|divergence|toolmask]`, 24 s)
+## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard|vision|fetch|modelview|salt|nocache|prediction|divergence|toolmask|structured|fetchguard|toolrules|watched]`, 25 to 35 s)
+
+- toolrules (`tool_rules_tests.cpp`, 2026-12-23, 243 checks, 0.9 s): how many calls (the FakeEngine writes three
+  with `fake:calls=3`): chat auto, `parallel_tool_calls` true and false, required (three tools; one tool, whose name
+  the server's opening writes), named, each thinking off and on, plain and streamed, by the server's passes and by
+  the engine's ThinkControl; Messages auto / any with and without `disable_parallel_tool_use` and a named tool;
+  Responses auto and required with `parallel_tool_calls` true and false (echoed); strict tools auto, required, named
+  (the grammar's count), and strict named with one tool, thinking off and on, the grammar's `max_calls` alone (the
+  fake ignores `one_call`; the grammar refuses the second call) and the server's cut alone (the fake ignores the
+  grammar and `one_call`); a call inside the thinking of a named choice (`fake:thinkcall`) stays thinking and the
+  reply's call is the named one, both thinking paths, plain and streamed; after a one-call reply (auto with
+  `parallel_tool_calls` false, named, required and not parallel; both thinking paths) the next turn, the first
+  exchange as the template writes it plus a tool result, finds no divergence in the fake's cache and the whole first
+  exchange cached; a cut stops the engine at once (4 ids every 6 ms, the fake ignoring `one_call`: at most the rest of
+  the batch written past the cut, best of three); non-boolean values 400 in all three families. A call to an unoffered tool
+  (`fake:callname=terminal`) in all three families, thinking off and on, plain and streamed: a call by default, the
+  text with `--unknown-calls-as-text`; without tools and with `tool_choice` none the text either way, and a scripted
+  call whose name is the model's thinking the text with tools offered too. One call wanted, a text call
+  (`--unknown-calls-as-text` with `fake:callname=terminal`, and `fake:callname=look+first`) then a real call
+  (`fake:calls=2`): all three families thinking off, chat with ThinkControl thinking off and on, plain and streamed:
+  the content is the text call and its "\n", the call is the real one, two passes with `one_call` each; with
+  `max_tokens` ending at the text call's `</tool_call>` one pass and `length`. The Messages writer without streaming
+  fed calls whose arguments are a bare value, broken JSON, an object then a bare value, an object, and a call the cap
+  cut off: text blocks with the model's text, `end_turn` without a `tool_use` block left.
+- routes (`sections.cpp` `test_routes`) also: a one-token answer has no rate (`decode_tok_s` null, the answer's and
+  the streamed pieces' `predicted_per_second` and `predicted_per_token_ms` 0, a longer answer's rate kept);
+  `/v1/status` idle (its keys in order, the version, 8 slots, the context, the three dialects, `activity.requests`
+  equal to /metrics' finished requests, in flight 0), a request refused with 400 not counted, `/status` 404; one slot
+  and two slow requests: running 1, queued 1, in flight 2 as `/slots` and /metrics' `engine.queued` say, the count
+  never lower, running 0, queued 0 and in flight 0 right after both answers, /metrics catching up to 2; a 2 MB prompt
+  being prepared (then refused): queued 1, in flight 1, never in requests (held there by `ServerConfig::preparing`
+  until the test has seen it: its 25 ms of tokenizing were shorter than one status read while a Linux build filled
+  the machine, 2026-12-23); a streamed answer's live rate 0 in its
+  first batch, then about the engine's; a client gone mid-stream: back to 0 / 0 / 0; a request whose picture is
+  still being fetched: queued 1, in flight 1, not counted once refused; 401 without the key, 200 with it; with the
+  request's thread held 300 ms right after its answer went out (`ServerConfig::answer_sent`), the client holding the
+  answer finds running, queued and in flight 0. /metrics is polled until its totals arrive (a request's line is added
+  just after its answer went out).
+- stream (`sections.cpp` `test_stream`) also: a named call streamed with `return_progress` has its call's start after
+  the last progress chunk (the forced opening is read with the engine's first ids) and the role chunk first.
+- cancel (`sections.cpp` `test_cancel`) also: an exception on the request's thread while the engine still writes (the
+  `ServerConfig::ids_taken` hook throws after the first batch): HTTP 500, the engine cancelled the request before the
+  answer went out (`~Generation` cancels and waits for the end before the Job is freed), in flight 0 after it, and the
+  next request answered.
+
+- structured (`structured_tests.cpp`, 2026-12-22, lever 45, 167 checks): src/grammar's three parts answer; the format
+  fields (17 shapes and refusals of `response_format`; `text.format` and `output_config.format` / `output_format`
+  through the dialects; strict tools and their paths, `tools[2].tools[0]` in a namespace, `disable_parallel_tool_use`);
+  15 plans (shape, start, trigger, tools, call counts) and the server's own rules heading 4 grammar texts; the Program
+  cache with toy Programs (hits, LRU order, the count and byte bounds, a Program larger than the bound, an evicted
+  Program alive where held, `get` compiling once, a refusal counted once and given again without a compile); grammar
+  keys (equal for the same tools in another request; a schema, the tools' order, strict and the call count change
+  them; an answer's key without the tools, a calls key without the format) and the text cache (hits, LRU order, the
+  count and byte bounds, too large or an empty key handed back, a key kept twice), writing a tool set with
+  length-limited strings against its key and lookup (7.9 ms against 2 us); the FakeEngine walking toy grammars (start
+  now through the list and the bitmask, after_think by the server and after ThinkControl's wrap-up and `after`,
+  on_trigger on its own `<tool_call>`, the end-token and first-allowed fallbacks, a grammar that allows nothing); 11
+  refusals over HTTP with their params, none reaching the engine; requests without a format or strict tool carry no
+  grammar, and those that need one reach the engine with it. End to end with src/grammar's writers and compiler (by
+  the server and by the engine: json_object and json_schema, plain and streamed, thinking, the budget's wrap-up, a
+  refused answer cut by the cap, Responses and Messages, the same format again finding its text and its Program,
+  invalid schemas naming their field; strict tools auto, required, named, not parallel, thinking, Messages any,
+  Responses required, a format with tools as answer and as call, a strict tool's invalid schema).
 
 - toolmask (`dialect_tests.cpp` `test_toolmask`, 2026-12-22, 32 checks): two tools nobody would pick
   (`zq_lookup_city_weather`, `xx_fetch`) and a fake that wants `read_file` (`fake:callname=read_file`). Chat
@@ -687,6 +965,11 @@ is the prefix of its reply that equals `RequestSpec::prediction`.
   `""` and `null` are no salt, three random salts all read cold; Messages and Responses carry the salt (cold, then a
   hit), completions hands it to the engine; a number is refused (400). On the real engine: `engine_salt_tests`
   (tests/engine) and `doc_cache_real.py` (below).
+- watched (`dialect_tests.cpp` `test_watched`, 2026-12-23, lever 22, 22 checks): `RequestSpec::watched` as the
+  FakeEngine saw it (`seen().watched`): a chat stream without tools yes; no stream, a stream with tools (also with
+  tool_choice none), tools without a stream no; service_tier flex no, priority yes (also with tools), auto and
+  default the rule, a number the rule; Messages, Responses and completions (stream or not, tools or not, the tiers);
+  both passes of a request whose thinking the server ends itself carry it.
 - prediction (`dialect_tests.cpp` `test_prediction`, 2026-12-20, 15 checks): no prediction gives no
   `completion_tokens_details`. The string form and the text-part form reach the engine as the plain-text tokens
   (parts joined), with the same reply; the usage counts add up to the prediction's length (the FakeEngine accepts the
@@ -704,8 +987,11 @@ is the prefix of its reply that equals `RequestSpec::prediction`.
   chunk kinds, monitor records and llmtop's message split. 2102 checks.
 - routes, errors (32 refusals, none reaching the engine, median 0.3 ms), stream (progress, keep-alive, stop
   strings, caps, thinking, calls, forced call, logprobs, errors mid-stream, raw), cancel (6 disconnects: slot free
-  after median 12 ms, slowest 20 ms with 20 ms rounds; queued and plain; shutdown), parallel (12 streams on 4 slots;
-  400 status reads during a 32K-token read: median 0.3 ms, p99 0.8 ms), curl.exe (HTTP/1.1 and 1.0 streams, plain,
+  after median 12 ms, slowest 20 ms with 20 ms rounds; each within 250 ms, since a trial took 55 ms while a build
+  ran; queued and plain; shutdown), parallel (12 streams on 4 slots; 400 status reads during a 32K-token read: median
+  0.3 ms, p99 0.8 ms; the median within 100 ms: a status read that waits for the engine takes hundreds of ms, a busy
+  machine does not, 33 ms here while a Linux build filled every core, 8.8 ms in the Mistral fork during a CUDA
+  build), curl.exe (HTTP/1.1 and 1.0 streams, plain,
   2 MB body with `Expect: 100-continue`, aborted stream).
 - dialects: the 27 goldens rewritten as Messages and Responses requests, plain and streamed (108 requests): the
   scripts match only identical prompt ids, so each must encode to Basalt's prompt; content, reasoning, calls, stop
@@ -742,19 +1028,43 @@ is the prefix of its reply that equals `RequestSpec::prediction`.
   with `--image-max-pixels` 262,144: the 1000 x 700 PNG resized to 13 x 19, LRU evictions, a resend after eviction
   running the tower again, 503 while a running request holds the rows and 200 after it ends, 400 for rows beyond the cache.
 - fetch (fetch_tests.cpp; a picture server of the test's own on a loopback port and one that accepts and never
-  answers, nothing on the internet; 55 checks, about 12 s, most of it the two time limits): the tool-result rewrite on
+  answers, nothing on the internet; 62 checks, about 12 s, most of it the two time limits): the tool-result rewrite on
   Cline's shapes (the AI SDK's JSON text with `\n`, `\u0000` and U+FFFD, the plain text, a picture and an HTML page in
   one message in both forms, SVG / ftp / pages / no Content-Type left alone, a failed fetch's note, a whole request
   with numbering per message and the other messages untouched, the same bytes twice, `root` itself when nothing
   changes); the fetcher (a second get from the cache, LRU eviction, a 404 given again without a download and tried again
   after its shortened 400 ms, two failures kept and the oldest dropped, a redirect, 21 MiB with and
-  without a length, ftp, a silent server ending after about 4 s for a 1.5 s limit, a drip ending at the 2.5 s total,
+  without a length (the chunked one by a fetcher with long limits: the size limit is checked, not the time, which
+  ran past 8 s once while a Linux build filled the machine), ftp, a silent server ending after about 4 s for a 1.5 s limit (WinHTTP's coarse timer: the
+  process's first such wait 1.8-6.0 s, over 5.5 s in seven of fourteen full runs, every later one 4.0 s; so under 5.5 s
+  at best of up to three tries; Linux 1.5 s), a drip ending at the 2.5 s total,
   six threads on one URL); through the server: an http `image_url` (70 pads, the photo's key, no second download), an
   Anthropic url source, five refusals (404, too large, not a picture, ftp, silent) none reaching the engine; a Cline
   tool result with the photo and a page (70 pads, the resend the same prompt without a download, /apply-template:
   head lines, note, page as sent, then the picture inside the tool turn), the plain form, a `tool_result` block over
-  /v1/messages, a 404 picture (answered, the note, no pads), an SVG left as text; /metrics counters; and
-  `--no-image-fetch` (the URL refused, /health `image_fetch` false, the tool result as sent, nothing downloaded).
+  /v1/messages, a 404 picture (answered, the note, no pads), an SVG left as text; /metrics counters;
+  `--no-image-fetch` (the URL refused, /health `image_fetch` false, the tool result as sent, nothing downloaded);
+  and without `--image-fetch-private` (the loopback URL refused with the guard's sentence before the engine, the
+  tool result answered with the note, nothing downloaded). The rest of the section runs with `allow_private`.
+- fetchguard (fetch_guard_tests.cpp, the same file in the Mistral 5 Nano fork; 337 checks on Windows, 348 on Linux,
+  about 2 s): the address classifier on IPv4, IPv6 and every IPv6 form that carries an IPv4 address (mapped, translated,
+  compatible, NAT64, 6to4; Teredo refused whole), this machine's own networks (interface addresses, on-link prefixes,
+  the /64 around an IPv6 address, routes without a gateway; the system's list, one given in its place, and none, which
+  refuses every address) and the list's cache (a failed read not kept, a stale list dropped), international names in
+  their ASCII form, pin texts, IPv4-mapped proxy addresses, lookups, the guard's one sentence to the client and the
+  address and its kind to the log, `proxy_for` against libcurl's rules, `resolve_redirect` against RFC 3986; then the
+  fetcher with two picture servers of its own (127.0.0.1 as a private address, 127.0.0.2 taken as public by a test hook)
+  and a recorder that plays proxy: twelve spellings of a private host refused with no request reaching the server, a
+  name and an international name pinned to the checked address, https to a name sent to its checked address with the
+  name as SNI, five redirects from the public server to private places refused on their hop, a connection to another
+  address than the checked one refused (Windows after the one request, Linux at connect), this machine's addresses
+  refused, `allow_private` fetching both, no network list refusing a public host; a TLS server (aia_tls_server.py, needs
+  `python` / `python3` on the PATH or NIBBLER_PYTHON) whose certificate names issuer, OCSP and CRL URLs on the private
+  picture server, which must get no request, by name and with `allow_private`; a lookup cut at its time limit, the limit
+  of 32 lookups at once, and refusals from either not kept in the failure cache (an ordinary refusal kept); through a
+  proxy unresolved and slow names refused, plain http asked for the checked address, https by its CONNECT target on
+  Linux (by name on Windows); and on Linux `http_proxy` / `no_proxy`, a direct hop redirecting to a proxied one, and
+  SOCKS 4, 4a, 5 and 5h.
 - `vision_real.py nibbler.exe --model-dir ... --drafter-dir ... --w4-file ...` (GPU, through tools\gpu.ps1 with
   `-Is -TimeoutSec 240`): the real tower and engine on port 8099: /props, a drawn picture (a red circle left of a
   blue square, 640 x 400 PNG as a data: URL) whose answer must name both, and the resend a cache hit. 2026-12-11
@@ -776,7 +1086,8 @@ is the prefix of its reply that equals `RequestSpec::prediction`.
   `cold=N`: only N cold reads (a fresh salt each), for A B B A runs of a read option.
 
 - `toolmask_real.py nibbler.exe default|bv [model dir]` (2026-12-22; GPU, through tools\gpu.ps1 with `-Is`, port
-  8094, started and stopped by the script; `bv` adds `--block-verify --ultra` and `NIBBLER_THINK_CONTROL=0`): forced
+  8094, started and stopped by the script; `bv` adds `--ultra` (until 2026-12-22 also `--block-verify`, now always
+  on) and `NIBBLER_THINK_CONTROL=0`): forced
   calls on the REAL model with two tools it would not pick (`zq_lookup_city_weather`, `xx_fetch`) in a conversation
   that called `read_file` (not offered) before and asks for it again. 2026-12-22, NVIDIA's checkpoint, both modes
   PASS (21 checks each, 20-25 s of requests after a 10 s start): chat required at T = 0 and T = 1 (4 seeds) thinking
@@ -789,10 +1100,23 @@ is the prefix of its reply that equals `RequestSpec::prediction`.
   the name's rows `=`, `xx`, `_fetch` list 3, 3 and 4 alternatives (the masked distribution), each on the way to an
   offered name; the `>` row lists 20.
 
+- `structured_real.py nibbler.exe default|bv [model dir]` (2026-12-22, lever 45; GPU, through tools\gpu.ps1 with
+  `-Is`, port 8093, started and stopped by the script, which refuses a port that already answers; `bv` as above):
+  structured output on the REAL model, every reply checked by the script's own small JSON-schema checker (no
+  jsonschema package here): json_object; json_schema weather (enum), nested (an array of 2 to 4 objects, const,
+  email), anyOf with a nullable field, recursive `$defs`, array bounds, formats (date, date-time, uuid, ipv4), not
+  strict; json_object on /v1/completions; thinking high, with a budget of 64 (the wrap-up, then the grammar),
+  streamed; the cap cutting the JSON (`length`); T = 1 (4 seeds) and enums at T = 3 (6 seeds); strict tools required,
+  not parallel, named, auto, with thinking, streamed, at T = 1; a format with tools (answer or call); Responses
+  `text.format` and a strict required tool; Messages `output_config.format`, `output_format`, a strict tool with
+  `any`, with thinking and streamed; an invalid schema (400, its path). Prints `/metrics` `engine.grammar` and the
+  server's grammar log lines (stderr kept in the temp folder). Not run yet: it needs the engine's masking (src/engine)
+  merged.
+
 ## Known limits
 
-- Not implemented: grammar (`response_format` / `text.format` JSON, custom tools with a grammar get it only as
-  description text; a forced call's name is held to the offered names, its arguments are not), `logit_bias`, local files and file ids as images, logprobs on Messages and Responses, `OPTIONS` (CORS preflight), Anthropic
+- Not implemented: custom tools' grammars (they get it only as description text), checking a structured reply after
+  the fact (the grammar is the check), `logit_bias`, local files and file ids as images, logprobs on Messages and Responses, `OPTIONS` (CORS preflight), Anthropic
   `signature` checks (we send ""), Responses `store` (always false) and stored responses.
 - Without `Engine::think_control()` the thinking's ends cost a second pass, i.e. a new prompt read of the kept ids
   unless the engine reuses its cache. Only the FakeEngine without `--fake-think-control` and the real engine with

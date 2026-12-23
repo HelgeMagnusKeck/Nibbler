@@ -8,7 +8,6 @@
 #include "src/kern/prod/tile_core.cuh"
 
 #include <algorithm>
-#include <cstdlib>
 
 namespace fp4::kern {
 namespace {
@@ -81,45 +80,6 @@ cudaError_t go_nt(const K8Matrix& m, const void* x, int ldx, float* y, int ldy, 
     case 3: return go_g<3, XT>(m, x, ldx, y, ldy, ncap, n_live, st, pdl, row0, L);
     default: return go_g<4, XT>(m, x, ldx, y, ldy, ncap, n_live, st, pdl, row0, L);
     }
-}
-
-// W8A8, 1..32 rows: Dense8 on int8 rows, int32 sums, (float(sum) * scale[row]) * xs[row0 + col] (the tiles' store).
-struct Dense8A8 : Dense8<int8_t> {
-    const float* xs;
-    __device__ void store(int i, int col, int r, int a, int b) const {
-        if (col >= n) return;
-        float* yc = y + static_cast<size_t>(row0 + col) * ldy;
-        const int row = i * 16 + r;
-        const float s = xs[row0 + col];
-        yc[row] = __int2float_rn(a) * scale[row] * s;
-        yc[row + 8] = __int2float_rn(b) * scale[row + 8] * s;
-    }
-};
-
-template <int NT, int G, int RB>
-__global__ void __launch_bounds__(256) dense8a8_kernel(Dense8A8 p, int chains) {
-    extern __shared__ float sm[];
-    k8core::run<NT, G, int8_t, RB>(p, p.K, chains, sm);
-}
-
-template <int NT, int G>
-cudaError_t go8a8(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
-                  const int* n_live, cudaStream_t st, bool pdl, int row0, const Prod8Launch& L) {
-    Dense8A8 p{{m.w, m.scale, m.M, m.K, q, ldq, y, ldy, n_live, ncap, row0}, xs};
-    const int warps = m.chains * L.groups, items = m.M / 16;
-    const int grid = (items + L.groups - 1) / L.groups;
-    return prodcore::with_rb(m.chains, L.groups, L.sm == 1, [&](auto rb) {
-        return prodcore::launch(dense8a8_kernel<NT, G, decltype(rb)::value>, grid, 32 * warps,
-                                prodcore::smem_bytes(NT, m.chains, warps), st, pdl, p, m.chains);
-    });
-}
-
-template <int NT>
-cudaError_t go8a8_g(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
-                    const int* n_live, cudaStream_t st, bool pdl, int row0, const Prod8Launch& L) {
-    if (L.G == 2) return go8a8<NT, 2>(m, q, ldq, xs, y, ldy, ncap, n_live, st, pdl, row0, L);
-    if (L.G == 8) return go8a8<NT, 8>(m, q, ldq, xs, y, ldy, ncap, n_live, st, pdl, row0, L);
-    return go8a8<NT, 4>(m, q, ldq, xs, y, ldy, ncap, n_live, st, pdl, row0, L);
 }
 
 // W8A8 groups, 1..32 rows: int8 rows in group order, the rows' group scales (kg = K / 32 per row), f32 sums per chain
@@ -516,7 +476,7 @@ cudaError_t tiles8_s(const K8Matrix& m, const uint16_t* x, int ldx, float* y, in
 
 // ---------------------------------------------------------------------------------------------- W8A8 (dense_a8)
 
-// Tile8 on int8 activation rows: int32 sums, (float(sum) * scale[row]) * xs[col] in the store.
+// Tile8 on int8 activation rows: the job order and the rows of the group tiles (Tile8Grp adds their scales and store).
 struct Tile8A8 {
     const uint8_t* w;
     const float* scale;
@@ -547,14 +507,6 @@ struct Tile8A8 {
     __device__ const uint16_t* xrow(const tilecore::Job&, int col) const {
         return col < n ? reinterpret_cast<const uint16_t*>(x + static_cast<size_t>(col) * ldx) : nullptr;
     }
-    __device__ void store(const tilecore::Job&, int m16, int col, int r, int a, int b) const {
-        if (col >= n) return;
-        float* yc = y + static_cast<size_t>(col) * ldy;
-        const int row = m16 * 16 + r;
-        const float s = xs[col];
-        yc[row] = __int2float_rn(a) * scale[row] * s;
-        yc[row + 8] = __int2float_rn(b) * scale[row + 8] * s;
-    }
 };
 
 template <class B>
@@ -584,21 +536,6 @@ struct Tile8Grp : Tile8A8 {
     }
 };
 
-template <int WM, int WN, int MI, int NI, int ST, int U = 1>
-cudaError_t tiles8a8(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
-                     const int* n_live, cudaStream_t st, bool pdl, const RowGate* gate) {
-    using G = tilecore::Cfg<prodcore::kI8A8, 1, WM, WN, MI, NI, ST, 1, 1, U>;
-    const int mt = (m.M + G::BM - 1) / G::BM, ntn = (ncap + G::BN - 1) / G::BN;
-    const double panel = static_cast<double>(G::BM) * m.K;
-    const int gm = std::max(1, std::min(mt, static_cast<int>(6.0e6 / panel)));
-    Tile8A8 p{m.w, m.scale, m.M, m.K, q, ldq, xs, y, ldy, n_live, ncap, G::M16, G::BN, mt, gm};
-    if (gate) {
-        GatedA8<Tile8A8> g{p, {gate->done, gate->nwords, gate->exits}};
-        return tilecore::launch<G>(g, m.K, mt * ntn, st, pdl);
-    }
-    return tilecore::launch<G>(p, m.K, std::min(mt * ntn, kSMs), st, pdl);
-}
-
 template <int C, int WM, int WN, int MI, int NI, int ST, int U = 1>
 cudaError_t tiles8g(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
                     const int* n_live, cudaStream_t st, bool pdl, const RowGate* gate) {
@@ -614,8 +551,10 @@ cudaError_t tiles8g(const K8Matrix& m, const int8_t* q, int ldq, const float* xs
     return tilecore::launch<G>(p, m.K, std::min(mt * ntn, kSMs), st, pdl);
 }
 
-// Shapes of the group tiles (as tiles8a8's 1-5; 128-row tiles need C <= 4: the pairwise tree keeps log2(C) partial
-// tiles in registers): C is the matrix's K-plan, the chains of the 1..32-row loop.
+// Shapes of the group tiles (k8.h prod8g_rows: 1 = 64 x 128 (2 x 4 warps, 6 stages), 2 = 128 x 64 (4 x 2, 6), 3 = 128 x
+// 128 (2 x 4 warps of 64 x 32, 4 stages), 4 = 128 x 128 with 2 steps per barrier (5 stages), 5 = 128 x 128 (5 stages);
+// 128-row tiles need C <= 4: the pairwise tree keeps log2(C) partial tiles in registers): C is the matrix's K-plan,
+// the chains of the 1..32-row loop.
 template <int C>
 cudaError_t tiles8g_s(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
                       const int* n_live, cudaStream_t st, bool pdl, int shape, const RowGate* gate) {
@@ -653,51 +592,17 @@ __device__ __forceinline__ void quant_g32_step(const uint4& vj, int lane, int8_t
 }
 
 // The codes and scales of one row from its bf16 values in a warp's registers (lane: values j 256 + 8 lane .. + 7 in
-// v[j]). Row (G32 false): xs = amax / 127 into *sr, codes in k order. Groups (G32): per 32 values (lanes 4 m .. 4 m
-// + 3 of each j) p = pow2_at_least(amax / 127) into sr[group] (0 for an all-zero group), codes in group order.
-template <int KR, bool G32>
+// v[j]): per 32 values (lanes 4 m .. 4 m + 3 of each j) p = pow2_at_least(amax / 127) into sr[group] (0 for an
+// all-zero group), codes in group order.
+template <int KR>
 __device__ __forceinline__ void quant_row(const uint4 (&v)[KR], int lane, int8_t* qr, float* sr) {
-    auto lo = [](uint32_t w) { return __uint_as_float(w << 16); };
-    auto hi = [](uint32_t w) { return __uint_as_float(w & 0xffff0000u); };
-    auto amax8 = [&](const uint4& u) {
-        const uint32_t w[4] = {u.x, u.y, u.z, u.w};
-        float a = 0.f;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) a = fmaxf(a, fmaxf(fabsf(lo(w[i])), fabsf(hi(w[i]))));
-        return a;
-    };
-    auto code = [](float f, float s) -> uint32_t {
-        int k = s > 0.f ? __float2int_rn(__fdiv_rn(f, s)) : 0;
-        return static_cast<uint32_t>(max(-127, min(127, k))) & 0xffu;
-    };
-    auto codes8 = [&](const uint4& u, float s) {
-        const uint32_t w[4] = {u.x, u.y, u.z, u.w};
-        uint32_t o[2];
-#pragma unroll
-        for (int h = 0; h < 2; ++h)
-            o[h] = code(lo(w[2 * h]), s) | code(hi(w[2 * h]), s) << 8 | code(lo(w[2 * h + 1]), s) << 16 |
-                   code(hi(w[2 * h + 1]), s) << 24;
-        return make_uint2(o[0], o[1]);
-    };
-    if constexpr (G32) {
-#pragma unroll
-        for (int j = 0; j < KR; ++j) quant_g32_step(v[j], lane, qr + j * 256, sr + j * 8);
-    } else {
-        float a = 0.f;
-#pragma unroll
-        for (int j = 0; j < KR; ++j) a = fmaxf(a, amax8(v[j]));
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-        const float s = __fdiv_rn(a, 127.0f);
-        if (lane == 0) *sr = s;
-#pragma unroll
-        for (int j = 0; j < KR; ++j) *reinterpret_cast<uint2*>(qr + j * 256 + lane * 8) = codes8(v[j], s);
-    }
+    for (int j = 0; j < KR; ++j) quant_g32_step(v[j], lane, qr + j * 256, sr + j * 8);
 }
 
 // One warp per row, one pass: the row's bf16 values in registers (KR = K / 256 uint4 of 8 values per lane, all loads
 // in flight at once), then quant_row.
-template <class XT, int KR, bool G32>
+template <class XT, int KR>
 __global__ void __launch_bounds__(256) quant_a8_kernel(const XT* x, int ldx, int8_t* q, int ldq, float* xs, int ncap,
                                                        const int* n_live) {
     ptx::pdl_trigger();
@@ -720,7 +625,7 @@ __global__ void __launch_bounds__(256) quant_a8_kernel(const XT* x, int ldx, int
                               ptx::pack_bf16(b.z, b.w));
         }
     }
-    quant_row<KR, G32>(v, lane, q + static_cast<size_t>(row) * ldq, G32 ? xs + static_cast<size_t>(row) * (KR * 8) : xs + row);
+    quant_row<KR>(v, lane, q + static_cast<size_t>(row) * ldq, xs + static_cast<size_t>(row) * (KR * 8));
 }
 
 // Groups of 32 for decode windows: one warp per 256-value step (row w / KR, step w % KR), not per row. A row's KR
@@ -752,7 +657,7 @@ __global__ void __launch_bounds__(256) quant_g32s_kernel(const XT* x, int ldx, i
 // block's rows, after it stores (release) the start row of its next block into out.done[c] (kRowsDone after its last),
 // so min(out.done) >= end means every row below end is quantized (tilecore::Gate semantics for the gated tiles).
 // At its end it leaves the in-gate as a gated product does (the last CTA waits for the writer and zeroes in's words).
-template <int KR, bool G32>
+template <int KR>
 __global__ void __launch_bounds__(256) quant_a8_gated_kernel(const uint16_t* x, int ldx, int8_t* q, int ldq, float* xs,
                                                              int ncap, const int* n_live, tilecore::Gate in,
                                                              unsigned* out) {
@@ -779,8 +684,7 @@ __global__ void __launch_bounds__(256) quant_a8_gated_kernel(const uint16_t* x, 
                 uint4 v[KR];
 #pragma unroll
                 for (int j = 0; j < KR; ++j) v[j] = *reinterpret_cast<const uint4*>(xr + j * 256 + lane * 8);
-                quant_row<KR, G32>(v, lane, q + static_cast<size_t>(row) * ldq,
-                                   G32 ? xs + static_cast<size_t>(row) * (KR * 8) : xs + row);
+                quant_row<KR>(v, lane, q + static_cast<size_t>(row) * ldq, xs + static_cast<size_t>(row) * (KR * 8));
             }
         }
         __syncthreads();   // every warp's stores of the block before the release (cumulative through the barrier)
@@ -796,21 +700,20 @@ __global__ void __launch_bounds__(256) quant_a8_gated_kernel(const uint16_t* x, 
 
 constexpr int kQuantSplitRows = 64;
 
-template <class XT, bool G32>
+template <class XT>
 cudaError_t quant_a8(const XT* x, int ldx, int K, int8_t* q, int ldq, float* xs, int ncap, const int* n_live,
                      cudaStream_t st, bool pdl) {
-    if constexpr (G32) {   // decode windows (<= 64 rows): a warp per step; prompt chunks keep a warp per row
-        if (ncap <= kQuantSplitRows && K / 256 <= 16)
-            return prodcore::launch(quant_g32s_kernel<XT>, (ncap * (K / 256) + 7) / 8, 256, 0, st, pdl, x, ldx, K / 256, q,
-                                    ldq, xs, ncap, n_live);
-    }
+    // decode windows (<= 64 rows): a warp per step; prompt chunks keep a warp per row
+    if (ncap <= kQuantSplitRows && K / 256 <= 16)
+        return prodcore::launch(quant_g32s_kernel<XT>, (ncap * (K / 256) + 7) / 8, 256, 0, st, pdl, x, ldx, K / 256, q,
+                                ldq, xs, ncap, n_live);
     const int grid = (ncap + 7) / 8;
     switch (K / 256) {
-    case 1: return prodcore::launch(quant_a8_kernel<XT, 1, G32>, grid, 256, 0, st, pdl, x, ldx, q, ldq, xs, ncap, n_live);
-    case 2: return prodcore::launch(quant_a8_kernel<XT, 2, G32>, grid, 256, 0, st, pdl, x, ldx, q, ldq, xs, ncap, n_live);
-    case 4: return prodcore::launch(quant_a8_kernel<XT, 4, G32>, grid, 256, 0, st, pdl, x, ldx, q, ldq, xs, ncap, n_live);
-    case 8: return prodcore::launch(quant_a8_kernel<XT, 8, G32>, grid, 256, 0, st, pdl, x, ldx, q, ldq, xs, ncap, n_live);
-    case 16: return prodcore::launch(quant_a8_kernel<XT, 16, G32>, grid, 256, 0, st, pdl, x, ldx, q, ldq, xs, ncap, n_live);
+    case 1: return prodcore::launch(quant_a8_kernel<XT, 1>, grid, 256, 0, st, pdl, x, ldx, q, ldq, xs, ncap, n_live);
+    case 2: return prodcore::launch(quant_a8_kernel<XT, 2>, grid, 256, 0, st, pdl, x, ldx, q, ldq, xs, ncap, n_live);
+    case 4: return prodcore::launch(quant_a8_kernel<XT, 4>, grid, 256, 0, st, pdl, x, ldx, q, ldq, xs, ncap, n_live);
+    case 8: return prodcore::launch(quant_a8_kernel<XT, 8>, grid, 256, 0, st, pdl, x, ldx, q, ldq, xs, ncap, n_live);
+    case 16: return prodcore::launch(quant_a8_kernel<XT, 16>, grid, 256, 0, st, pdl, x, ldx, q, ldq, xs, ncap, n_live);
     default: return cudaErrorInvalidValue;   // K = 256, 512, 1,024, 2,048 or 4,096
     }
 }
@@ -939,16 +842,14 @@ cudaError_t prod8_rows(const K8Matrix& m, const uint16_t* x16, int ldx, float* y
 }
 
 namespace {
-template <bool G32>
 cudaError_t quantize_any(XFmt xf, const void* x, int ldx, int K, int8_t* q, int ldq, float* xs, int ncap,
                          const int* n_live, cudaStream_t stream, bool pdl) {
     if (!x || !q || !xs || K <= 0 || K % 256 || ldx < K || ldx % 8 || ldq < K || ldq % 16 || ncap < 1)
         return cudaErrorInvalidValue;
-    if (xf == XFmt::f32) return quant_a8<float, G32>(static_cast<const float*>(x), ldx, K, q, ldq, xs, ncap, n_live, stream, pdl);
-    return quant_a8<uint16_t, G32>(static_cast<const uint16_t*>(x), ldx, K, q, ldq, xs, ncap, n_live, stream, pdl);
+    if (xf == XFmt::f32) return quant_a8<float>(static_cast<const float*>(x), ldx, K, q, ldq, xs, ncap, n_live, stream, pdl);
+    return quant_a8<uint16_t>(static_cast<const uint16_t*>(x), ldx, K, q, ldq, xs, ncap, n_live, stream, pdl);
 }
 
-template <bool G32>
 cudaError_t quantize_gated_any(const uint16_t* x16, int ldx, int K, int8_t* q, int ldq, float* xs, int ncap,
                                const int* n_live, const RowGate& in, const RowGate& out, cudaStream_t stream, bool pdl) {
     if (!x16 || !q || !xs || K % 256 || ldx < K || ldx % 8 || ldq < K || ldq % 16 || ncap < 1 || !in.done || !in.exits ||
@@ -956,86 +857,22 @@ cudaError_t quantize_gated_any(const uint16_t* x16, int ldx, int K, int8_t* q, i
         return cudaErrorInvalidValue;
     const tilecore::Gate g{in.done, in.nwords, in.exits};
     switch (K / 256) {
-    case 8: return prodcore::launch(quant_a8_gated_kernel<8, G32>, out.nwords, 256, 0, stream, pdl, x16, ldx, q, ldq, xs, ncap, n_live, g, out.done);
-    case 16: return prodcore::launch(quant_a8_gated_kernel<16, G32>, out.nwords, 256, 0, stream, pdl, x16, ldx, q, ldq, xs, ncap, n_live, g, out.done);
+    case 8: return prodcore::launch(quant_a8_gated_kernel<8>, out.nwords, 256, 0, stream, pdl, x16, ldx, q, ldq, xs, ncap, n_live, g, out.done);
+    case 16: return prodcore::launch(quant_a8_gated_kernel<16>, out.nwords, 256, 0, stream, pdl, x16, ldx, q, ldq, xs, ncap, n_live, g, out.done);
     default: return cudaErrorInvalidValue;   // K = 2,048 or 4,096
     }
 }
 }  // namespace
 
-cudaError_t prod8a8_quantize(XFmt xf, const void* x, int ldx, int K, int8_t* q, int ldq, float* xs, int ncap,
-                             const int* n_live, cudaStream_t stream, bool pdl) {
-    return quantize_any<false>(xf, x, ldx, K, q, ldq, xs, ncap, n_live, stream, pdl);
-}
 cudaError_t prod8g_quantize(XFmt xf, const void* x, int ldx, int K, int8_t* q, int ldq, float* xs, int ncap,
                             const int* n_live, cudaStream_t stream, bool pdl) {
-    return quantize_any<true>(xf, x, ldx, K, q, ldq, xs, ncap, n_live, stream, pdl);
+    return quantize_any(xf, x, ldx, K, q, ldq, xs, ncap, n_live, stream, pdl);
 }
 
-cudaError_t prod8a8_quantize_gated(const uint16_t* x16, int ldx, int K, int8_t* q, int ldq, float* xs, int ncap,
-                                   const int* n_live, const RowGate& in, const RowGate& out, cudaStream_t stream,
-                                   bool pdl) {
-    return quantize_gated_any<false>(x16, ldx, K, q, ldq, xs, ncap, n_live, in, out, stream, pdl);
-}
 cudaError_t prod8g_quantize_gated(const uint16_t* x16, int ldx, int K, int8_t* q, int ldq, float* xs, int ncap,
                                   const int* n_live, const RowGate& in, const RowGate& out, cudaStream_t stream,
                                   bool pdl) {
-    return quantize_gated_any<true>(x16, ldx, K, q, ldq, xs, ncap, n_live, in, out, stream, pdl);
-}
-
-// Shapes (microbenchmark, README "W8A8"): 1 = 64 x 128 (2 x 4 warps, 6 stages), 2 = 128 x 64 (4 x 2, 6), 3 = 128 x
-// 128 (2 x 4 warps of 64 x 32, 4 stages), 4 = 128 x 128 with 2 steps per barrier (6 stages), 5 = 128 x 128 (5
-// stages), 6 = 128 x 256 (2 x 4 warps of 64 x 64, 3 stages), 7 = 256 x 128 (4 x 2 warps of 64 x 64, 3 stages).
-// Default from k8_tests a8 (README "W8A8"): 128 x 128 with 2 steps per barrier from 1,024 rows (fastest or within
-// 3 % at 4,096 and 8,192 rows on all five matrices), else 64 x 128.
-int prod8a8_default_shape(const K8Matrix& m, int ncap) { return m.M >= 512 && ncap >= 1024 ? 4 : 1; }
-
-cudaError_t prod8a8(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
-                    const int* n_live, cudaStream_t stream, bool pdl, int row0, Prod8Launch L) {
-    if (!valid(m) || !q || !xs || !y || ncap < 1 || ncap > prodcore::kMaxRows || ldq < m.K || ldq % 16 || ldy < m.M ||
-        row0 < 0)
-        return cudaErrorInvalidValue;
-    const Prod8Launch D = prod8_default_launch(m, ncap);
-    if (L.G == 0) L.G = D.G;
-    if (L.groups == 0) L.groups = D.groups;
-    if (L.sm == 0) L.sm = D.sm;
-    const int S = m.K / 64 / m.chains;
-    if ((L.G != 2 && L.G != 4 && L.G != 8) || S % L.G || L.groups < 1 || m.chains * L.groups > prodcore::kMaxWarps)
-        return cudaErrorInvalidValue;
-    switch ((ncap + 7) / 8) {
-    case 1: return go8a8_g<1>(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl, row0, L);
-    case 2: return go8a8_g<2>(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl, row0, L);
-    case 3: return go8a8_g<3>(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl, row0, L);
-    default: return go8a8_g<4>(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl, row0, L);
-    }
-}
-
-cudaError_t prod8a8_rows(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
-                         const int* n_live, cudaStream_t stream, bool pdl, Prod8RowsLaunch L, const RowGate* gate) {
-    if (!valid(m) || !q || !xs || !y || ncap < 1 || ldq < m.K || ldq % 16 || ldy < m.M) return cudaErrorInvalidValue;
-    if (L.shape < 0 || L.shape > 7) return cudaErrorInvalidValue;
-    if (gate && (ncap <= std::max(L.loop_rows, prodcore::kMaxRows) || !gate->done || !gate->exits || gate->nwords < 1))
-        return cudaErrorInvalidValue;   // the gate needs the tiles
-    if (ncap <= prodcore::kMaxRows) return prod8a8(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl);
-    if (ncap <= L.loop_rows) {
-        for (int r0 = 0; r0 < ncap; r0 += prodcore::kMaxRows) {
-            const int nc = std::min(prodcore::kMaxRows, ncap - r0);
-            const cudaError_t e = prod8a8(m, q, ldq, xs, y, ldy, nc, n_live, stream, pdl, r0);
-            if (e != cudaSuccess) return e;
-        }
-        return cudaSuccess;
-    }
-    int shape = L.shape ? L.shape : prod8a8_default_shape(m, ncap);
-    if (gate) shape = shape == 3 || shape == 4 ? 3 : 1;
-    switch (shape) {
-    case 1: return tiles8a8<2, 4, 2, 4, 6>(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl, gate);
-    case 2: return tiles8a8<4, 2, 2, 4, 6>(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl, gate);
-    case 3: return tiles8a8<2, 4, 4, 4, 4>(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl, gate);
-    case 4: return tiles8a8<2, 4, 4, 4, 6, 2>(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl, gate);
-    case 5: return tiles8a8<2, 4, 4, 4, 5>(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl, gate);
-    case 6: return tiles8a8<2, 4, 4, 8, 3>(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl, gate);
-    default: return tiles8a8<4, 2, 4, 8, 3>(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl, gate);
-    }
+    return quantize_gated_any(x16, ldx, K, q, ldq, xs, ncap, n_live, in, out, stream, pdl);
 }
 
 // W8A8 groups. Default tiles (k8_tests a8g, README "W8A8 groups"): see prod8g_default_shape.
@@ -1050,13 +887,9 @@ bool prod8g_staged_fits(const K8Matrix& m, int ncap) { return valid(m) && stg8::
 // From k8_tests stg and the engine's rounds (README "W8A8 groups at 16-32 rows"): the matrices of 2,048 rows and more
 // from 24 rows (out_proj / o_proj 2048 x 4096 at 32 rows 54 -> 38 us, in_proj_qkv 85 -> 74; at 16 rows -6 .. 0 % in
 // k8_tests but +3.7 % in the engine's 16-row rounds); below and for small matrices (k_proj 512 x 2048, 8 chains: +14-30
-// %) the loop. NIBBLER_K8_STG=0 keeps the loop at every row count (comparisons; read once).
+// %) the loop.
 bool prod8g_staged_default(const K8Matrix& m, int ncap) {
-    static const bool env_on = [] {
-        const char* e = std::getenv("NIBBLER_K8_STG");
-        return !(e && e[0] == '0' && e[1] == 0);
-    }();
-    return env_on && ncap >= 24 && m.M >= 2048 && prod8g_staged_fits(m, ncap);
+    return ncap >= 24 && m.M >= 2048 && prod8g_staged_fits(m, ncap);
 }
 
 cudaError_t prod8g(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,

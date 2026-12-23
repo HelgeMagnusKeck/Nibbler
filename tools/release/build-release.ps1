@@ -9,7 +9,7 @@ $Repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 # The components nibbler.exe needs (the test programs and labs are not built). src/media (pictures and video in,
 # stb_image) is linked by the server; src/vision (the vision tower) only when it is in the build, so
 # leaving it out would make a server without images, silently.
-$Components = 'src/gpu+src/json+src/net+src/text+src/chat+src/media+src/model+src/load+src/kern/prod+src/kern/moe+' +
+$Components = 'src/gpu+src/json+src/net+src/text+src/chat+src/grammar+src/media+src/model+src/load+src/kern/prod+src/kern/moe+' +
               'src/kern/gdn+src/kern/qsa+src/kern/hc+src/kern/head+src/kern/draft+src/kern/ple+src/vision+src/engine+src/server'
 $before = $env:NIBBLER_CMAKE_ARGS
 $env:NIBBLER_CMAKE_ARGS = '-DNIBBLER_RELEASE=ON'

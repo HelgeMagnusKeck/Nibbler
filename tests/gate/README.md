@@ -365,5 +365,6 @@ no option).
 
 ## k8_tests
 
-`k8_tests [check|speed|sweep|a8g|stg|stgcheck ...]` - see src/kern/prod/README.md, sections K8, W8A8 groups and "W8A8
-groups at 16-32 rows" (stg: the staged kernel against the loop, lever 15).
+`k8_tests [check|speed|sweep|a8g|a8gcheck|stg|stgcheck ...]` - see src/kern/prod/README.md, sections K8, W8A8 groups
+and "W8A8 groups at 16-32 rows" (stg: the staged kernel against the loop, lever 15). The W8A8 row form's modes (`a8`,
+`a8check`, `a81`) went with it on 2026-12-22, as did `moe8_tests`' check of the shared expert on int8 activations.

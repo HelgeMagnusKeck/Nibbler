@@ -69,6 +69,10 @@ scales at `e * 196,608` (down at +131,072).
 - Mapped regions are allocated before the reads, not on a helper thread: `cudaHostAlloc` of 19 GiB blocks other CUDA
   calls of the process for 0.6 s (measured: the helper version overlapped nothing). Linux pins them another way
   (below).
+- The engine's arena may still be writing its block when the load begins (`Arena::create(bytes, commit_later)`,
+  lever 38, src/engine README "Start-up overlap"): the GPU commits the block while the mapped regions are pinned.
+  `load()` calls `arena.settle()` after the first reads are submitted, before the first conversion kernel (load step
+  `block written`, only when it had to wait; 1-12 ms in the user's 32-slot start).
 - Unbuffered reads bypass the Windows file cache, so there is no warm load: every load reads the SSD. Two loads in a
   row (and loads right after `load_tensors` filled the cache with 6.4 GB) were within the same spread.
 
@@ -84,6 +88,9 @@ scales at `e * 196,608` (down at +131,072).
 
 - Load = from the first allocation to the last byte converted: 0.6 s pinning the mapped regions, then reading. Before
   it: plan 0.08 s and `Arena::create` 0.57 s (cudaMalloc + commit of 21.69 GiB). Design estimate: < 10 s warm.
+  Since lever 38 (2026-12-23) the commit (1.1 s for the 44 GiB block of a 32-slot start) runs beside the pinning,
+  and the side file's hash beside the whole start: the engine's start 8.93 -> 7.45 s (src/engine README "Start-up
+  overlap").
 - The disk is the limit: 8.7-9.8 GB/s while reading with the default, against 10-14 GB/s for a bare read benchmark
   (S15 2.5) and 4.4 GB/s for Basalt's loader. The settings differ by less than their run-to-run spread.
 - Process exit frees 42 GiB: ~2-3 s (whole `load_placement` run 9.7 s wall, `load_tensors` 25.9 s).
@@ -127,5 +134,8 @@ of Windows' RAM at times): pinning the 20.26 GiB took 7.24 s (`load_tensors`, ri
 (`load_placement`), 3.66 s beside the reads (`load_tensors` with `NIBBLER_PIN_OVERLAP=1`, the reads waited 0 s for it)
 and 11.77 s (a server start); the VM gets every fresh page from Windows, so the figure moves with Windows' memory.
 Every check of `load_tensors` passed in both orders of the chunks, and `load_placement` found every mapped region to
-be pinned host memory. On a GB10 (issue #6, ~1 GB/s disk, two starts each) the overlap hid the 4.3-5.8 s of pinning:
+be pinned host memory. Those tests do not pin their main thread; the server does (`pin_launch_thread`, one core,
+before the load), and until 2026-12-23 every thread the start made inherited that one core: the 16 fault-in threads,
+the pinning helper and the reader threads (the 11.77 s above was a server start). They call
+`gpu::unpin_helper_thread()` now (src/gpu README, Linux). On a GB10 (issue #6, ~1 GB/s disk, two starts each) the overlap hid the 4.3-5.8 s of pinning:
 start 49.7-49.8 s against 52.6-53.7 s pinning first; hence the default.

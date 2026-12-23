@@ -10,7 +10,6 @@ struct Params {
     const ExpertTile* qt;
     const int* nq;
     int* qdone;
-    unsigned* go;   // E2: set once (release) after the PDL wait, for the gated down kernel that follows (or nullptr)
     int L;
     const uint8_t* gc;
     const uint8_t* gs;
@@ -50,10 +49,7 @@ __device__ __forceinline__ bool empty(const Job& j) { return j.aux < 0; }
 __device__ __forceinline__ bool down(const Job& j) { return j.aux >= 0 && (j.aux & 1); }
 
 // W warps per CTA, each MI m16 tiles (W MI = 8: 128 weight rows) x the 64 columns; MINB CTAs per SM.
-// FORM (MoeLayer::a8form, moe_a8.cuh): H4 gate+up and down, h as int8 rows, down on s8 x s8; E1 gate+up and down
-// as W4A8, h as MXFP8 rows; E2 gate+up only, h stored as f16 (as ExpertFusedT stores it) for the A16 down product
-// that follows (ExpertDnGatedT): its CTAs start as this kernel's CTAs leave (PDL, no PDL wait) and wait per tile for
-// qdone as the down jobs here do.
+// FORM: H4 (MoeLayer::a8, moe_a8.cuh) gate+up as W4A8 and down, h as int8 rows, down on s8 x s8.
 // K4 (MoeLayer::a4, moe_a8.cuh "k4x2"): x and h as two NVFP4 terms, both products on mxf4nvf4 with the weights as
 // stored (no transcode, no LUT); h is quantised in the gate+up epilogue inside the warp (MI = 2: one block per warp).
 // SIM (tests only, kern_moe_tests storea8): the cost of weights stored pre-converted instead of transcoded, H4 only:
@@ -74,9 +70,8 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
     if constexpr (FORM == kH4)
         for (int i = tid; i < kLut8; i += kNT) reinterpret_cast<uint2*>(sm + kOffLut8)[i] = lut8_entry(i);
     ptx::pdl_wait();
-    if (FORM == kE2 && blockIdx.x == 0 && tid == 0 && p.go) asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(p.go) : "memory");
     const int Q = *p.nq, G = static_cast<int>(gridDim.x);
-    const int J = FORM != kE2 ? kGu * p.L + (kGu + kDn) * max(Q - p.L, 0) + kDn * min(Q, p.L) : kGu * Q;
+    const int J = kGu * p.L + (kGu + kDn) * max(Q - p.L, 0) + kDn * min(Q, p.L);
     const int njobs = (J + G - 1) / G * G;
     const int mine = njobs > static_cast<int>(blockIdx.x) ? (njobs - 1 - static_cast<int>(blockIdx.x)) / G + 1 : 0;
     if (mine == 0) return;
@@ -86,7 +81,7 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
         if (i >= J) return Job{0, 0, -1};
         auto gu = [&](int q, int m) { return q < Q ? Job{m * 8, p.qt[q].n0, 2 * q} : Job{0, 0, -1}; };
         auto dn = [&](int q, int m) { return Job{m * 8, p.qt[q].n0, 2 * q + 1}; };
-        if (FORM == kE2 || i < kGu * p.L) return gu(i / kGu, i % kGu);
+        if (i < kGu * p.L) return gu(i / kGu, i % kGu);
         i -= kGu * p.L;
         constexpr int B = kGu + kDn;
         const int mid = max(Q - p.L, 0);
@@ -486,7 +481,7 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
             }
             const int s0 = slot, s1 = slot + 1 == kST ? 0 : slot + 1;
             if constexpr (FORM == kK4) compute2_k4(s0, s1, st);
-            else if (FORM == kH4 && down(jb)) compute2_i8(s0, s1, st);
+            else if (down(jb)) compute2_i8(s0, s1, st);
             else compute2(s0, s1, st);
             slot = s1 + 1 == kST ? 0 : s1 + 1;
             prep_next();
@@ -586,22 +581,8 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
                     const int cs = jb.n0 + ni * 8 + 2 * t + (g & 1);
                     if (g < 4 && cs < q.nend) p.hq[static_cast<size_t>(q.base + cs) * kA4H + soff] = static_cast<uint8_t>(kbs >> (8 * g));
                 }
-            } else if constexpr (FORM == kE2) {   // gate+up, E2: h = f16(silu(c g) (c u)) by slot, as ExpertFusedT
-                const float sc = p.g2[q.e];
-                uint16_t* h16 = reinterpret_cast<uint16_t*>(p.hq);
-#pragma unroll
-                for (int mi = 0; mi < MI; ++mi)
-#pragma unroll
-                    for (int ni = 0; ni < kNI; ++ni)
-#pragma unroll
-                        for (int pp = 0; pp < 2; ++pp) {
-                            const int c = jb.n0 + ni * 8 + 2 * t + pp;
-                            if (c < q.nend)
-                                h16[static_cast<size_t>(q.base + c) * kMoeInner + 8 * (jb.m16_0 + w * MI + mi) + g] =
-                                    to_f16(silu(sc * cur[mi][ni][pp]) * (sc * cur[mi][ni][pp + 2]));
-                        }
-            } else {   // gate+up: h = silu(c g) (c u), quantised per 32 units (m16 tiles 0-3 and 4-7 of the job): MXFP8
-                       // (E1), int8 of the f16 value (H4)
+            } else {   // gate+up: h = silu(c g) (c u), quantised per 32 units (m16 tiles 0-3 and 4-7 of the job): int8
+                       // of the f16 value (H4)
                 const float sc = p.g2[q.e];
                 float hv[MI][kNI][2];
 #pragma unroll
@@ -611,7 +592,7 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
 #pragma unroll
                         for (int pp = 0; pp < 2; ++pp) {
                             float h = silu(sc * cur[mi][ni][pp]) * (sc * cur[mi][ni][pp + 2]);
-                            if constexpr (FORM == kH4) h = h16r(h);
+                            h = h16r(h);
                             hv[mi][ni][pp] = h;
                             float a = fabsf(h);
                             a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 4));
@@ -625,10 +606,10 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
                     const int blk = i >> 6, c = i & 63;
                     const float* wm = wmax + 4 * blk * kBN + c;
                     const float a = fmaxf(fmaxf(wm[0], wm[kBN]), fmaxf(wm[2 * kBN], wm[3 * kBN]));
-                    invs[blk * kBN + c] = FORM == kH4 ? i8_inv(a) : a > 0.f ? mx_inv(mx_k(a)) : 0.f;
+                    invs[blk * kBN + c] = i8_inv(a);
                     if (jb.n0 + c < q.nend)
                         p.hs[static_cast<size_t>(q.base + jb.n0 + c) * kHScale + 2 * m + blk] =
-                            static_cast<uint8_t>(FORM == kH4 ? i8_byte(a) : mx_byte(a));
+                            static_cast<uint8_t>(i8_byte(a));
                 }
                 __syncthreads();
 #pragma unroll
@@ -639,8 +620,7 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
 #pragma unroll
                         for (int pp = 0; pp < 2; ++pp) {
                             const int cl = ni * 8 + 2 * t + pp, c = jb.n0 + cl;
-                            const uint32_t b = FORM == kH4 ? i8_code(hv[mi][ni][pp], invs[blk * kBN + cl])
-                                                           : e4m3x2_from_f32(hv[mi][ni][pp] * invs[blk * kBN + cl], 0.f) & 0xffu;
+                            const uint32_t b = i8_code(hv[mi][ni][pp], invs[blk * kBN + cl]);
                             const uint32_t pr = b | __shfl_down_sync(0xffffffffu, b, 4) << 8;     // units g, g + 1
                             const uint32_t wd = pr | __shfl_down_sync(0xffffffffu, pr, 8) << 16;  // g .. g + 3
                             if ((g & 3) == 0 && c < q.nend)

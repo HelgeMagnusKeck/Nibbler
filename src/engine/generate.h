@@ -15,6 +15,7 @@
 
 #include "src/chat/call_names.h"
 #include "src/engine/core.h"
+#include "src/grammar/constraint.h"
 #include "src/engine/edit_copy.h"
 #include "src/engine/lookup.h"
 
@@ -34,6 +35,14 @@ struct ThinkConfig {
     std::vector<int32_t> wrap, close, after;
 };
 
+// Where a request's grammar starts (RequestSpec::GrammarSpec::Start, README "Grammar masks").
+enum class GrammarStart : uint8_t {
+    now,           // right after the prompt; the request ends when the State is done()
+    after_think,   // where the answer starts: once the thinking's end and ThinkControl's `after` have been written
+    on_trigger,    // right after the model writes the trigger id where the answer starts (inside the thinking the
+                   // trigger is text); done(): free again until the next trigger
+};
+
 struct GenConfig {
     DecodeParams sampling;              // temperature .. seed; budget and stop_ids are set per round
     std::vector<int32_t> stop_ids;      // besides the two end tokens
@@ -47,8 +56,8 @@ struct GenConfig {
     bool prompt_chunks = true;          // read prompts through the chunk path (design A16) when the core has it
     ThinkConfig think;                  // M8: the thinking's ends (off unless think.thinking)
     int tree = -1;                      // the draft tree (README "Draft tree"): leaves beside the first DFlash draft.
-                                        // 0 off, 1 for sampled requests when the A13 rule says they pay, 2 always both (tests); -1: from
-                                        // NIBBLER_TREE (0, 1, 2), else 1
+                                        // 0 off, 1 for sampled requests when the A13 rule says they pay, 2 always both
+                                        // (tests); -1: 1
     int spec = -1;                      // acceptance of sampled requests' DFlash drafts (design A14): 0 sample-and-match
                                         // (output independent of drafting), 1 speculative sampling ("rs": drafts drawn
                                         // from the drafter's q); -1: from NIBBLER_SPEC (match, rs), else 0. The server (engine.cpp) sets 1.
@@ -68,6 +77,19 @@ struct GenConfig {
     // been written. Null or empty: no mask.
     std::shared_ptr<const chat::CallNames> names;
     bool names_now = false;
+    // Structured output (README "Grammar masks", RequestSpec::grammar; needs Core::masks()): every row the grammar
+    // covers is masked to the ids its State allows. Null: none (no work and the same bits as without). With a grammar,
+    // `names` is not used.
+    std::shared_ptr<const grammar::Program> grammar;
+    GrammarStart grammar_start = GrammarStart::now;
+    int32_t grammar_trigger = -1;       // on_trigger: the id after which the grammar starts (written freely itself)
+    bool grammar_think = false;         // the prompt ends inside an open <think> (RequestSpec::think.thinking, also
+                                        // without ThinkControl): after_think and on_trigger wait for its end; false:
+                                        // they start (on_trigger: arm) right after the prompt
+    // RequestSpec::one_call: outside the thinking the device also stops at </tool_call>, which ends the request
+    // (kFinishStop) right after the first call; inside it the round stops at </think> (an own stop), so the answer's
+    // rounds start with the call stop
+    bool one_call = false;
 };
 
 // Where a round's drafts came from.
@@ -86,6 +108,7 @@ struct Round {
     double ms = 0;                      // host time of the round (launch to done word)
     std::vector<uint8_t> forced;        // per token, 1: written by the engine itself (ThinkControl; its info entry
                                         // is empty); empty vector: every token is the model's
+    int masked = 0;                     // rows the grammar masked (README "Grammar masks"); 0 without one
 };
 
 class Generator {
@@ -118,6 +141,8 @@ public:
         int forced = 0;                     // forced rows after the anchor (ThinkControl; such a round has no drafts).
                                             // The caller may lower it to fit the window; below forced_pending() the
                                             // drafter block must be off (the round's last choice is then replaced)
+        bool masks = false;                 // the round's rows may carry masks (a forced call's name, a grammar): its
+                                            // window must stay within kMaxWindow rows (Core::multi_rows)
     };
     // cost: the round cost table to judge with (null: the generator's own); max_rows: rows this slot may use. Above
     // kMaxWindow (wide copy rounds, core.h kMaxWide; only with Core::wide_rows() > 0) only lookup drafts may use the
@@ -143,6 +168,12 @@ public:
     int64_t edit_learnt() const { return edit_.learnt(); }       // replacements edit copy learnt
     int rounds_of(int source) const { return by_source_[source]; }
     std::span<const int32_t> sequence() const { return lookup_.tokens(); }
+    // Structured output (README "Grammar masks"): host time in the grammar's State and the mask buffers (plan and finish),
+    // the masked rows of which bitmask rows, and whether the grammar is covering the next round's rows.
+    double grammar_us() const { return gram_us_; }
+    int64_t grammar_rows() const { return gram_rows_; }
+    int64_t grammar_bit_rows() const { return gram_bit_rows_; }
+    bool grammar_active() const { return gram_ == Gram::on; }
 
 private:
     Core& core_;
@@ -155,7 +186,6 @@ private:
     AltCalibration alt_cal_;
     int tree_ = 0;                      // GenConfig::tree resolved
     bool rs_ = false;                   // speculative sampling for this request (GenConfig::spec, sampled, DFlash)
-    bool passive_ = true;               // long lookup matches learn from undrafted rounds (generate.cpp kPassiveMatch)
     bool dflash_ = false;               // cfg.dflash and the core has the drafter
     bool have_drafts_ = false;          // drafts_ belong to the current anchor and position
     int32_t drafts_[kDraftCount]{};
@@ -203,20 +233,50 @@ private:
     size_t forced_at_ = 0;
     bool forced_round_ = false;         // the round in flight is a forced one (plan -> finish)
     std::vector<int32_t> think_stops_;  // </think> + the request's stop ids: the device stops at </think> when
-                                        // `after` must follow it
+                                        // `after` must follow it (or one_call's stop must start)
+    std::vector<int32_t> call_stops_;   // </tool_call> + the request's stop ids (GenConfig::one_call)
+    bool call_stop_ = false;            // the round in flight stops at </tool_call> (plan -> finish)
     int think_cap() const;
     void think_tokens(Round* out, bool ended_by_end_token);
     void force(const std::vector<int32_t>& a, const std::vector<int32_t>& b);
     void take_forced(Round* out, bool want_info);
     // GenConfig::names: the automaton's state after the name tokens written so far (kNameOff: no name being written);
-    // armed: the forced queue ends with the opening, the mask starts when it drains. allow_: the round in flight's lists
-    // (spans into *names), the WindowIn's allow.
+    // armed: the forced queue ends with the opening, the mask starts when it drains. allow_: the round in flight's masks
+    // (lists: spans into *names or glist_; bitmasks: into gbits_), the WindowIn's allow.
     static constexpr int kNameOff = -3;
     const chat::CallNames* names_ = nullptr;
     int name_ = kNameOff;
     bool name_armed_ = false;
-    std::vector<std::span<const int32_t>> allow_;
+    std::vector<RowMask> allow_;
     void feed_name(std::span<const int32_t> tokens);
+    // GenConfig::grammar (README "Grammar masks"). off: none; wait: after_think or on_trigger before the answer starts;
+    // idle: on_trigger between calls; on: gstate_ covers the rows after the anchor (it has accepted every token written
+    // since it started, the anchor included).
+    enum class Gram : uint8_t { off, wait, idle, on };
+    static constexpr int kGramRows = kMaxWindow + kMaxLeaves;   // mask buffers: the chain's rows, then the leaves
+    Gram gram_ = Gram::off;
+    std::unique_ptr<grammar::State> gstate_;
+    bool think_seen_ = false;           // while waiting: a </think> was delivered (the model's or ThinkControl's)
+    bool gplan_ = false;                // the round in flight's rows were walked through gstate_ ...
+    int gwalk_ = 0;                     // ... which accepted rows_[1 .. gwalk_] beyond the round's start (finish rolls back)
+    bool garmed_ = false;               // the round in flight starts the grammar at its last row (after_think, forced)
+    int32_t gstop_done_ = -1;           // rs: a draft that completes a now / after_think grammar: the device stops at it
+    int gextra_ = 0;                    // the round's stop ids the grammar added (the first gextra_ of gstops_)
+    int gmasked_ = 0;                   // rows the round in flight masked
+    std::vector<int32_t> glist_[kGramRows];
+    std::vector<uint32_t> gbits_;       // [kGramRows][kMaskWords]
+    RowMask gmask_[kGramRows];
+    std::vector<int32_t> gstops_;       // the round's stop ids when the grammar adds its own (trigger, </think>, ...)
+    double gram_us_ = 0;
+    int64_t gram_rows_ = 0, gram_bit_rows_ = 0;
+    bool thinking_over() const { return cfg_.think.thinking ? !in_think_ : think_seen_; }
+    bool gram_fill(int buf);
+    void gram_plan();
+    std::span<const int32_t> gram_stops(std::span<const int32_t> base);
+    void gram_finish(Round* out);
+    bool gram_step(int32_t t, bool forced, Round* out);
+    bool gram_done(Round* out);
+    void gram_drop(const char* why, int32_t t);
 };
 
 }  // namespace fp4::engine

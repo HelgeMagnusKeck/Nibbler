@@ -19,6 +19,7 @@
 #include <system_error>
 #include <thread>
 
+#include "src/gpu/gpu.h"
 #include "src/sys/linux.h"
 
 namespace fp4::load {
@@ -146,6 +147,7 @@ ReadQueue::Done ReadQueue::State::read(uint32_t tag, Bounce& staging) {
 
 void ReadQueue::State::run() {
     sys::name_thread("nibbler-read");
+    gpu::unpin_helper_thread();   // started by the launch thread: not on its one core (gpu.h)
     Bounce staging;
     std::unique_lock lock(mutex);
     for (;;) {

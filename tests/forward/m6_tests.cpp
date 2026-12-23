@@ -28,6 +28,10 @@
 //                    NIBBLER_READ_ORDER=fifo (arrival order) for the first-token times. prompt_k8 off, as cache identity.
 //   forward_tests parallel speed [N ..] [nodraft]   total tok/s with N requests at once (default 1 2 4 8).
 //   forward_tests parallel interleave  a writer's longest gap between two rounds while an 8K-token prompt is read.
+//   forward_tests parallel slice       lever 22, the automatic slice (BatchConfig::agent_slice_ms 600): a watched
+//                    writer beside an 8K-token read keeps the gaps of one chunk part per round, an unwatched one gives
+//                    the read its slices (the read sooner, the writer's gaps longer); the writer's and the reader's
+//                    tokens and the reader's state after its read are the same in every run.
 //   forward_tests parallel interleave tokens=T [chunk=C] [far=F] [forms=R,..]   T-token reads beside a writer, one per
 //                    part chunk R (0: the layout's own, -1: the read alone; set_part_chunk): read speed, state, and the
 //                    writer's gaps up to position F (default kPartFarPos) and beyond (docs/LEVERS.md 29).
@@ -117,6 +121,7 @@ struct Job {
     int add_after_steps = 0;         // added to the batch after this many steps
     int cancel_after_rounds = -1;    // cancelled after this many rounds of tokens
     int cancel_when_done = -1;       // cancelled once this job is done
+    bool watched = true;             // BatchRequest::watched (the automatic slice)
     std::vector<std::pair<int, double>>* progress = nullptr;   // (position, ms since the start) per progress call
 };
 
@@ -132,6 +137,7 @@ bool run_batch(engine::Core& core, engine::ConvCache* cache, std::vector<Job>& j
         engine::BatchRequest r;
         r.prompt = jobs[i].prompt;
         r.cfg = jobs[i].cfg;
+        r.watched = jobs[i].watched;
         r.tokens = [&, i](const engine::Round& rd) {
             out[i].tokens.insert(out[i].tokens.end(), rd.tokens.begin(), rd.tokens.end());
             out[i].round_at.push_back(ms_since(t0));
@@ -763,6 +769,68 @@ int run_parallel_interleave(const std::vector<std::string>& args) {
     return 0;
 }
 
+// Lever 22 (src/engine README "The automatic slice"): a writer (no drafts, so it lasts) beside an 8,192-token read with
+// agent_slice_ms 600, once watched and once not, and once not watched with the agent slice off. Timing is only printed
+// and compared between the runs; what must hold: the same tokens and the same state after the read in every run.
+int run_parallel_slice() {
+    Golden doc, w;
+    if (!load_golden("chat/14_document_12000", doc) || !load_golden("chat/03_code_python", w)) return 1;
+    auto core = open_core({2, 16384, 1.5, 0, true});
+    if (!core) return 1;
+    const std::vector<int32_t> big(doc.prompt.begin(), doc.prompt.begin() + 8192);
+    struct Run {
+        const char* what;
+        bool watched;
+        double agent_ms;
+        std::vector<Outcome> o;
+        double gap = 0, mean = 0, read_ms = 0;
+        int rounds = 0;
+    };
+    Run runs[] = {{"watched writer, agent slice 600", true, 600, {}}, {"unwatched writer, agent slice 600", false, 600, {}},
+                  {"unwatched writer, agent slice off", false, 0, {}}};
+    for (Run& run : runs) {
+        std::vector<Job> js{{w.prompt, greedy(160)}, {big, greedy(4), 4}};
+        js[0].cfg.draft = js[0].cfg.dflash = false;
+        js[0].watched = run.watched;
+        engine::BatchConfig bc;
+        bc.agent_slice_ms = run.agent_ms;
+        double wall = 0;
+        if (!run_batch(*core, nullptr, js, run.o, bc, true, &wall)) return 1;
+        const std::vector<Outcome>& o = run.o;
+        const double read_end = o[1].round_at.empty() ? wall : o[1].round_at.front();
+        double sum = 0;
+        for (size_t i = 1; i < o[0].round_at.size(); ++i)
+            if (o[0].round_at[i] <= read_end) {
+                run.gap = std::max(run.gap, o[0].round_at[i] - o[0].round_at[i - 1]);
+                sum += o[0].round_at[i] - o[0].round_at[i - 1], ++run.rounds;
+            }
+        run.mean = run.rounds ? sum / run.rounds : 0;
+        run.read_ms = o[1].done.prompt_ms;
+        std::printf("%s: 8,192-token read in %.0f ms (%.0f tok/s), first token %.0f ms after it was added; writer: %d rounds "
+                    "during the read, longest gap %.1f ms, mean %.1f ms\n",
+                    run.what, run.read_ms, 8191 / (run.read_ms / 1000), o[1].done.ttft_ms, run.rounds,
+                    run.gap, run.mean);
+    }
+    Checks ck;
+    for (size_t k = 1; k < std::size(runs); ++k) {
+        const Run &a = runs[0], &b = runs[k];
+        ck.expect(a.o[0].tokens == b.o[0].tokens, "the writer's tokens differ: %s / %s", a.what, b.what);
+        ck.expect(a.o[1].tokens == b.o[1].tokens, "the reader's tokens differ: %s / %s", a.what, b.what);
+        const bool fp_ok = a.o[1].have_fp && b.o[1].have_fp && a.o[1].fp == b.o[1].fp;
+        ck.expect(fp_ok, "the reader's state after its read differs: %s / %s", a.what, b.what);
+        if (!fp_ok) std::printf("      %s\n      %s\n", fp_str(a.o[1].fp).c_str(), fp_str(b.o[1].fp).c_str());
+    }
+    // the slice itself: the unwatched writer waits for slices of 600 ms, the watched one for one chunk part
+    ck.expect(runs[1].gap > 2 * runs[0].gap && runs[1].gap > 400, "unwatched: longest gap %.0f ms against %.0f watched",
+              runs[1].gap, runs[0].gap);
+    ck.expect(runs[1].read_ms < runs[0].read_ms, "unwatched: the read took %.0f ms against %.0f watched", runs[1].read_ms,
+              runs[0].read_ms);
+    ck.expect(runs[2].gap < 0.5 * runs[1].gap, "agent slice off: longest gap %.0f ms against %.0f with it", runs[2].gap,
+              runs[1].gap);
+    std::printf("%d checks passed, %d failed\nRESULT %s\n", ck.passed, ck.failed, ck.failed ? "FAIL" : "PASS");
+    return ck.failed ? 1 : 0;
+}
+
 // ms of one decode round with n slots of w rows each (chat prompts read, then their golden continuations as the
 // rows, every row kept, the state put back before every round), without and with the drafter block for all n slots:
 // the T(n, R) table of the batch planner (batch.cpp).
@@ -926,6 +994,7 @@ int run_parallel(std::vector<std::string> args) {
     if (!args.empty() && args[0] == "interleave") return run_parallel_interleave(std::vector<std::string>(args.begin() + 1, args.end()));
     if (!args.empty() && args[0] == "rounds") return run_parallel_rounds(std::vector<std::string>(args.begin() + 1, args.end()));
     if (!args.empty() && args[0] == "order") return run_parallel_order();
+    if (!args.empty() && args[0] == "slice") return run_parallel_slice();
     return run_parallel_identity();
 }
 

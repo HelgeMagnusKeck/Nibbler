@@ -420,25 +420,26 @@ expect '--port is kept in settings.json; options after -- go to the server' '[ "
 cat > "$A/settings.json" <<'EOF'
 {"port": 8123, "ctx": 524288, "slots": 4, "listen": "0.0.0.0", "apiKey": "se cret", "kvGib": 12.5, "promptK8": "off",
  "alias": "my model", "images": false, "imageMaxPixels": 1048576, "imageCacheMib": 64, "imageFetch": false,
- "thinkingLoop": 0, "answerRoom": -1, "lateSystemAsUser": true, "allowedHosts": ["spark.local", "*"],
+ "imageFetchPrivate": true, "unknownCallsAsText": true, "thinkingLoop": 0, "answerRoom": -1, "lateSystemAsUser": true, "allowedHosts": ["spark.local", "*"],
  "trustedOrigins": ["http://a"], "buildInfo": "x y", "promptChunk": 16384, "kv8": true, "promptR16": true,
  "promptHc2": true, "promptGdnc": true, "promptK4x2": false, "promptA16": true, "promptK8Min": 0, "copyWide": 128,
- "snapStride": 8192, "promptSliceMs": 600, "hostCacheGib": 8, "qsaKey16": true, "tablesGpu": true, "snapshots": 8, "w4File": "/nowhere/dense.safetensors",
+ "snapStride": 8192, "promptSliceMs": 600, "agentSliceMs": 900, "hostCacheGib": 8, "qsaKey16": true, "tablesGpu": true, "snapshots": 8, "w4File": "/nowhere/dense.safetensors",
  "k8Tma": true, "qfuse": true, "hc2Level": 3, "sel8": "v3", "pickParts": true, "ultra": true, "ngramSsd": true,
- "ngramCacheMib": 512, "gdn16": true, "blockVerify": true, "copyCorpusMib": 64, "sc5": true}
+ "ngramCacheMib": 512, "gdn16": true, "blockVerify": true, "copyCorpusMib": 64, "sc5": true, "ultraAccept": "4,0.2",
+ "ultraAcceptSampled": "0"}
 EOF
 run bash "$A/start-nibbler.sh" --print-only
-WANT="nibbler --port 8123 --ctx 524288 --slots 4 --host 0.0.0.0 --api-key 'se cret' --kv-gib 12.5 --prompt-chunk 16384 --kv8 --prompt-r16 --prompt-hc2 --prompt-gdnc --no-prompt-k4x2 --prompt-a16 --copy-wide 128 --snap-stride 8192 --prompt-slice-ms 600 --qsa-key16 --tables-gpu --ngram-ssd --ngram-cache-mib 512 --gdn16 --snapshots 8 --prompt-k8-min 0 --host-cache-gib 8 --k8-tma --qfuse --hc2-level 3 --sel8 v3 --pick-parts --ultra --block-verify --copy-corpus 64 --sc5 --models '$A/models' --alias 'my model' --no-vision --image-max-pixels 1048576 --image-cache-mib 64 --no-image-fetch --thinking-loop 0 --answer-room -1 --late-system-as-user --allowed-host spark.local --allowed-host '*' --trusted-origin http://a --build-info 'x y'"
-expect 'every key of settings.json becomes the option start-nibbler.ps1 gives it, in its order' '[ "$CODE" = 0 ] && [ "$(printf "%s\n" "$OUT" | tail -n 1)" = "$WANT" ]'
+WANT="nibbler --port 8123 --ctx 524288 --slots 4 --host 0.0.0.0 --api-key 'se cret' --kv-gib 12.5 --prompt-chunk 16384 --kv8 --copy-wide 128 --snap-stride 8192 --prompt-slice-ms 600 --agent-slice-ms 900 --qsa-key16 --tables-gpu --ngram-ssd --ngram-cache-mib 512 --gdn16 --snapshots 8 --prompt-k8-min 0 --host-cache-gib 8 --k8-tma --qfuse --pick-parts --ultra --ultra-accept 4,0.2 --ultra-accept-sampled 0 --copy-corpus 64 --sc5 --models '$A/models' --alias 'my model' --no-vision --image-max-pixels 1048576 --image-cache-mib 64 --no-image-fetch --image-fetch-private --unknown-calls-as-text --thinking-loop 0 --answer-room -1 --allowed-host spark.local --allowed-host '*' --trusted-origin http://a"
+expect 'every key of settings.json becomes the option start-nibbler.ps1 gives it, in its order; the keys of removed options (lateSystemAsUser, buildInfo, promptR16 .. promptA16, hc2Level, sel8, blockVerify) give none' '[ "$CODE" = 0 ] && [ "$(printf "%s\n" "$OUT" | tail -n 1)" = "$WANT" ]'
 expect 'a W4 file that does not exist is a note, not an option' 'has "$OUT" "the W4 file /nowhere/dense.safetensors does not exist" && ! has "$OUT" "--w4-file"'
 SAVED=$(cat "$A/settings.json")
 cat > "$A/settings.json" <<'EOF'
 {"port": 8123, "promptR16": false, "promptHc2": false, "promptGdnc": false, "promptA16": false, "qsaKey16": false,
  "copyWide": 0, "snapStride": 0, "k8Tma": false, "qfuse": false, "hc2Level": 2, "sel8": "v1", "pickParts": false,
- "gdn16": false, "ultra": false, "blockVerify": false, "copyCorpusMib": 0, "sc5": false}
+ "gdn16": false, "ultra": false, "blockVerify": false, "copyCorpusMib": 0, "sc5": false, "ultraAccept": "4,0.2"}
 EOF
 run bash "$A/start-nibbler.sh" --print-only
-expect 'false and 0 turn off the options that are on by default (2026-12-20), false / 2 / v1 the kernel forms of 2026-12-21; gdn16, blockVerify and sc5 false give their --no- forms, ultra false and copyCorpusMib 0 nothing' '[ "$CODE" = 0 ] && [ "$OUT" = "nibbler --port 8123 --ctx 196608 --slots 8 --host 127.0.0.1 --no-prompt-r16 --no-prompt-hc2 --no-prompt-gdnc --no-prompt-a16 --copy-wide 0 --snap-stride 0 --no-qsa-key16 --no-gdn16 --no-k8-tma --no-qfuse --hc2-level 2 --sel8 v1 --no-pick-parts --no-block-verify --no-sc5 --models $Q$A/models$Q" ]'
+expect 'false and 0 turn off the options that are on by default (2026-12-20), false the kernel forms of 2026-12-21; gdn16 and sc5 false give their --no- forms, ultra false and copyCorpusMib 0 nothing, the keys of removed options nothing' '[ "$CODE" = 0 ] && [ "$OUT" = "nibbler --port 8123 --ctx 196608 --slots 8 --host 127.0.0.1 --copy-wide 0 --snap-stride 0 --no-qsa-key16 --no-gdn16 --no-k8-tma --no-qfuse --no-pick-parts --no-sc5 --models $Q$A/models$Q" ]'
 printf '%s\n' "$SAVED" > "$A/settings.json"
 install "$A"
 expect 'a rerun of the installer keeps the keys it does not know' '[ "$CODE" = 0 ] && [ "$(setting "$A" copyWide)" = 128 ] && [ "$(setting "$A" copyCorpusMib)" = 64 ] && [ "$(setting "$A" sc5)" = True ] &&[ "$(setting "$A" port)" = 8123 ] && has "$OUT" "settings.json: port 8123, context 524288, 4 slots, listening on 0.0.0.0, with an API key"'

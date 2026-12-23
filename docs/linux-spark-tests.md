@@ -182,18 +182,19 @@ program `lab_pin` times the pinning alone and how fast the GPU reads the memory 
 for a in "alloc 20" "reg 20 16 0" "reg 20 16 1" "reg 20 16 0" "alloc 20"; do tools/gpu.sh build/pin/bin/lab_pin $a; done
 ```
 
-## 7c. Optional: Ultra mode and block verification
+## 7c. Optional: Ultra mode
 
-Since 2026-12-22 three settings, off by default, trade a little exactness for speed or check sampled drafts in
-blocks ([Nibbler on Linux, Use](linux.md#use)). Nobody has run them on a DGX Spark yet. One start with all three:
+Since 2026-12-22 a setting, off by default, trades a little exactness for speed ([Nibbler on Linux,
+Use](linux.md#use)); block verification of sampled drafts, once a second setting, is always on since the same day.
+Nobody has run Ultra mode on a DGX Spark yet. One start with it:
 
 ```bash
 s=~/.local/share/nibbler/start-nibbler.sh
-$s -- --ultra --block-verify 2>&1 | tee ultra-start.log      # the settings.json keys "ultra", "blockVerify" do the same
+$s -- --ultra 2>&1 | tee ultra-start.log      # the settings.json key "ultra" does the same
 ```
 
 and in the second terminal `python3 -I spark-check.py` as in [section 5](#5-the-check). `--ultra` also keeps the
-linear attention state in 16 bits (`gdn16`). The report needs `grep -E '^engine: (ultra|block)|^memory plan' ultra-start.log`
+linear attention state in 16 bits (`gdn16`). The report needs `grep -E '^engine: ultra|^memory plan' ultra-start.log`
 and the check's lines next to those of section 5: the answers should read as well as before, and writing should be
 faster.
 

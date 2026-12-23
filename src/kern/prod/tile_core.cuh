@@ -16,7 +16,6 @@
 namespace fp4::kern::tilecore {
 
 using prodcore::kBF16;
-using prodcore::kI8A8;
 using prodcore::kI8G;
 using prodcore::kInt8;
 using prodcore::kNVFP4;
@@ -52,12 +51,6 @@ __device__ __forceinline__ void mma_bf16(float (&d)[4], const uint32_t (&a)[4], 
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
-// W8A8 (kI8A8): int8 x int8, int32 sums (exact, so the order of the k slots and chains never changes a value).
-__device__ __forceinline__ void mma_s8(int (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-}
 __device__ __forceinline__ uint32_t smem_addr(const void* p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
@@ -88,12 +81,11 @@ struct Cfg {
     static_assert(FMT != kNVFP4 || ST <= 5, "the scale ring holds 2 groups of 4 steps: loads at most 4 steps ahead");
     static constexpr int BM = WM * MI * 16, BN = WN * NI * 8, NT = 32 * WM * WN;
     static constexpr int M16 = BM / 16;
-    static constexpr bool I8X = FMT == kI8A8 || FMT == kI8G;   // int8 activation rows
+    static constexpr bool I8X = FMT == kI8G;   // int8 activation rows
     static constexpr int ABYTES = FMT == kNVFP4 ? M16 * 512 : I8X ? M16 * 1024 : BM * 128;
     static constexpr int BROW = I8X ? 64 : 128;   // activation bytes per row and K step
     static constexpr int BBYTES = BN * BROW;
     static constexpr int SBYTES = FMT == kI8G ? BN * 8 : 0;   // kI8G: the two group scales of each row and K step
-    using Acc = std::conditional_t<FMT == kI8A8, int, float>;   // accumulator (raw sums the store receives)
     static constexpr int STAGE = ABYTES + BBYTES + SBYTES;
     static constexpr int SRING = FMT == kNVFP4 ? M16 * 256 : 0;   // one scale slot (the ring has two)
     static constexpr int ST_BYTES = ST * STAGE + 2 * SRING;
@@ -140,6 +132,13 @@ struct Job {
 //                                        orders the CTA's stores before the barrier too)
 // Optional epilogue with hoisted loads (instead of store(Job, ...)): per job and thread E e = epilogue(job), per
 // column V v = column(e, col) (all of the thread's columns first), then store(e, v, m16, col, r, v_r, v_r8).
+// Optional whole-tile epilogue (instead of store; marked by a member `static constexpr bool kTileOut = true`):
+//   template <class G> void tile_out(const Job&, int wm, int wn, int g, int t, const float (&cur)[G::kMI][G::kNI][4])
+//                                        called by every thread of the CTA once per job (it may hold CTA barriers and
+//                                        static shared memory: reductions over the tile, such as a screen's chunk
+//                                        keys); lane (g, t) of warp (wm, wn) holds the raw f32 sums of m16 tile
+//                                        m16_0 + wm MI + mi, rows g (cur[mi][ni][p]) and g + 8 (cur[mi][ni][p + 2]),
+//                                        column n0 + wn NI 8 + ni 8 + 2 t + p
 //
 // Optional row gate (prod.h RowGate): `void gate_exit() const` present = the kernel skips the PDL wait at its start
 // (jobs() must wait for what the job reads, Gate::wait) and calls gate_exit() in every thread at its end.
@@ -208,6 +207,10 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
     constexpr bool kWait = requires(const P& q, const Job& j) { q.wait(j); };
     constexpr bool kFinish = requires(const P& q, const Job& j) { q.finish(j); };
     constexpr bool kCtx = requires(const P& q, const Job& j) { q.epilogue(j); };
+    constexpr bool kTileOut = [] {
+        if constexpr (requires { P::kTileOut; }) return P::kTileOut;
+        else return false;
+    }();
     auto ksteps = [&](const Job& j) -> int {
         if constexpr (kKsteps) return pol.ksteps(j);
         else return K >> 6;
@@ -289,9 +292,6 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
     // NVFP4: item q is code chunk q % 32 of m16 tile q / 32 (a warp copies one tile's 512 contiguous bytes of the
     // step), at q 16 in the stage; scale item q (< M16 16, every 4 steps) is chunk q % 16 of tile q / 16's group
     // of 4 steps, at q 16 in the ring slot.
-    // W8A8: as int8 (lane l of a warp: pieces l and 32 + l of the tile's 1,024 bytes), but the codes stay as they are
-    // (excess-128, flipped to two's complement in registers): unit u (mma lane u's 32 bytes) at u 32 in the tile, its
-    // half h at 16 (h ^ ((u >> 2) & 1)) (the 8 lanes of a quarter warp hit 8 bank groups).
     // W8A8 groups (kI8G): the tile's rows in natural k order, rows g and g + 8 in region g (128 bytes): piece p of the
     // step (unit p / 2, half p % 2: row p / 8 + 8 (p % 2), values 16 ((p / 2) % 4) ..) at chunk (p % 8) ^ f(p / 8),
     // f(g) = (g & 1) | ((g & 2) << 1), so the 8-byte group loads of a half warp (rows g = 0..3) hit 32 banks once.
@@ -317,9 +317,6 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
     } else if constexpr (FMT == kInt8) {
         const int u = lane >> 1;   // copy 0 of lane l: half l % 2 of unit l / 2; copy 1 (unit u + 16) 1,024 B later
         aoff = warp * 2048 + u * 64 + 16 * ((lane & 1) ^ ((u >> 1) & 3));
-    } else if constexpr (FMT == kI8A8) {
-        const int u = lane >> 1;   // copy 0: half l % 2 of unit l / 2; copy 1 (unit u + 16, the same swizzle) 512 B later
-        aoff = warp * 1024 + u * 32 + 16 * ((lane & 1) ^ ((u >> 2) & 1));
     } else if constexpr (FMT == kI8G) {
         const int gg = lane >> 3;   // copy 0: piece l; copy 1 (piece 32 + l, region g + 4: the same f) 512 B later
         aoff = warp * 1024 + gg * 128 + 16 * ((lane & 7) ^ ((gg & 1) | ((gg & 2) << 1)));
@@ -486,16 +483,15 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
         }
     };
 
-    using Acc = typename G::Acc;
-    Acc cur[MI][NI][4];
-    Acc stk[LCM > 0 ? LCM : 1][MI][NI][4];
+    float cur[MI][NI][4];
+    float stk[LCM > 0 ? LCM : 1][MI][NI][4];
     auto zero = [&]() {
 #pragma unroll
         for (int mi = 0; mi < MI; ++mi)
 #pragma unroll
             for (int ni = 0; ni < NI; ++ni)
 #pragma unroll
-                for (int e = 0; e < 4; ++e) cur[mi][ni][e] = Acc(0);
+                for (int e = 0; e < 4; ++e) cur[mi][ni][e] = 0.f;
     };
     zero();
 
@@ -545,48 +541,6 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
                             k8core::mma_s8g(cur[mi][ni], ar[mi], B, i ? sv[ni].y : sv[ni].x, i ? sv[ni].w : sv[ni].z);
                         }
                 }
-            };
-            if constexpr (!kSkip) mmas(std::integral_constant<int, NI>{});
-            else if (na >= NI) mmas(std::integral_constant<int, NI>{});
-            else sfor<NI>([&](auto k) {
-                if constexpr (decltype(k)::value > 0)
-                    if (na == decltype(k)::value) mmas(k);
-            });
-        } else if constexpr (FMT == kI8A8) {
-            // W8A8: lane (g, t) holds K 16 t .. 16 t + 15 of the step for weight rows g, g + 8 (two 16-byte halves)
-            // and for its activation column g; k32 step i takes words 2 i, 2 i + 1 of each (the same k slots on both
-            // sides: any common permutation gives the same exact integer sum).
-            uint32_t xb[NI][4];
-#pragma unroll
-            for (int ni = 0; ni < NI; ++ni) {
-                const int col = wn * NI * 8 + ni * 8 + g;
-                const uint4 v = *reinterpret_cast<const uint4*>(Bs + col * 64 + t * 16);
-                xb[ni][0] = v.x, xb[ni][1] = v.y, xb[ni][2] = v.z, xb[ni][3] = v.w;
-            }
-            uint32_t ar[MI][4], ar8[MI][4];
-            const int sw = (lane >> 2) & 1;
-#pragma unroll
-            for (int mi = 0; mi < MI; ++mi) {
-                const uint8_t* u = As + (wm * MI + mi) * 1024 + lane * 32;
-                const uint4 a = *reinterpret_cast<const uint4*>(u + 16 * sw);
-                const uint4 b = *reinterpret_cast<const uint4*>(u + 16 * (1 ^ sw));
-                constexpr uint32_t kX = 0x80808080u;   // excess-128 -> two's complement, per byte
-                ar[mi][0] = a.x ^ kX, ar[mi][1] = a.y ^ kX, ar[mi][2] = a.z ^ kX, ar[mi][3] = a.w ^ kX;
-                ar8[mi][0] = b.x ^ kX, ar8[mi][1] = b.y ^ kX, ar8[mi][2] = b.z ^ kX, ar8[mi][3] = b.w ^ kX;
-            }
-            auto mmas = [&](auto nn) {
-                constexpr int NN = decltype(nn)::value;
-#pragma unroll
-                for (int i = 0; i < 2; ++i)
-#pragma unroll
-                    for (int mi = 0; mi < MI; ++mi) {
-                        const uint32_t A[4] = {ar[mi][2 * i], ar8[mi][2 * i], ar[mi][2 * i + 1], ar8[mi][2 * i + 1]};
-#pragma unroll
-                        for (int ni = 0; ni < NN; ++ni) {
-                            const uint32_t B[2] = {xb[ni][2 * i], xb[ni][2 * i + 1]};
-                            mma_s8(cur[mi][ni], A, B);
-                        }
-                    }
             };
             if constexpr (!kSkip) mmas(std::integral_constant<int, NI>{});
             else if (na >= NI) mmas(std::integral_constant<int, NI>{});
@@ -693,7 +647,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
                 for (int ni = 0; ni < NI; ++ni)
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
-                        Acc v = cur[mi][ni][e];
+                        float v = cur[mi][ni][e];
                         sfor<L0>([&](auto Lc) {
                             constexpr int L = decltype(Lc)::value;
                             v = stk[L][mi][ni][e] + v;
@@ -798,7 +752,9 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
                 chain_done(cc, std::integral_constant<int, C>{});
             });
         }
-        if constexpr (kCtx) {
+        if constexpr (kTileOut) {
+            pol.template tile_out<G>(jb, wm, wn, g, t, cur);
+        } else if constexpr (kCtx) {
             const auto ec = pol.epilogue(jb);
             decltype(pol.column(ec, 0)) cv[NI][2];
 #pragma unroll

@@ -14,6 +14,7 @@
 #include "src/sys/linux.h"
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <map>
@@ -431,6 +432,7 @@ void test_fetch(const text::Tokenizer& tok, const std::string& repo) {
     // ---- the fetcher alone: cache, failures not kept, eviction, limits
     {
         FetchLimits lim;
+        lim.allow_private = true;   // the picture server is on 127.0.0.1 (fetch_guard_tests.cpp tests the refusal)
         lim.phase_ms = 1500;
         lim.total_ms = 8000;
         lim.cache_bytes = photo.size() + png.size() / 2;   // room for the photo, not for both
@@ -505,18 +507,38 @@ void test_fetch(const text::Tokenizer& tok, const std::string& repo) {
         auto big = f.get(pics.url("/big"));
         expect(!big && big.error().message.find("more than the 20 MiB") != std::string::npos, "fetcher: 21 MiB with a length: %s",
                big ? "ok" : big.error().message.c_str());
-        auto chunked = f.get(pics.url("/big-chunked"));
+        // The size limit, not the time: 21 MiB from this machine take well under a second, but more than the 8 s total
+        // once while a Linux build filled every core (2026-12-23), so this fetcher waits up to half a minute at a time.
+        FetchLimits roomy = lim;
+        roomy.phase_ms = 30'000;
+        roomy.total_ms = 60'000;
+        UrlFetcher fr(roomy);
+        auto chunked = fr.get(pics.url("/big-chunked"));
         expect(!chunked && chunked.error().message.find("larger than the 20 MiB") != std::string::npos,
                "fetcher: 21 MiB in chunks: %s", chunked ? "ok" : chunked.error().message.c_str());
         auto ftp = f.get("ftp://127.0.0.1/a.png");
         expect(!ftp && ftp.error().message.find("only http and https") != std::string::npos, "fetcher: ftp refused");
-        // WinHTTP fires its timeouts on a coarse timer: a 1.5 s limit ends the wait after about 4 s
-        double t0 = now_ms();
-        auto slow = f.get(silent_url);
-        const double waited = now_ms() - t0;
-        expect(!slow && slow.error().message.find("did not answer in time (2 s per wait)") != std::string::npos &&
-                   waited > 1400 && waited < 5500 && silent.accepted.load() == 1,
-               "fetcher: a server that never answers: %s after %.0f ms", slow ? "ok" : slow.error().message.c_str(), waited);
+        // WinHTTP fires its timeouts on a coarse timer: a 1.5 s limit ends the process's first such wait after 1.8 to
+        // 6.0 s (where its timer stood: 3.4 s with this section alone; in full runs over the old limit of 5.5 s in
+        // seven of fourteen), and every later one after 4.0 s (25 of 25, 2026-12-23). So the best of
+        // up to three tries, each its own URL (the fetcher keeps a failure) and connection: a late first wait does not
+        // fail it, a limit that is wrong (the total's 8 s, WinHTTP's own 90 s for the answer's head) is late each time.
+        double t0 = 0;
+        std::string slow_error = "ok", each;
+        int tries = 0;
+        bool slow_ok = false;
+        while (tries < 3 && !slow_ok) {
+            t0 = now_ms();
+            auto slow = f.get(silent_url + "?try=" + std::to_string(tries));
+            const double w = now_ms() - t0;
+            ++tries;
+            slow_error = slow ? "ok" : slow.error().message;
+            each += (each.empty() ? "" : ", ") + std::to_string(static_cast<int>(w));
+            slow_ok = !slow && slow_error.find("did not answer in time (2 s per wait)") != std::string::npos && w > 1400 && w < 5500;
+        }
+        expect(slow_ok && silent.accepted.load() == tries,
+               "fetcher: a server that never answers: %s, %s ms (limit 5500 at best of up to 3), %d connections",
+               slow_error.c_str(), each.c_str(), silent.accepted.load());
         // a server that sends a byte every 300 ms: within every wait, but the total of 2.5 s ends it
         FetchLimits drip_lim = lim;
         drip_lim.total_ms = 2500;
@@ -526,8 +548,8 @@ void test_fetch(const text::Tokenizer& tok, const std::string& repo) {
         const double dripped = now_ms() - t0;
         expect(!drip && drip.error().message == "the download took longer than 3 s" && dripped > 2400 && dripped < 4500,
                "fetcher: a slow drip ends at the total limit: %s after %.0f ms", drip ? "ok" : drip.error().message.c_str(), dripped);
-        std::printf("fetch: a silent server fails after %.0f ms (wait limit 1500 ms), a drip after %.0f ms (total 2500 ms)\n",
-                    waited, dripped);
+        std::printf("fetch: a silent server fails after %s ms (wait limit 1500 ms), a drip after %.0f ms (total 2500 ms)\n",
+                    each.c_str(), dripped);
         // several connection threads at once on one URL: the same bytes for all
         UrlFetcher g(lim);
         std::vector<FetchedBytes> got(6);
@@ -551,6 +573,7 @@ void test_fetch(const text::Tokenizer& tok, const std::string& repo) {
     ServerConfig cfg;
     cfg.vision.fetch.phase_ms = 1500;
     cfg.vision.fetch.total_ms = 8000;
+    cfg.vision.fetch.allow_private = true;   // --image-fetch-private: the picture server is on 127.0.0.1
     Rig rig(tok, fo, cfg, tower.get());
     const auto last_seen = [](Rig& g) {
         const std::vector<FakeEngine::Seen> all = g.engine->seen();
@@ -694,9 +717,32 @@ void test_fetch(const text::Tokenizer& tok, const std::string& repo) {
                    t["prompt"].as_string().find("picture, not text") == std::string_view::npos && pics.count("/photo.jpg") == before,
                "--no-image-fetch: the tool result as sent, nothing downloaded (HTTP %d)", y.status);
     }
-    char what[160];
+    // 4. the default rule (no --image-fetch-private): the picture server on 127.0.0.1 is a private address, so an
+    //    image_url to it is a 400 with the guard's sentence, and a tool result's picture there is left out with it
+    {
+        ServerConfig guarded = cfg;
+        guarded.vision.fetch.allow_private = false;
+        auto tower3 = make_fake_tower(1024);
+        Rig rg(tok, fo, guarded, tower3.get());
+        const int before = pics.count("/photo.jpg");
+        const uint64_t sub0 = rg.engine->counters().submitted;
+        const HttpResult x = rg.post("/v1/chat/completions", chat_image(photo_url));
+        const std::string want = "image 1 of the request: the URL could not be fetched: 127.0.0.1 is not a public "
+                                 "address; --image-fetch-private allows it";
+        expect(x.status == 400 && error_message(x.body) == want && rg.engine->counters().submitted == sub0,
+               "private address: an http image_url refused: HTTP %d %s", x.status, error_message(x.body).c_str());
+        const HttpResult y = rg.post("/v1/chat/completions", tool_req);
+        const FakeEngine::Seen sg = last_seen(rg);
+        J t(rg.post("/apply-template", tool_req).body);
+        expect(y.status == 200 && sg.image_pads == 0 &&
+                   t["prompt"].as_string().find("the server could not fetch it: 127.0.0.1 is not a public address") != std::string_view::npos &&
+                   pics.count("/photo.jpg") == before,
+               "private address: the tool result answered, its picture left out with the reason, nothing downloaded (HTTP %d)",
+               y.status);
+    }
+    char what[192];
     std::snprintf(what, sizeof what, "rewrite (unit), fetcher (cache, 404, redirect, 21 MiB, ftp, silent), image_url, tool results, "
-                                     "--no-image-fetch; picture server downloads %d",
+                                     "--no-image-fetch, private addresses refused; picture server downloads %d",
                   pics.count("/photo.jpg") + pics.count("/pic.png"));
     clock.report("fetch", what);
 }

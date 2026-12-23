@@ -141,12 +141,11 @@ void usage() {
         "                         (default: the program's .." FP4_SEP "models if it exists, else this machine's own folders)\n"
         "  --model-dir DIR        checkpoint folder (overrides the one in --models; the fake engine reads the tokenizer)\n"
         "  --drafter-dir DIR      DFlash 2 drafter folder (overrides the one in --models)\n"
-        "  --w4-file FILE         dense_w4 side file (overrides the one in --models; NIBBLER_W4_FILE overrides this)\n"
+        "  --w4-file FILE         dense_w4 side file (overrides the one in --models)\n"
         "  --no-w4                dense_w4 off on purpose: the side file is not read (it may be absent), the dense\n"
         "                         matrices run in 8-bit from the checkpoint (with the file writing was 13-20 %% faster,\n"
-        "                         2026-12-09), and the 8-bit prompt path's options (--prompt-r16 .. --prompt-a16) have\n"
-        "                         nothing to act on. Wins over --w4-file and NIBBLER_W4_FILE (default: the side file is\n"
-        "                         used when present)\n"
+        "                         2026-12-09), and the 8-bit prompt path and its faster forms are off. Wins over\n"
+        "                         --w4-file (default: the side file is used when present)\n"
         "  --api-key KEY          require this key on every route but /health\n"
         "  --ctx N                context (524288)\n"
         "  --slots N              requests at once (8)\n"
@@ -158,30 +157,11 @@ void usage() {
         "                         chunks, maybe 1-2 %% faster, ~1.2 GB more GPU memory taken from the conversation cache)\n"
         "  --kv8                  the conversation cache as 8-bit codes: long prompts read faster and 1.86x the\n"
         "                         context fits; writing speed about the same (default: on; --no-kv8 keeps it 16-bit)\n"
-        "  --prompt-r16           prompts read on the 8-bit path (4,096 tokens and more, see --prompt-k8-min) keep\n"
-        "                         the model's inner streams in 16-bit while they are read: reads them ~5 %% faster,\n"
-        "                         changes the numbers slightly (default: on; --no-prompt-r16 keeps them in 32-bit)\n"
-        "  --prompt-hc2           with --prompt-r16: those prompts' hyper-connection reads run the faster kernels\n"
-        "                         (the fold once, cheaper gates): reads them a few %% faster, changes the numbers in\n"
-        "                         the last bits (default: on; --no-prompt-hc2 off)\n"
-        "  --prompt-gdnc          prompts read on the 8-bit path (4,096 tokens and more, see --prompt-k8-min) run\n"
-        "                         the GDN scan in chunked form on tensor cores (16 tokens at a time, 16-bit operands):\n"
-        "                         reads them ~4-5 %% faster, changes the numbers slightly (default: on;\n"
-        "                         --no-prompt-gdnc runs the exact token-by-token scan)\n"
-        "  --prompt-k4x2          prompts read on the 8-bit path (4,096 tokens and more, see --prompt-k8-min) run\n"
-        "                         the routed experts' inputs as two 4-bit terms each (both products on the 4-bit\n"
-        "                         tensor rate, the weights as stored): reads them faster, closer to 16-bit than\n"
-        "                         8-bit inputs (default: on)\n"
-        "  --no-prompt-k4x2       prompts read on the 8-bit path run the routed experts' inputs in 8-bit, as servers\n"
-        "                         up to 0.4.1 did by default\n"
-        "  --prompt-a16           with --kv8: prompts read on the 8-bit path (4,096 tokens and more, see\n"
-        "                         --prompt-k8-min) run their attention with 16-bit q and weights (one tensor-core\n"
-        "                         product instead of two): changes the numbers slightly (default: on, acting only\n"
-        "                         with --kv8, itself on by default; --no-prompt-a16 off)\n"
         "  --prompt-k8-min N      prompts of N tokens and more are read on the 8-bit path (default 4096; 0: every\n"
         "                         prompt). 0 read the writing tests' ~1K-token prompts 13-21 %% faster with writing\n"
-        "                         speed about the same (2026-12-16); --prompt-r16, --prompt-hc2, --prompt-gdnc,\n"
-        "                         --prompt-k4x2 and --prompt-a16 follow it\n"
+        "                         speed about the same (2026-12-16). That path's faster forms (16-bit inner streams\n"
+        "                         and hyper-connection kernels, the chunked GDN scan, two 4-bit terms per expert\n"
+        "                         input, with --kv8 16-bit attention weights) are always on\n"
         "  --copy-wide N          after a confirmed copy from the prompt, a round of one request may verify up to\n"
         "                         N rows (0 off, 64, 128; default 128): with 128 rewrites and edits 8-61 %% faster,\n"
         "                         new code, tests and thinking unchanged (2026-12-17); greedy output the same,\n"
@@ -196,7 +176,12 @@ void usage() {
         "                         their rounds (0, the default: one part of a prompt chunk, ~0.06 s, per round). For\n"
         "                         many agents with long prompts: 600 brings their first tokens sooner, the writers\n"
         "                         write less meanwhile (docs/linux.md \"Many agents, long contexts\"); the same\n"
-        "                         tokens. Wins over NIBBLER_PROMPT_SLICE_MS\n"
+        "                         tokens\n"
+        "  --agent-slice-ms N     the same, but only while no writing request is watched: a stream without tools\n"
+        "                         (a chat) or service_tier \"priority\" is; agents (tools offered), answers sent\n"
+        "                         whole and service_tier \"flex\" are not. 0 off, the default; 600 for machines\n"
+        "                         that serve coding agents: they get their first token sooner, a chat beside a\n"
+        "                         long read never stutters (an agent's stream pauses up to N ms); the same tokens\n"
         "  --host-cache-gib N     keep conversations the GPU cache evicts in N GiB of " FP4_HOST_RAM " (pinned, taken at\n"
         "                         start; 0 off, the default): a later turn copies them back instead of reading the\n"
         "                         whole prompt again (47K tokens: 72 ms to the first token instead of 6.3 s, 120K:\n"
@@ -225,24 +210,16 @@ void usage() {
         "                         --no-gdn16 keeps it off there)\n"
         "  Kernel forms of 2026-12-21, on by default and giving the same tokens as the forms before them; the switches\n"
         "  below go back to those, for a machine where a new kernel misbehaves (the start log's \"kernel forms\" line\n"
-        "  says what runs; each also has an environment variable, which the option overrides):\n"
+        "  says what runs):\n"
         "  --no-k8-tma            long prompts' 8-bit dense products on the tiles before the TMA-fed ones (reads\n"
-        "                         ~1 %% slower; NIBBLER_K8_TMA=0; --k8-tma on)\n"
+        "                         ~1 %% slower; --k8-tma on)\n"
         "  --no-sc5               the routed experts' block scales as loaded (8-bit) instead of 5-bit codes: the same\n"
-        "                         tokens, ~4 %% more expert bytes per round (NIBBLER_SC5=0; --sc5 on, the default)\n"
+        "                         tokens, ~4 %% more expert bytes per round (--sc5 on, the default)\n"
         "  --no-qfuse             long prompts' GDN scan and attention write 16-bit rows that a quantization pass\n"
-        "                         reads back, instead of the 8-bit rows themselves (reads ~2 %% slower;\n"
-        "                         NIBBLER_QFUSE=0; --qfuse on)\n"
-        "  --hc2-level N          with --prompt-hc2: its kernels' level, 3 (default) or 2, the kernels before the\n"
-        "                         tensor copies (reads ~2-3 %% slower; NIBBLER_PROMPT_HC2=2)\n"
-        "  --sel8 v3|v1           long prompts' 8-bit attention: v3 (default) or v1, the kernel before it (reads\n"
-        "                         ~2-3 %% slower at 32K; NIBBLER_SEL8=v1)\n"
+        "                         reads back, instead of the 8-bit rows themselves (reads ~2 %% slower; --qfuse\n"
+        "                         on)\n"
         "  --no-pick-parts        writing beyond 256K tokens of context picks the attended groups in one block per\n"
-        "                         row instead of several (~3-7 %% slower attention there; NIBBLER_PICK_PARTS=0;\n"
-        "                         --pick-parts on)\n"
-        "  --block-verify         sampled requests (temperature > 0) check the drafted block as a whole instead of\n"
-        "                         token by token (block verification, Sun et al. 2024): the same distribution of\n"
-        "                         text, at least as many drafts kept on average (default off; --no-block-verify)\n"
+        "                         row instead of several (~3-7 %% slower attention there; --pick-parts on)\n"
         "  --copy-corpus N        keep N MiB (1..4096; 0 off, the default; --no-copy-corpus) of what earlier requests\n"
         "                         read new and wrote, and let later requests draft from it: a retried request or a\n"
         "                         file written again in another conversation copies the earlier reply (the same\n"
@@ -261,10 +238,11 @@ void usage() {
         "                         0 turns it off (default 3,0.1)\n"
         "  --ultra-accept-sampled K,A\n"
         "                         with --ultra: the same for sampled requests (default 3,0.1; 0 off)\n"
-        "  --build-info TEXT      /props build_info (\"basalt-compatible nibbler <version>\": llmtop reads /metrics then)\n"
-        "  --late-system-as-user  system messages after the first become user turns (Basalt's choice)\n"
         "  --answer-room N        tokens of a thinking request's cap kept for the answer (-1 Basalt's rule, 0 off)\n"
         "  --thinking-loop N      this many equal tokens in a row end the thinking (256; 0 off)\n"
+        "  --unknown-calls-as-text  a call to a tool the request does not offer goes out as the text the model wrote\n"
+        "                         (<tool_call>...</tool_call>); without it, as a tool call like the others, so an agent\n"
+        "                         can answer that the tool does not exist\n"
         "  --allowed-host NAME    without a key: a Host name to answer besides IPs and localhost (\"*\" any)\n"
         "  --trusted-origin URL   without a key: a web page origin allowed to POST (\"*\" any)\n"
         "  --no-vision            no images and video: no tower in memory, the KV pool as without vision\n"
@@ -273,6 +251,10 @@ void usage() {
         "  --image-cache-mib N    the embedding cache of tower rows (512; 4 KiB per row)\n"
         "  --no-image-fetch       no downloads: http(s) image and video URLs are refused, and pictures a client's\n"
         "                         fetch tool read as text stay as sent (default: fetched, 20 MiB and 20 s at most)\n"
+        "  --image-fetch-private  URLs may lead to any address. Without it the server fetches from public addresses\n"
+        "                         only: a URL, or a redirect, to this machine, the local network (10/8, 172.16/12,\n"
+        "                         192.168/16, fc00::/7), 100.64/10, link-local and cloud metadata (169.254/16,\n"
+        "                         fe80::/10) or other special addresses is refused, also by way of a name\n"
         "  --fake-think-control  fake: the engine ends the thinking itself (engine_api.h ThinkControl)\n"
         "  --fake-speed T       fake: tokens written per second per request (150)\n"
         "  --fake-read T          fake: prompt tokens read per second (6500)\n"
@@ -302,21 +284,16 @@ int main(int argc, char** argv) {
     int prompt_chunk = 0;   // --prompt-chunk: 0 = the engine's default
     int kv8 = -1;           // --kv8, --no-kv8
     bool no_w4 = false;     // --no-w4
-    // The on/off options below: 1 the flag, 0 its --no- form, -1 the server's default (on since 2026-12-20, unless the
-    // option's environment variable is set: engine.cpp core_options)
-    int prompt_r16 = -1;        // --prompt-r16, --no-prompt-r16
-    int prompt_hc2 = -1;        // --prompt-hc2, --no-prompt-hc2
-    int prompt_gdnc = -1;       // --prompt-gdnc, --no-prompt-gdnc
-    int prompt_k4x2 = -1;       // --prompt-k4x2 1, --no-prompt-k4x2 0, -1: the engine's default (on)
-    int prompt_a16 = -1;        // --prompt-a16, --no-prompt-a16
-    int copy_wide = -1;         // --copy-wide: -1 = the server's default (128, or NIBBLER_COPY_WIDE)
-    double host_cache_gib = -1; // --host-cache-gib: -1 = the engine's default (off or NIBBLER_HOST_CACHE_GIB)
+    // The on/off options below: 1 the flag, 0 its --no- form, -1 the server's default (engine.cpp core_options)
+    int copy_wide = -1;         // --copy-wide: -1 = the server's default (128; 0 with --tables-gpu)
+    double host_cache_gib = 0;  // --host-cache-gib: 0 = off, the default
     int qsa_key16 = -1;         // --qsa-key16, --no-qsa-key16
     bool tables_gpu = false;    // --tables-gpu
     int snapshots = -1;         // --snapshots: -1 = auto (or NIBBLER_SNAPSHOTS)
     int prompt_k8_min = -1;     // --prompt-k8-min: -1 = the engine's default (4,096 or NIBBLER_PROMPT_K8_MIN)
     int snap_stride = -1;       // --snap-stride: -1 = the server's default (8,192, or NIBBLER_SNAP_STRIDE)
-    double prompt_slice_ms = -1;   // --prompt-slice-ms: -1 = the engine's default (0 or NIBBLER_PROMPT_SLICE_MS)
+    double prompt_slice_ms = 0;    // --prompt-slice-ms: 0 = one chunk part per round, the default
+    double agent_slice_ms = -1;    // --agent-slice-ms: -1 = the server's default (off; lever 22)
     bool ngram_ssd = false;
     int ngram_cache_mib = 1024;
     int gdn16 = -1;             // --gdn16: 1 (bf16); -1 = NIBBLER_GDN16, else off
@@ -324,8 +301,6 @@ int main(int argc, char** argv) {
     int k8_tma = -1;            // --k8-tma, --no-k8-tma
     int expert_sc5 = -1;        // --sc5, --no-sc5 (lever 66)
     int qfuse = -1;             // --qfuse, --no-qfuse
-    int hc2_level = -1;         // --hc2-level 2|3
-    int sel8 = -1;              // --sel8 v3|v1: 0 v3, 1 v1
     int pick_parts = -1;        // --pick-parts, --no-pick-parts
     // Ultra mode (src/engine/README.md "Ultra mode"): the master switch; the tunings act only with it (-1: defaults)
     bool ultra = false;
@@ -333,7 +308,6 @@ int main(int argc, char** argv) {
     double ultra_alpha = -1;
     int ultra_sk = -1;
     double ultra_salpha = -1;
-    bool block_verify = false;   // --block-verify, --no-block-verify (lever 67; exact, default off)
     int copy_corpus_mib = 0;     // --copy-corpus N, --no-copy-corpus (lever 12; the same tokens, default off)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -356,16 +330,6 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-chunk" && has) prompt_chunk = std::atoi(next().c_str());
         else if (a == "--kv8") kv8 = 1;
         else if (a == "--no-kv8") kv8 = 0;
-        else if (a == "--prompt-r16") prompt_r16 = 1;
-        else if (a == "--no-prompt-r16") prompt_r16 = 0;
-        else if (a == "--prompt-hc2") prompt_hc2 = 1;
-        else if (a == "--no-prompt-hc2") prompt_hc2 = 0;
-        else if (a == "--prompt-gdnc") prompt_gdnc = 1;
-        else if (a == "--no-prompt-gdnc") prompt_gdnc = 0;
-        else if (a == "--prompt-k4x2") prompt_k4x2 = 1;
-        else if (a == "--no-prompt-k4x2") prompt_k4x2 = 0;
-        else if (a == "--prompt-a16") prompt_a16 = 1;
-        else if (a == "--no-prompt-a16") prompt_a16 = 0;
         else if (a == "--copy-wide" && has) copy_wide = std::max(0, std::atoi(next().c_str()));
         else if (a == "--host-cache-gib" && has) host_cache_gib = std::max(0.0, std::atof(next().c_str()));
         else if (a == "--qsa-key16") qsa_key16 = 1;
@@ -378,6 +342,7 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-k8-min" && has) prompt_k8_min = std::max(0, std::atoi(next().c_str()));
         else if (a == "--snap-stride" && has) snap_stride = std::max(0, std::atoi(next().c_str()));
         else if (a == "--prompt-slice-ms" && has) prompt_slice_ms = std::clamp(std::atof(next().c_str()), 0.0, 60000.0);
+        else if (a == "--agent-slice-ms" && has) agent_slice_ms = std::clamp(std::atof(next().c_str()), 0.0, 60000.0);
         else if (a == "--ngram-ssd") ngram_ssd = true;
         else if (a == "--gdn16") gdn16 = 1;
         else if (a == "--no-gdn16") gdn16 = 0;
@@ -388,26 +353,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-sc5") expert_sc5 = 0;
         else if (a == "--qfuse") qfuse = 1;
         else if (a == "--no-qfuse") qfuse = 0;
-        else if (a == "--hc2-level" && has) {
-            const std::string v = next();
-            if (v != "2" && v != "3") {
-                std::fprintf(stderr, "nibbler: --hc2-level must be 2 or 3, not %s\n", v.c_str());
-                return 2;
-            }
-            hc2_level = std::atoi(v.c_str());
-        }
-        else if (a == "--sel8" && has) {
-            const std::string v = next();
-            if (v != "v3" && v != "v1") {
-                std::fprintf(stderr, "nibbler: --sel8 must be v3 or v1, not %s\n", v.c_str());
-                return 2;
-            }
-            sel8 = v == "v1" ? 1 : 0;
-        }
         else if (a == "--pick-parts") pick_parts = 1;
         else if (a == "--no-pick-parts") pick_parts = 0;
-        else if (a == "--block-verify") block_verify = true;
-        else if (a == "--no-block-verify") block_verify = false;
         else if (a == "--copy-corpus" && has) {
             const std::string v = next();
             const bool digits = !v.empty() && v.size() <= 4 && v.find_first_not_of("0123456789") == std::string::npos;
@@ -442,16 +389,16 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
-        else if (a == "--build-info" && has) cfg.build_info = next();
-        else if (a == "--late-system-as-user") cfg.late_system_as_user = true;
         else if (a == "--answer-room" && has) cfg.answer_room = std::atoi(next().c_str());
         else if (a == "--thinking-loop" && has) cfg.thinking_loop_tokens = std::atoi(next().c_str());
+        else if (a == "--unknown-calls-as-text") cfg.unknown_calls_as_text = true;
         else if (a == "--allowed-host" && has) cfg.allowed_hosts.push_back(next());
         else if (a == "--trusted-origin" && has) cfg.trusted_origins.push_back(next());
         else if (a == "--no-vision") cfg.vision.enabled = false;
         else if (a == "--image-max-pixels" && has) cfg.vision.image_max_pixels = std::atoll(next().c_str());
         else if (a == "--image-cache-mib" && has) cfg.vision.cache_mib = std::atoll(next().c_str());
         else if (a == "--no-image-fetch") cfg.vision.image_fetch = false;
+        else if (a == "--image-fetch-private") cfg.vision.fetch.allow_private = true;
         else if (a == "--fake-think-control") fo.think_control = true;
         else if (a == "--fake-speed" && has) fo.decode_tok_s = std::atof(next().c_str());
         else if (a == "--fake-read" && has) fo.prompt_tok_s = std::atof(next().c_str());
@@ -468,11 +415,11 @@ int main(int argc, char** argv) {
         return 2;
     }
     // The engine's options are read above and have no user in this build (GCC warns about each otherwise).
-    (void)kv_gib, (void)prompt_chunk, (void)kv8, (void)prompt_r16, (void)prompt_hc2, (void)prompt_gdnc, (void)prompt_k4x2;
-    (void)prompt_a16, (void)copy_wide, (void)host_cache_gib, (void)qsa_key16, (void)prompt_k8_min, (void)snap_stride;
-    (void)tables_gpu, (void)snapshots, (void)prompt_slice_ms, (void)k8_tma, (void)qfuse, (void)hc2_level, (void)sel8;
+    (void)kv_gib, (void)prompt_chunk, (void)kv8, (void)copy_wide, (void)host_cache_gib, (void)qsa_key16;
+    (void)prompt_k8_min, (void)snap_stride;
+    (void)tables_gpu, (void)snapshots, (void)prompt_slice_ms, (void)agent_slice_ms, (void)k8_tma, (void)qfuse;
     (void)pick_parts, (void)ultra, (void)ultra_k, (void)ultra_alpha, (void)ultra_sk, (void)ultra_salpha;
-    (void)block_verify, (void)ngram_ssd, (void)gdn16, (void)copy_corpus_mib, (void)expert_sc5;
+    (void)ngram_ssd, (void)gdn16, (void)copy_corpus_mib, (void)expert_sc5;
 #endif
     if (!ultra && ultra_k >= 0)
         std::fprintf(stderr, "nibbler: --ultra-accept acts only with --ultra (ignored)\n");
@@ -509,15 +456,11 @@ int main(int argc, char** argv) {
         es.kv_gib = kv_gib;
         es.prompt_chunk = prompt_chunk;
         es.kv8 = kv8;
-        es.prompt_r16 = prompt_r16;
-        es.prompt_hc2 = prompt_hc2;
-        es.prompt_gdnc = prompt_gdnc;
-        es.prompt_k4x2 = prompt_k4x2;
-        es.prompt_a16 = prompt_a16;
         es.prompt_k8_min = prompt_k8_min;
         es.copy_wide = copy_wide;
         es.snap_stride = snap_stride;
         es.prompt_slice_ms = prompt_slice_ms;
+        es.agent_slice_ms = agent_slice_ms;
         es.host_cache_gib = host_cache_gib;
         es.qsa_key16 = qsa_key16;
         es.tables_gpu = tables_gpu;
@@ -528,15 +471,12 @@ int main(int argc, char** argv) {
         es.k8_tma = k8_tma;
         es.expert_sc5 = expert_sc5;
         es.prompt_qfuse = qfuse;
-        es.hc2_level = hc2_level;
-        es.sel8 = sel8;
         es.pick_parts = pick_parts;
         es.ultra = ultra;
         es.ultra_accept_k = ultra_k;
         es.ultra_accept_alpha = ultra_alpha;
         es.ultra_accept_sampled_k = ultra_sk;
         es.ultra_accept_sampled_alpha = ultra_salpha;
-        es.block_verify = block_verify;
         es.copy_corpus_mib = copy_corpus_mib;
         return es;
     };
@@ -609,7 +549,9 @@ int main(int argc, char** argv) {
         }
         if (tower) std::printf("nibbler: vision: %s; pictures up to %lld pixels; http(s) URLs %s\n", tower->describe().c_str(),
                                static_cast<long long>(cfg.vision.image_max_pixels),
-                               cfg.vision.image_fetch ? "fetched" : "refused (--no-image-fetch)");
+                               !cfg.vision.image_fetch              ? "refused (--no-image-fetch)"
+                               : cfg.vision.fetch.allow_private     ? "fetched from any address (--image-fetch-private)"
+                                                                    : "fetched from public addresses");
     } else {
         std::printf("nibbler: vision off (--no-vision)\n");
     }

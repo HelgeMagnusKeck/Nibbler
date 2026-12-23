@@ -6,6 +6,8 @@
 
 #include "src/kern/prod/q8g.cuh"
 
+#include <algorithm>
+
 namespace fp4::gdn {
 namespace {
 
@@ -43,6 +45,26 @@ __device__ __forceinline__ void bar_arrive(int id, int n) {
 }
 __device__ __forceinline__ void st_release(unsigned* p, unsigned v) {
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+__device__ __forceinline__ unsigned ld_relaxed(const unsigned* p) {
+    unsigned v;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+__device__ __forceinline__ void fence_acq_rel() { asm volatile("fence.acq_rel.gpu;" ::: "memory"); }
+
+// Row handoff (README "Wide prep"): the warp of channel group g has stored rows row .. row + n - 1 (n <= 16); raise
+// the flags of their consumers (q, k: the two value heads of the key head; v: its value head). The warp barrier makes
+// every lane's stores part of the releasing lane's release.
+__device__ __forceinline__ void raise_rows(unsigned* ready, int g, int row, int n, int lane) {
+    __syncwarp();
+    if (g < 32) {
+        const int i = lane >> 1, c = lane & 1;
+        const int f = g < 16 ? kReadyQ + 2 * g : kReadyK + 2 * (g - 16);
+        if (i < n) st_release(ready + (size_t)(row + i) * kReadyFlags + f + c, 1u);
+    } else if (lane < n) {
+        st_release(ready + (size_t)(row + lane) * kReadyFlags + kReadyV + (g - 32), 1u);
+    }
 }
 constexpr unsigned kRowsDone = 0x40000000u;   // = kern::kRowsDone (prod.h)
 constexpr int kPublishRows = 64;              // progress words move in steps of 64 rows (the gated tiles take 128)
@@ -539,6 +561,113 @@ __global__ void __launch_bounds__(256, 6) prep_kernel(Layer L) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Wide prep (docs/LEVERS.md 13b, README "Wide prep"): the same job for windows of many rows. Warp item i = blockIdx.x *
+// NW + warp: channel group g = i % 64 (as prep's warps) and the runs j = i / 64, j + W / 64, .. (W = the grid's warps),
+// run j = window rows [RR j, RR j + RR), so the runs finish roughly in row order. A run is cut into pieces: up to P consecutive chain rows of one slot, or one leaf row. A piece loads its m rows and the three
+// taps before its first row once and convolves all its rows with conv_silu_n<P> (the chunk producers' form); the next
+// piece of the same slot takes its taps from the registers. Every row gets prep's taps and the same functions in the
+// same order, so prep's bits. Slots: lane k holds slot k's fields (max_slots <= 32).
+template <int P, int RR, int NW>
+__global__ void __launch_bounds__(NW * 32) prep_wide_kernel(Layer L, int rows_cap) {
+    static_assert(P >= kTaps - 1 && P <= 16 && RR % P == 0 && 64 % NW == 0);
+    pdl_trigger();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int item = blockIdx.x * NW + warp, g = item & 63, c0 = g * 128 + lane * 4;
+    const int run_step = gridDim.x * NW / 64;   // a grid smaller than the runs: each warp takes every run_step-th run
+    float cw[4][kTaps];
+    load_conv(L.w.conv, c0, cw);
+    // Before the wait, as prep: the slot fields the host writes (flags waits: a cancel latch may write it).
+    int s_row0 = 0, s_nrows = 0, s_nleaf = 0, s_state = 0, s_buf = 0, s_pkeep = 0, s_prow0 = 0, s_palt = 1;
+    if (lane < L.max_slots) {
+        const Slot& sl = L.slots[lane];
+        s_row0 = sl.row0, s_nrows = sl.nrows, s_nleaf = sl.nleaf, s_state = sl.state;
+        s_buf = sl.buf, s_pkeep = sl.pkeep, s_prow0 = sl.prow0, s_palt = sl.palt;
+    }
+    const bool gate_warp = g == 0;
+    float dt_bias = 0.f, a_log = 0.f;
+    if (gate_warp) dt_bias = bf16f(L.w.dt_bias[lane]), a_log = bf16f(L.w.a_log[lane]);
+    pdl_wait();
+    float4 x[P];
+    int prev_k = -1, prev_end = -1;   // the last piece, when it had P chain rows: its slot and the row after it
+    int fl_k = -1, flags = 0;
+    // runs in row order over all warps of a group, so the window's first tiles are ready first (README "Wide prep")
+    for (int run = item >> 6; run * RR < rows_cap; run += run_step)
+    for (int r = run * RR, r_end = r + RR;;) {
+        // the next row >= r that a slot owns (prep's rule: the first slot in table order whose rows hold it)
+        const int cand = s_nrows > 0 && s_row0 + s_nrows > r ? max(r, s_row0) : 0x7fffffff;
+        int rr = cand;
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) rr = min(rr, __shfl_xor_sync(0xffffffffu, rr, o));
+        if (rr >= r_end) break;
+        const int k = __ffs(__ballot_sync(0xffffffffu, cand == rr)) - 1;
+        const int row0 = __shfl_sync(0xffffffffu, s_row0, k), nrows = __shfl_sync(0xffffffffu, s_nrows, k);
+        const int nchain = nrows - __shfl_sync(0xffffffffu, s_nleaf, k);
+        const int state = __shfl_sync(0xffffffffu, s_state, k), buf = __shfl_sync(0xffffffffu, s_buf, k);
+        const int pkeep = __shfl_sync(0xffffffffu, s_pkeep, k), prow0 = __shfl_sync(0xffffffffu, s_prow0, k);
+        const int palt = __shfl_sync(0xffffffffu, s_palt, k);
+        int pos = rr - row0, n;
+        const bool leaf = pos >= nchain;
+        if (leaf) pos = 1, n = 1;   // a leaf: the conv sees row 0 and the history before it
+        else n = min(P, min(nchain - pos, r_end - rr));
+        if (k != fl_k) fl_k = k, flags = L.slots[k].flags;
+        float4 h[3];
+        if (!leaf && k == prev_k && rr == prev_end) {   // taps slid from the last piece
+#pragma unroll
+            for (int t = 0; t < 3; ++t) h[t] = x[P - 3 + t];
+        } else {
+            const float* hist = L.state_base + (size_t)state * L.state_stride + hist_off(L.s16);
+            const float* pm = pkeep > 0 ? stage_of(L, buf ^ 1) + (size_t)prow0 * kRowFloats + kRowM : nullptr;
+#pragma unroll
+            for (int t = 0; t < 3; ++t) {
+                const int pr = pos - (kTaps - 1 - t);
+                const int e = pkeep + 3 + pr;   // pr < 0: index into (hist0, hist1, hist2, p_0, ..)
+                h[t] = pr >= 0  ? *reinterpret_cast<const float4*>(L.m + (size_t)(row0 + pr) * L.ld_m + c0)
+                       : e < 3 ? *reinterpret_cast<const float4*>(hist + (size_t)e * kQkv + c0)
+                               : *reinterpret_cast<const float4*>(pm + (size_t)pend_off(e - 3, palt) * kRowFloats + c0);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < P; ++i)
+            x[i] = i < n ? *reinterpret_cast<const float4*>(L.m + (size_t)(rr + i) * L.ld_m + c0)
+                         : make_float4(0.f, 0.f, 0.f, 0.f);
+        float* st0 = stage_of(L, buf) + (size_t)rr * kRowFloats;
+        // The commit needs the raw m for the history; an in-place slot shifts hist from L.m itself (no copy).
+        if (!(flags & kInPlace)) {
+#pragma unroll
+            for (int i = 0; i < P; ++i)
+                if (i < n) *reinterpret_cast<float4*>(st0 + (size_t)i * kRowFloats + kRowM + c0) = x[i];
+        }
+        float y[P][4], inv[P];
+        conv_silu_n(cw, h, x, y);
+        if (g < 32) l2_inv_n(y, inv);
+#pragma unroll
+        for (int i = 0; i < P; ++i) {
+            if (i >= n) break;
+            float* st = st0 + (size_t)i * kRowFloats;
+            if (g < 16)
+                *reinterpret_cast<float4*>(L.qs + (size_t)(rr + i) * (kKeyHeads * kDim) + c0) = q_scaled(y[i], inv[i]);
+            else if (g < 32)
+                *reinterpret_cast<float4*>(st + kRowKn + (c0 - 2048)) = k_normed(y[i], inv[i]);
+            else
+                *reinterpret_cast<float4*>(st + kRowV + (c0 - 4096)) = make_float4(y[i][0], y[i][1], y[i][2], y[i][3]);
+        }
+        if (L.ready) raise_rows(L.ready, g, rr, n, lane);
+        if (gate_warp) {   // gates of head h = lane
+            for (int i = 0; i < n; ++i) {
+                const size_t row = (size_t)(rr + i);
+                float* st = st0 + (size_t)i * kRowFloats;
+                gates(L.b[row * L.ld_b + lane], L.a[row * L.ld_a + lane], dt_bias, a_log, st[kRowDec + lane],
+                      st[kRowBeta + lane]);
+                if (L.ready) st_release(L.ready + row * kReadyFlags + kReadyGate + lane, 1u);   // this lane's stores
+            }
+        }
+        prev_k = !leaf && n == P ? k : -1;
+        prev_end = rr + n;
+        r = rr + n;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Scan kernel: grid (32 heads, max_slots), kThreads. Threads 0..255 consume (step), 256..383 produce (inputs, norm).
 // Stage b of the pipeline holds kTile rows; FULL[b] (producers arrive, consumers sync) and EMPTY[b] (the other way)
 // hand it back and forth. Per tile t (stage b = t & 1):
@@ -615,17 +744,17 @@ __device__ __forceinline__ void norm_rows(const float (&o)[kTile][kDim], const f
     }
 }
 
-// SHARE (chunk mode only, README "q / k once per key head"): the two CTAs of a cluster (value heads 2 kh, 2 kh + 1)
+// SHARE (chunk mode, README "q / k once per key head"): the two CTAs of a cluster (value heads 2 kh, 2 kh + 1)
 // need the same q and k of key head kh. Producer warp 0 of cluster rank 0 computes q, warp 1 of rank 1 computes k,
 // and each stores its rows into both CTAs' stage (DSMEM); the other CTA's warp of the same index (the receiver) waits
 // for them instead of computing. Per stage b two mbarriers in each CTA: in[b] (32 arrivals of the sibling's sender
 // lanes, release after their stores; the receiver acquires, then arrives on FULL[b]) and back[b] (1 arrival of the
 // sibling's receiver once its consumers freed stage b; the sender waits before it overwrites the sibling's stage b).
 // Same functions on the same values as both CTAs computing them: same bits.
-template <int MODE, bool SHARE = false>
+template <int MODE>
 __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
     __shared__ __align__(16) Smem sm;
-    constexpr bool kShare = MODE == kChunkMode && SHARE;
+    constexpr bool kShare = MODE == kChunkMode;
     __shared__ __align__(8) unsigned long long mb_in[2], mb_back[2];
     pdl_trigger();
     const int h = blockIdx.x, kh = h >> 1, tid = threadIdx.x;
@@ -683,9 +812,13 @@ __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
     // launch touches this layer's S (window contract). The wait comes before the first own row. Log rows likewise (and
     // the log rows this launch appends are read by none of its kernels).
     const bool pre = rp > 0;
-    if (!pre) pdl_wait();
+    // Row handoff (window, README "Wide prep"): the own rows wait for their prep flags, not for all of prep; the
+    // wait comes before the end (the hist shift and every exit).
+    const bool rdy = MODE == kWindowMode && L.ready != nullptr;
+    if (!pre && !rdy) pdl_wait();
     unsigned* done = MODE == kChunkMode && L.done ? L.done + blockIdx.y * kHeads + h : nullptr;
     if (nrows <= 0 && !pre) {
+        if (rdy) pdl_wait();
         if (done && tid == 0) st_release(done, kRowsDone);
         return;
     }
@@ -722,7 +855,7 @@ __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
                 // the committed state (an in-place slot stores at the end; with lput the state block keeps S from
                 // before the log, which now also holds the pending rows)
                 if (!write_state && !lput) store_s(s, Sh, Q, rg, s16);
-                pdl_wait();
+                if (!rdy) pdl_wait();
             }
         }
         for (int t = pt; t < ntiles; ++t) {
@@ -823,9 +956,25 @@ __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
         const size_t gld0 = MODE == kChunkMode ? (size_t)L.ld_b : kRowFloats;
         const size_t gld1 = MODE == kChunkMode ? (size_t)L.ld_a : kRowFloats;
         for (int t = 0; t < ntiles + 2; ++t) {
-            if (pre && t == pt) pdl_wait();   // own rows: written by prep and the products of this launch
+            if (pre && t == pt && !rdy) pdl_wait();   // own rows: written by prep and the products of this launch
             const bool pend = t < pt;
             const int b = t & 1, tr = pend ? t * kTile : (t - pt) * kTile, nt = min(kTile, (pend ? rp : n) - tr);
+            if (rdy && !pend && t < ntiles) {
+                // the tile's rows from prep: lane r waits for row r's flag of this warp's input, acquires, lowers it
+                // (its only reader; the next writer is the next launch's prep). z: prep raised the gate flag after
+                // its own wait for the products, so z is complete too.
+                if (lane < nt) {
+                    unsigned* f = L.ready + (size_t)(row0 + srow(tr + lane)) * kReadyFlags +
+                                  (pw == 0 ? kReadyK : pw == 1 ? kReadyQ : pw == 2 ? kReadyV : kReadyGate) + h;
+                    // a flag that never comes (a window launched without its prep) traps within ~0.5 s instead
+                    // of hanging the GPU until the driver resets it
+                    for (int spin = 0; ld_relaxed(f) == 0; ++spin)
+                        if (spin == (1 << 19)) __trap();
+                    fence_acq_rel();
+                    *f = 0u;
+                }
+                __syncwarp();
+            }
             // Loads of tile t first: their latency overlaps the wait for the consumers and the norm of tile t - 2.
             float4 x[kTile];
             float g0 = 0.f, g1 = 0.f;
@@ -930,6 +1079,7 @@ __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
         }
     }
     if constexpr (MODE == kWindowMode) {
+        if (rdy) pdl_wait();
         // hist <- (hist, pending rows' m, and for an in-place slot its own rows' m from the product buffer). After the
         // wait: prep of this launch has read hist and the pending m.
         if (pk > 0 || write_state) {
@@ -962,7 +1112,7 @@ __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
 // chunk_wy: the prompt scan in chunked (WY) form on tensor cores (README "Chunked form on tensor cores", spec 02 4.4).
 // Runs of kRun rows; per run and value head, from the state S0 at the run's start (G_t = dec_0 .. dec_t, P[t][s] =
 // dec_{s+1} .. dec_t for s <= t, else 0; K, Q, V the run's kn, qs, v rows):
-//   X_Q = Q S0, X_K = K S0                     (S0 rounded to f16 as the operand; optionally hi + lo halves)
+//   X_Q = Q S0, X_K = K S0                     (S0 rounded to f16 as the operand)
 //   R = V - diag(G) X_K                         (f32)
 //   D = T R,  T = (I + A)^-1 diag(beta),  A[t][s] = beta_t P[t][s] (k_t . k_s) for s < t   (solve in f32)
 //   O = diag(G) X_Q + M D,  M[t][s] = P[t][s] (q_t . k_s) for s <= t
@@ -1006,12 +1156,6 @@ __device__ __forceinline__ uint32_t h2(float lo, float hi) {
     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(d) : "f"(hi), "f"(lo));
     return d;
 }
-// f16 bits to f32 (exact)
-__device__ __forceinline__ float f16f(uint16_t h) {
-    float f;
-    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((unsigned short)h));
-    return f;
-}
 __device__ __forceinline__ uint16_t h1(float x) {
     unsigned short r;
     asm("cvt.rn.f16.f32 %0, %1;" : "=h"(r) : "f"(x));
@@ -1031,10 +1175,6 @@ __device__ __forceinline__ void mma16(float (&c)[4], const uint32_t (&a)[4], uin
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-// f32 minus the f16 value it was rounded to (the lo half of a split operand), for the low and high half of w
-__device__ __forceinline__ uint32_t h2_rest(float lo, float hi, uint32_t w) {
-    return h2(__fsub_rn(lo, f16f((uint16_t)(w & 0xFFFFu))), __fsub_rn(hi, f16f((uint16_t)(w >> 16))));
 }
 
 // The state in accumulator form (S^T tiles, see above) from / to S[h] in spec order [i][j]
@@ -1144,7 +1284,6 @@ __device__ __forceinline__ void wy_make_t(wy::Smem& sm, int b, int lane) {
 }
 
 // One run of a consumer warp (see above). ks_snap >= 0: also store the state after the run's row ks_snap to snapS.
-template <bool SPLIT>
 __device__ __forceinline__ void wy_consume(float (&acc)[16][4], wy::Smem& sm, int b, int warp, int lane, int ks_snap,
                                            float* snapS, int s16) {
     const int g = lane >> 2, q = lane & 3, j0 = 16 * warp + g;
@@ -1169,17 +1308,6 @@ __device__ __forceinline__ void wy_consume(float (&acc)[16][4], wy::Smem& sm, in
             mma16(xq[1], a, bq[2], bq[3]);
             mma16(xk[0], a, bk[0], bk[1]);
             mma16(xk[1], a, bk[2], bk[3]);
-            if constexpr (SPLIT) {   // the rounding rest of S0 as a second f16 operand
-                uint32_t r[4];
-                r[0] = h2_rest(acc[2 * ks][0], acc[2 * ks][1], a[0]);
-                r[1] = h2_rest(acc[2 * ks][2], acc[2 * ks][3], a[1]);
-                r[2] = h2_rest(acc[2 * ks + 1][0], acc[2 * ks + 1][1], a[2]);
-                r[3] = h2_rest(acc[2 * ks + 1][2], acc[2 * ks + 1][3], a[3]);
-                mma16(xq[0], r, bq[0], bq[1]);
-                mma16(xq[1], r, bq[2], bq[3]);
-                mma16(xk[0], r, bk[0], bk[1]);
-                mma16(xk[1], r, bk[2], bk[3]);
-            }
         }
     }
     // 2. R^T = V^T - X_K^T diag(G), columns s = 8 u + 2 q (+1), rows j0, j0 + 8
@@ -1328,7 +1456,6 @@ __device__ __forceinline__ void wy_norm(const float (&o)[wy::kRun][wy::kLdV], co
 //   producers: [r >= 2] sync EMPTY[b], norm of run r - 2 from o[b]; warps 0..2 conv + SiLU (+ L2) of q, k, v from the
 //              cp.async ring, warp 3 gates, P, G; sync PROD; warp 0 M, warp 1 T; arrive FULL[b]
 //   consumers: sync FULL[b]; the run; arrive EMPTY[b]
-template <bool SPLIT>
 __global__ void __launch_bounds__(kThreads, 1) wy_kernel(Layer L) {
     extern __shared__ __align__(16) unsigned char wy_smem[];
     wy::Smem& sm = *reinterpret_cast<wy::Smem*>(wy_smem);
@@ -1371,7 +1498,7 @@ __global__ void __launch_bounds__(kThreads, 1) wy_kernel(Layer L) {
         for (int r = 0; r < nruns; ++r) {
             const int b = r & 1;
             bar_sync(kBarFull + b, kThreads);
-            wy_consume<SPLIT>(acc, sm, b, warp, lane, r == rsnap ? (snap - 1) % kRun : -1, snapS, s16);
+            wy_consume(acc, sm, b, warp, lane, r == rsnap ? (snap - 1) % kRun : -1, snapS, s16);
             bar_arrive(kBarEmpty + b, kThreads);
             // gdn16: S rounded at every run end, so a read split at a run boundary (a cached prefix, a snapshot
             // point) gives what the unbroken read gives, as in f32 (the chunked form cannot round per row)
@@ -1540,7 +1667,31 @@ cudaError_t launch(const void* f, dim3 grid, dim3 block, const Layer& L, cudaStr
 
 cudaError_t prep(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
     if (rows_cap <= 0) return cudaSuccess;
+    if (L.ready) return cudaErrorInvalidValue;   // only prep_wide raises the handoff flags (the window would wait)
     return launch((const void*)prep_kernel, dim3(8, rows_cap), dim3(256), L, s, pdl);
+}
+
+// 32 CTAs of 4 warps (128 warps: two runs of 4 rows at a time per channel group, each warp every second run). Measured
+// against the other shapes (README "Wide prep"): CTAs of 4 warps beat 8 warps on the same 128 warps by ~25 us per
+// layer at 128 rows with 128 replayed; 32 CTAs leave the window the rest of the SMs.
+cudaError_t prep_wide(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
+    constexpr int P = 4, RR = 4, NW = 4, kCtas = 32;
+    static_assert(kCtas * NW % 64 == 0);   // whole runs: every warp of a group steps by the same run count
+    if (rows_cap <= 0) return cudaSuccess;
+    if (L.max_slots > 32) return cudaErrorInvalidValue;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(std::min((rows_cap + RR - 1) / RR * (64 / NW), kCtas));
+    cfg.blockDim = dim3(NW * 32);
+    cfg.stream = s;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = pdl ? at : nullptr;
+    cfg.numAttrs = pdl ? 1 : 0;
+    Layer copy = L;
+    int rows = rows_cap;
+    void* args[] = {&copy, &rows};
+    return cudaLaunchKernelExC(&cfg, (const void*)prep_wide_kernel<P, RR, NW>, args);
 }
 
 cudaError_t window(const Layer& L, cudaStream_t s, bool pdl) {
@@ -1552,36 +1703,15 @@ cudaError_t commit(const Layer& L, cudaStream_t s, bool pdl) {
 }
 
 cudaError_t chunk(const Layer& L, cudaStream_t s, bool pdl) {
-    // NIBBLER_GDN_KSHARE=0: both CTAs of a key head compute q and k themselves (the form before 2026-12-16; same bits).
-    static const bool share = [] {
-        const char* e = std::getenv("NIBBLER_GDN_KSHARE");
-        return !(e && e[0] == '0' && e[1] == 0);
-    }();
-    const void* f = share ? (const void*)scan_kernel<kChunkMode, true> : (const void*)scan_kernel<kChunkMode, false>;
-    return launch(f, dim3(kHeads, L.max_slots), dim3(kThreads), L, s, pdl, 2);
+    return launch((const void*)scan_kernel<kChunkMode>, dim3(kHeads, L.max_slots), dim3(kThreads), L, s, pdl, 2);
 }
 
-bool chunk_wy_split() {
-    static const bool split = [] {
-        const char* e = std::getenv("NIBBLER_GDNC_SPLIT");
-        return e && e[0] == '1' && e[1] == 0;
-    }();
-    return split;
-}
-
-cudaError_t chunk_wy(const Layer& L, cudaStream_t s, bool pdl, int split) {
-    const void* k[2] = {(const void*)wy_kernel<false>, (const void*)wy_kernel<true>};
-    static const cudaError_t set = [&k] {   // more than 48 KB of shared memory: once per kernel
-        for (const void* f : k) {
-            const cudaError_t e = cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(wy::Smem));
-            if (e != cudaSuccess) return e;
-        }
-        return cudaSuccess;
-    }();
+cudaError_t chunk_wy(const Layer& L, cudaStream_t s, bool pdl) {
+    const void* f = (const void*)wy_kernel;
+    static const cudaError_t set =   // more than 48 KB of shared memory: once
+        cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(wy::Smem));
     if (set != cudaSuccess) return set;
-    const bool sp = split < 0 ? chunk_wy_split() : split > 0;
-    return launch(k[sp ? 1 : 0], dim3(kHeads, L.max_slots), dim3(kThreads), L, s, pdl, 2,
-                  sizeof(wy::Smem));
+    return launch(f, dim3(kHeads, L.max_slots), dim3(kThreads), L, s, pdl, 2, sizeof(wy::Smem));
 }
 
 int threads_per_column() { return 8; }

@@ -1,6 +1,7 @@
 # The Nibbler app's benchmark without the app: the same tests (Nibbler-App src/server/Benchmark.cpp: the 15 writing
 # tests, the 6 prose tests, the 10 files with line numbers, prefill at the 10 context steps 4K-1M, the 4 time to first
-# token tests, the agent's 5 turns, 1/2/4/8 at once), the same request bodies, and the same figures: the server's own
+# token tests, the agent's 5 turns, 1/2/4/8 at once, or with --atonce the counts the app offers a server that takes
+# more, such as 1,2,4,8,16,32 at 32 requests at once), the same request bodies, and the same figures: the server's own
 # timings where it sends them (llama-server, Basalt, Nibbler), else tokens from usage over the time from the first text
 # chunk to the last (TensorFold), less the first chunk's share. The requests sent at the same moment have seeds of their
 # own, 42, 43, 44, ... in the order sent. The time to first token runs from the request sent to its first text chunk
@@ -10,7 +11,7 @@
 # checks the test names and the agent's constants against the app's Benchmark.cpp and sends nothing.
 # Usage: python -I tools\appbench.py <Nibbler-App folder> <port> <out.json>
 #        [groups: write,prose,numbered,read,ttft,agent,atonce] [pause s]
-#        [read steps in K, default 4,8,16,32,64,128,192,256,512,1024]
+#        [read steps in K, default 4,8,16,32,64,128,192,256,512,1024] [--atonce 1,2,4,8,16,32]
 #        python -I tools\appbench.py <Nibbler-App folder> --list
 import argparse, json, re, sys, time, random, threading, urllib.request
 
@@ -25,11 +26,20 @@ ap.add_argument("groups", nargs="?", default=",".join(GROUPS),
 ap.add_argument("pause", nargs="?", type=float, default=5.0, help="seconds between tests (default 5; reads 30 at least)")
 ap.add_argument("steps", nargs="?", default="4,8,16,32,64,128,192,256,512,1024",
                 help="the read steps in K, joined with commas")
+ap.add_argument("--atonce", default="1,2,4,8",
+                help="the counts of requests sent at once, joined with commas (default 1,2,4,8, the app's with 8 "
+                "requests at once; it offers 16 and 32 too where the server takes 32: start that server with 32 slots)")
 ap.add_argument("--list", action="store_true",
                 help="print the tests and their prompt sizes, check the names against the app's, send nothing")
 args = ap.parse_args()
 if not args.list and (args.port is None or args.out is None):
     ap.error("a port and an output file are needed (or --list)")
+try:
+    AT_ONCE = [int(x) for x in args.atonce.split(",") if x.strip()]
+except ValueError:
+    AT_ONCE = []
+if not AT_ONCE or any(n < 1 or n > 32 for n in AT_ONCE):
+    ap.error("--atonce: counts from 1 to 32, joined with commas")
 app, port, out, pause = args.app, args.port, args.out, args.pause
 groups = [g.strip() for g in args.groups.split(",") if g.strip()]
 unknown = [g for g in groups if g not in GROUPS]
@@ -403,7 +413,7 @@ if args.list:
         chars = (sum(len(m["content"] or "") + sum(len(c["function"]["arguments"]) for c in m.get("tool_calls", []))
                      for m in b["messages"]) + len(json.dumps(agent_tools)))
         print("agent    %-24s max %5d  prompt %6d chars, %d messages" % (name, AGENT_MAX_TOKENS[i], chars, len(b["messages"])))
-    for n in (1, 2, 4, 8): print("atonce   %-24s max %5d  prompt %6d chars" % ("%d at once" % n, 1536, len(cs_new)))
+    for n in AT_ONCE: print("atonce   %-24s max %5d  prompt %6d chars" % ("%d at once" % n, 1536, len(cs_new)))
     ok = True
     for what, mine, theirs in (("writing", [x[0] for x in W], app_write), ("prose", [x[0] for x in P], app_prose),
                                ("numbered", [x[0] for x in N], app_numbered), ("ttft", [x[0] for x in F], app_ttft),
@@ -447,7 +457,7 @@ if "agent" in groups:
     print("agent session: %.1f s%s" % (sum(r["seconds"] for r in agent), ", first token of the later steps %.0f ms "
           "on average" % (sum(later) / len(later)) if later else ""))
 if "atonce" in groups:
-    for n in (1, 2, 4, 8):
+    for n in AT_ONCE:
         results.append(run("%d at once" % n, 1536, cs_new, n=n)); save(); time.sleep(pause)
 for what, tests in (("writing", W), ("prose", P), ("numbered", N)):
     v = [r["write"] for r in results if r["name"] in {x[0] for x in tests} and r.get("write")]

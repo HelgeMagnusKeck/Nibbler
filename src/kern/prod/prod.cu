@@ -2,6 +2,7 @@
 // The launch shapes here were chosen by the sweep of tests/kern/prod (README "Speed").
 #include "src/kern/prod/prod.h"
 #include "src/kern/prod/prod_core.cuh"
+#include "src/kern/prod/rows_core.cuh"
 #include "src/kern/prod/tile_core.cuh"
 
 #include <cuda_bf16.h>
@@ -670,6 +671,65 @@ cudaError_t prod_rows(const ProdMatrix& m, XFmt xf, const void* x, int ldx, floa
         x16 = x16_scratch, ldx = m.K;
     }
     return prod_rows_tiles(m, x16, ldx, y, ldy, ncap, n_live, stream, pdl, {});
+}
+
+// ------------------------------------------------- NVFP4, 33..64 rows of the many-row decode windows (lever 20e)
+namespace {
+// The form per shape. kern_prod_tests midspeed (2026-12-23; the 64-row bucket, weights from DRAM, us per call at 40 /
+// 64 live rows; README "33-64 rows"): the 4-chain matrices on rows_core's all-chains form (gdn in_proj 12352x2048
+// tiles 116 / 122 -> 77 / 99, q 8192x2048 69 / 70 -> 54 / 70); the small 8-chain ones as prod() per 32-row slice (k
+// and v 512x2048 23 / 23 -> 6.8 / 9.3, the index key 640x2048 23 / 23 -> 7.3 / 9.7: 4-5 tile groups give the tiles 8-10
+// CTAs); o 2048x4096 one chain per CTA (45 / 45 -> 28 / 38). Unmeasured shapes keep the tiles.
+int mid_default(const ProdMatrix& m) {
+    if (m.chains == 4) return 2;
+    if (m.chains == 8) return m.M < 2048 ? 5 : 4;
+    return 1;
+}
+}  // namespace
+
+size_t prod_rows_mid_part_bytes(const ProdMatrix& m, int ncap, int form) {
+    if (form == 0) form = mid_default(m);
+    if (m.chains <= 1 || (form != 3 && form != 4)) return 0;
+    const int groups = ((m.M >> 4) + rowscore::kWarps - 1) / rowscore::kWarps;
+    return static_cast<size_t>(groups) * (form == 3 ? m.chains / 4 : m.chains) * rowscore::kWarps * ((ncap + 7) / 8) *
+           4 * 32 * 4;
+}
+
+int prod_rows_mid_counters(const ProdMatrix& m, int form) {
+    if (form == 0) form = mid_default(m);
+    if (m.chains <= 1 || (form != 3 && form != 4)) return 0;
+    return ((m.M >> 4) + rowscore::kWarps - 1) / rowscore::kWarps;
+}
+
+cudaError_t prod_rows_mid(const ProdMatrix& m, const uint16_t* x16, int ldx, float* y, int ldy, int ncap,
+                          const int* n_live, const int* slice_n, float* part, int* ctr, cudaStream_t stream, bool pdl,
+                          int form) {
+    if (!valid(m) || m.fmt != WFmt::nvfp4 || !x16 || !y || ncap <= kMaxRows || ncap > 2 * kMaxRows || ldx < m.K ||
+        ldx % 8 || ldy < m.M)
+        return cudaErrorInvalidValue;
+    if (form == 0) form = mid_default(m);
+    const rowscore::Args a{static_cast<const uint8_t*>(m.w), static_cast<const uint8_t*>(m.s), m.scale2, m.M, m.K, m.chains,
+                           x16, ldx, y, ldy, ncap, n_live, part, ctr};
+    switch (form) {
+    case 1: return prod_rows_tiles(m, x16, ldx, y, ldy, ncap, n_live, stream, pdl, {});
+    case 2:
+        if (m.chains != 2 && m.chains != 4) return cudaErrorInvalidValue;
+        return rowscore::tree(a, rowscore::StoreY{}, stream, pdl);
+    case 3:
+        if (m.chains != 8 || !part || !ctr) return cudaErrorInvalidValue;
+        return rowscore::partial(a, rowscore::StoreY{}, stream, pdl);
+    case 4:
+        if (m.chains > 1 && (!part || !ctr)) return cudaErrorInvalidValue;
+        return rowscore::chains(a, rowscore::StoreY{}, stream, pdl);
+    case 5: {
+        if (!slice_n) return cudaErrorInvalidValue;
+        const cudaError_t e = prod(m, XFmt::x16, x16, ldx, y, ldy, kMaxRows, slice_n, stream, pdl);
+        if (e != cudaSuccess) return e;
+        return prod(m, XFmt::x16, x16 + static_cast<size_t>(kMaxRows) * ldx, ldx, y + static_cast<size_t>(kMaxRows) * ldy,
+                    ldy, ncap - kMaxRows, slice_n + 1, stream, pdl);
+    }
+    default: return cudaErrorInvalidValue;
+    }
 }
 
 }  // namespace fp4::kern

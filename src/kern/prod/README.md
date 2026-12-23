@@ -59,6 +59,13 @@ of `tile_core.cuh` are the reference):
   cumulative, so no fence and no extra barrier per job), and the
   hoisted epilogue `epilogue(job)` -> E, `column(E, col)` -> V, `store(E, V, m16, col, r, a, b)` instead of
   `store(job, ...)` (loads per job and per column once, not per value).
+- Whole-tile epilogue (lever 20h, 2026-12-23): a policy with `static constexpr bool kTileOut = true` gets
+  `tile_out<G>(job, wm, wn, g, t, cur)` instead of `store`, called by every thread once per job with its raw sums of
+  the tile, so it may reduce over the tile with CTA barriers and static shared memory (the next job's loads are in
+  flight meanwhile; its own phases' barriers separate two jobs' use of that memory). Users: the drafter's hot screen
+  (chunk keys, running maxima, skipped stores; src/kern/draft "The hot screen on tiles") and the approximate head's
+  screen above 64 rows (maxima per 128 ids; src/kern/head "Screen maxima in the epilogue"), both 128 x 128 tiles (one
+  job = 128 ids against every row).
 - `tilecore::opt_in<G, P>()` (shared-memory attribute, once) and `resident_per_sm<G, P>(per)` (occupancy after the
   opt-in): a kernel whose jobs wait on other jobs must launch at most `48 * per` CTAs, all resident.
 - BF16 weight tiles: each thread copies its own two 16-byte chunks (rows g and g + 8) by cp.async and permutes
@@ -145,6 +152,40 @@ rowspeed at 64 rows o 41.2 against 23.2 us, q|k|v 51.7 / 26.1, down 57.7 / 39.3,
 o 45 against 28 us per layer, down 70-73 / 54-58, kp 18-19 / 14.4. Occupancy was not the cause (a probe placed 12
 clusters of 8 at 2 CTAs per SM, all 96 CTAs at once). Not pinned down; a guess: every CTA of a cluster waits at the
 barrier for the slowest of the 8, where the counter lets 7 of them leave early. The patch is not kept.
+
+### 33-64 rows of the served NVFP4 matrices (`prod_rows_mid`, lever 20e, 2026-12-23, branch pr-l20e)
+
+The many-row decode windows of several slots (src/engine README "Many-row windows of several slots") ran the dense
+NVFP4 products of their 64-row graph on `prod_rows`' 64x128 tiles. At 33-64 live rows that is the wrong form: the
+tiles of a K-plan with 4 or 8 chains read every weight once per 64 rows but issue as many tile steps at 33 rows as at
+64, and the small matrices give the 48 SMs only 8-10 CTAs. `prod_rows_mid` (prod.h) takes the form per shape among
+kernels that keep prod()'s bits per row: rows_core's all-chains form (`tree`), 4 of 8 chains per CTA (`partial`), one
+chain per CTA (`chains`, partial sums and a counter per tile group), and prod() per 32-row slice (the window's two
+slices, each with its own live count from `slice_n`). The tiles stay form 1, and every shape not measured keeps them.
+
+`kern_prod_tests midspeed` (2026-12-23; synthetic weights in >= 512 MB of distinct copies, so they come from DRAM as
+in a round; the 64-row bucket, n_live 40 / 48 / 56 / 64; us per call, median over 3 interleaved rounds of the best of
+5 graph runs; floor = bytes at 272 GB/s):
+
+| matrix | floor | tiles | all chains | 4 of 8 | one chain | per slice |
+|---|---|---|---|---|---|---|
+| gdn in_proj 12352x2048 C4 | 52.3 | 116 / 119 / 120 / 122 | **77 / 85 / 94 / 99** | - | 119-129 | 105-110 |
+| attn q 8192x2048 C4 | 34.7 | 69 / 69 / 69 / 70 | **54 / 59 / 66 / 70** | - | 66-83 | 67 / 61 / 65 / 72 |
+| attn o 2048x4096 C8 | 17.3 | 45 / 45 / 45 / 45 | - | 30 / 33 / 37 / 38 | **28 / 32 / 34 / 38** | 41-56 |
+| attn k, v 512x2048 C8 | 2.2 | 23 / 23 / 23 / 23 | - | 15-19 | 7.6-10.3 | **6.8 / 7.7 / 8.5 / 9.3** |
+| index key 640x2048 C8 | 2.7 | 23 / 23 / 23 / 23 | - | 15-19 | 9.6-13.7 | **7.3 / 8.1 / 8.9 / 9.7** |
+
+Defaults (bold): 4 chains -> all chains in one warp; 8 chains -> one chain per CTA from 2,048 rows on, prod() per
+32-row slice below (4-5 tile groups would give the other forms 8-40 CTAs). The NVFP4 `stg` cluster kernel widened to
+64 rows (NT up to 8) was measured too and lost everywhere (gdn in_proj 81-111, q 59-79, o 42-56, k/v 9.6-12.4 us) and
+is not kept. A rerun of 40 / 64 rows gave the same order (gdn in_proj tiles 114 / 126 against 79 / 102).
+
+In the engine (ktrace of `batch_probe serve rounds 5`, three sessions, NIBBLER_MID=0 against the default in one GPU
+lock): the NVFP4 products of a round at 40-64 rows 5.5-6.6 ms -> 3.4-4.9 ms (including the slices' prod() calls),
+the 128-row graph unchanged; src/engine README "Dense products and hc reads at 33-64 rows" has the round times.
+
+Tests: `kern_prod_tests mid` - every form equal to prod() per 32-row slice, bit for bit, at ncap 64 with n_live 33 /
+40 / 64, twice in a PDL graph launched twice (the partial-sum forms' counters back to zero), rows past n untouched.
 
 ## K-plan (the only thing besides the weights that decides the bits)
 
@@ -304,7 +345,7 @@ K8 matrices change only in the 32-row bucket (4 and more at once).
 `gdn::scan_kernel` (src/kern/gdn) still has register ids, but 384 threads x 127-168 registers fill the SM's register
 file: one CTA per SM either way. hc, head and head2 kernels use at most one barrier.
 
-## Tests (`tests/kern/prod`, `kern_prod_tests [all|speed|speed16|chain|sweep|rows|tiles|staged|occ ...]`)
+## Tests (`tests/kern/prod`, `kern_prod_tests [all|speed|speed16|chain|sweep|rows|tiles|staged|occ|mid|midspeed ...]`)
 
 - 16 matrices (15 real ones from layers 0, 9, 20 incl. NVFP4 experts and a fused gate+up, 1 synthetic): every
   output against a CPU double sum, max error 3.3e-7 of sum|p| (bound `2 (K/16 + 8 + C) 2^-24` of sum|p|).
@@ -399,7 +440,12 @@ keeps 64 x 128 tiles; K8's 2 chains allow 128 x 128).
 ## W8A8: K8 weights x int8 activation rows (2026-12-09, branch pr-da8, stage-2 group `dense_a8`)
 
 Decision: a small, budgeted quality loss for speed (the other engines on the DGX Spark run these projections 8 x 8
-bit). The same K8 matrices (codes, row scales, fragment order unchanged) times int8 activation rows:
+bit). The same K8 matrices (codes, row scales, fragment order unchanged) times int8 activation rows.
+
+This section is the first form, one f32 scale per row ("D1"). It was removed on 2026-12-22 (`prod8a8*`, tile format
+`kI8A8`, the A8 branch of `k8core::run`, `NIBBLER_A8_GROUP=row`, the shared expert's W8A8 `NIBBLER_A8_SHARED`, and
+the test modes `k8_tests a8` / `a8check` / `a81`). `dense_a8` runs the group form below ("W8A8 groups"), which kept
+D1's quantization kernels, tile shapes and gated path. What follows is the record of D1:
 
 - `prod8a8_quantize(xf, x, ldx, K, q, ldq, xs, ncap, n_live)`: one warp per row, one pass (the row in registers,
   K / 256 uint4 per lane: K = 256 .. 4,096): bf16 values (f32 rows rounded to bf16 first, RN, so f32 and bf16 rows of
@@ -451,14 +497,15 @@ barrier (shape 4) is the best single default.
 Engine (`NIBBLER_STAGE2=...,dense_a8`, in kStageServe since int28, not in NIBBLER_STAGE=2): the K8 products of the
 GDN in/out_proj and attention q/k/v/o (those whose own groups are on) run W8A8 in prompt chunks and in windows, one
 quantization per input (the hc read's rows once for in_proj or q/k/v; r and u each before out_proj / o_proj).
-The W8A8 GDN out_proj still runs behind the scan: `prod8a8_quantize_gated` (16 persistent CTAs, 64-row blocks c,
-c + 16, ..) waits for the scan's words per block, quantizes it and publishes the start row of its next block in its own
-words (40..55 of the layer's gate block; so min(words) >= end means every row below end is done), and the gated A8
-tiles wait for those; the quantization leaves the scan's gate as a gated product does (the last CTA zeroes its words
-after the PDL wait), the tiles leave the quantization's. Tested in `k8_tests a8` (writer -> gated quantization ->
-gated tiles, PDL graph and stream order, all rows and n_live: bits equal, every word zero again).
-`NIBBLER_A8_GATE=0` quantizes after the whole scan instead; `NIBBLER_A8_OUT=0` keeps out_proj / o_proj on K8 (gated)
-in both paths.
+The W8A8 GDN out_proj still runs behind the scan: `prod8a8_quantize_gated`, today `prod8g_quantize_gated` (16
+persistent CTAs, 64-row blocks c, c + 16, ..) waits for the scan's words per block, quantizes it and publishes the
+start row of its next block in its own words (40..55 of the layer's gate block; so min(words) >= end means every row
+below end is done), and the gated A8 tiles wait for those; the quantization leaves the scan's gate as a gated product
+does (the last CTA zeroes its words after the PDL wait), the tiles leave the quantization's. Tested in `k8_tests a8`,
+today `a8gcheck` (writer -> gated quantization -> gated tiles, PDL graph and stream order, all rows and n_live: bits
+equal, every word zero again).
+The two variants measured below, the quantization after the whole scan (`NIBBLER_A8_GATE=0`) and out_proj / o_proj
+on K8 (`NIBBLER_A8_OUT=0`, gated), lost; their variables were removed on 2026-12-22.
 
 Not done yet: the quantization fused into the producers (hc read_chunk / read_window for the in-projections: one CTA
 per row there, so the row amax is local; gdn::chunk and qsa::prompt write r / u per head, so a per-row scale needs a
@@ -497,16 +544,17 @@ uses the same int8 arithmetic, rule A1). `k8_tests check`, `kern_prod_tests rows
   per head, so a fused form needs a per-row amax by atomics and a second code pass) does not pay for prompts and was
   not done. In decode it would remove the +2 % above; that needs the same producer work in hc read_window,
   gdn::window and qsa::forward (not done).
-- Shared expert (src/kern/moe, `MoeScratch` / `MoePromptScratch::a8x, a8xs, a8h, a8hs`; engine: `dense_a8` with
-  `NIBBLER_A8_SHARED=1`): x quantized once per block (moe(): from the f32 rows before the router; moe_prompt(): from
-  xb), the gate+up sums on int8 (decode `SharedGu8A8P` on k8core with int8 rows, prompt `SharedGuA8` on kI8A8 tiles of
-  64 x 128, 6 stages), h = bf16(silu((float(g) sg) xs) ((float(u) su) xs)), hs quantized (K = 512), the down sums on
-  int8, ((float(sum) s) hs_scale) into the combine. `moe8_tests`: moe() rows equal the row alone, moe_prompt (f32 and
-  x16 rows, n = 33, 300, 1,024, n_live in a PDL graph) equals moe() per row: 0 differ; block error against BF16 on
-  random rows 1.50e-2 (K8 1.36e-2). Speed per MoE block (us/layer): moe_prompt N = 1,024 K8 2,708 -> W8A8 2,669,
-  N = 4,096 7,679 -> 7,562 (-1.5 %: the shared products are a small part of the block); moe() N = 1 72.4 -> 74.7,
-  N = 2-4 +3 us, N = 8-16 +2 us, N = 32 -4 us (the two quantization kernels). About +0.7 % for a prompt read and
-  -0.7 % for a 1-row decode round: does not clearly pay, so it is off unless NIBBLER_A8_SHARED=1.
+- Shared expert (removed 2026-12-22 with the row form; src/kern/moe, `MoeScratch` / `MoePromptScratch::a8x, a8xs,
+  a8h, a8hs`; engine: `dense_a8` with `NIBBLER_A8_SHARED=1`): x quantized once per block (moe(): from the f32 rows
+  before the router; moe_prompt(): from xb), the gate+up sums on int8 (decode `SharedGu8A8P` on k8core with int8
+  rows, prompt `SharedGuA8` on kI8A8 tiles of 64 x 128, 6 stages), h = bf16(silu((float(g) sg) xs) ((float(u) su)
+  xs)), hs quantized (K = 512), the down sums on int8, ((float(sum) s) hs_scale) into the combine. `moe8_tests`:
+  moe() rows equal the row alone, moe_prompt (f32 and x16 rows, n = 33, 300, 1,024, n_live in a PDL graph) equals
+  moe() per row: 0 differ; block error against BF16 on random rows 1.50e-2 (K8 1.36e-2). Speed per MoE block
+  (us/layer): moe_prompt N = 1,024 K8 2,708 -> W8A8 2,669, N = 4,096 7,679 -> 7,562 (-1.5 %: the shared products are
+  a small part of the block); moe() N = 1 72.4 -> 74.7, N = 2-4 +3 us, N = 8-16 +2 us, N = 32 -4 us (the two
+  quantization kernels). About +0.7 % for a prompt read and -0.7 % for a 1-row decode round: does not clearly pay, so
+  it is off unless NIBBLER_A8_SHARED=1.
 - End to end (`forward_tests prompt speed 4096 32768`, 2 rounds alternating, tok/s): master 5882 / 5724 and 5863 /
   5347; dense_a8 6183 / 5861 and 6264 / 5547; dense_a8 + NIBBLER_A8_SHARED=1 6288 / 5719 and 6269 / 5493. The shared
   expert on W8A8 is not measurably faster (within the noise, 32K slightly slower in both rounds): left off.
@@ -515,16 +563,16 @@ uses the same int8 arithmetic, rule A1). `k8_tests check`, `kern_prod_tests rows
 ### W8A8 groups (2026-12-09): a power-of-two scale per 32 values, the default of `dense_a8`
 
 Gate (emulation, `NIBBLER_GATE_DFAKE`): one scale per row (above, "D1") narrowly fails (KLD 0.0054); int8 with a
-power-of-two scale per 32 values ("D2") passes clearly (KLD 0.0016). D2 is now the arithmetic of `dense_a8`; D1 stays
-selectable with `NIBBLER_A8_GROUP=row` (for comparison; the shared expert's W8A8, `NIBBLER_A8_SHARED=1`, exists in
-the row form only and is ignored with groups).
+power-of-two scale per 32 values ("D2") passes clearly (KLD 0.0016). D2 is now the arithmetic of `dense_a8`; D1 stayed
+selectable with `NIBBLER_A8_GROUP=row` until 2026-12-22, when it was removed together with the shared expert's W8A8
+(`NIBBLER_A8_SHARED=1`, which existed in the row form only).
 
-- Quantization (`prod8g_quantize`, `prod8g_quantize_gated`; the one-pass warp-per-row kernels of D1 with a template
-  flag): per group of 32 values amax over 4 lanes (2 shuffles), p = smallest 2^e >= amax / 127 (f32 division; the
-  gate emulation's rule, 0 for a zero group), a = clamp(rn(v / p), +-127) computed as v * (1 / p) (the same rounding
-  of the same exact quotient; subnormal p divides). Codes in group order: within a 64-value step byte 16 t + 8 i + b
-  holds value 32 i + 8 t + b, so an mma lane's 16 bytes are its 8 values of both groups (one 16-byte load in the
-  tiles and in the loop, as D1). Scales f32 [row][K / 32].
+- Quantization (`prod8g_quantize`, `prod8g_quantize_gated`; the one-pass warp-per-row kernels of D1, with a template
+  flag until D1 went): per group of 32 values amax over 4 lanes (2 shuffles), p = smallest 2^e >= amax / 127 (f32
+  division; the gate emulation's rule, 0 for a zero group), a = clamp(rn(v / p), +-127) computed as v * (1 / p) (the
+  same rounding of the same exact quotient; subnormal p divides). Codes in group order: within a 64-value step byte
+  16 t + 8 i + b holds value 32 i + 8 t + b, so an mma lane's 16 bytes are its 8 values of both groups (one 16-byte
+  load in the tiles and in the loop, as D1). Scales f32 [row][K / 32].
 - Product: per group one `mma.m16n8k32.s8` from zero (exact s32 sum, |s| < 2^19), then acc = fma(float(s), p, acc)
   (`k8core::mma_s8g`: float(s) p exact, one rounding), groups ascending within each of the matrix's K-plan chains,
   then K0's pairwise chain tree and the row scale: y = scale[r] * acc. The tiles (`tile_core` format `kI8G`, C = the
@@ -599,14 +647,14 @@ up to 64 rows `prod8g_quantize` now runs `quant_g32s_kernel`: one warp per (row,
 the row kernel calls per step (same bits); prompt chunks (more rows) keep a warp per row.
 
 - `k8_tests a8gcheck`: the split form for n = 1, 5, 8, 17, 32, 64 rows, bf16 and f32 rows, with and without n_live
-  (rows past it untouched) equals the row form's codes and scales; all checks pass.
+  (rows past it untouched) equals the warp-per-row kernel's codes and scales; all checks pass.
 - nsys, `batch_probe same 1 tokens=256`: quantization 0.70 -> 0.19 ms per round (2-4 us per call); `same 4`: 0.95 ->
   0.38 ms. The products after it start the same way (PDL), so the saving goes straight off the round.
 
 ### W8A8 groups on TMA tiles (2026-12-21, lever 23, branch pr-lv23)
 
 `k8tma.cu`, shape 6 of `prod8g_rows`, the default for ungated 2-chain matrices (in_proj, in_proj_qkv, QSA q and
-o_proj) from 1,024 rows; `NIBBLER_K8_TMA=0` goes back to shape 4. The arithmetic is D2's above in the same order, so
+o_proj) from 1,024 rows; `prod8g_tma_select(0)` (the server's `--no-k8-tma`) goes back to shape 4. The arithmetic is D2's above in the same order, so
 every value keeps its bits. Lab and the variants that did not pay: `lab/k8tma/README.md`.
 
 - One persistent CTA of 8 warps per SM, 128 x 128 jobs in raster groups. Thread 0 issues every copy by TMA: the
@@ -659,7 +707,7 @@ signed == excess-128 bit for bit on all five matrices, the bf16 forms refuse it 
 It is slower. `k8_tests s8 4096 8192` (default tiles, TFLOPS-equivalent, median of 7 interleaved rounds, excess-128 ->
 signed):
 
-| Matrix (chains) | N | groups (the default, a8g) | row form (A8_GROUP=row) |
+| Matrix (chains) | N | groups (the default, a8g) | row form (A8_GROUP=row, removed 2026-12-22) |
 | --- | ---: | ---: | ---: |
 | GDN in_proj fused (2) | 4096 / 8192 | 82.1 -> 58.4 / 87.3 -> 69.7 | 96.7 -> 87.3 / 104.7 -> 102.3 |
 | in_proj_qkv (2) | 4096 / 8192 | 84.5 -> 69.6 / 90.4 -> 72.9 | 101.6 -> 101.0 / 109.6 -> 108.2 |
@@ -761,8 +809,9 @@ in the loop's pairwise tree, then x row scale. The cluster helpers (cp.async, th
 relaxed arrive, `ld_cluster`) moved from `prod.cu` to `ptx.cuh` for both kernels. Same operands, same order: the bits
 of the loop.
 
-- Default (`prod8g_staged_default`): staged with ncap >= 24, M >= 2048, aligned rows and a slice that fits 99 KB;
-  `NIBBLER_K8_STG=0` keeps the loop. The engine needs no change (its out_proj calls take the default; its decode
+- Default (`prod8g_staged_default`): staged with ncap >= 24, M >= 2048, aligned rows and a slice that fits 99 KB
+  (`NIBBLER_K8_STG=0`, the loop at every row count, removed on 2026-12-22; `Prod8Launch::staged` -1 still forces the
+  loop). The engine needs no change (its out_proj calls take the default; its decode
   buckets are 16 and 32 rows, so the staged kernel runs in the 32-row bucket, 17-32 rows).
 - Identity: `k8_tests stgcheck` on the five matrices: n 1..32 x caps 0 / 1 / 3 clusters and 4 steps per load, n_live /
   row0 cases (n_live past ncap, row0 > 0, rows outside untouched), in stream order and in a PDL graph: 108-140 cases
@@ -800,14 +849,15 @@ since, "More coverage" below).
 
 - Values (engine `convert_w4`): by default RTN at load from the BF16 weights (draft.h `nvfp4_compress`, the drafter's
   quantiser without its scale search: scale2 = amax / (6 448), s = e4m3(amax_16 / 6 / scale2), codes to the nearest
-  E2M1 value; `NIBBLER_W4_SEARCH=1` adds the +-1 scale search). `NIBBLER_W4_FILE=<safetensors>`: calibrated values
+  E2M1 value; `NIBBLER_W4_SEARCH=1` adds the +-1 scale search). A side file (`CoreOptions::w4_file`): calibrated values
   from a side file (names of the BF16 tensors they replace, `.weight` U8 [N][K/2] low nibble = even column,
   `.weight_scale` E4M3 [N][K/16], `.weight_scale_2` F32), SHA-256 checked (`NIBBLER_W4_SHA256`, default the GPTQ file
   w4-hdcharles-eb576ba3; 0.5 s), permuted into fragment order on the host (`prod_nvfp4_layout`). The GDN in_proj_a / _b
   rows are not in that file: they are quantised by RTN with the file's in_proj_qkv / _z scale2 (refused, RTN for the
   whole matrix, if a block would saturate). Anything missing or a wrong checksum: RTN, with a line in the report.
   (Since pr-w4def: default file and hash are our own full file, and a missing file or wrong checksum switches
-  dense_w4 off instead of RTN; `NIBBLER_W4_FILE=rtn` forces RTN. "W4 defaults" below.)
+  dense_w4 off instead of RTN; `NIBBLER_W4_FILE=rtn` forced RTN until that variable was removed, 2026-12-22. "W4
+  defaults" below.)
 - `NIBBLER_W4_SKIP=<type>[@a[-b]],...` (types `gdn_in` = the fused in_proj, `gdn_out`, `attn_q`, `attn_k`,
   `attn_o`; `@a-b` model layers a..b, default all): those matrices stay K8 (with dense_a8 on its int8 rows) while
   the others are NVFP4; a GDN layer may mix (in_proj NVFP4 and out_proj K8 or the other way). The engine prints
@@ -956,7 +1006,7 @@ every one of the 90 matrices (o_proj of all 10 layers counted). Damp 0.003 to
   0.05, offsets -7..+2 and scale2 x 1.09 change the proxy by < 2 %.
 - File: `<models>\w4-own-20261209-d01\dense-nvfp4.safetensors` (fit on A + B, 716 MB, sha256
   af9b3247fe53a9b9b2a3c7de8fd10ebea2e60f9c0ef3efe569f1a0130152f814, manifest next to it; damp 0.01:
-  w4-own-20261209, 7115e29d...). Load: `NIBBLER_W4_FILE=<file> NIBBLER_W4_SHA256=<hash>`; all 87 matrices from it.
+  w4-own-20261209, 7115e29d...). Load: `--w4-file <file>` with `NIBBLER_W4_SHA256=<hash>`; all 87 matrices from it.
 
 Gate (cumulative against stage 1, the serving set + dense_w4; forced: output-position delta NLL and mean KLD below
 2048; free: RESULT; serving set without dense_w4: -0.00228 / 0.0170 / PASS):

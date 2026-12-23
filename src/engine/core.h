@@ -34,11 +34,14 @@ inline constexpr int kMaxWindowSlots = 32;  // slots in one window (design A18; 
 // 1, 2..4, 5..8 and 9..16 slots (a pass of more than 4 slots runs its products as prod_rows tiles). A window of more
 // slots drafts for at most 16 of them (the rows left for drafts are fewer than the slots then).
 inline constexpr int kDraftSlotsPerCall = 16;
+// A many-row window of several slots (CoreOptions::multi_wide) drafts for up to 32: two draft_round calls of 16
+// (README "Many-row windows of several slots").
+inline constexpr int kDraftSlotsMany = 32;
 inline constexpr int kDraftTiers = 4;
 inline constexpr int kDraftTier[kDraftTiers] = {1, 4, 8, 16};
 inline constexpr int kBucketCount = 6;
 inline constexpr int kBuckets[kBucketCount] = {1, 2, 4, 8, 16, 32};
-// Wide copy rounds (CoreOptions::wide, NIBBLER_COPY_WIDE; README "Wide copy rounds"): a decode window of ONE slot
+// Wide copy rounds (CoreOptions::wide; README "Wide copy rounds"): a decode window of ONE slot
 // with no leaves may hold up to `wide` rows (64 or 128) when the option is on: anchor + up to wide - 1 prompt-lookup
 // drafts. Its graph runs the many-row kernels (hc read_chunk, the products' tile forms, moe_prompt, head2 in 32-row
 // slices), whose rows have the bits of the window kernels' (A1), and the window's own GDN / QSA / accept forms, so the
@@ -93,15 +96,14 @@ enum : unsigned {
     kStageMoeY = 256,   // the routed experts' outputs y stored as f16 between down product and combine (src/kern/moe)
     kStageKv8 = 512,    // KV pages of the 10 attention layers as int8 codes x a power-of-two scale per 64 values (A19
                         // stage 2, src/kern/qsa qsa.h): 11,680 instead of 21,760 B per token, so ~1.86x the tokens
-    kStageMoeA8 = 1024, // routed experts as W4A8 (2026-12-09): x and h as MXFP8, the NVFP4 weights transcoded to E4M3
-                        // per 32 values, mma on the 8-bit rate (src/kern/moe README "W4A8"), decode and prompt alike
+    kStageMoeA8 = 1024, // routed experts as W4A8 (2026-12-09): x as MXFP8, the NVFP4 gate+up weights transcoded to
+                        // E4M3 per 32 values; h and the down weights int8 per 32 values (form H4); mma on the 8-bit
+                        // rate (src/kern/moe README "W4A8"), decode and prompt alike
     kStageDenseA8 = 2048,   // W8A8 (2026-12-09, a modifier of the K8 groups gdn and attn_*): the K8 products of the
                             // GDN in/out_proj and attention q/k/v/o take int8 activation rows with a power-of-two
                             // scale per 32 values (one int8 mma per group, f32 sums in k order: src/kern/prod k8.h
-                            // prod8g), in prompt chunks and windows alike. NIBBLER_A8_GROUP=row: one f32 scale per
-                            // row and exact int32 sums instead (prod8a8; narrowly fails the gate, KLD 0.0054).
-                            // NIBBLER_A8_OUT=0 keeps out_proj / o_proj on K8 (A16 inputs); NIBBLER_A8_SHARED=1 (row
-                            // form only) also runs the K8 shared expert (group shared) on int8 activations.
+                            // prod8g), in prompt chunks and windows alike (the row form, one f32 scale per row, and
+                            // its shared-expert path were removed 2026-12-22).
                             // Lossy beyond K8; not in kStageAvailable (NIBBLER_STAGE=2); in kStageServe since
                             // 2026-12-09 (int27: S + D2 + E2 + H4 together pass the gate, tests/gate README).
     kStageDenseW4 = 4096,   // W4 (2026-12-09, a modifier of the K8 groups gdn, attn_q, attn_k, attn_o, shared, and of
@@ -163,10 +165,10 @@ struct CoreOptions {
     // The programs take these from a models root (src/model/paths.h); the defaults are this machine's folders.
     std::string model_dir = model::dev_model_dir();
     std::string drafter_dir = model::dev_drafter_dir();
-    std::string w4_file = model::dev_w4_file();   // the dense_w4 side file; NIBBLER_W4_FILE overrides it (w4_open)
+    std::string w4_file = model::dev_w4_file();   // the dense_w4 side file (w4_open)
     bool w4_off = false;            // dense_w4 off on purpose (the server's --no-w4): w4_open neither opens nor hashes
                                     // the side file and gives one plain line instead of the missing file's WARNING;
-                                    // wins over w4_file and NIBBLER_W4_FILE
+                                    // wins over w4_file
     int slots = 2;                  // sequences with their own state (GDN 66 MB, PLE ring 1 MB, TAIL 20 KB each)
     int max_context = 131072;       // per slot, multiple of 256
     double kv_gib = 4.0;            // KV page pool shared by the slots (21,760 B per token, kv8 11,680; >= 0.45 GiB);
@@ -197,8 +199,6 @@ struct CoreOptions {
     int stage2 = -1;                // stage-2 groups (kStage*), converted in place at start; -1: stage2_from_env()
     bool score = false;             // build the score graphs (prompt chunks with the head on every row) + 254 MB
     int k8_loop_rows = 64;          // prompt chunks up to this many rows run K8 as 32-row slices, above: tiles
-    int gdn_gate = -1;              // GDN out_proj behind the scan (row gate, src/engine README): 1 on, 0 off,
-                                    // -1: on unless NIBBLER_GDN_GATE=0. Speed only, the same bits.
     int gdn_log = -1;               // the GDN log (src/engine README "GDN log", docs/LEVERS.md 57): a decode slot's kept
                                     // rows go to a per-slot log of this many rows, replayed by its next windows, and S
                                     // is stored only when the log is full (~1 round in 4 instead of every round; 1-row
@@ -221,9 +221,7 @@ struct CoreOptions {
                                     // chunk kernels (hc.h Read::hc2 = kHc2Level; src/kern/hc README "hc2",
                                     // 2026-12-18): the fold once, cheaper gates, a row-wise prep. The streams keep
                                     // prompt_r16's bits; block inputs differ in the last bits. 1 on, 0 off, -1: on
-                                    // only with NIBBLER_PROMPT_HC2=1 (default off; =<n> above 1: that level).
-                                    // 2..kHc2Level: that level (the server's --hc2-level; 2 = the kernels before
-                                    // lever 28, the same bits)
+                                    // only with NIBBLER_PROMPT_HC2=1 (default off)
     int prompt_a16 = -1;            // with prompt_k8 and kv8: the K8 prompt chunks' selecting rows attend with q and P
                                     // rounded once to bf16 (one mma per k-step) and ex2.approx (qsa::Layer::a16;
                                     // docs/research/basalt-0.8-attention.md R2). 1 on, 0 off, -1: on with
@@ -242,44 +240,42 @@ struct CoreOptions {
                                     // o_proj's int8 group codes and scales themselves instead of bf16 rows that a
                                     // quantization pass reads back (docs/LEVERS.md 26; same bytes, so same bits).
                                     // 1 on, 0 off, -1: on unless NIBBLER_QFUSE=0
-    // Kernel forms of 2026-12-21 that give the bits of the forms before them (docs/LEVERS.md 23, 31, 32), on by default;
+    // Kernel forms of 2026-12-21 that give the bits of the forms before them (docs/LEVERS.md 23, 32), on by default;
     // the server's switches turn them off on a machine where one misbehaves. Process-wide (the kernels' own setters,
-    // applied at open before any graph is captured); -1 leaves them to their environment variables (read once).
+    // applied at open before any graph is captured); -1 leaves them as the process has them (on unless set before).
     int k8_tma = -1;                // the K8 prompt tiles on TMA (k8.h prod8g_tma_select): 1 on, 0 off (the tiles
-                                    // before lever 23), -1: on unless NIBBLER_K8_TMA=0
-    int sel8 = -1;                  // prompt_sel8's form (qsa::set_sel8_form): 0 v3, 1 v1 (before lever 31), -1:
-                                    // NIBBLER_SEL8 (v1, old), else v3
+                                    // before lever 23), -1: as the process has it (on)
     int pick_parts = -1;            // pick's partitioned pass in deep decode windows (qsa::set_pick_parts): 1 the
-                                    // default policy, 0 off (before lever 32), -1: NIBBLER_PICK_PARTS, else the policy
+                                    // default policy, 0 off (before lever 32), -1: as the process has it (the policy)
     int expert_sc5 = -1;            // the routed experts' block scales as 5-bit codes (docs/LEVERS.md 66; src/kern/moe
                                     // README "Scale codes"): the same bits, ~4 % fewer expert bytes per read; 1 on,
-                                    // 0 off (the E4M3 scales as loaded), -1: on unless NIBBLER_SC5=0
+                                    // 0 off (the E4M3 scales as loaded), -1: on
     // Ultra mode (README "Ultra mode", the server's --ultra): lossy speed levers, all 0 = off (the bits of master).
     int ultra_accept_k = 0;         // lossy acceptance (kernels.h AcceptArgs::relax_k): greedy rows keep a refused draft
     double ultra_accept_alpha = 0;  // among their top k whose probability is >= alpha times the best's (0 < alpha <= 1)
     int ultra_accept_sampled_k = 0;         // lossy acceptance of sampled rows (AcceptArgs::relax_s_k, U2): a draft the
     double ultra_accept_sampled_alpha = 0;  // exact test refused is kept among the row's top k with p >= alpha x the best's
-    bool block_verify = false;      // block verification of sampled drafts (kernels.h AcceptArgs::block_verify, README
-                                    // "Block verification (lever 67)"): exact; greedy rows unchanged
-    int wide = -1;                  // wide copy rounds (kMaxWide): the most rows of a one-slot decode window, 0 (off),
-                                    // 64 or 128; -1: NIBBLER_COPY_WIDE=<rows> (0, 64, 128), else 0. Needs the chunk
-                                    // path (prompt_chunk > 0). On: +~0.6 GB device memory (row buffers, GDN staging,
-                                    // PLE rings of 9 + wide rows) and larger snapshot entries (the ring)
-    double host_cache_gib = -1;     // the conversation cache's host tier (README "Host tier"): GiB of pinned Windows
+    int wide = 0;                   // wide copy rounds (kMaxWide): the most rows of a one-slot decode window, 0 (off),
+                                    // 64 or 128 (the server's default). Needs the chunk path (prompt_chunk > 0). On:
+                                    // +~0.6 GB device memory (row buffers, GDN staging, PLE rings of 9 + wide rows) and
+                                    // larger snapshot entries (the ring)
+    int multi_wide = -1;            // with wide and slots > 1: decode windows of several slots may hold up to `wide`
+                                    // rows too (README "Many-row windows of several slots", docs/LEVERS.md 20; the
+                                    // same forms and bits as a wide copy round, rows of several slots), so 16..32 slots
+                                    // get 2..8 rows each. 1 on, 0 off, -1: on unless NIBBLER_MULTI_WIDE=0
+    double host_cache_gib = 0;      // the conversation cache's host tier (README "Host tier"): GiB of pinned Windows
                                     // RAM where evicted conversations keep their KV pages and snapshots (one KV page
                                     // per block; kv8 91,929 tokens per GiB, BF16 49,345, plus ~77 MB per snapshot).
-                                    // 0: off; -1: NIBBLER_HOST_CACHE_GIB, else off. Needs the snapshot pool. Same bits
-                                    // (copies only)
+                                    // 0: off. Needs the snapshot pool. Same bits (copies only)
     int qsa_key16 = -1;             // Key16 (src/kern/qsa README "Key16"): an f16 copy of the QSA index keys with
                                     // their norms (660 B per token of the KV pool, inside kv_gib: the pool holds 5.3 %
                                     // fewer kv8 tokens), from which decode windows select (a lower bound per group, exact
                                     // scores only where it cannot decide): the same selection and output bits, fewer
                                     // bytes per round at long context. 1 on, 0 off, -1: NIBBLER_QSA_KEY16=1, else off
-    int tables_gpu = -1;            // the gather tables (embedding, n-gram table, drafter codebooks: ~20.3 GiB) in the
+    bool tables_gpu = false;        // the gather tables (embedding, n-gram table, drafter codebooks: ~20.3 GiB) in the
                                     // device block instead of mapped pinned Windows RAM (README "Tables in the GPU
                                     // share"): for a machine whose GPU can map too little of Windows' RAM (64 GB: about
-                                    // half). The block grows by them, the pinned memory shrinks by them; same bits.
-                                    // 1 on, 0 off, -1: NIBBLER_TABLES_GPU=1, else off
+                                    // half). The block grows by them, the pinned memory shrinks by them; same bits
     // The PLE n-gram table on the SSD (src/engine/README "N-gram table on the SSD"): the 19 GiB table is not loaded into pinned RAM;
     // each window's and chunk's rows are read from the checkpoint files through a page cache and staged for the
     // gather. The same bytes reach the GPU, so the results are bit-identical. Off: the table is pinned as before.
@@ -340,6 +336,16 @@ struct DecodeParams {
     std::span<const int32_t> stop_ids;       // besides kEndOfTurn / kEndOfText; the first kMaxStopIds are used
 };
 
+inline constexpr int kMaxMaskIds = 2048;                // = kern::kHead2MaxCand
+inline constexpr int kMaskWords = (kVocab + 31) / 32;   // a bitmask row: bit (id & 31) of word (id >> 5); = grammar::kMaskWords
+// The allowed ids of one row: a list (ascending or not, at most kMaxMaskIds ids: the head rescores exactly these), or
+// a bitmask of kMaskWords words (any number: the head screens within it, kern::kHead2Bits). Neither: no mask.
+struct RowMask {
+    std::span<const int32_t> ids;
+    const uint32_t* bits = nullptr;
+    bool empty() const { return ids.empty() && !bits; }
+};
+
 // One slot's part of a window. Rows of a slot sit at its next positions: tokens[0] at position(slot), ...
 struct WindowIn {
     int slot = 0;
@@ -357,13 +363,12 @@ struct WindowIn {
                                              // kSpecDraw: the drafter block draws this slot's next drafts from its
                                              // distribution q; kSpecAccept: tokens[1..] are the drafts of the slot's
                                              // last kSpecDraw block (a prefix of them), accepted by the rule
-    // Masked rows (README "Call names", a forced tool call's name; decode, Core::masks(), windows of <= kMaxWindow
-    // rows): empty, or one list per row, the chain's rows then the leaves; a non-empty list (at most kMaxMaskIds ids)
-    // restricts the row's head to those ids, so its choice, top-k and logprobs are those of the distribution
-    // renormalised over them. Rows with an empty list are unchanged.
-    std::span<const std::span<const int32_t>> allow;
+    // Masked rows (README "Call names", a forced tool call's name; README "Grammar masks", structured output; decode,
+    // Core::masks(), windows of <= kMaxWindow rows): empty, or one RowMask per row, the chain's rows then the leaves. A
+    // row's mask restricts its head to the allowed ids, so its choice, top-k and logprobs are those of the distribution
+    // renormalised over them. Rows with an empty mask are unchanged.
+    std::span<const RowMask> allow;
 };
-inline constexpr int kMaxMaskIds = 2048;   // = kern::kHead2MaxCand
 inline constexpr int kSpecDraw = 1, kSpecAccept = 2;
 inline constexpr int kMaxLeaves = 2;
 
@@ -509,6 +514,10 @@ public:
     bool masks() const;          // WindowIn::allow works: the stage-2 head is in effect (CoreOptions::stage2 kStageHead)
     int leaf_capacity() const;   // leaves (draft tree) one window may hold in all slots together; 0 = no tree
     int wide_rows() const;       // CoreOptions::wide in effect: rows a one-slot decode window may hold (0: kMaxWindow)
+    int multi_rows() const;      // rows a decode window of several slots may hold: wide_rows() with multi_wide, else
+                                 // kMaxWindow (more than kMaxWindow: no leaves, no masked rows in that window)
+    int multi_drafts() const;    // drafted slots a window of more than kMaxWindow rows may hold (kDraftSlotsMany when
+                                 // its graphs are built, else kDraftSlotsPerCall); a narrower window kDraftSlotsPerCall
     int prompt_chunk() const;   // 0: no chunk path
     unsigned stage2() const;    // the stage-2 groups in effect (kStage*; unsupported requests are dropped)
     bool prompt_k8() const;     // CoreOptions::prompt_k8 in effect: prompt chunks run K8 where windows run NVFP4

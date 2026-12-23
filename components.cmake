@@ -12,6 +12,8 @@ set(FP4_ALL_COMPONENTS
     tests/text
     src/chat
     tests/chat
+    src/grammar
+    tests/grammar
     src/media
     tests/media
     src/server

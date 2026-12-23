@@ -2,6 +2,7 @@
 #include "src/gpu/arena.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <format>
 #include <map>
@@ -25,7 +26,8 @@ constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 
 #ifndef _WIN32
 // Faults in every page of [p, p + bytes) by writing one byte of it (the kernel hands out zeroed pages), on up to
-// `threads` threads. A single thread does ~2.4 GiB/s under WSL, 16 threads ~18 GiB/s (lab/pin).
+// `threads` threads. A single thread does ~2.4 GiB/s under WSL, 16 threads ~18 GiB/s (lab/pin). The threads leave
+// the launch thread's one core first (gpu::unpin_helper_thread): until 2026-12-23 all 16 ran on it in a server start.
 void fault_in(uint8_t* p, size_t bytes, int threads, size_t page) {
     const size_t min_share = 256ull << 20;   // smaller allocations are not worth a thread
     const int n = static_cast<int>(std::clamp<size_t>(bytes / min_share, 1, static_cast<size_t>(threads)));
@@ -40,13 +42,14 @@ void fault_in(uint8_t* p, size_t bytes, int threads, size_t page) {
     std::vector<std::thread> t;
     t.reserve(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i)
-        t.emplace_back(touch, std::min(bytes, per * static_cast<size_t>(i)), std::min(bytes, per * static_cast<size_t>(i + 1)));
+        t.emplace_back([touch](size_t a, size_t b) { unpin_helper_thread(), touch(a, b); },
+                       std::min(bytes, per * static_cast<size_t>(i)), std::min(bytes, per * static_cast<size_t>(i + 1)));
     for (auto& x : t) x.join();
 }
 #endif
 }  // namespace
 
-Result<std::unique_ptr<Arena>> Arena::create(size_t device_capacity) {
+Result<std::unique_ptr<Arena>> Arena::create(size_t device_capacity, bool commit_later) {
     std::unique_ptr<Arena> a(new Arena());
 #ifdef _WIN32
     auto before = process_memory();
@@ -112,15 +115,32 @@ Result<std::unique_ptr<Arena>> Arena::create(size_t device_capacity) {
     if (device_capacity > 0) {
         FP4_CUDA(cudaMalloc(&a->base_, device_capacity));
         a->capacity_ = device_capacity;
-        // Commit every page now, so that the counters account for the whole block.
+        // Commit every page now, so that the counters account for the whole block. The write runs on the GPU
+        // (lab/startup: 44 GiB in 1.08 s, the host free meanwhile: cudaHostAlloc pins beside it at full speed).
         FP4_CUDA(cudaMemset(a->base_, 0, device_capacity));
-        FP4_CUDA(cudaDeviceSynchronize());
+        if (commit_later) {
+            FP4_CUDA(cudaEventCreateWithFlags(&a->committed_, cudaEventDisableTiming));
+            FP4_CUDA(cudaEventRecord(a->committed_, nullptr));
+        } else {
+            FP4_CUDA(cudaDeviceSynchronize());
+        }
         note_held(static_cast<int64_t>(device_capacity), 0);
     }
     return a;
 }
 
+Result<double> Arena::settle() {
+    if (!committed_) return 0.0;
+    const auto t = std::chrono::steady_clock::now();
+    const cudaError_t e = cudaEventSynchronize(committed_);
+    cudaEventDestroy(committed_);
+    committed_ = nullptr;
+    FP4_CUDA(e);
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+}
+
 Arena::~Arena() {
+    (void)settle();   // a start that failed before the loader settled: the block's write ends before it is freed
 #ifdef _WIN32
     for (const Allocation& x : allocations_)
         if (!x.device) cudaFreeHost(x.ptr), note_held(0, -static_cast<int64_t>(x.bytes));

@@ -5,8 +5,11 @@
 //   NVFP4 drafter with the screen)
 //   kern_draft_tests rows|rowspeed [shape]   draft_prod_rows (rows.cu) on random NVFP4 matrices of the drafter's shapes:
 //   bits vs prod() and speed vs prod_rows (rowspeed: speed only; shape: only the shapes whose name holds it, e.g. gate);
+//   the screens also draft_screen_rows, tiles vs staged rows (lever 20h);
 //   needs no model files
 //   kern_draft_tests hotsel   the hot selection against a CPU sort, and its speed; needs no model files
+//   kern_draft_tests many [N]   lever 20f: whole rounds at 9..16 slots with g_draft_many 0 and -1 bit for bit (hot
+//   screen of N ids, default 131072, and of 16,384), then both forms' speeds A B B A in one process
 //   kern_draft_tests dump <file>   round outputs of fixed cases for every drafter form, to compare two builds' bits
 #include "src/model/devdirs.h"
 #include "src/kern/draft/draft.h"
@@ -16,8 +19,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -684,6 +689,155 @@ void run_wide_checks(Gpu& G, const fix::Fixture& fx, Checks& ck, const char* wha
              "5 slots (3..7) %d/5, n_live 11 of 16 %d/11", what, alone, eight, five, live);
 }
 
+// A ring full of context (2,132 positions committed: every block row reads 2,047), for the speed runs.
+void fill_ring(Gpu& G, const DraftRings& rings, int ring) {
+    std::vector<DraftCommitRow> rows(32);
+    std::vector<float> taps(size_t(32) * kDraftTapWidth, 0.01f + 0.001f * ring);
+    CK(cudaMemcpyAsync(G.taps, taps.data(), taps.size() * 4, cudaMemcpyHostToDevice, G.st));
+    for (int i0 = 0; i0 < 2132; i0 += 32) {
+        for (int i = 0; i < 32; ++i) rows[i] = {ring, i0 + i};
+        CK(cudaMemcpyAsync(G.crows, rows.data(), sizeof(DraftCommitRow) * 32, cudaMemcpyHostToDevice, G.st));
+        CK(draft_commit(G.m, rings, G.taps, kDraftTapWidth, G.crows, 32, nullptr, nullptr, G.scratch, G.st));
+        CK(cudaStreamSynchronize(G.st));   // rows and taps are filled again for the next commit
+    }
+}
+
+// Lever 20f (README "9..16 slots"): the drafter at 9..16 slots with the hot screen, the forms before (g_draft_many 0:
+// prod_rows' default tiles, hot_select) and after (-1). Bits: whole rounds at 9, 10, 12, 16 slots (n_live too),
+// without and with extras that win places (ring 0: 300 ids outside the hot set), the screen's values poisoned before
+// the new form runs (a chunk it skipped and the pick read anyway would show), every output bit for bit. Speed: block,
+// candidates + walk and the round at 16 slots on full rings (one shared, or one per slot), graphs of 5 calls captured
+// in both forms and launched A B B A three times in this one process (median of 7 launches each, then of the legs).
+void run_many(Gpu& G, const fix::Fixture& fx, Checks& ck, const std::vector<int>& extras, bool speed) {
+    const int* rpos = fx.get("real_pos").as<int>();
+    const int* ranc = fx.get("real_anchor").as<int>();
+    std::vector<int> ids(size_t(G.m.screen.M));
+    CK(cudaMemcpy(ids.data(), G.m.hot, ids.size() * 4, cudaMemcpyDeviceToHost));
+    std::vector<DraftSlot> sl(kDraftMaxSlots);
+    for (int j = 0; j < kDraftMaxSlots; ++j) sl[j] = {0, ranc[j % 4] + j / 4, rpos[j % 4] - 3 * (j / 4), 0};
+    int* dex = nullptr;
+    int* dexn = nullptr;
+    CK(cudaMalloc(&dex, size_t(G.rings.count) * kDraftExtra * 4));
+    CK(cudaMalloc(&dexn, size_t(G.rings.count) * 4));
+    std::vector<int> hx(size_t(G.rings.count) * kDraftExtra, 0), hxn(G.rings.count, 0);
+    std::copy(extras.begin(), extras.end(), hx.begin());
+    hxn[0] = static_cast<int>(extras.size());
+    CK(cudaMemcpyAsync(dex, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice, G.st));
+    CK(cudaMemcpyAsync(dexn, hxn.data(), hxn.size() * 4, cudaMemcpyHostToDevice, G.st));
+    int same = 0, total = 0, xcand = 0;
+    for (int ex = 0; ex < 2; ++ex) {
+        G.m.extra = ex ? dex : nullptr, G.m.extra_n = ex ? dexn : nullptr;
+        for (int n : {9, 10, 12, 16})
+            for (int live : {-1, n - 3}) {
+                const std::vector<DraftSlot> s(sl.begin(), sl.begin() + n);
+                g_draft_many = 0;
+                const RoundResult a = run_round(G, s, n, live);
+                g_draft_many = -1;
+                CK(cudaMemsetAsync(draft_debug(G.scratch, G.m.scratch_slots).z, 0x7F,
+                                   size_t(n) * kDraftDrafts * G.m.screen.M * 4, G.st));
+                const RoundResult b = run_round(G, s, n, live);
+                const int m = live >= 0 ? live : n;
+                for (int j = 0; j < m; ++j) same += same_bits(a, j, b, j);
+                total += m;
+                if (ex)
+                    for (int c : b.cand) xcand += !std::binary_search(ids.begin(), ids.end(), c);
+            }
+    }
+    G.m.extra = nullptr, G.m.extra_n = nullptr;
+    ck.check(same == total, "9..16 slots (lever 20f), hot screen %d ids: new forms vs before: %d of %d slots bit for bit "
+             "(9, 10, 12, 16 slots, n_live, without and with 300 extras; %d candidates from the extras)", G.m.screen.M,
+             same, total, xcand);
+    CK(cudaFree(dex));
+    CK(cudaFree(dexn));
+    if (!speed) return;
+
+    // one shared full ring (ring 3; its cells stay in L2 across the slots) and 16 rings of their own (the engine's
+    // case: every slot reads its own 10.5 MB of cells per call)
+    fill_ring(G, G.rings, 3);
+    DraftRings own{};
+    own.count = kDraftMaxSlots;
+    CK(cudaMalloc(&own.kv, kDraftRingKvBytes * own.count));
+    CK(cudaMalloc(&own.tag, kDraftRingTagBytes * own.count));
+    CK(draft_rings_clear(own, -1, G.st));
+    for (int r = 0; r < own.count; ++r) fill_ring(G, own, r);
+    DraftSlot* sown = nullptr;   // [0, 16): full own rings; [16, 32): own rings, 300 positions each
+    CK(cudaMalloc(&sown, sizeof(DraftSlot) * kDraftMaxSlots * 2));
+    {
+        std::vector<DraftSlot> sp(kDraftMaxSlots), so(kDraftMaxSlots * 2);
+        for (int j = 0; j < kDraftMaxSlots; ++j)
+            sp[j] = {3, 1000 + j, 2132, 0}, so[j] = {j, 1000 + j, 2132, 0}, so[kDraftMaxSlots + j] = {j, 1000 + j, 300, 0};
+        CK(cudaMemcpyAsync(G.slots, sp.data(), sizeof(DraftSlot) * kDraftMaxSlots, cudaMemcpyHostToDevice, G.st));
+        CK(cudaMemcpyAsync(sown, so.data(), sizeof(DraftSlot) * so.size(), cudaMemcpyHostToDevice, G.st));
+        CK(cudaStreamSynchronize(G.st));
+    }
+    // live counts for the 16-slot form with fewer slots (the engine's second call at 17..31 slots, or 9..15 slots)
+    int* dlive = nullptr;
+    const int hlive[2] = {4, 8};
+    CK(cudaMalloc(&dlive, sizeof(hlive)));
+    CK(cudaMemcpy(dlive, hlive, sizeof(hlive), cudaMemcpyHostToDevice));
+    struct Case {
+        const char* name;
+        int slots, what;   // 0 block, 1 candidates + walk, 2 round
+        int own;           // 0 the shared ring, 1 16 full rings of their own, 2 own rings at 300 positions
+        int live;          // 0 all slots, 1 / 2: 4 / 8 of them (n_live)
+    } cases[] = {{"block, 16 slots", 16, 0, 0, 0},
+                 {"candidates + walk, 16 slots", 16, 1, 0, 0},
+                 {"round, 16 slots", 16, 2, 0, 0},
+                 {"round, 12 slots", 12, 2, 0, 0},
+                 {"block, 16 slots, own rings", 16, 0, 1, 0},
+                 {"round, 16 slots, own rings", 16, 2, 1, 0},
+                 {"block, 16 slots, own, 300 pos.", 16, 0, 2, 0},
+                 {"round, 16 slots, own, 4 live", 16, 2, 1, 1},
+                 {"round, 16 slots, own, 8 live", 16, 2, 1, 2}};
+    constexpr int reps = 5;
+    std::printf("9..16 slots, before / after lever 20f (graphs of %d calls, full ring, hot screen %d ids; us per call, "
+                "A B B A x 3 in one process):\n", reps, G.m.screen.M);
+    for (const Case& c : cases) {
+        cudaGraphExec_t ge[2];
+        for (int f = 0; f < 2; ++f) {
+            g_draft_many = f ? -1 : 0;
+            const DraftRings& rg = c.own ? own : G.rings;
+            const DraftSlot* sv = c.own == 2 ? sown + kDraftMaxSlots : c.own ? sown : G.slots;
+            const int* nl = c.live ? dlive + c.live - 1 : nullptr;
+            if (c.what == 1) {   // the walk reads h and counts made by a block
+                CK(draft_block(G.m, rg, sv, c.slots, nl, G.scratch, G.st));
+                CK(cudaStreamSynchronize(G.st));
+            }
+            cudaGraph_t gr;
+            CK(cudaStreamBeginCapture(G.st, cudaStreamCaptureModeGlobal));
+            for (int r = 0; r < reps; ++r) {
+                if (c.what != 1) CK(draft_block(G.m, rg, sv, c.slots, nl, G.scratch, G.st));
+                if (c.what != 0) CK(draft_walk(G.m, sv, c.slots, G.out, G.scratch, G.st));
+            }
+            CK(cudaStreamEndCapture(G.st, &gr));
+            CK(cudaGraphInstantiate(&ge[f], gr, 0));
+            CK(cudaGraphDestroy(gr));
+        }
+        g_draft_many = -1;
+        std::vector<double> leg[2];
+        for (int i = 0; i < 12; ++i) {
+            const int f = (i & 3) == 1 || (i & 3) == 2;   // A B B A
+            const auto [best, med] = fix::time_ms([&] { CK(cudaGraphLaunch(ge[f], G.st)); }, 7, G.st);
+            (void)best;
+            leg[f].push_back(med * 1000 / reps);
+        }
+        std::printf("  %-30s", c.name);
+        double m2[2];
+        for (int f = 0; f < 2; ++f) {
+            std::printf(" %s", f ? " after" : "before");
+            for (double v : leg[f]) std::printf(" %7.1f", v);
+            std::sort(leg[f].begin(), leg[f].end());
+            m2[f] = leg[f][leg[f].size() / 2];
+        }
+        std::printf("  -> %.1f / %.1f us (%+.1f %%)\n", m2[0], m2[1], 100.0 * (m2[1] / m2[0] - 1));
+        for (auto& g : ge) CK(cudaGraphExecDestroy(g));
+    }
+    CK(cudaFree(dlive));
+    CK(cudaFree(sown));
+    CK(cudaFree(own.kv));
+    CK(cudaFree(own.tag));
+}
+
 void run_speed(Gpu& G) {
     // Ring 3 full of context (2047 positions) so attention reads its worst case; ring 0 keeps the real cells.
     std::vector<DraftCommitRow> rows(32);
@@ -785,7 +939,7 @@ void run_rows(Checks& ck, bool speed_only, const char* only) {
         int M, K;
     } shapes[] = {{"kp 512x2048", 512, 2048},       {"qkv 2560x2048", 2560, 2048}, {"o 2048x2048", 2048, 2048},
                   {"gate|up 12288x2048", 12288, 2048}, {"down 2048x6144", 2048, 6144}, {"fc 2048x10240", 2048, 10240},
-                  {"screen 248320x2048", 248320, 2048}};
+                  {"screen 248320x2048", 248320, 2048}, {"hotscreen 131072x2048", 131072, 2048}};
     cudaStream_t st;
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     const int Rmax = kDraftRowsMax;
@@ -845,6 +999,14 @@ void run_rows(Checks& ck, bool speed_only, const char* only) {
                     }
                 g_draft_rows_tree = -1;
                 g_draft_rows_cl = -1;
+                for (int shape = 1; shape <= 3 && R > 64; ++shape) {   // the tile shapes (lever 20f): prod()'s bits too
+                    CK(cudaMemsetAsync(y, 0xFF, size_t(R) * sh.M * 4, st));
+                    CK(prod_rows_tiles(m, x, ld, y, sh.M, R, nullptr, st, true, ProdTileLaunch{shape}));
+                    CK(cudaStreamSynchronize(st));
+                    const auto a = fix::to_host(y, size_t(R) * sh.M), b = fix::to_host(yr, size_t(R) * sh.M);
+                    bad += std::memcmp(a.data(), b.data(), a.size() * 4) != 0;
+                    ++cases;
+                }
             }
             // n_live 13 of 64 in a PDL graph launched twice; rows 13.. untouched
             const int live = 13;
@@ -879,20 +1041,80 @@ void run_rows(Checks& ck, bool speed_only, const char* only) {
             CK(cudaGraphExecDestroy(ge));
             CK(cudaGraphDestroy(gr));
         }
+        // The screens: draft_screen_rows (lever 20h) on the tiles with the keys in their epilogue (g_draft_screen_tiles
+        // -1, above 64 rows) against the staged rows kernel (0). Without running maxima the keys and every y equal;
+        // with them (zeroed) the keys, the maxima and every y of a chunk at or above the row's final bound (the ones
+        // the pick may read; which others a form skips depends on the CTAs' order); rows past n_live untouched.
+        const int nch = sh.M / 128;
+        uint32_t *ckd = nullptr, *rund = nullptr;
+        if (sh.M > 100000) {
+            CK(cudaMalloc(&ckd, size_t(2) * Rmax * nch * 4));
+            CK(cudaMalloc(&rund, size_t(2) * Rmax * 32 * 4));
+        }
+        if (!speed_only && sh.M > 100000) {
+            int sbad = 0, scases = 0;
+            size_t kept = 0, all = 0;
+            for (int R : {72, 112, 128})
+                for (int live : {-1, R - 20, 28})
+                    for (int wr = 0; wr < 2; ++wr) {
+                        if (live >= 0) CK(cudaMemcpyAsync(nl, &live, 4, cudaMemcpyHostToDevice, st));
+                        float* yy[2] = {yr, y};
+                        for (int f = 0; f < 2; ++f) {
+                            g_draft_screen_tiles = f ? -1 : 0;
+                            uint32_t* c = ckd + size_t(f) * Rmax * nch;
+                            uint32_t* rr = rund + size_t(f) * Rmax * 32;
+                            CK(cudaMemsetAsync(yy[f], 0xFF, size_t(R) * sh.M * 4, st));
+                            CK(cudaMemsetAsync(c, 0xFF, size_t(R) * nch * 4, st));
+                            CK(cudaMemsetAsync(rr, 0, size_t(R) * 32 * 4, st));
+                            CK(draft_screen_rows(m, x, ld, yy[f], sh.M, R, live >= 0 ? nl : nullptr, c, nch, st, true,
+                                                 wr ? rr : nullptr));
+                        }
+                        g_draft_screen_tiles = -1;
+                        CK(cudaStreamSynchronize(st));
+                        const auto ya = fix::to_host(reinterpret_cast<const uint32_t*>(yr), size_t(R) * sh.M);
+                        const auto yb = fix::to_host(reinterpret_cast<const uint32_t*>(y), size_t(R) * sh.M);
+                        const auto ca = fix::to_host(ckd, size_t(R) * nch), cb = fix::to_host(ckd + size_t(Rmax) * nch, size_t(R) * nch);
+                        const auto ra = fix::to_host(rund, size_t(R) * 32), rb = fix::to_host(rund + size_t(Rmax) * 32, size_t(R) * 32);
+                        bool ok = ca == cb && ra == rb;
+                        const int n = live >= 0 ? live : R;
+                        if (!wr) ok = ok && ya == yb;
+                        else
+                            for (int r = 0; r < R && ok; ++r) {
+                                uint32_t lb = 0xffffffffu;
+                                for (int q = 0; q < 32; ++q) lb = std::min(lb, ra[size_t(r) * 32 + q]);
+                                for (int c = 0; c < nch && ok; ++c) {
+                                    const bool must = r < n && ca[size_t(r) * nch + c] >= lb;
+                                    if (r < n) kept += must, ++all;
+                                    if (!must && r < n) continue;
+                                    const size_t o = size_t(r) * sh.M + size_t(c) * 128;
+                                    ok = std::memcmp(ya.data() + o, yb.data() + o, 128 * 4) == 0 &&
+                                         (r < n ? ya[o] != 0xFFFFFFFFu : ya[o] == 0xFFFFFFFFu);
+                                }
+                            }
+                        sbad += !ok;
+                        ++scases;
+                    }
+            ck.check(sbad == 0, "screen %s: draft_screen_rows tiles (lever 20h) == staged rows in %d of %d cases (72, 112, "
+                     "128 rows, n_live R - 20 and 28, without / with running maxima: keys, maxima, y; %.1f %% of the chunks at or above "
+                     "the final bound)", sh.name, scases - sbad, scases, all ? 100.0 * kept / all : 0.0);
+        }
         // speed: a graph of 8 calls each, median of 7
         const double bytes = double(nc + ns);
         std::printf("  %-20s C %d  %6.2f MB:", sh.name, m.chains, bytes / 1e6);
         // 8-chain matrices at 33..64 rows also time 1 and 4 chains per CTA (lever 18b)
         for (int R : {7, 8, 14, 16, 21, 24, 32, 48, 56, 64, 112, 128}) {
             const bool cl = m.chains == 8 && R > 32 && R <= 64;
+            // above 64 rows (9..16 drafted slots, lever 20f) also the tile shapes 2 (128 x 64) and 3 (128 x 128)
+            const bool shapes = R > 64;
             double us[4] = {0, 0, 0, 0};
-            for (int which = 0; which < (cl ? 4 : 2); ++which) {
-                g_draft_rows_cl = which >= 2 ? which - 2 : -1;
+            for (int which = 0; which < (cl || shapes ? 4 : 2); ++which) {
+                g_draft_rows_cl = which >= 2 && cl ? which - 2 : -1;
                 cudaGraph_t gr;
                 cudaGraphExec_t ge;
                 CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
                 for (int r = 0; r < 8; ++r) {
                     if (which == 0) CK(prod_rows(m, XFmt::x16, x, ld, yr, sh.M, R, nullptr, st));
+                    else if (which >= 2 && shapes) CK(prod_rows_tiles(m, x, ld, yr, sh.M, R, nullptr, st, true, ProdTileLaunch{which}));
                     else CK(draft_prod_rows(m, x, ld, y, sh.M, R, nullptr, part, ctr, st));
                 }
                 CK(cudaStreamEndCapture(st, &gr));
@@ -905,11 +1127,45 @@ void run_rows(Checks& ck, bool speed_only, const char* only) {
             }
             g_draft_rows_tree = -1;
             g_draft_rows_cl = -1;
-            if (cl) std::printf("  %d: %.1f/%.1f/%.1f/%.1f", R, us[0], us[1], us[2], us[3]);
+            if (cl || shapes) std::printf("  %d: %.1f/%.1f/%.1f/%.1f", R, us[0], us[1], us[2], us[3]);
             else std::printf("  %d: %.1f/%.1f", R, us[0], us[1]);
         }
-        std::printf(" us (prod_rows / draft_prod_rows [/ 1 / 4 chains per CTA]); byte model at 280 GB/s %.1f us\n",
-                    bytes / 280e9 * 1e6);
+        std::printf(" us (prod_rows / draft_prod_rows [/ 1 / 4 chains per CTA at 33..64 rows; / tile shapes 2, 3 above 64 "
+                    "rows]); byte model at 280 GB/s %.1f us\n", bytes / 280e9 * 1e6);
+        if (ckd) {   // draft_screen_rows: staged rows / tiles with the keys (lever 20h); every y, then the engine's form
+                     // (running maxima zeroed before each call: the stores below the bound skipped)
+            std::printf("  %-20s screen with keys:", sh.name);
+            const int cases2[][2] = {{72, 72}, {112, 28}, {112, 56}, {112, 84}, {112, 112}, {128, 128}};
+            for (const auto& cs : cases2) {
+                const int R = cs[0];
+                if (cs[1] < R) CK(cudaMemcpyAsync(nl, &cs[1], 4, cudaMemcpyHostToDevice, st));
+                const int* nlp = cs[1] < R ? nl : nullptr;
+                double us[4];
+                for (int which = 0; which < 4; ++which) {
+                    g_draft_screen_tiles = which & 1 ? -1 : 0;
+                    const bool wr = which >= 2;
+                    cudaGraph_t gr;
+                    cudaGraphExec_t ge;
+                    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                    for (int r = 0; r < 8; ++r) {
+                        if (wr) CK(cudaMemsetAsync(rund, 0, size_t(R) * 32 * 4, st));
+                        CK(draft_screen_rows(m, x, ld, y, sh.M, R, nlp, ckd, nch, st, true, wr ? rund : nullptr));
+                    }
+                    CK(cudaStreamEndCapture(st, &gr));
+                    CK(cudaGraphInstantiate(&ge, gr, 0));
+                    const auto [best, med] = fix::time_ms([&] { CK(cudaGraphLaunch(ge, st)); }, 7, st);
+                    us[which] = med * 1000 / 8;
+                    (void)best;
+                    CK(cudaGraphExecDestroy(ge));
+                    CK(cudaGraphDestroy(gr));
+                }
+                std::printf("  %d of %d: %.1f/%.1f, maxima %.1f/%.1f", cs[1], R, us[0], us[1], us[2], us[3]);
+            }
+            g_draft_screen_tiles = -1;
+            std::printf(" us (staged / tiles)\n");
+            CK(cudaFree(ckd));
+            CK(cudaFree(rund));
+        }
         CK(cudaFree(part));
         CK(cudaFree(w));
     }
@@ -1238,6 +1494,49 @@ int main(int argc, char** argv) {
     if (mode == "all" || mode == "speed" || mode == "speed4" || mode == "hot") {
         std::printf("with the candidate screen and the NVFP4 drafter:\n");
         run_speed(G);
+    }
+    if (mode == "many") {   // lever 20f: kern_draft_tests many [ids] (default 131,072, the engine's hot screen)
+        const int hv = argc > 2 ? std::atoi(argv[2]) : 131072;
+        {   // ring 0: the real taps' cells (as run_checks), so the blocks read context and the full screen's
+            // candidates (the extras of run_many) are those of the checked rounds
+            const auto& taps = fx.get("taps");
+            std::vector<int> pos(taps.dims[0]);
+            for (size_t i = 0; i < pos.size(); ++i) pos[i] = int(i);
+            commit_rows(G, taps.as<float>(), kDraftTapWidth, pos.data(), 0, int(pos.size()), nullptr, 32);
+        }
+        // the full screen's values for run_many's 16 slots
+        std::vector<DraftSlot> sl(kDraftMaxSlots);
+        for (int j = 0; j < kDraftMaxSlots; ++j)
+            sl[j] = {0, fx.get("real_anchor").as<int>()[j % 4] + j / 4, fx.get("real_pos").as<int>()[j % 4] - 3 * (j / 4), 0};
+        (void)run_round(G, sl);
+        const std::vector<float> z = fix::to_host(draft_debug(G.scratch, G.m.scratch_slots).z, size_t(kDraftMaxSlots) * 7 * kHeadVocab);
+        const DraftModel full = G.m;
+        // bits on a small hot screen too: with 131,072 ids the full screen's 32 best of every row are all in the hot
+        // set, so extras never win a place; with 16,384 they do
+        for (const int n : {16384, hv}) {
+            void* hbuf = nullptr;
+            CK(cudaMalloc(&hbuf, draft_screen_bytes(n)));
+            DraftModel mh = full;
+            CK(draft_screen_build(mh, hbuf, G.st, n));
+            CK(cudaStreamSynchronize(G.st));
+            std::vector<int> ids(size_t(mh.screen.M));
+            CK(cudaMemcpy(ids.data(), mh.hot, ids.size() * 4, cudaMemcpyDeviceToHost));
+            // the extras of run_many: the 300 ids outside the hot set that the full screen scores highest in any row
+            std::vector<std::pair<float, int>> best;
+            for (int id = 0; id < kHeadVocab; ++id) {
+                if (std::binary_search(ids.begin(), ids.end(), id)) continue;
+                float v = -INFINITY;
+                for (int r = 0; r < kDraftMaxSlots * 7; ++r) v = std::max(v, z[size_t(r) * kHeadVocab + id]);
+                best.push_back({v, id});
+            }
+            std::partial_sort(best.begin(), best.begin() + 300, best.end(), std::greater<>());
+            std::vector<int> xs;
+            for (int i = 0; i < 300; ++i) xs.push_back(best[size_t(i)].second);
+            G.m.screen = mh.screen, G.m.hot = mh.hot;
+            run_many(G, fx, ck, xs, n == hv);
+            G.m = full;
+            CK(cudaFree(hbuf));
+        }
     }
     if (mode == "all" || mode == "hot") {   // hot vocabulary (README "Hot vocabulary"): kern_draft_tests hot [ids]
         const int hv = mode == "hot" && argc > 2 ? std::atoi(argv[2]) : 98304;

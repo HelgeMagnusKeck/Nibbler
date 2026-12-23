@@ -28,12 +28,19 @@ __device__ __forceinline__ float sigmoid(float z) { return 1.0f / (1.0f + expf(-
 __device__ __forceinline__ uint16_t to_f16(float v) { return __half_as_ushort(__float2half_rn(v)); }
 __device__ __forceinline__ uint16_t to_bf16(float v) { return __bfloat16_as_ushort(__float2bfloat16_rn(v)); }
 
-struct Rows {   // live row count: ncap, or min(ncap, *n_live) after the wait
+// Live row count: ncap, or min(ncap, *n_live) after the wait. sl: the call's 32-row slices (moe() of up to
+// kMoeMidRows rows; the products take 32 rows): a dense stage's item i is tile i % T of slice i / T (T tiles), so the
+// CTA that reads a tile for slice 0 reads it again for slice 1 from L2 (README "33-64 rows").
+struct Rows {
     const int* n_live;
     int n;
+    int sl = 1;
     __device__ void ready() {
         if (n_live) n = min(n, *n_live);
     }
+    __device__ int srows(int q) const { return min(n - kMoeMaxRows * q, kMoeMaxRows); }   // <= 0: an empty slice
+    // row of column c of an item of slice q, or -1 when the slice has no such row
+    __device__ int row_of(int q, int c) const { return c < srows(q) ? kMoeMaxRows * q + c : -1; }
 };
 
 // The routed experts' y (MoeLayer::yfmt): f32, or (stage 2 moe_y) rounded once, RN, to f16 when stored and read back
@@ -106,22 +113,29 @@ struct RouterP : Rows {
     const float* x;
     int ldx;
     float* lg;
-    __device__ int items() const { return 17; }
-    __device__ int ncols(int) const { return n; }
+    static constexpr int T = 17;
+    __device__ int items() const { return T * sl; }
+    __device__ int ncols(int i) const { return srows(i / T); }
     __device__ TileRef tile(int i) const {
+        i %= T;
         return i < 16 ? tile_bf16(wr, kMoeExperts, kMoeHidden, i) : TileRef{wg, nullptr, 1};
     }
-    __device__ const float* xrow(int, int c) const { return c < n ? x + static_cast<size_t>(c) * ldx : nullptr; }
+    __device__ const float* xrow(int i, int c) const {
+        const int rw = row_of(i / T, c);
+        return rw >= 0 ? x + static_cast<size_t>(rw) * ldx : nullptr;
+    }
     __device__ void store(int i, int c, int r, float a, float b) const {
-        if (c >= n) return;
-        float* o = lg + c * kMoeLogitsLd;
-        const int row = 16 * i + r;
+        const int rw = row_of(i / T, c);
+        if (rw < 0) return;
+        float* o = lg + rw * kMoeLogitsLd;
+        const int row = 16 * (i % T) + r;
         if (row < kRouterRows) o[row] = a;
         if (row + 8 < kRouterRows) o[row + 8] = b;
     }
 };
 
 // 3. Shared expert gate+up (rows interleaved in groups of 8): hs = bf16(silu(g) * u), the mma input of its down.
+// (Items, columns and rows as RouterP: 64 tiles per slice.)
 struct SharedGuP : Rows, XHalf {
     static constexpr bool kStaticWeights = true;
     static constexpr bool kOwnSm = true;
@@ -133,12 +147,16 @@ struct SharedGuP : Rows, XHalf {
         Rows::ready();
         write(x, ldx, n);
     }
-    __device__ int items() const { return 64; }
-    __device__ int ncols(int) const { return n; }
-    __device__ TileRef tile(int i) const { return tile_bf16(w, 1024, kMoeHidden, i); }
-    __device__ const float* xrow(int, int c) const { return c < n ? x + static_cast<size_t>(c) * ldx : nullptr; }
+    __device__ int items() const { return 64 * sl; }
+    __device__ int ncols(int i) const { return srows(i >> 6); }
+    __device__ TileRef tile(int i) const { return tile_bf16(w, 1024, kMoeHidden, i & 63); }
+    __device__ const float* xrow(int i, int c) const {
+        const int rw = row_of(i >> 6, c);
+        return rw >= 0 ? x + static_cast<size_t>(rw) * ldx : nullptr;
+    }
     __device__ void store(int i, int c, int r, float gv, float uv) const {
-        if (c < n) hs[c * kMoeInner + 8 * i + r] = to_bf16(silu(gv) * uv);
+        const int rw = row_of(i >> 6, c);
+        if (rw >= 0) hs[rw * kMoeInner + 8 * (i & 63) + r] = to_bf16(silu(gv) * uv);
     }
 };
 
@@ -222,24 +240,22 @@ struct SharedDnP : Rows {
     int yf;
     float* out;
     int ldo;
-    __device__ int items() const { return 128; }
-    __device__ int ncols(int) const { return n; }
-    __device__ TileRef tile(int i) const { return tile_bf16(w, kMoeHidden, kMoeInner, i); }
-    __device__ const uint16_t* xrow(int, int c) const { return c < n ? hs + c * kMoeInner : nullptr; }
+    __device__ int items() const { return 128 * sl; }
+    __device__ int ncols(int i) const { return srows(i >> 7); }
+    __device__ TileRef tile(int i) const { return tile_bf16(w, kMoeHidden, kMoeInner, i & 127); }
+    __device__ const uint16_t* xrow(int i, int c) const {
+        const int rw = row_of(i >> 7, c);
+        return rw >= 0 ? hs + rw * kMoeInner : nullptr;
+    }
     __device__ float combine(int c, int row, float s) const { return combine_out(lg, wts, y, yf, c, row, s); }
     __device__ void store(int i, int c, int r, float a, float b) const {
-        if (c >= n) return;
-        const int row = 16 * i + r;
-        out[static_cast<size_t>(c) * ldo + row] = combine(c, row, a);
-        out[static_cast<size_t>(c) * ldo + row + 8] = combine(c, row + 8, b);
+        const int rw = row_of(i >> 7, c);
+        if (rw < 0) return;
+        const int row = 16 * (i & 127) + r;
+        out[static_cast<size_t>(rw) * ldo + row] = combine(rw, row, a);
+        out[static_cast<size_t>(rw) * ldo + row + 8] = combine(rw, row + 8, b);
     }
 };
-
-// dense_a8 (W8A8): a K8 sum of int8 activations, (float(sum) * row scale) * activation row scale (k8.h prod8a8).
-__device__ __forceinline__ float a8_val(int sum, float scale, float xs) { return __int2float_rn(sum) * scale * xs; }
-__device__ __forceinline__ uint16_t shared_h_a8(int gv, int uv, float sg, float su, float xs) {
-    return to_bf16(silu(a8_val(gv, sg, xs)) * a8_val(uv, su, xs));
-}
 
 // 3 and 6 with the shared expert as K8 (stage 2, MoeLayer::sh_gu8 / sh_dn8): k8_core.cuh's loop gives the raw sums
 // of K0 on the exactly decoded int8 weights (same K-plan); the row scale multiplies each finished sum once.
@@ -255,12 +271,16 @@ struct SharedGu8P : Rows, XHalf {
         Rows::ready();
         write(x, ldx, n);
     }
-    __device__ int items() const { return 64; }
-    __device__ int ncols(int) const { return n; }
-    __device__ const uint8_t* tile(int i) const { return w + static_cast<size_t>(i) * (kMoeHidden / 64) * 1024; }
-    __device__ const float* xrow(int, int c) const { return c < n ? x + static_cast<size_t>(c) * ldx : nullptr; }
+    __device__ int items() const { return 64 * sl; }
+    __device__ int ncols(int i) const { return srows(i >> 6); }
+    __device__ const uint8_t* tile(int i) const { return w + static_cast<size_t>(i & 63) * (kMoeHidden / 64) * 1024; }
+    __device__ const float* xrow(int i, int c) const {
+        const int rw = row_of(i >> 6, c);
+        return rw >= 0 ? x + static_cast<size_t>(rw) * ldx : nullptr;
+    }
     __device__ void store(int i, int c, int r, float gv, float uv) const {
-        if (c < n) hs[c * kMoeInner + 8 * i + r] = to_bf16(silu(scale[16 * i + r] * gv) * (scale[16 * i + r + 8] * uv));
+        const int rw = row_of(i >> 6, c), t = i & 63;
+        if (rw >= 0) hs[rw * kMoeInner + 8 * t + r] = to_bf16(silu(scale[16 * t + r] * gv) * (scale[16 * t + r + 8] * uv));
     }
 };
 
@@ -275,15 +295,19 @@ struct SharedDn8P : Rows {
     int yf;
     float* out;
     int ldo;
-    __device__ int items() const { return 128; }
-    __device__ int ncols(int) const { return n; }
-    __device__ const uint8_t* tile(int i) const { return w + static_cast<size_t>(i) * (kMoeInner / 64) * 1024; }
-    __device__ const uint16_t* xrow(int, int c) const { return c < n ? hs + c * kMoeInner : nullptr; }
+    __device__ int items() const { return 128 * sl; }
+    __device__ int ncols(int i) const { return srows(i >> 7); }
+    __device__ const uint8_t* tile(int i) const { return w + static_cast<size_t>(i & 127) * (kMoeInner / 64) * 1024; }
+    __device__ const uint16_t* xrow(int i, int c) const {
+        const int rw = row_of(i >> 7, c);
+        return rw >= 0 ? hs + rw * kMoeInner : nullptr;
+    }
     __device__ void store(int i, int c, int r, float a, float b) const {
-        if (c >= n) return;
-        const int row = 16 * i + r;
-        out[static_cast<size_t>(c) * ldo + row] = combine_out(lg, wts, y, yf, c, row, scale[row] * a);
-        out[static_cast<size_t>(c) * ldo + row + 8] = combine_out(lg, wts, y, yf, c, row + 8, scale[row + 8] * b);
+        const int rw = row_of(i >> 7, c);
+        if (rw < 0) return;
+        const int row = 16 * (i & 127) + r;
+        out[static_cast<size_t>(rw) * ldo + row] = combine_out(lg, wts, y, yf, rw, row, scale[row] * a);
+        out[static_cast<size_t>(rw) * ldo + row + 8] = combine_out(lg, wts, y, yf, rw, row + 8, scale[row + 8] * b);
     }
 };
 
@@ -303,12 +327,16 @@ struct SharedGu4P : Rows, XHalf {
         Rows::ready();
         write(x, ldx, n);
     }
-    __device__ int items() const { return 64; }
-    __device__ int ncols(int) const { return n; }
-    __device__ TileRef tile(int i) const { return tile_nvfp4(w, s, kMoeHidden, i); }
-    __device__ const float* xrow(int, int c) const { return c < n ? x + static_cast<size_t>(c) * ldx : nullptr; }
+    __device__ int items() const { return 64 * sl; }
+    __device__ int ncols(int i) const { return srows(i >> 6); }
+    __device__ TileRef tile(int i) const { return tile_nvfp4(w, s, kMoeHidden, i & 63); }
+    __device__ const float* xrow(int i, int c) const {
+        const int rw = row_of(i >> 6, c);
+        return rw >= 0 ? x + static_cast<size_t>(rw) * ldx : nullptr;
+    }
     __device__ void store(int i, int c, int r, float gv, float uv) const {
-        if (c < n) hs[c * kMoeInner + 8 * i + r] = shared_h4(gv, uv, scale2);
+        const int rw = row_of(i >> 6, c);
+        if (rw >= 0) hs[rw * kMoeInner + 8 * (i & 63) + r] = shared_h4(gv, uv, scale2);
     }
 };
 
@@ -324,64 +352,19 @@ struct SharedDn4P : Rows {
     int yf;
     float* out;
     int ldo;
-    __device__ int items() const { return 128; }
-    __device__ int ncols(int) const { return n; }
-    __device__ TileRef tile(int i) const { return tile_nvfp4(w, s, kMoeInner, i); }
-    __device__ const uint16_t* xrow(int, int c) const { return c < n ? hs + c * kMoeInner : nullptr; }
+    __device__ int items() const { return 128 * sl; }
+    __device__ int ncols(int i) const { return srows(i >> 7); }
+    __device__ TileRef tile(int i) const { return tile_nvfp4(w, s, kMoeInner, i & 127); }
+    __device__ const uint16_t* xrow(int i, int c) const {
+        const int rw = row_of(i >> 7, c);
+        return rw >= 0 ? hs + rw * kMoeInner : nullptr;
+    }
     __device__ void store(int i, int c, int r, float a, float b) const {
-        if (c >= n) return;
-        const int row = 16 * i + r;
-        out[static_cast<size_t>(c) * ldo + row] = combine_out(lg, wts, y, yf, c, row, scale2 * a);
-        out[static_cast<size_t>(c) * ldo + row + 8] = combine_out(lg, wts, y, yf, c, row + 8, scale2 * b);
-    }
-};
-
-// dense_a8: the same two stages on int8 activation rows (k8core::run with XT = int8_t: int32 sums), the scales of
-// both sides in the store: g = (float(sum) * scale[row]) * xs[c] (prod8a8's order), likewise u and the down sum.
-struct SharedGu8A8P : Rows, XHalf {
-    static constexpr bool kStaticWeights = true;
-    static constexpr bool kOwnSm = true;
-    const uint8_t* w;
-    const float* scale;
-    const float* x;   // f32 rows: only for the routed experts' xh, written in ready() as SharedGu8P does
-    int ldx;
-    const int8_t* q;
-    const float* xs;
-    uint16_t* hs;
-    __device__ void ready() {
-        Rows::ready();
-        write(x, ldx, n);
-    }
-    __device__ int items() const { return 64; }
-    __device__ int ncols(int) const { return n; }
-    __device__ const uint8_t* tile(int i) const { return w + static_cast<size_t>(i) * (kMoeHidden / 64) * 1024; }
-    __device__ const int8_t* xrow(int, int c) const { return c < n ? q + static_cast<size_t>(c) * kMoeHidden : nullptr; }
-    __device__ void store(int i, int c, int r, int gv, int uv) const {
-        if (c < n) hs[c * kMoeInner + 8 * i + r] = shared_h_a8(gv, uv, scale[16 * i + r], scale[16 * i + r + 8], xs[c]);
-    }
-};
-
-struct SharedDn8A8P : Rows {
-    static constexpr bool kStaticWeights = true;
-    const uint8_t* w;
-    const float* scale;
-    const int8_t* q;
-    const float* qs;
-    const float* lg;
-    const float* wts;
-    const void* y;
-    int yf;
-    float* out;
-    int ldo;
-    __device__ int items() const { return 128; }
-    __device__ int ncols(int) const { return n; }
-    __device__ const uint8_t* tile(int i) const { return w + static_cast<size_t>(i) * (kMoeInner / 64) * 1024; }
-    __device__ const int8_t* xrow(int, int c) const { return c < n ? q + c * kMoeInner : nullptr; }
-    __device__ void store(int i, int c, int r, int a, int b) const {
-        if (c >= n) return;
-        const int row = 16 * i + r;
-        out[static_cast<size_t>(c) * ldo + row] = combine_out(lg, wts, y, yf, c, row, a8_val(a, scale[row], qs[c]));
-        out[static_cast<size_t>(c) * ldo + row + 8] = combine_out(lg, wts, y, yf, c, row + 8, a8_val(b, scale[row + 8], qs[c]));
+        const int rw = row_of(i >> 7, c);
+        if (rw < 0) return;
+        const int row = 16 * (i & 127) + r;
+        out[static_cast<size_t>(rw) * ldo + row] = combine_out(lg, wts, y, yf, rw, row, scale2 * a);
+        out[static_cast<size_t>(rw) * ldo + row + 8] = combine_out(lg, wts, y, yf, rw, row + 8, scale2 * b);
     }
 };
 
@@ -392,10 +375,10 @@ __global__ void __launch_bounds__(256) prod_kernel(P p, int K, int chains) {
     run<FMT, NT, G, XT, RB>(p, K, chains, sm);
 }
 
-template <int NT, int G, class XT, int RB, class P>
+template <int NT, int G, int RB, class P>
 __global__ void __launch_bounds__(256) k8_kernel(P p, int K, int chains) {
     extern __shared__ float sm[];
-    k8core::run<NT, G, XT, RB>(p, K, chains, sm);
+    k8core::run<NT, G, uint16_t, RB>(p, K, chains, sm);
 }
 
 // Policies with kOwnSm keep the register barrier id (all 16 barriers reserved), so one CTA per SM. The router and the
@@ -482,26 +465,28 @@ __device__ __forceinline__ void route_row(const float* l, int lane, const int* f
 // 2. Top-8 and grouping, one CTA. Warp r < n: softmax over the 256 logits (f32, fixed sum tree), the 8 largest
 // probabilities (ties to the lower expert), weights v_r / (v_0 + ... + v_7) summed in rank order. Then the (row, rank)
 // pairs are grouped by expert into jobs of at most kMoeJobRows pairs: experts ascending, an expert's pairs ascending
-// and cut into consecutive jobs. Thread q < 256 (pair q) finds its place among the pairs of its expert with
-// __match_any_sync in its warp plus the counts of the warps before it (cw); thread e (expert) sums its count and
-// takes its job slots by a scan over the experts.
-// The body for a CTA of 256 or 1024 threads (warp w routes rows w, w + warps, ..; pair q = thread q < 256; expert
-// e = thread e): topk_kernel, and the last router CTA of start_kernel (CG: logits read from L2).
-template <bool CG>
+// and cut into consecutive jobs. The thread of pair q (q < 256: thread q; R = 64: threads q and q - 256) finds its
+// place among the pairs of its expert with __match_any_sync in its warp plus the counts of the pair warps before it
+// (cw); thread e (expert) sums its count and takes its job slots by a scan over the experts.
+// The body for a CTA of exactly 256 threads (warp w routes rows w, w + 8, ..; expert e = thread e), for calls of up to
+// R rows (32 or kMoeMidRows): the last router CTA of start_kernel (logits read from L2, route_row CG).
+template <int R>
 __device__ __forceinline__ void topk_body(const float* lg, int n, int* idx, float* wts, MoeJob* jobs, int* njobs,
                                           int* nexp, const int* force, uint8_t* route, int route_ld) {
-    constexpr int kPairWarps = kMoeMaxRows * kMoeTopK / 32;   // 8
-    __shared__ int sidx[kMoeMaxRows * kMoeTopK];
-    __shared__ int cw[kPairWarps][kMoeExperts];   // pairs of expert e in pair warp w
+    constexpr int kPairs = R * kMoeTopK, kPairWarps = kPairs / 32, kPer = kPairs / 256;   // pairs per thread: 1 or 2
+    constexpr int kExpWarps = kMoeExperts / 32;
+    static_assert(kPer >= 1 && kPairs % 256 == 0);
+    __shared__ int sidx[kPairs];
+    __shared__ alignas(16) uint8_t cw[kPairWarps][kMoeExperts];   // pairs of expert e in pair warp w (at most 32)
     __shared__ int sbase[kMoeExperts];            // first job of expert e
-    __shared__ int wsum[kPairWarps], wexp[kPairWarps];
+    __shared__ int wsum[kExpWarps], wexp[kExpWarps];
     const int t = threadIdx.x, lane = t & 31, r = t >> 5;
-    for (int i = t; i < kPairWarps * kMoeExperts; i += blockDim.x) (&cw[0][0])[i] = 0;
+    for (int i = t; i < kPairWarps * kMoeExperts / 4; i += blockDim.x) reinterpret_cast<int*>(&cw[0][0])[i] = 0;
     const bool frozen = FP4_PROBE(::fp4::gpu::probe::kFreeze);
     for (int row = r; row < n; row += blockDim.x >> 5) {
         int ek;
         float wk;
-        route_row<CG>(lg + row * kMoeLogitsLd, lane, force ? force + row * kMoeTopK : nullptr, ek, wk);
+        route_row<true>(lg + row * kMoeLogitsLd, lane, force ? force + row * kMoeTopK : nullptr, ek, wk);
         // bound probe "freeze" (src/gpu/probe.h; constant false outside probe builds): the experts of the last round
         // without a probe, so broken numbers upstream cannot change how many experts a round reads
         if (frozen && lane < kMoeTopK) {
@@ -517,13 +502,20 @@ __device__ __forceinline__ void topk_body(const float* lg, int n, int* idx, floa
         }
     }
     __syncthreads();
-    // pair q = t (warp r < 8): its expert, the lanes of its warp with the same expert, their count per warp
-    const bool live = t < n * kMoeTopK;
-    const int e = live ? sidx[t] : kMoeExperts + lane;   // dead lanes match nobody
-    unsigned same = 0;
-    if (r < kPairWarps) {
-        same = __match_any_sync(0xffffffffu, e);
-        if (live && lane == __ffs(same) - 1) cw[r][e] = __popc(same);
+    // pair q = t + 256 h (pair warp q / 32): its expert, the lanes of its warp with the same expert, their count
+    bool live[kPer];
+    int pe[kPer];
+    unsigned same[kPer];
+#pragma unroll
+    for (int h = 0; h < kPer; ++h) {
+        const int q = t + 256 * h;
+        live[h] = t < 256 && q < n * kMoeTopK;
+        pe[h] = live[h] ? sidx[q] : kMoeExperts + lane;   // dead lanes match nobody
+        same[h] = 0;
+        if (t < 256) {
+            same[h] = __match_any_sync(0xffffffffu, pe[h]);
+            if (live[h] && lane == __ffs(same[h]) - 1) cw[q >> 5][pe[h]] = static_cast<uint8_t>(__popc(same[h]));
+        }
     }
     __syncthreads();
     // expert e = t: its pairs, its jobs, their first slot (exclusive scan over the experts)
@@ -540,7 +532,7 @@ __device__ __forceinline__ void topk_body(const float* lg, int n, int* idx, floa
         if (lane >= o) inc += v;
     }
     const unsigned used = __ballot_sync(0xffffffffu, cnt > 0);
-    if (r < kPairWarps && lane == 31) wsum[r] = inc, wexp[r] = __popc(used);
+    if (t < kMoeExperts && lane == 31) wsum[r] = inc, wexp[r] = __popc(used);
     __syncthreads();
     if (t < kMoeExperts) {
         int base = inc - nj;
@@ -553,24 +545,19 @@ __device__ __forceinline__ void topk_body(const float* lg, int n, int* idx, floa
         if (t == kMoeExperts - 1) {
             *njobs = base + nj;
             int ne = 0;
-            for (int w = 0; w < kPairWarps; ++w) ne += wexp[w];
+            for (int w = 0; w < kExpWarps; ++w) ne += wexp[w];
             *nexp = ne;
         }
     }
     __syncthreads();
-    if (live) {
-        int pos = __popc(same & ((1u << lane) - 1));
-        for (int w = 0; w < r; ++w) pos += cw[w][e];
-        jobs[sbase[e] + pos / kMoeJobRows].pair[pos % kMoeJobRows] = static_cast<uint16_t>(t);
+#pragma unroll
+    for (int h = 0; h < kPer; ++h) {
+        if (!live[h]) continue;
+        const int q = t + 256 * h, e = pe[h];
+        int pos = __popc(same[h] & ((1u << lane) - 1));
+        for (int w = 0; w < (q >> 5); ++w) pos += cw[w][e];
+        jobs[sbase[e] + pos / kMoeJobRows].pair[pos % kMoeJobRows] = static_cast<uint16_t>(q);
     }
-}
-
-__global__ void __launch_bounds__(1024) topk_kernel(const float* lg, const int* n_live, int ncap, int* idx,
-                                                    float* wts, MoeJob* jobs, int* njobs, int* nexp, const int* force,
-                                                    uint8_t* route, int route_ld) {
-    ptx::pdl_trigger();
-    ptx::pdl_wait();
-    topk_body<false>(lg, n_live ? min(ncap, *n_live) : ncap, idx, wts, jobs, njobs, nexp, force, route, route_ld);
 }
 
 // The start of a decode MoE call in one launch: CTAs 0 .. rctas - 1 run the router's tiles (RouterP, as its own
@@ -590,9 +577,10 @@ struct StartTopk {
     uint8_t* route;
     int route_ld;
 };
-// SF: the shared stage's format (kSfBf16, kSfK8, kSfNvfp4: MoeLayer::sh_gu4, 4 steps per load).
+// SF: the shared stage's format (kSfBf16, kSfK8, kSfNvfp4: MoeLayer::sh_gu4, 4 steps per load). R: the call's most
+// rows (32, or kMoeMidRows with two 32-row slices per tile: pr.sl = ps.sl = 2).
 constexpr int kSfBf16 = 0, kSfK8 = 1, kSfNvfp4 = 2;
-template <int NT, int GR, int GS, int SF, class SP>
+template <int NT, int GR, int GS, int SF, class SP, int R>
 __global__ void __launch_bounds__(256) start_kernel(RouterP pr, SP ps, int K, int cr, int cs, int rctas, StartTopk tk) {
     extern __shared__ float sm[];
     if (static_cast<int>(blockIdx.x) >= rctas) {
@@ -611,8 +599,8 @@ __global__ void __launch_bounds__(256) start_kernel(RouterP pr, SP ps, int K, in
     if (!last) return;
     __threadfence();
     ptx::pdl_wait();   // (returned already in run: n_live is the previous kernels')
-    topk_body<true>(pr.lg, tk.n_live ? min(tk.ncap, *tk.n_live) : tk.ncap, tk.idx, tk.wts, tk.jobs, tk.njobs, tk.nexp,
-                    tk.force, tk.route, tk.route_ld);
+    topk_body<R>(pr.lg, tk.n_live ? min(tk.ncap, *tk.n_live) : tk.ncap, tk.idx, tk.wts, tk.jobs, tk.njobs, tk.nexp,
+                 tk.force, tk.route, tk.route_ld);
 }
 
 struct Shape {
@@ -655,8 +643,8 @@ cudaError_t stage(const P& p, int K, int chains, int items_max, int ncap, cudaSt
     }
 }
 
-// A K8 stage: 8 warps per CTA and 2 steps per load (k8.cu's measured default shape).
-template <class XT, class P>
+// A K8 stage on bf16 rows: 8 warps per CTA and 2 steps per load (k8.cu's measured default shape).
+template <class P>
 cudaError_t stage8(const P& p, int K, int chains, int items, int ncap, cudaStream_t st, bool pdl) {
     const int groups = chains >= 8 ? 1 : 8 / chains, warps = chains * groups;
     if ((K / 64 / chains) % 2) return cudaErrorInvalidValue;
@@ -665,7 +653,7 @@ cudaError_t stage8(const P& p, int K, int chains, int items, int ncap, cudaStrea
     auto go = [&](auto nt_c) {
         constexpr int NT = decltype(nt_c)::value;
         return by_groups(own_sm<P>() ? 8 : groups, [&](auto r_c) {
-            return launch(k8_kernel<NT, 2, XT, decltype(r_c)::value, P>, grid, 32 * warps, smem, st, pdl, p, K, chains);
+            return launch(k8_kernel<NT, 2, decltype(r_c)::value, P>, grid, 32 * warps, smem, st, pdl, p, K, chains);
         });
     };
     switch ((ncap + 7) / 8) {
@@ -691,12 +679,18 @@ cudaError_t start(const RouterP& pr, const SP& ps, int cr, int cs, int ncap, con
     if (cr * shr.groups != 8 || cs * shs.groups != 8 || (SF == kSfK8 && (K / 64 / cs) % 2) ||
         (SF == kSfNvfp4 && (K / 64 / cs) % 4))
         return cudaErrorInvalidValue;
+    // (a call of up to kMoeMidRows rows: the same CTAs, each running its tile for both 32-row slices, pr.sl = ps.sl = 2)
     const int rctas = (17 + shr.groups - 1) / shr.groups, sctas = (64 + shs.groups - 1) / shs.groups;
-    const int nt = (ncap + 7) / 8;
+    const int nt = (std::min(ncap, kMoeMaxRows) + 7) / 8;
     const size_t smem = std::max(smem_bytes(nt, cr, 8), smem_bytes(nt, cs, 8));
     auto go = [&](auto nt_c, auto gr_c, auto gs_c) {
         constexpr int NT = decltype(nt_c)::value, GR = decltype(gr_c)::value, GS = decltype(gs_c)::value;
-        return launch(start_kernel<NT, GR, GS, SF, SP>, rctas + sctas, 256, smem, st, pdl, pr, ps, K, cr, cs, rctas, tk);
+        if constexpr (NT == 4)
+            if (ncap > kMoeMaxRows)
+                return launch(start_kernel<NT, GR, GS, SF, SP, kMoeMidRows>, rctas + sctas, 256, smem, st, pdl, pr, ps, K, cr,
+                              cs, rctas, tk);
+        return launch(start_kernel<NT, GR, GS, SF, SP, kMoeMaxRows>, rctas + sctas, 256, smem, st, pdl, pr, ps, K, cr, cs,
+                      rctas, tk);
     };
     using I1 = std::integral_constant<int, 1>;
     using I2 = std::integral_constant<int, 2>;
@@ -829,50 +823,6 @@ struct SharedDnT : DenseJobs {
     }
 };
 
-// dense_a8: the shared expert on int8 activation rows (tile_core kI8A8), the decode stages' stores.
-struct SharedGuA8 : DenseJobs {
-    const uint8_t* w;
-    const float* scale;
-    const int8_t* q;
-    const float* xs;
-    uint16_t* hs;
-    __device__ bool m16_valid(const Job&, int m16) const { return m16 < 64; }
-    __device__ TileRef tile(const Job&, int m16) const { return shared_tile<kInt8>(w, nullptr, 1024, kMoeHidden, m16); }
-    __device__ const uint16_t* xrow(const Job&, int c) const {
-        return c < n ? reinterpret_cast<const uint16_t*>(q + static_cast<size_t>(c) * kMoeHidden) : nullptr;
-    }
-    __device__ void store(const Job&, int m16, int c, int r, int gv, int uv) const {
-        if (c >= n) return;
-        hs[static_cast<size_t>(c) * kMoeInner + 8 * m16 + r] =
-            shared_h_a8(gv, uv, scale[16 * m16 + r], scale[16 * m16 + r + 8], xs[c]);
-    }
-};
-
-struct SharedDnA8 : DenseJobs {
-    const uint8_t* w;
-    const float* scale;
-    const int8_t* q;
-    const float* qs;
-    const float* lg;
-    const float* wts;
-    const void* y;
-    int yf;
-    float* out;
-    int ldo;
-    __device__ bool m16_valid(const Job&, int m16) const { return m16 < 128; }
-    __device__ TileRef tile(const Job&, int m16) const { return shared_tile<kInt8>(w, nullptr, kMoeHidden, kMoeInner, m16); }
-    __device__ const uint16_t* xrow(const Job&, int c) const {
-        return c < n ? reinterpret_cast<const uint16_t*>(q + static_cast<size_t>(c) * kMoeInner) : nullptr;
-    }
-    __device__ void store(const Job&, int m16, int c, int r, int a, int b) const {
-        if (c >= n) return;
-        const int row = 16 * m16 + r;
-        out[static_cast<size_t>(c) * ldo + row] = combine_out(lg, wts, y, yf, c, row, a8_val(a, scale[row], qs[c]));
-        out[static_cast<size_t>(c) * ldo + row + 8] = combine_out(lg, wts, y, yf, c, row + 8, a8_val(b, scale[row + 8], qs[c]));
-    }
-};
-using A8Cfg = tilecore::Cfg<kI8A8, 1, 2, 4, 2, 4, 6>;   // 64 x 128 as TileCfg; int8 stages are half the bytes
-
 // One column tile of one expert: columns n0 .. n0 + kExpBN - 1 of its pairs, which sit at slots base .. base + nend - 1.
 struct ExpertTile {
     int e, n0, nend, base;
@@ -913,9 +863,6 @@ struct ExpertFusedT {
     uint16_t* h;
     void* y;
     int Q = 0;
-    // moe_a8 E2: down jobs only, h already complete (the W4A8 gate+up kernel ran before), on a plan of dsplit x
-    // kExpBN-column tiles (job column tiles hh = 0 .. dsplit - 1 of each plan tile).
-    int dn_only = 0, dsplit = 1;
     static constexpr int kGu = 8, kDn = 16;   // m-tiles of 128 rows: gate+up 1024 rows, down 2048
     // aux = 2 tile + (1 for down), -1 for an empty job
     static __device__ bool empty(const Job& j) { return j.aux < 0; }
@@ -923,7 +870,7 @@ struct ExpertFusedT {
     int J = 0;   // list length before padding
     __device__ int jobs() {
         Q = *nq;
-        J = dn_only ? kDn * dsplit * Q : kGu * L + (kGu + kDn) * max(Q - L, 0) + kDn * min(Q, L);
+        J = kGu * L + (kGu + kDn) * max(Q - L, 0) + kDn * min(Q, L);
         const int G = static_cast<int>(gridDim.x);
         return (J + G - 1) / G * G;
     }
@@ -931,12 +878,6 @@ struct ExpertFusedT {
         const int G = static_cast<int>(gridDim.x), r = i / G;
         i = r * G + (i - r * G + 7 * r) % G;
         if (i >= J) return Job{0, 0, -1};
-        if (dn_only) {
-            const int D = kDn * dsplit, q = i / D, hh = (i - q * D) / kDn;
-            const ExpertTile t = qt[q];
-            const int n0 = t.n0 + kExpBN * hh;
-            return n0 < t.nend ? Job{(i % kDn) * 8, n0, 2 * q + 1} : Job{0, 0, -1};
-        }
         auto gu = [&](int q, int m) { return q < Q ? Job{m * 8, qt[q].n0, 2 * q} : Job{0, 0, -1}; };
         auto dn = [&](int q, int m) { return Job{m * 8, qt[q].n0, 2 * q + 1}; };
         if (i < kGu * L) return gu(i / kGu, i % kGu);
@@ -1010,21 +951,6 @@ struct ExpertFusedT {
     }
 };
 
-// moe_a8 E2's down: ExpertFusedT's down jobs (dn_only) in a kernel that skips its PDL wait, so that its CTAs fill the
-// SMs as the W4A8 gate+up kernel's CTAs leave. Its first reads (the plan) wait for the gate+up kernel's go word, set
-// after that kernel's PDL wait; h waits per tile (qdone, as in ExpertFusedT). No deadlock: the gate+up kernel's CTAs
-// are all resident (persistent grid) and wait for nothing. The CTA that exits last waits for the gate+up kernel
-// (Gate::exit), so the PDL chain stays transitive.
-template <int YF, bool SC5 = false>
-struct ExpertDnGatedT : ExpertFusedT<YF, SC5> {
-    tilecore::Gate gate;
-    __device__ int jobs() {
-        gate.wait(1);
-        return ExpertFusedT<YF, SC5>::jobs();
-    }
-    __device__ void gate_exit() const { gate.exit(); }
-};
-
 #include "src/kern/moe/moe_a8_prompt.cuh"
 
 // Rounds x once to bf16 (router, shared expert) and f16 (routed experts) and clears the expert counters.
@@ -1066,7 +992,7 @@ __global__ void __launch_bounds__(256) p_route_kernel(const float* lg, int ncap,
 
 // One CTA, thread e = expert: slot ranges (experts ascending), the column tiles of every expert, the scatter cursors.
 __global__ void __launch_bounds__(256) p_plan_kernel(const int* cnt, int* cursor, ExpertTile* qt, int* nq, int* qdone,
-                                                     int bn, int* gz) {
+                                                     int bn) {
     ptx::pdl_trigger();
     ptx::pdl_wait();
     __shared__ int sc[256], st[256];
@@ -1083,7 +1009,6 @@ __global__ void __launch_bounds__(256) p_plan_kernel(const int* cnt, int* cursor
     cursor[e] = base;
     for (int k = 0; k < tiles; ++k) qt[q0 + k] = {e, k * bn, c, base}, qdone[q0 + k] = 0;
     if (e == 255) *nq = st[255];
-    if (gz && e < 2) gz[e] = 0;   // moe_a8 E2: the down kernel's gate words (a8_gate)
 }
 
 // Every (row, rank) pair gets a slot inside its expert's range. The order inside a range does not matter: columns
@@ -1126,15 +1051,18 @@ MoePlans moe_plans() {
             prod_chains(WFmt::nvfp4, kMoeHidden, kMoeInner, kMoeTopK)};
 }
 
-size_t moe_scratch_bytes() {
-    const size_t R = kMoeMaxRows, P = R * kMoeTopK;
-    return align256(R * kMoeLogitsLd * 4) + align256(P * 4) + align256(P * 4) + align256(kMoeExperts * sizeof(MoeJob)) +
+// Jobs of a call of up to R rows: one per used expert, a second for each expert with more than kMoeJobRows pairs.
+size_t moe_jobs_cap(size_t R) { return kMoeExperts + R * kMoeTopK / kMoeJobRows; }
+
+size_t moe_scratch_bytes(int rows) {
+    const size_t R = static_cast<size_t>(std::clamp(rows, 1, kMoeMidRows)), P = R * kMoeTopK;
+    return align256(R * kMoeLogitsLd * 4) + align256(P * 4) + align256(P * 4) + align256(moe_jobs_cap(R) * sizeof(MoeJob)) +
            align256(4) * 2 + align256(P * kMoeInner * 2) + align256(P * kMoeHidden * 4) + align256(R * kMoeInner * 2) +
            align256(R * kMoeHidden * 2) + align256(R * (a8::kXRow + a8::kXScale)) + align256(4);
 }
 
-MoeScratch moe_scratch(void* base) {
-    const size_t R = kMoeMaxRows, P = R * kMoeTopK;
+MoeScratch moe_scratch(void* base, int rows) {
+    const size_t R = static_cast<size_t>(std::clamp(rows, 1, kMoeMidRows)), P = R * kMoeTopK;
     uint8_t* b = static_cast<uint8_t*>(base);
     MoeScratch s{};
     auto take = [&](size_t bytes) {
@@ -1142,10 +1070,11 @@ MoeScratch moe_scratch(void* base) {
         b += align256(bytes);
         return p;
     };
+    s.rows = static_cast<int>(R);
     s.logits = reinterpret_cast<float*>(take(R * kMoeLogitsLd * 4));
     s.idx = reinterpret_cast<int*>(take(P * 4));
     s.w = reinterpret_cast<float*>(take(P * 4));
-    s.jobs = reinterpret_cast<MoeJob*>(take(kMoeExperts * sizeof(MoeJob)));
+    s.jobs = reinterpret_cast<MoeJob*>(take(moe_jobs_cap(R) * sizeof(MoeJob)));
     s.njobs = reinterpret_cast<int*>(take(4));
     s.nexp = reinterpret_cast<int*>(take(4));
     s.h = reinterpret_cast<uint16_t*>(take(P * kMoeInner * 2));
@@ -1161,46 +1090,40 @@ MoeScratch moe_scratch(void* base) {
 
 cudaError_t moe(const MoeLayer& L, const float* x, int ldx, float* out, int ldo, int ncap, const int* n_live,
                 const MoeScratch& s, cudaStream_t st, bool pdl) {
-    if (ncap < 1 || ncap > kMoeMaxRows || !x || !out || ldx < kMoeHidden || ldo < kMoeHidden || ldx % 4 || !shared8_ok(L))
+    if (ncap < 1 || ncap > s.rows || s.rows > kMoeMidRows || !x || !out || ldx < kMoeHidden || ldo < kMoeHidden || ldx % 4 ||
+        !shared8_ok(L))
         return cudaErrorInvalidValue;
     const MoePlans pl = moe_plans();
+    // 33..64 rows: the dense stages' tiles once per 32-row slice (Rows::sl), the routed experts on jobs of up to 32
+    // pairs as at 32 rows; the products' columns are independent (A1), so every row keeps the bits of the row alone
+    const int sl = (ncap + kMoeMaxRows - 1) / kMoeMaxRows, nc = std::min(ncap, kMoeMaxRows);
+    const size_t R = static_cast<size_t>(s.rows);
     const auto u8 = [](const void* p) { return static_cast<const uint8_t*>(p); };
     cudaError_t e;
     const bool k8 = L.sh_gu8.w != nullptr, w4 = L.sh_gu4.w != nullptr;
-    const bool a8 = k8 && s.a8x;
     RouterP rp{};
-    rp.n_live = n_live, rp.n = ncap, rp.wr = u8(L.router), rp.wg = u8(L.gate_vec), rp.x = x, rp.ldx = ldx, rp.lg = s.logits;
+    rp.n_live = n_live, rp.n = ncap, rp.sl = sl, rp.wr = u8(L.router), rp.wg = u8(L.gate_vec), rp.x = x, rp.ldx = ldx,
+    rp.lg = s.logits;
     const StartTopk tk{n_live, ncap, s.idx, s.w, s.jobs, s.njobs, s.nexp, L.force, s.start_cnt, L.route, L.route_ld};
-    if (!a8 && k8) {   // router, top-k and shared gate+up side by side in one launch (start_kernel)
+    if (k8) {   // router, top-k and shared gate+up side by side in one launch (start_kernel)
         SharedGu8P p{};
-        p.n_live = n_live, p.n = ncap, p.w = L.sh_gu8.w, p.scale = L.sh_gu8.scale, p.x = x, p.ldx = ldx, p.hs = s.hs, p.xh = s.xh;
-        if (L.a8) p.xq = s.xq, p.xs = s.xq + kMoeMaxRows * a8::kXRow;
+        p.n_live = n_live, p.n = ncap, p.sl = sl, p.w = L.sh_gu8.w, p.scale = L.sh_gu8.scale, p.x = x, p.ldx = ldx, p.hs = s.hs,
+        p.xh = s.xh;
+        if (L.a8) p.xq = s.xq, p.xs = s.xq + R * a8::kXRow;
         if ((e = start<kSfK8>(rp, p, pl.router, L.sh_gu8.chains, ncap, tk, st, pdl)) != cudaSuccess) return e;
     } else if (w4) {   // the same with the NVFP4 shared expert (dense_w4)
         SharedGu4P p{};
-        p.n_live = n_live, p.n = ncap, p.w = u8(L.sh_gu4.w), p.s = u8(L.sh_gu4.s), p.scale2 = L.sh_gu4.scale2, p.x = x,
-        p.ldx = ldx, p.hs = s.hs, p.xh = s.xh;
-        if (L.a8) p.xq = s.xq, p.xs = s.xq + kMoeMaxRows * a8::kXRow;
+        p.n_live = n_live, p.n = ncap, p.sl = sl, p.w = u8(L.sh_gu4.w), p.s = u8(L.sh_gu4.s), p.scale2 = L.sh_gu4.scale2,
+        p.x = x, p.ldx = ldx, p.hs = s.hs, p.xh = s.xh;
+        if (L.a8) p.xq = s.xq, p.xs = s.xq + R * a8::kXRow;
         if ((e = start<kSfNvfp4>(rp, p, pl.router, L.sh_gu4.chains, ncap, tk, st, pdl)) != cudaSuccess) return e;
-    } else if (!a8) {
+    } else {
         SharedGuP p{};
-        p.n_live = n_live, p.n = ncap, p.w = u8(L.sh_gu), p.x = x, p.ldx = ldx, p.hs = s.hs, p.xh = s.xh;
-        if (L.a8) p.xq = s.xq, p.xs = s.xq + kMoeMaxRows * a8::kXRow;
+        p.n_live = n_live, p.n = ncap, p.sl = sl, p.w = u8(L.sh_gu), p.x = x, p.ldx = ldx, p.hs = s.hs, p.xh = s.xh;
+        if (L.a8) p.xq = s.xq, p.xs = s.xq + R * a8::kXRow;
         if ((e = start<kSfBf16>(rp, p, pl.router, pl.sh_gu, ncap, tk, st, pdl)) != cudaSuccess) return e;
-    } else {   // dense_a8 shared expert: router, top-k, x quantized, shared gate+up W8A8
-        if ((e = stage<kBF16, float>(rp, kMoeHidden, pl.router, 17, ncap, st, pdl)) != cudaSuccess) return e;
-        if ((e = launch(topk_kernel, 1, 1024, 0, st, pdl, static_cast<const float*>(s.logits), n_live, ncap, s.idx,
-                        s.w, s.jobs, s.njobs, s.nexp, L.force, L.route, L.route_ld)) != cudaSuccess)
-            return e;
-        if ((e = prod8a8_quantize(XFmt::f32, x, ldx, kMoeHidden, s.a8x, kMoeHidden, s.a8xs, ncap, n_live, st, pdl)) !=
-            cudaSuccess)
-            return e;
-        SharedGu8A8P p{};
-        p.n_live = n_live, p.n = ncap, p.w = L.sh_gu8.w, p.scale = L.sh_gu8.scale, p.x = x, p.ldx = ldx, p.q = s.a8x,
-        p.xs = s.a8xs, p.hs = s.hs, p.xh = s.xh;
-        if ((e = stage8<int8_t>(p, kMoeHidden, L.sh_gu8.chains, 64, ncap, st, pdl)) != cudaSuccess) return e;
     }
-    const int jobs_max = ncap * kMoeTopK < kMoeExperts ? ncap * kMoeTopK : kMoeExperts;
+    const int jobs_max = std::min(ncap * kMoeTopK, static_cast<int>(moe_jobs_cap(static_cast<size_t>(ncap))));
     // The routed experts' scales: K3 bytes, or (MoeLayer::sc5) their sc5 codes; one kernel instance per form.
     const uint8_t* gov = u8(L.gu_ovf);
     const uint8_t* dov = u8(L.dn_ovf);
@@ -1214,37 +1137,28 @@ cudaError_t moe(const MoeLayer& L, const float* x, int ldx, float* out, int ldo,
         constexpr bool C5 = decltype(c5)::value;
         if (L.a8) {   // stage 2 moe_a8: the W4A8 routed experts (moe_a8.cuh), the arithmetic of moe_prompt's
             uint8_t* hq = reinterpret_cast<uint8_t*>(s.h);
-            uint8_t* hsc = hq + kMoeMaxRows * kMoeTopK * a8::kHRow;
-            const uint8_t* xs = s.xq + kMoeMaxRows * a8::kXRow;
+            uint8_t* hsc = hq + R * kMoeTopK * a8::kHRow;
+            const uint8_t* xs = s.xq + R * a8::kXRow;
             auto go = [&](auto ni) {
                 constexpr int NI = decltype(ni)::value;
                 const int gg = std::min(jobs_max * 16, 1536);
                 const auto* jb = static_cast<const MoeJob*>(s.jobs);
                 const auto* nj = static_cast<const int*>(s.njobs);
                 const auto* xq = static_cast<const uint8_t*>(s.xq);
-                if (L.a8form == kMoeA8E2) {   // E2: W4A8 gate+up (h f16), then the A16 down
-                    cudaError_t r = launch(a8::dec_kernel<NI, false, a8::kE2, C5>, gg, 128, 0, st, pdl, jb, nj,
-                                           u8(L.gu_codes), u8(L.gu_scales), gov, L.gu_scale2, xq, xs, hq, hsc, s.y, L.yfmt);
-                    if (r != cudaSuccess) return r;
-                    return dn16(c5);
-                }
-                auto two = [&](auto form) {   // H4 / E1: W4A8 gate+up (h 8-bit), then the 8-bit down
-                    constexpr int F = decltype(form)::value;
-                    cudaError_t r = launch(a8::dec_kernel<NI, false, F, C5>, gg, 128, 0, st, pdl, jb, nj, u8(L.gu_codes),
-                                           u8(L.gu_scales), gov, L.gu_scale2, xq, xs, hq, hsc, s.y, L.yfmt);
-                    if (r != cudaSuccess) return r;
-                    // one item per CTA up to 1,536 CTAs: resident-sized (persistent) grids were no faster, -0.2 to
-                    // +3.8 % (README "Routed grids at decode sizes"); the H4 down at 9..32 rows runs 3 CTAs per SM.
-                    // [&]: GCC 14 refuses the enclosing lambdas' constexpr NI / F / C5 in a lambda without captures
-                    auto* kd = [&] {
-                        if constexpr (F == a8::kH4 && NI >= 2) return a8::dec_dn3_kernel<NI, F, C5>;
-                        else return a8::dec_kernel<NI, true, F, C5>;
-                    }();
-                    return launch(kd, std::min(jobs_max * 32, 1536), 128, 0, st, pdl, jb, nj, u8(L.dn_codes),
-                                  u8(L.dn_scales), dov, L.dn_scale2, static_cast<const uint8_t*>(hq),
-                                  static_cast<const uint8_t*>(hsc), hq, hsc, s.y, L.yfmt);
-                };
-                return L.a8form == kMoeA8E1 ? two(std::integral_constant<int, a8::kE1>{}) : two(std::integral_constant<int, a8::kH4>{});
+                // W4A8 gate+up (h int8), then the int8 down (H4)
+                cudaError_t r = launch(a8::dec_kernel<NI, false, C5>, gg, 128, 0, st, pdl, jb, nj, u8(L.gu_codes),
+                                       u8(L.gu_scales), gov, L.gu_scale2, xq, xs, hq, hsc, s.y, L.yfmt);
+                if (r != cudaSuccess) return r;
+                // one item per CTA up to 1,536 CTAs: resident-sized (persistent) grids were no faster, -0.2 to
+                // +3.8 % (README "Routed grids at decode sizes"); the H4 down at 9..32 rows runs 3 CTAs per SM.
+                // [&]: GCC 14 refuses the enclosing lambdas' constexpr NI / C5 in a lambda without captures
+                auto* kd = [&] {
+                    if constexpr (NI >= 2) return a8::dec_dn3_kernel<NI, C5>;
+                    else return a8::dec_kernel<NI, true, C5>;
+                }();
+                return launch(kd, std::min(jobs_max * 32, 1536), 128, 0, st, pdl, jb, nj, u8(L.dn_codes),
+                              u8(L.dn_scales), dov, L.dn_scale2, static_cast<const uint8_t*>(hq),
+                              static_cast<const uint8_t*>(hsc), hq, hsc, s.y, L.yfmt);
             };
             const int nt = (std::min(ncap, kMoeJobRows) + 7) / 8;
             return nt == 1 ? go(std::integral_constant<int, 1>{}) : nt == 2 ? go(std::integral_constant<int, 2>{})
@@ -1258,29 +1172,22 @@ cudaError_t moe(const MoeLayer& L, const float* x, int ldx, float* out, int ldo,
         return dn16(c5);
     };
     if ((e = L.sc5 ? routed(std::true_type{}) : routed(std::false_type{})) != cudaSuccess) return e;
-    if (a8) {
-        if ((e = prod8a8_quantize(XFmt::x16, s.hs, kMoeInner, kMoeInner, s.a8h, kMoeInner, s.a8hs, ncap, n_live, st, pdl)) !=
-            cudaSuccess)
-            return e;
-        SharedDn8A8P p{};
-        p.n_live = n_live, p.n = ncap, p.w = L.sh_dn8.w, p.scale = L.sh_dn8.scale, p.q = s.a8h, p.qs = s.a8hs,
-        p.lg = s.logits, p.wts = s.w, p.y = s.y, p.yf = L.yfmt, p.out = out, p.ldo = ldo;
-        if ((e = stage8<int8_t>(p, kMoeInner, L.sh_dn8.chains, 128, ncap, st, pdl)) != cudaSuccess) return e;
-    } else if (w4) {
+    if (w4) {
         SharedDn4P p{};
-        p.n_live = n_live, p.n = ncap, p.w = u8(L.sh_dn4.w), p.s = u8(L.sh_dn4.s), p.scale2 = L.sh_dn4.scale2, p.hs = s.hs,
+        p.n_live = n_live, p.n = ncap, p.sl = sl, p.w = u8(L.sh_dn4.w), p.s = u8(L.sh_dn4.s), p.scale2 = L.sh_dn4.scale2,
+        p.hs = s.hs,
         p.lg = s.logits, p.wts = s.w, p.y = s.y, p.yf = L.yfmt, p.out = out, p.ldo = ldo;
-        if ((e = stage<kNVFP4, uint16_t>(p, kMoeInner, L.sh_dn4.chains, 128, ncap, st, pdl)) != cudaSuccess) return e;
+        if ((e = stage<kNVFP4, uint16_t>(p, kMoeInner, L.sh_dn4.chains, 128 * sl, nc, st, pdl)) != cudaSuccess) return e;
     } else if (k8) {
         SharedDn8P p{};
-        p.n_live = n_live, p.n = ncap, p.w = L.sh_dn8.w, p.scale = L.sh_dn8.scale, p.hs = s.hs, p.lg = s.logits,
+        p.n_live = n_live, p.n = ncap, p.sl = sl, p.w = L.sh_dn8.w, p.scale = L.sh_dn8.scale, p.hs = s.hs, p.lg = s.logits,
         p.wts = s.w, p.y = s.y, p.yf = L.yfmt, p.out = out, p.ldo = ldo;
-        if ((e = stage8<uint16_t>(p, kMoeInner, L.sh_dn8.chains, 128, ncap, st, pdl)) != cudaSuccess) return e;
+        if ((e = stage8(p, kMoeInner, L.sh_dn8.chains, 128 * sl, nc, st, pdl)) != cudaSuccess) return e;
     } else {
         SharedDnP p{};
-        p.n_live = n_live, p.n = ncap, p.w = u8(L.sh_down), p.hs = s.hs, p.lg = s.logits, p.wts = s.w, p.y = s.y,
+        p.n_live = n_live, p.n = ncap, p.sl = sl, p.w = u8(L.sh_down), p.hs = s.hs, p.lg = s.logits, p.wts = s.w, p.y = s.y,
         p.yf = L.yfmt, p.out = out, p.ldo = ldo;
-        if ((e = stage<kBF16, uint16_t>(p, kMoeInner, pl.sh_down, 128, ncap, st, pdl)) != cudaSuccess) return e;
+        if ((e = stage<kBF16, uint16_t>(p, kMoeInner, pl.sh_down, 128 * sl, nc, st, pdl)) != cudaSuccess) return e;
     }
     return cudaSuccess;
 }
@@ -1329,19 +1236,9 @@ MoePromptScratch moe_prompt_scratch(void* base, int nmax, int yfmt) {
 }
 
 namespace {
-cudaError_t routed_a16(const MoeLayer& L, const uint16_t* xh, int ld16, const MoePromptScratch& s, cudaStream_t st, bool pdl,
-                       int dsplit = 0);
-
-// moe_a8 E2: the gate words of the down kernel (go, exits), the last two words of s.qdone: the plan of a8::kBN-column
-// tiles uses at most P / 64 + 256 of its P / 32 + 256 words. Zeroed by the plan kernel.
-int* a8_gate(const MoePromptScratch& s) {
-    return s.qdone + static_cast<size_t>(s.nmax) * kMoeTopK / kExpBN + kMoeExperts - 2;
-}
-
-// Stage 2 moe_a8: x (f16 rows) to MXFP8 rows in s.xq, then the W4A8 routed kernel (moe_a8_prompt.cuh) on the plan of
-// a8::kBN-column tiles (forms: MoeLayer::a8form). H4 (default) and E1: one kernel, h as 8-bit rows in s.h (512 code
-// bytes per slot, then 16 scale bytes per slot), down int8 (H4) or W4A8 (E1) as well. E2: the kernel runs gate+up only
-// and writes h as f16 rows to s.h, the A16 kernel (ExpertDnGatedT, down jobs only) the down product.
+// Stage 2 moe_a8: x (f16 rows) to MXFP8 rows in s.xq, then the W4A8 routed kernel (moe_a8_prompt.cuh, form H4) on the
+// plan of a8::kBN-column tiles: one kernel, h as int8 rows in s.h (512 code bytes per slot, then 16 scale bytes per
+// slot), the down product on int8 as well.
 cudaError_t routed_a8(const MoeLayer& L, const uint16_t* xh, int ld16, int ncap, const int* n_live,
                       const MoePromptScratch& s, cudaStream_t st, bool pdl) {
     const auto u8 = [](const void* p) { return static_cast<const uint8_t*>(p); };
@@ -1356,10 +1253,9 @@ cudaError_t routed_a8(const MoeLayer& L, const uint16_t* xh, int ld16, int ncap,
     p.gov = u8(L.gu_ovf), p.dov = u8(L.dn_ovf);
     p.xq = s.xq, p.xs = xs, p.spair = s.spair;
     p.hq = reinterpret_cast<uint8_t*>(s.h), p.hs = p.hq + P * a8::kHRow, p.y = s.y;
-    if (L.a8form == kMoeA8E2) p.go = reinterpret_cast<unsigned*>(a8_gate(s));
-    auto go1 = [&](auto yf, auto wc, auto mc, auto form, auto sim, auto c5) {
+    auto go1 = [&](auto yf, auto wc, auto mc, auto sim, auto c5) {
         constexpr int YF = decltype(yf)::value, W = decltype(wc)::value, MI = decltype(mc)::value;
-        auto* k = a8::expert_kernel<YF, W, MI, 2, decltype(form)::value, decltype(sim)::value, decltype(c5)::value>;
+        auto* k = a8::expert_kernel<YF, W, MI, 2, a8::kH4, decltype(sim)::value, decltype(c5)::value>;
         static int grid = 0;
         if (grid == 0) {
             cudaError_t r = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, a8::kSmem);
@@ -1372,37 +1268,28 @@ cudaError_t routed_a8(const MoeLayer& L, const uint16_t* xh, int ld16, int ncap,
         p.L = 3 * grid / 8 + 2;
         return launch(k, grid, 32 * W, a8::kSmem, st, pdl, p);
     };
-    auto go = [&](auto yf, auto wc, auto mc, auto form, auto sim) {   // sc5 only in the served shapes (no SIM)
+    auto go = [&](auto yf, auto wc, auto mc, auto sim) {   // sc5 only in the served shapes (no SIM)
         if constexpr (decltype(sim)::value == 0)
-            if (L.sc5) return go1(yf, wc, mc, form, sim, std::true_type{});
-        return go1(yf, wc, mc, form, sim, std::false_type{});
+            if (L.sc5) return go1(yf, wc, mc, sim, std::true_type{});
+        return go1(yf, wc, mc, sim, std::false_type{});
     };
     using S0 = std::integral_constant<int, 0>;
-    auto by_shape = [&](auto yf, auto form) {
+    auto by_shape = [&](auto yf) {
         using I = std::integral_constant<int, 1>;
-        if (L.a8 == 2) return go(yf, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, form, S0{});
-        if (L.a8 == 3) return go(yf, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, form, S0{});
-        return go(yf, std::integral_constant<int, 8>{}, I{}, form, S0{});
+        if (L.a8 == 2) return go(yf, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, S0{});
+        if (L.a8 == 3) return go(yf, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, S0{});
+        return go(yf, std::integral_constant<int, 8>{}, I{}, S0{});
     };
-    if (L.a8sim) {   // tests only (expert_kernel SIM): H4, 4 x 2 warps, y f16
-        if (L.a8form != kMoeA8H4 || L.a8 != 2 || L.yfmt != kMoeYf16 || L.a8sim > 3) return cudaErrorInvalidValue;
+    if (L.a8sim) {   // tests only (expert_kernel SIM): 4 x 2 warps, y f16
+        if (L.a8 != 2 || L.yfmt != kMoeYf16 || L.a8sim > 3) return cudaErrorInvalidValue;
         using Y = std::integral_constant<int, kMoeYf16>;
         using W4 = std::integral_constant<int, 4>;
         using M2 = std::integral_constant<int, 2>;
-        using H = std::integral_constant<int, a8::kH4>;
-        return L.a8sim == 1 ? go(Y{}, W4{}, M2{}, H{}, std::integral_constant<int, 1>{})
-             : L.a8sim == 2 ? go(Y{}, W4{}, M2{}, H{}, std::integral_constant<int, 2>{})
-                            : go(Y{}, W4{}, M2{}, H{}, std::integral_constant<int, 3>{});
+        return L.a8sim == 1 ? go(Y{}, W4{}, M2{}, std::integral_constant<int, 1>{})
+             : L.a8sim == 2 ? go(Y{}, W4{}, M2{}, std::integral_constant<int, 2>{})
+                            : go(Y{}, W4{}, M2{}, std::integral_constant<int, 3>{});
     }
-    auto by_yf = [&](auto form) {
-        return L.yfmt == kMoeYf16 ? by_shape(std::integral_constant<int, kMoeYf16>{}, form)
-                                  : by_shape(std::integral_constant<int, kMoeYf32>{}, form);
-    };
-    if (L.a8form == kMoeA8E1) return by_yf(std::integral_constant<int, a8::kE1>{});
-    if (L.a8form != kMoeA8E2) return by_yf(std::integral_constant<int, a8::kH4>{});
-    // E2: y is not written by the gate+up kernel, its YF is a dummy.
-    if ((e = by_shape(std::integral_constant<int, kMoeYf16>{}, std::integral_constant<int, a8::kE2>{})) != cudaSuccess) return e;
-    return routed_a16(L, xh, ld16, s, st, pdl, a8::kBN / kExpBN);
+    return L.yfmt == kMoeYf16 ? by_shape(std::integral_constant<int, kMoeYf16>{}) : by_shape(std::integral_constant<int, kMoeYf32>{});
 }
 
 // prompt_k4x2 (MoeLayer::a4): x (f16 rows) to k4x2 rows in s.xq, then the routed kernel of moe_a8_prompt.cuh in form
@@ -1439,9 +1326,7 @@ cudaError_t routed_a4(const MoeLayer& L, const uint16_t* xh, int ld16, int ncap,
     return L.yfmt == kMoeYf16 ? go(std::integral_constant<int, kMoeYf16>{}) : go(std::integral_constant<int, kMoeYf32>{});
 }
 
-// dsplit > 0: down jobs only (moe_a8 E2), on a plan of dsplit x kExpBN-column tiles.
-cudaError_t routed_a16(const MoeLayer& L, const uint16_t* xh, int ld16, const MoePromptScratch& s, cudaStream_t st, bool pdl,
-                       int dsplit) {
+cudaError_t routed_a16(const MoeLayer& L, const uint16_t* xh, int ld16, const MoePromptScratch& s, cudaStream_t st, bool pdl) {
     const auto u8 = [](const void* p) { return static_cast<const uint8_t*>(p); };
     auto go = [&](auto yf, auto pol) {
         decltype(pol) p{};
@@ -1450,11 +1335,6 @@ cudaError_t routed_a16(const MoeLayer& L, const uint16_t* xh, int ld16, const Mo
         p.dc = u8(L.dn_codes), p.ds = u8(L.dn_scales), p.d2 = L.dn_scale2;
         p.gov = u8(L.gu_ovf), p.dov = u8(L.dn_ovf);
         p.xh = xh, p.ldx = ld16, p.spair = s.spair, p.h = s.h, p.y = s.y;
-        if constexpr (requires { p.gate; }) {
-            p.dn_only = 1, p.dsplit = dsplit;
-            unsigned* gw = reinterpret_cast<unsigned*>(a8_gate(s));
-            p.gate = tilecore::Gate{gw, 1, gw + 1};
-        }
         // Every CTA must be resident at once (the waits rely on it): the grid is what the occupancy allows.
         static int grid = 0;
         if (grid == 0) {
@@ -1468,13 +1348,8 @@ cudaError_t routed_a16(const MoeLayer& L, const uint16_t* xh, int ld16, const Mo
     };
     using Y16 = std::integral_constant<int, kMoeYf16>;
     using Y32 = std::integral_constant<int, kMoeYf32>;
-    if (L.sc5) {
-        if (dsplit > 0)
-            return L.yfmt == kMoeYf16 ? go(Y16{}, ExpertDnGatedT<kMoeYf16, true>{}) : go(Y32{}, ExpertDnGatedT<kMoeYf32, true>{});
+    if (L.sc5)
         return L.yfmt == kMoeYf16 ? go(Y16{}, ExpertFusedT<kMoeYf16, true>{}) : go(Y32{}, ExpertFusedT<kMoeYf32, true>{});
-    }
-    if (dsplit > 0)
-        return L.yfmt == kMoeYf16 ? go(Y16{}, ExpertDnGatedT<kMoeYf16>{}) : go(Y32{}, ExpertDnGatedT<kMoeYf32>{});
     return L.yfmt == kMoeYf16 ? go(Y16{}, ExpertFusedT<kMoeYf16>{}) : go(Y32{}, ExpertFusedT<kMoeYf32>{});
 }
 
@@ -1514,6 +1389,31 @@ cudaError_t moe_prompt_impl(const MoeLayer& L, const float* x, int ldx, const ui
         p.n_live = n_live, p.n = ncap, p.bm16 = 4, p.mt = (m16s + 3) / 4, p.gm = p.mt;
         return std::min(p.mt * ntn, kSMs);
     };
+    // The shared expert's gate+up reads only xb / xh and writes only s.hs, which nothing reads before the shared down:
+    // with a side stream it runs on a branch beside the router, the routing and the routed experts (forked after the
+    // rounding, without a PDL edge, joined before the shared down; src/engine README "Shared expert beside the routed
+    // ones").
+    const bool side = s.side && s.fork && s.join;
+    auto shared_gu = [&](cudaStream_t gst, bool gpdl) {
+        auto go = [&](auto fmt) {
+            constexpr int FMT = decltype(fmt)::value;
+            SharedGuT<FMT> p{};
+            const int grid = dense(p, 64);
+            p.w = FMT == kInt8 ? L.sh_gu8.w : k8x ? u8(gu16) : u8(L.sh_gu), p.scale = k8 ? L.sh_gu8.scale : nullptr;
+            p.xb = xb, p.ldx = ld16, p.hs = s.hs;
+            if constexpr (FMT == kNVFP4)   // dense_w4: f16 rows (xh, the routed experts' input) and hs as f16
+                p.w = u8(L.sh_gu4.w), p.s = u8(L.sh_gu4.s), p.scale2 = L.sh_gu4.scale2, p.xb = xh;
+            return tilecore::launch<TileCfg<FMT, 8>>(p, kMoeHidden, grid, gst, gpdl);
+        };
+        return w4 ? go(std::integral_constant<int, kNVFP4>{})
+                  : k8 && !k8x ? go(std::integral_constant<int, kInt8>{}) : go(std::integral_constant<int, kBF16>{});
+    };
+    if (side) {
+        if ((e = cudaEventRecord(s.fork, st)) != cudaSuccess) return e;
+        if ((e = cudaStreamWaitEvent(s.side, s.fork, 0)) != cudaSuccess) return e;
+        if ((e = shared_gu(s.side, false)) != cudaSuccess) return e;
+        if ((e = cudaEventRecord(s.join, s.side)) != cudaSuccess) return e;
+    }
     {
         RouterT p{};
         const int grid = dense(p, 17);
@@ -1524,49 +1424,20 @@ cudaError_t moe_prompt_impl(const MoeLayer& L, const float* x, int ldx, const ui
                     L.force, s.idx, s.w, s.cnt)) != cudaSuccess)
         return e;
     if ((e = launch(p_plan_kernel, 1, 256, 0, st, pdl, static_cast<const int*>(s.cnt), s.cursor, qt, s.nq, s.qdone,
-                    L.a8 || L.a4 ? a8::kBN : kExpBN, L.a8 && !L.a4 && L.a8form == kMoeA8E2 ? a8_gate(s) : nullptr)) != cudaSuccess)
+                    L.a8 || L.a4 ? a8::kBN : kExpBN)) != cudaSuccess)
         return e;
     if ((e = launch(p_scatter_kernel, (P + 255) / 256, 256, 0, st, pdl, static_cast<const int*>(s.idx), ncap, n_live,
                     s.cursor, s.spair, s.cnt)) != cudaSuccess)
         return e;
-    const bool a8 = k8 && !k8x && s.a8x;
-    if (a8) {   // dense_a8: x quantized once, the shared gate+up on int8 tiles
-        if ((e = prod8a8_quantize(XFmt::x16, xb, ld16, kMoeHidden, s.a8x, kMoeHidden, s.a8xs, ncap, n_live, st, pdl)) !=
-            cudaSuccess)
-            return e;
-        SharedGuA8 p{};
-        const int grid = dense(p, 64);
-        p.w = L.sh_gu8.w, p.scale = L.sh_gu8.scale, p.q = s.a8x, p.xs = s.a8xs, p.hs = s.hs;
-        if ((e = tilecore::launch<A8Cfg>(p, kMoeHidden, grid, st, pdl)) != cudaSuccess) return e;
-    } else {
-        auto go = [&](auto fmt) {
-            constexpr int FMT = decltype(fmt)::value;
-            SharedGuT<FMT> p{};
-            const int grid = dense(p, 64);
-            p.w = FMT == kInt8 ? L.sh_gu8.w : k8x ? u8(gu16) : u8(L.sh_gu), p.scale = k8 ? L.sh_gu8.scale : nullptr;
-            p.xb = xb, p.ldx = ld16, p.hs = s.hs;
-            if constexpr (FMT == kNVFP4)   // dense_w4: f16 rows (xh, the routed experts' input) and hs as f16
-                p.w = u8(L.sh_gu4.w), p.s = u8(L.sh_gu4.s), p.scale2 = L.sh_gu4.scale2, p.xb = xh;
-            return tilecore::launch<TileCfg<FMT, 8>>(p, kMoeHidden, grid, st, pdl);
-        };
-        e = w4 ? go(std::integral_constant<int, kNVFP4>{})
-               : k8 && !k8x ? go(std::integral_constant<int, kInt8>{}) : go(std::integral_constant<int, kBF16>{});
-        if (e != cudaSuccess) return e;
-    }
+    if (!side && (e = shared_gu(st, pdl)) != cudaSuccess) return e;
     if ((e = L.a4   ? routed_a4(L, xh, ld16, ncap, n_live, s, st, pdl)
               : L.a8 ? routed_a8(L, xh, ld16, ncap, n_live, s, st, pdl)
                      : routed_a16(L, xh, ld16, s, st, pdl)) != cudaSuccess)
         return e;
-    if (a8) {
-        if ((e = prod8a8_quantize(XFmt::x16, s.hs, kMoeInner, kMoeInner, s.a8h, kMoeInner, s.a8hs, ncap, n_live, st, pdl)) !=
-            cudaSuccess)
-            return e;
-        SharedDnA8 p{};
-        const int grid = dense(p, 128);
-        p.w = L.sh_dn8.w, p.scale = L.sh_dn8.scale, p.q = s.a8h, p.qs = s.a8hs, p.lg = s.logits, p.wts = s.w, p.y = s.y,
-        p.yf = L.yfmt, p.out = out, p.ldo = ldo;
-        if ((e = tilecore::launch<A8Cfg>(p, kMoeInner, grid, st, pdl)) != cudaSuccess) return e;
-    } else {
+    // the shared down after both parents (a PDL edge from the routed experts; its tiles wait for every parent grid
+    // before they read hs, y or the weights of the rows)
+    if (side && (e = cudaStreamWaitEvent(st, s.join, 0)) != cudaSuccess) return e;
+    {
         auto go = [&](auto fmt) {
             constexpr int FMT = decltype(fmt)::value;
             SharedDnT<FMT> p{};
@@ -1596,7 +1467,6 @@ cudaError_t moe_prompt(const MoeLayer& L, const uint16_t* xb, const uint16_t* xh
     return moe_prompt_impl(L, nullptr, 0, xb, xh, ldx, out, ldo, ncap, n_live, s, st, pdl);
 }
 
-// (The memset also zeroes the E2 gate words, a8_gate.)
 cudaError_t moe_prompt_routed(const MoeLayer& L, int ncap, const MoePromptScratch& s, cudaStream_t st) {
     const size_t Q = static_cast<size_t>(s.nmax) * kMoeTopK / kExpBN + kMoeExperts;
     cudaError_t e = cudaMemsetAsync(s.qdone, 0, Q * 4, st);

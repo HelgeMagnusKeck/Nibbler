@@ -14,23 +14,9 @@
 #include <filesystem>
 #include <thread>
 
-#include "tests/server/check.h"
+#include "tests/server/replies.h"
 
 namespace fp4::server::test {
-
-namespace {
-
-struct SectionClock {
-    const char* name;
-    double t0 = now_ms();
-    long long f0 = g_tally.fails, c0 = g_tally.checks;
-    explicit SectionClock(const char* n) : name(n) {}
-    void report(const std::string& what) const {
-        std::printf("%s: %s: %lld checks, %lld failed (%.1f s)\n", name, what.c_str(), g_tally.checks - c0,
-                    g_tally.fails - f0, (now_ms() - t0) / 1000);
-        std::fflush(stdout);
-    }
-};
 
 std::string q(std::string_view s) { return dump(json::Value::string(s)); }
 
@@ -45,15 +31,6 @@ std::string compact(std::string_view text) {
 }
 
 // ---- typed server-sent events (event: NAME / data: JSON) --------------------------------------------------------
-
-struct Event {
-    std::string name, data;
-};
-struct Typed {
-    std::vector<Event> events;
-    int comments = 0;
-    bool well_formed = true;
-};
 
 Typed parse_typed(std::string_view body) {
     Typed t;
@@ -83,21 +60,6 @@ Typed parse_typed(std::string_view body) {
 }
 
 // ---- one reply in any family, reduced to what can be compared -----------------------------------------------------
-
-struct Reply {
-    bool ok = true;
-    std::string why;   // the first thing that was wrong with the form
-    std::string id, content, reasoning, stop;
-    struct Call {
-        std::string name, args;   // args: compact JSON
-    };
-    std::vector<Call> calls;
-    int64_t input = -1, cached = -1, output = -1, reasoning_tokens = -1;
-    void bad(const std::string& w) {
-        if (ok) why = w;
-        ok = false;
-    }
-};
 
 Reply from_chat(const json::Value& b) {
     Reply r;
@@ -198,6 +160,8 @@ Reply from_anthropic_stream(std::string_view body) {
     return r;
 }
 
+namespace {
+
 void responses_items(const json::Value& b, Reply& r) {
     for (const json::Value& it : b["output"].items()) {
         const std::string_view t = it["type"].as_string();
@@ -219,6 +183,8 @@ void responses_items(const json::Value& b, Reply& r) {
     r.output = b["usage"]["output_tokens"].as_int64();
     r.reasoning_tokens = b["usage"]["output_tokens_details"]["reasoning_tokens"].as_int64();
 }
+
+}  // namespace
 
 Reply from_responses(const json::Value& b) {
     Reply r;
@@ -256,6 +222,8 @@ Reply from_responses_stream(std::string_view body) {
         if (compact(args[c]) != r.calls[c].args) r.bad("call arguments deltas");
     return r;
 }
+
+namespace {
 
 // ---- the captured chat requests in the other two shapes ----------------------------------------------------------
 
@@ -376,11 +344,15 @@ constexpr std::string_view kTools =
     R"("function": {"name": "run_command", "description": "Run a command.", "parameters": {"type": "object", )"
     R"("properties": {"command": {"type": "string"}}, "required": ["command"]}}}])";
 
-std::string chat_body(std::string_view user, std::string_view extra = {}) {
+}  // namespace
+
+std::string chat_body(std::string_view user, std::string_view extra) {
     std::string b = "{\"messages\": [{\"role\": \"user\", \"content\": " + q(user) + "}]";
     if (!extra.empty()) b += ", " + std::string(extra);
     return b + "}";
 }
+
+namespace {
 
 constexpr std::string_view kWrapText = "I have thought about this long enough; time to give my answer.";
 
@@ -553,11 +525,11 @@ void test_dialect_details(const text::Tokenizer& tok) {
         expect(r.status == 400 && b["error"]["type"].as_string() == "invalid_request_error" && !b["error"]["param"].is_null(),
                "responses refuses %s: %d %s", field, r.status, r.body.c_str());
     }
-    r = rig.post("/v1/responses", R"({"input": "hi", "text": {"format": {"type": "json_object"}}})");
+    // (json_object and json_schema are served since lever 45: structured_tests.cpp)
+    r = rig.post("/v1/responses", R"({"input": "hi", "text": {"format": {"type": "yaml"}}})");
     b.parse(r.body);
-    expect(r.status == 400 && b["error"]["param"].as_string() == "text.format", "responses json format: %d %s", r.status, r.body.c_str());
-    r = rig.post("/v1/chat/completions", chat_body("hi", R"("response_format": {"type": "json_object"})"));
-    expect(r.status == 400, "chat json response_format refused: %d %s", r.status, r.body.c_str());
+    expect(r.status == 400 && b["error"]["param"].as_string() == "text.format.type", "responses unknown text format: %d %s",
+           r.status, r.body.c_str());
     r = rig.get("/v1/responses/resp_abc");
     b.parse(r.body);
     expect(r.status == 404 && b["error"]["code"].as_string() == "not_found", "responses GET id: %d %s", r.status, r.body.c_str());
@@ -834,6 +806,98 @@ void test_cache_prompt(const text::Tokenizer& tok) {
                                      "\"hi\"}]}");
     expect(r.status == 400, "messages: cache_prompt 1 is refused (%d %s)", r.status, r.body.substr(0, 200).c_str());
     clock.report("false reads cold and keeps nothing, true/missing cache, all families, non-booleans refused");
+}
+
+// Watched requests (lever 22, src/server/README.md "Watched requests"): the engine is told who reads the tokens as they
+// come, for the automatic slice. A stream without tools is watched; a stream with tools (an agent, whatever tool_choice
+// says), a request without a stream and a raw completion without one are not; service_tier "priority" / "flex" decide
+// over the rule, other tiers leave it; every family hands it over, and every pass of a request carries it.
+void test_watched(const text::Tokenizer& tok) {
+    SectionClock clock("watched");
+    FakeOptions fo;
+    fo.decode_tok_s = 100000;
+    fo.prompt_tok_s = 1e7;
+    Rig rig(tok, fo);
+    const std::string tool = R"("tools": [{"type": "function", "function": {"name": "read_file", "description": "d", )"
+                             R"("parameters": {"type": "object", "properties": {}}}}])";
+    struct Case {
+        const char* what;
+        std::string extra;
+        bool watched;
+    };
+    const Case cases[] = {
+        {"a stream without tools", R"("stream": true)", true},
+        {"no stream", R"("stream": false)", false},
+        {"stream missing", "", false},
+        {"a stream with tools", R"("stream": true, )" + tool, false},
+        {"a stream with tools and tool_choice none", R"("stream": true, "tool_choice": "none", )" + tool, false},
+        {"no stream with tools", tool, false},
+        {"a stream, service_tier flex", R"("stream": true, "service_tier": "flex")", false},
+        {"no stream, service_tier priority", R"("service_tier": "priority")", true},
+        {"tools, service_tier priority", R"("stream": true, "service_tier": "priority", )" + tool, true},
+        {"a stream, service_tier auto", R"("stream": true, "service_tier": "auto")", true},
+        {"tools, service_tier default", R"("stream": true, "service_tier": "default", )" + tool, false},
+        {"a stream, service_tier 5 (not a string: the rule)", R"("stream": true, "service_tier": 5)", true},
+    };
+    for (const Case& c : cases) {
+        std::string x = R"("reasoning_effort": "off")";
+        if (!c.extra.empty()) x += ", " + c.extra;
+        const HttpResult r = rig.post("/v1/chat/completions", chat_body("who reads this fake:nocall fake:tokens=3", x));
+        const auto seen = rig.engine->seen();
+        const bool w = !seen.empty() && seen.back().watched;
+        expect(r.status == 200 && w == c.watched, "chat, %s: watched %s (expected %s; status %d)", c.what, w ? "yes" : "no",
+               c.watched ? "yes" : "no", r.status);
+    }
+    // the other families: Messages and Responses rewritten to chat requests, raw completions
+    const std::string user = "who reads this fake:nocall fake:tokens=3";
+    auto mbody = [&](std::string_view extra) {
+        return "{\"max_tokens\": 16, \"thinking\": {\"type\": \"disabled\"}, " + std::string(extra) +
+               (extra.empty() ? "" : ", ") + "\"messages\": [{\"role\": \"user\", \"content\": " + q(user) + "}]}";
+    };
+    const std::string mtool = R"("tools": [{"name": "read_file", "description": "d", "input_schema": {"type": "object", )"
+                              R"("properties": {}}}])";
+    struct Family {
+        const char* what;
+        const char* path;
+        std::string body;
+        bool watched;
+    };
+    const Family fams[] = {
+        {"messages, a stream", "/v1/messages", mbody(R"("stream": true)"), true},
+        {"messages, a stream with tools", "/v1/messages", mbody(R"("stream": true, )" + mtool), false},
+        {"messages, no stream", "/v1/messages", mbody(""), false},
+        {"messages, tools, service_tier priority", "/v1/messages", mbody(R"("stream": true, "service_tier": "priority", )" + mtool), true},
+        {"responses, a stream", "/v1/responses",
+         "{\"input\": " + q(user) + ", \"reasoning\": {\"effort\": \"none\"}, \"stream\": true}", true},
+        {"responses, a stream with tools", "/v1/responses",
+         "{\"input\": " + q(user) + ", \"reasoning\": {\"effort\": \"none\"}, \"stream\": true, \"tools\": [{\"type\": "
+         "\"function\", \"name\": \"read_file\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}]}", false},
+        {"responses, service_tier flex", "/v1/responses",
+         "{\"input\": " + q(user) + ", \"reasoning\": {\"effort\": \"none\"}, \"stream\": true, \"service_tier\": \"flex\"}", false},
+        {"completions, a stream", "/v1/completions", R"({"prompt": "watched raw text", "max_tokens": 4, "stream": true})", true},
+        {"completions, no stream", "/v1/completions", R"({"prompt": "watched raw text", "max_tokens": 4})", false},
+    };
+    for (const Family& f : fams) {
+        const HttpResult r = rig.post(f.path, f.body);
+        const auto seen = rig.engine->seen();
+        const bool w = !seen.empty() && seen.back().watched;
+        expect(r.status == 200 && w == f.watched, "%s: watched %s (expected %s; status %d)", f.what, w ? "yes" : "no",
+               f.watched ? "yes" : "no", r.status);
+    }
+    // a request of two passes (the server ends the thinking itself: this fake has no ThinkControl): both carry it
+    {
+        const size_t before = rig.engine->seen().size();
+        const HttpResult r = rig.post("/v1/chat/completions",
+                                      chat_body("think first fake:nocall fake:think=40 fake:tokens=3",
+                                                R"("stream": true, "reasoning_effort": "high", "reasoning_budget_tokens": 8, )"
+                                                R"("max_tokens": 64, )" + tool));
+        const auto seen = rig.engine->seen();
+        bool all = seen.size() >= before + 2;
+        for (size_t i = before; i < seen.size(); ++i) all = all && !seen[i].watched;
+        expect(r.status == 200 && all, "two passes (thinking budget): every pass unwatched like the request (%zu passes, status %d)",
+               seen.size() - before, r.status);
+    }
+    clock.report("streams without tools watched; tools, no stream, service_tier flex not; priority wins; all families, all passes");
 }
 
 // Cache divergence (lever 47, 2026-12-20): a client that sends the conversation back as the model wrote it resumes at

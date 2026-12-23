@@ -10,6 +10,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -35,12 +36,6 @@ net::Config net_config(const ServerConfig& c) {
     // Streams can be quiet for a long time while a prompt is read or a request waits for a slot; keep-alive comments
     // keep them going, so only an idle connection between requests is closed.
     return n;
-}
-
-chat::EncoderOptions encoder_options(const ServerConfig& c) {
-    chat::EncoderOptions o;
-    o.late_system_as_user = c.late_system_as_user;
-    return o;
 }
 
 std::string_view slot_state(SlotState s) {
@@ -153,7 +148,7 @@ void send_error(net::Response& res, int status, std::string_view type, std::stri
 }
 
 ApiServer::Impl::Impl(const ServerConfig& c, Engine& e, const text::Tokenizer& t, TowerBackend* tower)
-    : cfg(c), engine(e), tok(t), encoder(t, encoder_options(c)), metrics(unix_now()), vision(c.vision, tower),
+    : cfg(c), engine(e), tok(t), encoder(t), metrics(unix_now()), vision(c.vision, tower),
       since(unix_now()), http(net_config(c)) {
     n_ctx = engine.status().n_ctx;
     // The server's own names for the Host check: the listen address, the loopback names, this PC's name (and its
@@ -269,6 +264,7 @@ void ApiServer::Impl::dispatch(net::Request& req, net::Response& res) {
         if (path == "/props") return props(res);
         if (path == "/slots") return slots(res);
         if (path == "/metrics") return metrics_route(res);
+        if (path == "/v1/status") return status_route(res);   // not /status: Basalt's is another object
         if (path == "/api/monitor") return monitor_route(req, res);
         if (path == "/api/agents" || path == "/api/agents/detail") return agents_route(req, res, path);
         if (path == "/api/routes") return routes_route(req, res);
@@ -415,6 +411,38 @@ void ApiServer::Impl::models(net::Response& res, std::string_view id) {
     send_json(res, 200, s);
 }
 
+// GET /v1/status (the shape of a Basalt 0.10.0 capture, the same as the Mistral fork's; README "GET /v1/status"): the
+// part of Basalt's object that tools read to wait until the server is idle or to see whether others used it meanwhile.
+// concurrency: running (requests in a slot), queued (every other request being handled: still being prepared before
+// the engine, in the engine's queue, not yet picked up, between two passes, or finished by the engine with its end not
+// yet processed by the connection thread), serving (the slots). activity: requests (every request the engine took, so
+// it only grows; equal to /metrics totals.requests once those have ended, an internal error's end included) and
+// in_flight (running + queued, as Basalt's). The counts are the server's own (Impl::preparing, taken, ended), which a
+// client's answer cannot outrun; the engine's snapshot only splits them into running and queued. A request refused
+// before the engine is in queued while it is checked, never in requests.
+void ApiServer::Impl::status_route(net::Response& res) {
+    // In this order: a request moves from preparing to taken to ended, so it is never missed, at worst counted twice
+    // for a moment.
+    const int64_t preparing_n = preparing.load();
+    const int64_t ended_n = ended.load();
+    const int64_t taken_n = taken.load();
+    const int64_t in_engine = taken_n - ended_n;
+    const StatusSnapshot st = engine.status();
+    int64_t busy = 0;
+    for (int32_t r = 0; r < st.total_slots && r < kMaxSlots; ++r) busy += st.slots[static_cast<size_t>(r)].request != 0;
+    const int64_t running = std::min(busy, in_engine);   // a slot the snapshot still shows after the answer went out
+    const int64_t queued = in_engine - running + preparing_n;
+    std::string s;
+    JsonOut j(s);
+    j.obj().kv("engine", std::string("nibbler ") + kVersion).kv("model", cfg.model_id);
+    j.key("concurrency").obj().kv_int("running", running).kv_int("queued", queued).kv_int("serving", st.total_slots);
+    j.end_obj().key("activity").obj().kv_int("requests", taken_n).kv_int("in_flight", running + queued).end_obj();
+    j.key("context").obj().kv_int("native", n_ctx).kv_int("max_positions", n_ctx).end_obj();
+    j.key("dialects").arr().str("/v1/chat/completions").str("/v1/messages").str("/v1/responses").end_arr();
+    j.end_obj();
+    send_json(res, 200, s);
+}
+
 void ApiServer::Impl::metrics_route(net::Response& res) {
     const StatusSnapshot st = engine.status();
     std::string engine_json;
@@ -436,6 +464,7 @@ void ApiServer::Impl::metrics_route(net::Response& res) {
     if (st.ngram_ssd)
         j.key("ngram_ssd").obj().kv_int("pages", static_cast<int64_t>(st.ngram_pages)).kv_int("hits", static_cast<int64_t>(st.ngram_hits))
             .kv_int("ssd_reads", static_cast<int64_t>(st.ngram_reads)).kv_int("stage_us", static_cast<int64_t>(st.ngram_us)).end_obj();
+    j.key("grammar").raw(grammars.stats_json());   // structured output's compiled grammars (structured.h)
     j.key("vision").raw(vision.stats_json()).end_obj();
     send_json(res, 200, metrics.json(engine_json));
 }

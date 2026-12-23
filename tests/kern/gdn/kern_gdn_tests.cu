@@ -2,12 +2,18 @@
 // real weights of layers 0 and 1), bit-identity of windows, commits and prompt chunks with single-row decoding (design
 // A2, A16), a CPU twin of the step (bit for bit), then us per layer and state GB/s for windows and us per token for
 // prompt chunks. Exit 0 only if every check passed.
-//   kern_gdn_tests [check] [wy] [speed] [log] [wide] [prof N] [prompt C] [data dir]   (no section: check + wy + speed)
+//   kern_gdn_tests [check] [wy] [speed] [log] [wide] [forms f,..] [prof N] [prompt C] [data dir]   (no section: check + wy + speed)
 //   log: after the checks, only the decode-round timing with and without the log (also part of speed).
-//   wide: after the checks, only the timing of wide copy rounds, 64 and 128 rows (also part of speed).
+//   wide: after the checks, only the timing of wide windows, 64 and 128 rows (also part of speed).
+//   forms f,..: the prep forms the wide timing compares (-1 prep, 0 prep_wide, 1 prep_wide with the row handoff;
+//   default -1,1);
+//   reps n: runs of each wide timing (default 3).
 //   wy: the chunked form chunk_wy against chunk() and FP64 (tolerances, printed errors), then its prompt timing.
 //   prompt C: only the prompt timing for chunks of C rows (prep + window and chunk), no checks: for Nsight Compute.
 //   prof N: one slot of N rows, prep + window + commit (or chunk with N < 0), twice, no checks: for Nsight Compute.
+//   wshape N K S: the wide timing of this shape only (S slots of N / S rows, K kept rows replayed); may repeat.
+//   wprof N K S: the wide timing's graphs (S slots, N rows, K kept rows replayed; forms as given), once, no checks and
+//   no numbers: for a kernel trace (lab/ktrace).
 // Fixture layout (little-endian): "GDNF", int32 version, layer, T; u16 conv[8192*4], A_log[32], dt_bias[32], norm[128];
 // f32 m[T][8192], z[T][4096], b[T][32], a[T][32]; f64 r[T][4096], o[T][4096], S[32][128][128], hist[3][8192].
 #include <cuda_runtime.h>
@@ -16,6 +22,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <tuple>
@@ -165,6 +172,11 @@ struct Bench {
     static constexpr int kStates = 8, kMaxSlots = 5;
     static constexpr int kLogCap = 48;   // log rows per state index (README "Log"): section 8 lets nlog + pkeep reach it
     bool use_log = false;                // Layer::log set (section 8); off, the kernels never see a log
+    // How prep runs (README "Wide prep"): form -1 prep(), 1 prep_wide; ready (prep_wide only):
+    // Layer::ready set, so the window takes its rows by the flags (checked to be down again after every launch)
+    int prep_form = -1;
+    bool use_ready = false;
+    unsigned* d_ready = nullptr;
     int s16 = 0;                         // Layer::s16 (section 8's 16-bit run; the state blocks keep kStateFloats apart)
 
     explicit Bench(const Fixture& f) : fx(f), T(f.T) {
@@ -198,12 +210,13 @@ struct Bench {
         d_odbg = dalloc<float>((size_t)T * kValue);
         d_slots = dalloc<Slot>(kMaxSlots);
         d_log = dalloc<float>((size_t)kStates * kLogCap * kLogFloats);
+        d_ready = dalloc<unsigned>((size_t)T * kReadyFlags);
     }
     ~Bench() {
         for (void* p : {(void*)d_conv, (void*)d_alog, (void*)d_dtb, (void*)d_norm, (void*)d_m, (void*)d_z, (void*)d_b,
                         (void*)d_a, (void*)d_mx, (void*)d_zx, (void*)d_bx, (void*)d_ax, (void*)d_state,
                         (void*)d_stage, (void*)d_stage_b, (void*)d_qs, (void*)d_out, (void*)d_out2, (void*)d_odbg,
-                        (void*)d_slots, (void*)d_log})
+                        (void*)d_slots, (void*)d_log, (void*)d_ready})
             cudaFree(p);
         cudaStreamDestroy(st);
     }
@@ -230,26 +243,40 @@ struct Bench {
         L.max_slots = nslots;
         if (use_log) L.log = d_log, L.log_stride = (size_t)kLogCap * kLogFloats;
         L.s16 = s16;
+        if (use_ready) L.ready = d_ready;
         return L;
+    }
+    void run_prep(const Layer& L) {
+        CK(prep_form < 0 ? prep(L, T, st) : prep_wide(L, T, st));
+    }
+    // After a launch with the row handoff: every flag prep raised was lowered by the window.
+    void ready_down() {
+        if (!use_ready) return;
+        const std::vector<unsigned> f = down(d_ready, (size_t)T * kReadyFlags);
+        size_t up_ = 0;
+        for (unsigned v : f) up_ += v != 0;
+        expect(up_ == 0, "row handoff: %zu flags still up after the window", up_);
     }
     // One round: prep, window, commit for the given slot table.
     void round(const std::vector<Slot>& slots, bool mixed, float* out) {
         CK(cudaMemcpyAsync(d_slots, slots.data(), slots.size() * sizeof(Slot), cudaMemcpyHostToDevice, st));
         const Layer L = layer(mixed, out, (int)slots.size());
-        CK(prep(L, T, st));
+        run_prep(L);
         CK(window(L, st));
         CK(commit(L, st));
         CK(cudaStreamSynchronize(st));
         CK(cudaGetLastError());
+        ready_down();
     }
     // One round of the lazy commit (README "Lazy commit"): prep and window only; the window replays the pending rows.
     void lazy_round(const std::vector<Slot>& slots, bool mixed, float* out) {
         CK(cudaMemcpyAsync(d_slots, slots.data(), slots.size() * sizeof(Slot), cudaMemcpyHostToDevice, st));
         const Layer L = layer(mixed, out, (int)slots.size());
-        CK(prep(L, T, st));
+        run_prep(L);
         CK(window(L, st));
         CK(cudaStreamSynchronize(st));
         CK(cudaGetLastError());
+        ready_down();
     }
     // One prompt chunk launch (chunk(), no prep, no stage, no qs) for the given slot table.
     // `done`: the row gate's progress words (Layer::done, [slots][32]).
@@ -292,9 +319,10 @@ bool same_bits(const float* a, const float* b, size_t n, size_t* first = nullptr
 
 // ------------------------------------------------------------------------------------------------------------------
 // The correctness suite for one fixture. Returns false on any failure.
-bool check(const Fixture& fx, bool verbose) {
+bool check(const Fixture& fx, bool verbose, int prep_form = -1, bool ready = false) {
     const long long fails0 = g_fails, checks0 = g_checks;
     Bench B(fx);
+    B.prep_form = prep_form, B.use_ready = ready;
     const int T = fx.T, t0 = 40;
     const size_t RV = kValue;
 
@@ -772,7 +800,195 @@ bool check(const Fixture& fx, bool verbose) {
                         fx.layer, runs, windows, Bench::kLogCap);
     }
     const long long nf = g_fails - fails0;
-    std::printf("check layer %d: %lld checks, %lld failed\n", fx.layer, g_checks - checks0, nf);
+    std::printf("check layer %d (%s%s): %lld checks, %lld failed\n", fx.layer,
+                prep_form < 0 ? "prep" : "prep_wide", ready ? ", row handoff" : "", g_checks - checks0, nf);
+    return nf == 0;
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Wide prep (src/kern/gdn README "Wide prep", docs/LEVERS.md 13b): prep_wide against prep on the same inputs, every
+// bit of both staging buffers and qs, the rows a form must not write included (both start from the same
+// pattern, and the pattern gives every pending row its own m; as in the engine, all slots of a window stage into one
+// buffer and read their pending rows from the other). Windows of 64 and 128 rows: one slot of 1..128 rows
+// at odd first rows with every kind of pending set, in place or not; many slots with leaves, flush entries, idle
+// entries and gaps, in shuffled table order; random tables; the 16-bit state layout. prep_wide runs with the row
+// handoff's flags: all 128 up on every row a slot owns, none elsewhere.
+__global__ void fill_hash(float* p, size_t n, uint32_t seed) {
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        uint32_t h = (uint32_t)i * 2654435761u ^ seed;
+        h ^= h >> 15, h *= 2246822519u, h ^= h >> 13, h *= 3266489917u, h ^= h >> 16;
+        p[i] = ((float)(h & 0xffffffu) / 16777216.f - 0.5f) * 4.f;
+    }
+}
+__global__ void count_diff(const uint32_t* a, const uint32_t* b, size_t n, unsigned long long* out) {
+    unsigned long long c = 0;
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) c += a[i] != b[i];
+    if (c) atomicAdd(out, c);
+}
+
+bool check_wide_prep(const Fixture& fx) {
+    const long long fails0 = g_fails, checks0 = g_checks;
+    constexpr int R = 128, NS = 8, kSlotsMax = 32;
+    cudaStream_t st;
+    CK(cudaStreamCreate(&st));
+    uint16_t* d_conv = dalloc<uint16_t>(fx.conv.size());
+    uint16_t* d_alog = dalloc<uint16_t>(kHeads);
+    uint16_t* d_dtb = dalloc<uint16_t>(kHeads);
+    uint16_t* d_norm = dalloc<uint16_t>(kDim);
+    up(d_conv, fx.conv);
+    up(d_alog, fx.a_log);
+    up(d_dtb, fx.dt_bias);
+    up(d_norm, fx.norm);
+    std::vector<float> m((size_t)R * kQkv), ba((size_t)R * 64);
+    for (int r = 0; r < R; ++r) {   // the fixture's real rows in a scrambled order (no two neighbours alike)
+        const int src = (r * 37 + 11) % fx.T;
+        std::memcpy(&m[(size_t)r * kQkv], &fx.m[(size_t)src * kQkv], kQkv * 4);
+        for (int h = 0; h < kHeads; ++h) {
+            ba[(size_t)r * 64 + h] = fx.b[(size_t)src * kHeads + h];
+            ba[(size_t)r * 64 + 32 + h] = fx.a[(size_t)src * kHeads + h];
+        }
+    }
+    float* d_m = dalloc<float>(m.size());
+    float* d_ba = dalloc<float>(ba.size());
+    up(d_m, m);
+    up(d_ba, ba);
+    float* d_states = dalloc<float>((size_t)NS * kStateFloats);
+    fill_hash<<<256, 256, 0, st>>>(d_states, (size_t)NS * kStateFloats, 77u);   // hist of every state block
+    const size_t nst = (size_t)R * kRowFloats, nqs = (size_t)R * 2048;
+    float *bufs[2][3];   // [form][stage, stage_b, qs]
+    for (auto& f : bufs) f[0] = dalloc<float>(nst), f[1] = dalloc<float>(nst), f[2] = dalloc<float>(nqs);
+    Slot* d_slots = dalloc<Slot>(kSlotsMax);
+    unsigned long long* d_cnt = dalloc<unsigned long long>(1);
+    unsigned* d_rdy = dalloc<unsigned>((size_t)R * kReadyFlags);
+    auto layer = [&](int f, int nslots, int s16) {
+        Layer L{};
+        L.w = {d_conv, d_alog, d_dtb, d_norm};
+        L.m = d_m, L.ld_m = kQkv;
+        L.b = d_ba, L.ld_b = 64, L.a = d_ba + 32, L.ld_a = 64;
+        L.state_base = d_states;
+        L.state_stride = s16 ? kStateFloats16 : kStateFloats;
+        L.s16 = s16;
+        L.stage = bufs[f][0], L.stage_b = bufs[f][1], L.qs = bufs[f][2];
+        L.slots = d_slots, L.max_slots = nslots;
+        if (f == 1) L.ready = d_rdy;   // prep_wide's row handoff flags (no window here: checked, then cleared by hand)
+        return L;
+    };
+    auto fill = [&](int f, uint32_t seed) {
+        fill_hash<<<256, 256, 0, st>>>(bufs[f][0], nst, seed);
+        fill_hash<<<256, 256, 0, st>>>(bufs[f][1], nst, seed + 1);
+        fill_hash<<<256, 256, 0, st>>>(bufs[f][2], nqs, seed + 2);
+    };
+    auto diff = [&]() {   // words of form 1's buffers that differ from form 0's
+        CK(cudaMemsetAsync(d_cnt, 0, 8, st));
+        for (int i = 0; i < 3; ++i)
+            count_diff<<<256, 256, 0, st>>>(reinterpret_cast<const uint32_t*>(bufs[0][i]),
+                                            reinterpret_cast<const uint32_t*>(bufs[1][i]), i < 2 ? nst : nqs, d_cnt);
+        unsigned long long c = 0;
+        CK(cudaMemcpyAsync(&c, d_cnt, 8, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        return c;
+    };
+    int tables = 0;
+    uint32_t seed = 1000;
+    auto run = [&](const std::vector<Slot>& tab, int rows_cap, int s16, const char* what) {
+        CK(cudaMemcpyAsync(d_slots, tab.data(), tab.size() * sizeof(Slot), cudaMemcpyHostToDevice, st));
+        seed += 7;
+        fill(0, seed);
+        fill(1, seed);
+        CK(prep(layer(0, (int)tab.size(), s16), rows_cap, st));
+        bool any = false;
+        for (const Slot& s : tab) any |= s.nrows > 0;
+        if (any) expect(diff() > 0, "wide prep %s: prep wrote nothing (a vacuous comparison)", what);
+        CK(cudaMemsetAsync(d_rdy, 0, (size_t)R * kReadyFlags * 4, st));
+        CK(prep_wide(layer(1, (int)tab.size(), s16), rows_cap, st));
+        CK(cudaGetLastError());
+        const unsigned long long c = diff();
+        // the handoff flags: all 128 up on every row a slot owns, none elsewhere
+        const std::vector<unsigned> fl = down(d_rdy, (size_t)R * kReadyFlags);
+        int bad = 0;
+        for (int r = 0; r < R; ++r) {
+            bool owned = false;
+            for (const Slot& sl : tab) owned |= sl.nrows > 0 && r >= sl.row0 && r < sl.row0 + sl.nrows;
+            for (int j = 0; j < kReadyFlags; ++j) bad += fl[(size_t)r * kReadyFlags + j] != (owned ? 1u : 0u);
+        }
+        expect(c == 0 && bad == 0, "wide prep %s (rows_cap %d, %zu slots, s16 %d): %llu words differ from prep, %d flags wrong",
+               what, rows_cap, tab.size(), s16, c, bad);
+        ++tables;
+    };
+    auto slot = [](int row0, int nrows, int state, int flags, int nleaf, int buf, int pk, int prow0, int palt) {
+        Slot s{row0, nrows, state, flags, 0, nleaf, 0};
+        s.buf = buf, s.pkeep = pk, s.prow0 = prow0, s.palt = palt;
+        return s;
+    };
+    char what[96];
+    // one slot: every length, at the window's start, its end and an odd row; pending sets of 0..4 rows (palt 1 or 3:
+    // a taken leaf), in place or not, both buffers
+    int variant = 0;
+    for (int cap : {64, 128})
+        for (int N : {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 127, 128}) {
+            if (N > cap) continue;
+            for (int v = 0; v < 4; ++v, ++variant) {
+                const int row0 = v == 0 ? 0 : v == 1 ? cap - N : (5 * v) % (cap - N + 1);
+                const int pk = variant % 5, palt = (variant & 1) ? 3 : 1, buf = (variant >> 1) & 1;
+                const int flags = (variant % 3 == 0) ? kInPlace : 0, prow0 = (variant * 13) % (R - 8);
+                std::snprintf(what, sizeof what, "1 slot N=%d row0=%d pkeep=%d palt=%d", N, row0, pk, palt);
+                run({slot(row0, N, variant % NS, flags, 0, buf, pk, prow0, palt)}, cap, 0, what);
+            }
+        }
+    // many slots: 16 x 4 rows and 32 x 2 rows (64-row windows of many slots), 8 x 16 rows (128), each with leaves on
+    // some slots, pending rows, in table order and reversed; then gaps, flush and idle entries
+    for (auto [ns, nr, cap] : {std::tuple{16, 4, 64}, std::tuple{32, 2, 64}, std::tuple{8, 16, 128}, std::tuple{5, 25, 128}})
+        for (int rev = 0; rev < 2; ++rev) {
+            std::vector<Slot> tab;
+            for (int i = 0; i < ns; ++i) {
+                const int nleaf = (i % 3 == 1) ? std::min(2, nr - 1) : (i % 3 == 2 && nr > 1) ? 1 : 0;
+                tab.push_back(slot(i * nr, nr, i % NS, (i % 4 == 3) ? kInPlace : 0, nleaf, rev, i % 5, (i * 11) % (R - 8),
+                                   (i % 2) ? 1 : 2));
+            }
+            if (rev) std::reverse(tab.begin(), tab.end());
+            std::snprintf(what, sizeof what, "%d slots x %d rows%s", ns, nr, rev ? " (reversed table)" : "");
+            run(tab, cap, 0, what);
+        }
+    {
+        std::vector<Slot> tab = {slot(3, 9, 0, 0, 2, 1, 4, 40, 3), slot(0, 0, 1, 0, 0, 1, 3, 20, 1), Slot{},
+                                 slot(20, 1, 2, kInPlace, 0, 1, 0, 0, 1), slot(30, 40, 3, 0, 0, 1, 2, 90, 1),
+                                 slot(71, 2, 4, 0, 1, 1, 1, 7, 1), slot(100, 27, 5, 0, 0, 1, 4, 0, 2)};
+        run(tab, 128, 0, "gaps, a flush entry, an idle entry");
+        run(tab, 128, kS16Bf16, "gaps, a flush entry, an idle entry (16-bit layout)");
+    }
+    // random tables: up to 32 slots in shuffled order, gaps, leaves, pending sets, in place or not
+    uint32_t rng = 12345u;
+    auto rnd = [&](int n) {
+        rng = rng * 1664525u + 1013904223u;
+        return (int)((rng >> 8) % (uint32_t)n);
+    };
+    for (int t = 0; t < 120; ++t) {
+        const int cap = rnd(2) ? 128 : 64;
+        std::vector<Slot> tab;
+        int row = 0;
+        const int ns = 1 + rnd(kSlotsMax), buf = t & 1;   // one buffer per window (the pending rows are in the other)
+        for (int i = 0; i < ns && row < cap; ++i) {
+            if (rnd(4) == 0) row += rnd(5);   // a gap
+            const int nr = std::min(cap - row, rnd(5) == 0 ? 0 : 1 + rnd(t % 3 == 0 ? 40 : 8));
+            const int nleaf = nr >= 2 ? std::min(rnd(3), nr - 1) : 0;
+            const int pk = rnd(5), palt = 1 + rnd(4);
+            tab.push_back(slot(nr > 0 ? row : 0, nr, rnd(NS), rnd(3) == 0 ? kInPlace : 0, nleaf, buf, pk, rnd(R - 8), palt));
+            row += nr;
+        }
+        for (size_t i = tab.size(); i > 1; --i) std::swap(tab[i - 1], tab[(size_t)rnd((int)i)]);
+        std::snprintf(what, sizeof what, "random table %d", t);
+        run(tab, cap, t % 10 == 9 ? kS16Bf16 : 0, what);
+    }
+    for (auto& f : bufs)
+        for (float* p : f) cudaFree(p);
+    for (void* p : {(void*)d_conv, (void*)d_alog, (void*)d_dtb, (void*)d_norm, (void*)d_m, (void*)d_ba, (void*)d_states,
+                    (void*)d_slots, (void*)d_cnt, (void*)d_rdy})
+        cudaFree(p);
+    CK(cudaStreamDestroy(st));
+    const long long nf = g_fails - fails0;
+    std::printf("  layer %d: wide prep, %d slot tables: staging buffers and qs bit-identical to prep, handoff flags "
+                "right (%lld checks, %lld failed)\n",
+                fx.layer, tables, g_checks - checks0, nf);
     return nf == 0;
 }
 
@@ -780,8 +996,7 @@ bool check(const Fixture& fx, bool verbose) {
 // The chunked form (chunk_wy, src/kern/gdn README "Chunked form on tensor cores"). Not bit-identical, so checked within
 // tolerances: against the serial chunk() on the same inputs (the fixture's real rows in a shuffled order, the start
 // state = the FP64 reference state after T tokens: realistic magnitudes), at lengths that are and are not multiples of
-// the 16-row run, with a snapshot point inside a run, with the state operand as one f16 half and as hi + lo halves;
-// from S = 0 against the FP64 fixture itself; hist (a copy of m rows) exactly; the same launch twice gives the same
+// the 16-row run, with a snapshot point inside a run; from S = 0 against the FP64 fixture itself; hist (a copy of m rows) exactly; the same launch twice gives the same
 // bits; two slots and an idle one in one launch with progress words.
 constexpr double kWyTolRms = 1e-2, kWyTolMax = 5e-2;   // relative to the reference's rms / largest value
 
@@ -831,7 +1046,7 @@ bool check_wy(const Fixture& fx) {
         CK(cudaMemcpy(d_states + (size_t)i * kStateFloats, h.data(), kStateBytes, cudaMemcpyHostToDevice));
     };
     auto get_state = [&](int i) { return down(d_states + (size_t)i * kStateFloats, kStateFloats); };
-    // form: 0 chunk(), 1 chunk_wy one half, 2 chunk_wy hi + lo
+    // form: 0 chunk(), 1 chunk_wy
     auto run = [&](int form, const std::vector<Slot>& tab, int k, unsigned* done = nullptr) {
         CK(cudaMemcpyAsync(d_slots, tab.data(), tab.size() * sizeof(Slot), cudaMemcpyHostToDevice, st));
         Layer L{};
@@ -843,7 +1058,7 @@ bool check_wy(const Fixture& fx) {
         L.slots = d_slots, L.max_slots = (int)tab.size();
         L.snap = d_snap;
         L.done = done;
-        CK(form == 0 ? chunk(L, st) : chunk_wy(L, st, true, form - 1));
+        CK(form == 0 ? chunk(L, st) : chunk_wy(L, st));
         CK(cudaStreamSynchronize(st));
         CK(cudaGetLastError());
     };
@@ -870,35 +1085,31 @@ bool check_wy(const Fixture& fx) {
         run(0, {slot(0, c.C, 0, c.snap)}, 0);
         const std::vector<float> r_a = down(d_out[0], (size_t)c.C * RV), o_a = down(d_od[0], (size_t)c.C * RV);
         const std::vector<float> s_a = get_state(0), n_a = down(d_snap, kStateFloats);
-        for (int form = 1; form <= 2; ++form) {
-            set_state(0, s0);
-            CK(cudaMemset(d_snap, 0, kStateBytes));
-            CK(cudaMemset(d_out[1], 0xff, (size_t)kMaxC * RV * 4));
-            run(form, {slot(0, c.C, 0, c.snap)}, 1);
-            const std::vector<float> r_b = down(d_out[1], (size_t)kMaxC * RV), o_b = down(d_od[1], (size_t)c.C * RV);
-            const std::vector<float> s_b = get_state(0), n_b = down(d_snap, kStateFloats);
-            const Err er = errs(r_b.data(), r_a.data(), (size_t)c.C * RV), eo = errs(o_b.data(), o_a.data(), (size_t)c.C * RV);
-            const Err es = errs(s_b.data(), s_a.data(), kStateS), en = errs(n_b.data(), n_a.data(), kStateS);
-            std::printf("  layer %d wy %s C=%4d snap %4d: r %.2e / %.2e, o %.2e / %.2e, S %.2e / %.2e, snapshot S "
-                        "%.2e / %.2e (max / rms, relative)\n",
-                        fx.layer, form == 2 ? "hi+lo" : "f16  ", c.C, c.snap, er.rel_max(), er.rel_rms(), eo.rel_max(),
-                        eo.rel_rms(), es.rel_max(), es.rel_rms(), en.rel_max(), en.rel_rms());
-            expect(wy_ok(er) && wy_ok(eo), "layer %d wy C=%d form %d: rows off (r %.2e / %.2e, o %.2e / %.2e)", fx.layer,
-                   c.C, form, er.rel_max(), er.rel_rms(), eo.rel_max(), eo.rel_rms());
-            expect(wy_ok(es) && wy_ok(en), "layer %d wy C=%d form %d: state off (S %.2e / %.2e, snap %.2e / %.2e)", fx.layer,
-                   c.C, form, es.rel_max(), es.rel_rms(), en.rel_max(), en.rel_rms());
-            expect(same_bits(s_b.data() + kStateS, s_a.data() + kStateS, 3 * (size_t)kQkv) &&
-                       same_bits(n_b.data() + kStateS, n_a.data() + kStateS, 3 * (size_t)kQkv),
-                   "layer %d wy C=%d form %d: hist differs", fx.layer, c.C, form);
-            bool clean = true;   // rows after the chunk not written
-            for (size_t i = (size_t)c.C * RV; i < r_b.size() && clean; ++i) clean = std::isnan(r_b[i]);
-            expect(clean, "layer %d wy C=%d: rows after the chunk written", fx.layer, c.C);
-            if (form == 1) {
-                worst_r = std::max(worst_r, er.rel_max());
-                worst_o = std::max(worst_o, eo.rel_max());
-                worst_s = std::max(worst_s, es.rel_max());
-            }
-        }
+        set_state(0, s0);
+        CK(cudaMemset(d_snap, 0, kStateBytes));
+        CK(cudaMemset(d_out[1], 0xff, (size_t)kMaxC * RV * 4));
+        run(1, {slot(0, c.C, 0, c.snap)}, 1);
+        const std::vector<float> r_b = down(d_out[1], (size_t)kMaxC * RV), o_b = down(d_od[1], (size_t)c.C * RV);
+        const std::vector<float> s_b = get_state(0), n_b = down(d_snap, kStateFloats);
+        const Err er = errs(r_b.data(), r_a.data(), (size_t)c.C * RV), eo = errs(o_b.data(), o_a.data(), (size_t)c.C * RV);
+        const Err es = errs(s_b.data(), s_a.data(), kStateS), en = errs(n_b.data(), n_a.data(), kStateS);
+        std::printf("  layer %d wy C=%4d snap %4d: r %.2e / %.2e, o %.2e / %.2e, S %.2e / %.2e, snapshot S "
+                    "%.2e / %.2e (max / rms, relative)\n",
+                    fx.layer, c.C, c.snap, er.rel_max(), er.rel_rms(), eo.rel_max(), eo.rel_rms(), es.rel_max(),
+                    es.rel_rms(), en.rel_max(), en.rel_rms());
+        expect(wy_ok(er) && wy_ok(eo), "layer %d wy C=%d: rows off (r %.2e / %.2e, o %.2e / %.2e)", fx.layer, c.C,
+               er.rel_max(), er.rel_rms(), eo.rel_max(), eo.rel_rms());
+        expect(wy_ok(es) && wy_ok(en), "layer %d wy C=%d: state off (S %.2e / %.2e, snap %.2e / %.2e)", fx.layer, c.C,
+               es.rel_max(), es.rel_rms(), en.rel_max(), en.rel_rms());
+        expect(same_bits(s_b.data() + kStateS, s_a.data() + kStateS, 3 * (size_t)kQkv) &&
+                   same_bits(n_b.data() + kStateS, n_a.data() + kStateS, 3 * (size_t)kQkv),
+               "layer %d wy C=%d: hist differs", fx.layer, c.C);
+        bool clean = true;   // rows after the chunk not written
+        for (size_t i = (size_t)c.C * RV; i < r_b.size() && clean; ++i) clean = std::isnan(r_b[i]);
+        expect(clean, "layer %d wy C=%d: rows after the chunk written", fx.layer, c.C);
+        worst_r = std::max(worst_r, er.rel_max());
+        worst_o = std::max(worst_o, eo.rel_max());
+        worst_s = std::max(worst_s, es.rel_max());
     }
     // the same launch twice: the same bits (deterministic: fixed fragment and summation orders)
     {
@@ -948,7 +1159,7 @@ bool check_wy(const Fixture& fx) {
                 ba[(size_t)r * 64 + 32 + h] = fx.a[(size_t)r * kHeads + h];
             }
         up(d_ba, ba);
-        for (int form = 0; form <= 2; ++form) {
+        for (int form = 0; form <= 1; ++form) {
             set_state(0, std::vector<float>(kStateFloats, 0.f));
             run(form, {slot(0, T, 0, 0)}, 0);
             const std::vector<float> r = down(d_out[0], (size_t)T * RV), o = down(d_od[0], (size_t)T * RV), s = get_state(0);
@@ -956,12 +1167,12 @@ bool check_wy(const Fixture& fx) {
             for (size_t i = 0; i < r.size(); ++i) er.add(r[i], fx.r[i]), eo.add(o[i], fx.o[i]);
             for (size_t i = 0; i < kStateS; ++i) es.add(s[i], fx.S[i]);
             std::printf("  layer %d %s from S = 0, %d rows, against FP64: r %.2e / %.2e, o %.2e / %.2e, S %.2e / %.2e\n",
-                        fx.layer, form == 0 ? "chunk (serial)  " : form == 1 ? "chunk_wy f16    " : "chunk_wy hi+lo  ",
-                        T, er.rel_max(), er.rel_rms(), eo.rel_max(), eo.rel_rms(), es.rel_max(), es.rel_rms());
+                        fx.layer, form == 0 ? "chunk (serial)" : "chunk_wy      ", T, er.rel_max(), er.rel_rms(),
+                        eo.rel_max(), eo.rel_rms(), es.rel_max(), es.rel_rms());
             expect(wy_ok(er) && wy_ok(eo) && wy_ok(es), "layer %d form %d against FP64: off", fx.layer, form);
         }
     }
-    std::printf("  layer %d wy, worst over the cases with one f16 half: r %.2e, o %.2e, S %.2e (max, relative; "
+    std::printf("  layer %d wy, worst over the cases: r %.2e, o %.2e, S %.2e (max, relative; "
                 "tolerance %.0e max, %.0e rms)\n",
                 fx.layer, worst_r, worst_o, worst_s, kWyTolMax, kWyTolRms);
     for (void* p : {(void*)d_conv, (void*)d_alog, (void*)d_dtb, (void*)d_norm, (void*)d_m, (void*)d_z, (void*)d_ba,
@@ -1276,14 +1487,15 @@ void speed_log(const Fixture& fx, int N, int K, int slots, const std::vector<int
     CK(cudaStreamDestroy(st));
 }
 
-// Wide copy rounds (README "Wide decode windows"; the fixture has only 96 rows, so speed() stops at 32): one slot of N
-// rows (the fixture's rows repeated) whose window first replays the previous round's K kept rows (lazy commit, S
-// stored: no log, a wide round keeps more rows than the log holds), 30 layers per round, the two buffer parities as
-// two graphs launched in turn. prep + window, the window alone and prep alone, `reps` runs each in turn; us per layer
-// and round, the median of the runs' best.
-void speed_wide(const Fixture& fx, int N, int K, int reps) {
+// Wide windows (README "Wide decode windows", "Wide prep"; the fixture has only 96 rows, so speed() stops at 32): S
+// slots of N / S rows each (the fixture's rows repeated) whose windows first replay the previous round's K kept rows
+// each (lazy commit, S stored: no log), 30 layers per round, the two buffer parities as two graphs launched in turn.
+// The window alone, then per prep form (-1 prep, 0 prep_wide, 1 prep_wide with the row handoff) prep + window and
+// prep alone, `reps` runs each in turn; us per layer and round, the median of the runs' best.
+void speed_wide(const Fixture& fx, int N, int K, int reps, int S = 1, const std::vector<int>& forms = {-1, 1},
+                bool quiet = false) {
     constexpr int NL = 30;
-    const int rows = N;
+    const int rows = N, per = N / S;
     cudaStream_t st;
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     uint16_t* d_conv = dalloc<uint16_t>(fx.conv.size());
@@ -1310,75 +1522,98 @@ void speed_wide(const Fixture& fx, int N, int K, int reps) {
     up(d_m, m);
     up(d_z, z);
     up(d_ba, ba);
-    float* d_states = dalloc<float>((size_t)NL * kStateFloats);
+    float* d_states = dalloc<float>((size_t)S * NL * kStateFloats);
     {
         std::vector<float> s0(kStateFloats);
         for (size_t i = 0; i < kStateS; ++i) s0[i] = (float)fx.S[i];
         for (size_t i = 0; i < 3 * (size_t)kQkv; ++i) s0[kStateS + i] = (float)fx.hist[i];
-        for (int l = 0; l < NL; ++l)
-            CK(cudaMemcpy(d_states + (size_t)l * kStateFloats, s0.data(), kStateBytes, cudaMemcpyHostToDevice));
+        for (int i = 0; i < S * NL; ++i)
+            CK(cudaMemcpy(d_states + (size_t)i * kStateFloats, s0.data(), kStateBytes, cudaMemcpyHostToDevice));
     }
     float* d_stage = dalloc<float>((size_t)2 * NL * rows * kRowFloats);
     float* d_qs = dalloc<float>((size_t)rows * 2048);
     float* d_out = dalloc<float>((size_t)rows * kValue);
-    Slot* d_tabs = dalloc<Slot>(2);   // the slot table of each buffer parity
+    Slot* d_tabs = dalloc<Slot>(2 * (size_t)S);   // the slot table of each buffer parity
+    unsigned* d_ready = dalloc<unsigned>((size_t)NL * rows * kReadyFlags);   // the row handoff's flags, per layer
     {
-        std::vector<Slot> tabs(2, Slot{0, N, 0, 0, N, 0, 0});
-        for (int r = 0; r < 2; ++r) tabs[(size_t)r].buf = r, tabs[(size_t)r].pkeep = K, tabs[(size_t)r].palt = 1;
+        std::vector<Slot> tabs;
+        for (int r = 0; r < 2; ++r)
+            for (int s = 0; s < S; ++s) {
+                Slot sl{s * per, per, s, 0, per, 0, 0};
+                sl.buf = r, sl.pkeep = std::min(K, per), sl.prow0 = s * per, sl.palt = 1;
+                tabs.push_back(sl);
+            }
         up(d_tabs, tabs);
     }
-    // graphs [parity][0 prep + window, 1 window alone, 2 prep alone]
-    cudaGraphExec_t gs[2][3];
-    for (int r = 0; r < 2; ++r)
-        for (int alone = 0; alone < 3; ++alone) {
-            cudaGraph_t g;
-            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-            for (int l = 0; l < NL; ++l) {
-                Layer L{};
-                L.w = {d_conv, d_alog, d_dtb, d_norm};
-                L.m = d_m, L.ld_m = kQkv, L.z = d_z, L.ld_z = kValue;
-                L.b = d_ba, L.ld_b = 64, L.a = d_ba + 32, L.ld_a = 64;
-                L.state_base = d_states + (size_t)l * kStateFloats, L.state_stride = (size_t)NL * kStateFloats;
-                L.stage = d_stage + (size_t)l * rows * kRowFloats;
-                L.stage_b = d_stage + (size_t)(NL + l) * rows * kRowFloats;
-                L.qs = d_qs, L.out = d_out, L.ld_out = kValue;
-                L.slots = d_tabs + r, L.max_slots = 1;
-                if (alone != 1) CK(prep(L, rows, st));
-                if (alone != 2) CK(window(L, st));
-            }
-            CK(cudaStreamEndCapture(st, &g));
-            CK(cudaGraphInstantiate(&gs[r][alone], g, 0));
-            CK(cudaGraphDestroy(g));
+    // what: 0 prep + window, 1 window alone, 2 prep alone; form as above (the handoff only where the window follows)
+    auto capture = [&](int r, int what, int form) {
+        const bool rdy = what == 0 && form == 1;
+        cudaGraph_t g;
+        cudaGraphExec_t ge;
+        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        for (int l = 0; l < NL; ++l) {
+            Layer L{};
+            L.w = {d_conv, d_alog, d_dtb, d_norm};
+            L.m = d_m, L.ld_m = kQkv, L.z = d_z, L.ld_z = kValue;
+            L.b = d_ba, L.ld_b = 64, L.a = d_ba + 32, L.ld_a = 64;
+            L.state_base = d_states + (size_t)l * kStateFloats, L.state_stride = (size_t)NL * kStateFloats;
+            L.stage = d_stage + (size_t)l * rows * kRowFloats;
+            L.stage_b = d_stage + (size_t)(NL + l) * rows * kRowFloats;
+            L.qs = d_qs, L.out = d_out, L.ld_out = kValue;
+            L.slots = d_tabs + (size_t)r * S, L.max_slots = S;
+            if (rdy) L.ready = d_ready + (size_t)l * rows * kReadyFlags;
+            if (what != 1) CK(form < 0 ? prep(L, rows, st) : prep_wide(L, rows, st));
+            if (what != 2) CK(window(L, st));
         }
+        CK(cudaStreamEndCapture(st, &g));
+        CK(cudaGraphInstantiate(&ge, g, 0));
+        CK(cudaGraphDestroy(g));
+        return ge;
+    };
+    const int nf = (int)forms.size();
+    std::vector<cudaGraphExec_t> gs;   // [1 + 2 nf][parity]: window alone, then per form prep + window, prep alone
+    for (int r = 0; r < 2; ++r) gs.push_back(capture(r, 1, -1));
+    for (int f : forms)
+        for (int what : {0, 2})
+            for (int r = 0; r < 2; ++r) gs.push_back(capture(r, what, f));
     constexpr int kRounds = 8;   // rounds per timed launch sequence (both parities)
-    std::vector<double> best[3];
+    std::vector<std::vector<double>> best(1 + 2 * (size_t)nf);
     for (int rep = 0; rep < reps; ++rep)
-        for (int alone = 0; alone < 3; ++alone) {
+        for (size_t j = 0; j < best.size(); ++j) {
             const Timing t = time_us([&] {
-                for (int k = 0; k < kRounds; ++k) CK(cudaGraphLaunch(gs[k & 1][alone], st));
+                for (int k = 0; k < kRounds; ++k) CK(cudaGraphLaunch(gs[2 * j + (k & 1)], st));
             }, st, 5);
-            best[alone].push_back(t.best_us / NL / kRounds);
+            best[j].push_back(t.best_us / NL / kRounds);
         }
     CK(cudaGetLastError());
     auto med = [](std::vector<double> v) {
         std::sort(v.begin(), v.end());
         return v[v.size() / 2];
     };
-    std::printf("RESULT gdn wide N=%d K=%d (us per layer and round) | prep + window %6.2f | window alone %6.2f | prep alone "
-                "%6.2f\n",
-                N, K, med(best[0]), med(best[1]), med(best[2]));
+    auto lo = [](const std::vector<double>& v) { return *std::min_element(v.begin(), v.end()); };
+    if (quiet) std::printf("wprof: N=%d K=%d slots=%d, %d forms timed, no numbers (not a test)\n", N, K, S, nf);
+    else {
+    std::printf("RESULT gdn wide N=%d K=%d slots=%d (us per layer and round; median of %d runs' best, [best]) | window alone "
+                "%6.2f [%6.2f]", N, K, S, reps, med(best[0]), lo(best[0]));
+    for (int i = 0; i < nf; ++i) {
+        const int f = forms[(size_t)i];
+        std::printf(" | %s: ", f < 0 ? "prep" : f == 0 ? "prep_wide" : "prep_wide + handoff");
+        const auto &a = best[1 + 2 * (size_t)i], &b = best[2 + 2 * (size_t)i];
+        std::printf("prep + window %6.2f [%6.2f], prep alone %6.2f [%6.2f]", med(a), lo(a), med(b), lo(b));
+    }
+    std::printf("\n");
+    }
     std::fflush(stdout);
-    for (int r = 0; r < 2; ++r)
-        for (int alone = 0; alone < 3; ++alone) CK(cudaGraphExecDestroy(gs[r][alone]));
+    for (cudaGraphExec_t g : gs) CK(cudaGraphExecDestroy(g));
     for (void* p : {(void*)d_conv, (void*)d_alog, (void*)d_dtb, (void*)d_norm, (void*)d_m, (void*)d_z, (void*)d_ba,
-                    (void*)d_states, (void*)d_stage, (void*)d_qs, (void*)d_out, (void*)d_tabs})
+                    (void*)d_states, (void*)d_stage, (void*)d_qs, (void*)d_out, (void*)d_tabs, (void*)d_ready})
         cudaFree(p);
     CK(cudaStreamDestroy(st));
 }
 
 // Prompt speed: one slot reads a chunk of C rows (the fixture's rows repeated), NL layers (layer-0 weights, own states)
 // in one graph with PDL: (a) prep + in-place window, the path before chunk(); (b) chunk(); then the chunked form
-// chunk_wy (one f16 half, hi + lo). Best of a few launches.
+// chunk_wy. Best of a few launches.
 // Byte model per token and layer: m and z read, r written (64 KB); the state (4.4 MB per chunk) is not in it.
 void prompt_speed(const Fixture& fx, int C, bool with_wy = true) {
     constexpr int NL = 4;
@@ -1436,7 +1671,7 @@ void prompt_speed(const Fixture& fx, int C, bool with_wy = true) {
         L.max_slots = 1;
         return L;
     };
-    // kind: 0 prep + window, 1 chunk, 2 chunk_wy, 3 chunk_wy hi + lo
+    // kind: 0 prep + window, 1 chunk, 2 chunk_wy
     auto capture = [&](int kind) {
         cudaGraph_t g;
         cudaGraphExec_t ge;
@@ -1445,8 +1680,8 @@ void prompt_speed(const Fixture& fx, int C, bool with_wy = true) {
             const Layer L = layer(l);
             if (kind == 1) {
                 CK(chunk(L, st));
-            } else if (kind >= 2) {
-                CK(chunk_wy(L, st, true, kind == 3 ? 1 : 0));
+            } else if (kind == 2) {
+                CK(chunk_wy(L, st));
             } else {
                 CK(prep(L, C, st));
                 CK(window(L, st));
@@ -1462,11 +1697,11 @@ void prompt_speed(const Fixture& fx, int C, bool with_wy = true) {
     const Timing ta = time_us([&] { CK(cudaGraphLaunch(ga, st)); }, st, reps);
     const Timing tb = time_us([&] { CK(cudaGraphLaunch(gb, st)); }, st, reps);
     CK(cudaGetLastError());
-    double tk[4] = {};   // best us per token and layer of kinds 2..3
-    for (int kind = 2; kind <= (with_wy ? 3 : 1); ++kind) {
-        cudaGraphExec_t gk = capture(kind);
-        tk[kind] = time_us([&] { CK(cudaGraphLaunch(gk, st)); }, st, reps).best_us / NL / C;
-        CK(cudaGraphExecDestroy(gk));
+    double per_w = 0;   // best us per token and layer of chunk_wy
+    if (with_wy) {
+        cudaGraphExec_t gw = capture(2);
+        per_w = time_us([&] { CK(cudaGraphLaunch(gw, st)); }, st, reps).best_us / NL / C;
+        CK(cudaGraphExecDestroy(gw));
     }
     CK(cudaGetLastError());
     const double per_a = ta.best_us / NL / C, per_b = tb.best_us / NL / C;
@@ -1476,9 +1711,9 @@ void prompt_speed(const Fixture& fx, int C, bool with_wy = true) {
                 C, per_a, per_b, tb.median_us / NL / C, per_b * 30, 1e6 / (per_b * 30), bytes / (per_b * 1e3),
                 bytes / g_ceiling / 1e3);
     if (with_wy)
-        std::printf("RESULT gdn prompt C=%4d us/token/layer | chunk %6.3f | chunk_wy %6.3f (%.2fx), hi+lo %6.3f (%.2fx) | "
+        std::printf("RESULT gdn prompt C=%4d us/token/layer | chunk %6.3f | chunk_wy %6.3f (%.2fx) | "
                     "chunk_wy %5.2f us/token for 30 layers\n",
-                    C, per_b, tk[2], per_b / tk[2], tk[3], per_b / tk[3], tk[2] * 30);
+                    C, per_b, per_w, per_b / per_w, per_w * 30);
     std::fflush(stdout);
     CK(cudaGraphExecDestroy(ga));
     CK(cudaGraphExecDestroy(gb));
@@ -1530,14 +1765,40 @@ void measure_ceiling() {
 int main(int argc, char** argv) {
     bool do_check = false, do_speed = false, do_wy = false, do_log = false, do_wide = false;
     int prof_rows = 0, prompt_rows = 0;
+    std::vector<int> forms = {-1, 1};   // prep forms the wide timing compares (-1 prep, 0 prep_wide, 1 with handoff)
+    int wreps = 3;                      // runs of each wide timing
+    bool wide1 = false;                 // wide timing of one-slot windows only
+    int wprof_n = 0, wprof_k = 0, wprof_s = 1;
+    std::vector<std::tuple<int, int, int>> wshapes;   // wide timing of these shapes (N, K, S) instead of the default
     std::string dir = std::string(FP4_REPO_DIR) + "/tests/kern/gdn/data";
     for (int i = 1; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "check")) do_check = true;
+        if (!std::strcmp(argv[i], "forms") && i + 1 < argc) {
+            forms.clear();
+            for (const char* p = argv[++i]; *p;) {
+                char* e = nullptr;
+                const int v = (int)std::strtol(p, &e, 10);
+                if (e == p) break;
+                if (v >= -1 && v <= 1) forms.push_back(v);
+                p = *e == ',' ? e + 1 : e;
+            }
+        } else if (!std::strcmp(argv[i], "reps") && i + 1 < argc) wreps = std::max(1, std::atoi(argv[++i]));
+        else if (!std::strcmp(argv[i], "check")) do_check = true;
         else if (!std::strcmp(argv[i], "speed")) do_speed = true;
         else if (!std::strcmp(argv[i], "wy")) do_wy = true;
         else if (!std::strcmp(argv[i], "log")) do_log = true;
         else if (!std::strcmp(argv[i], "wide")) do_wide = true;
+        else if (!std::strcmp(argv[i], "wide1")) do_wide = wide1 = true;
         else if (!std::strcmp(argv[i], "prof") && i + 1 < argc) prof_rows = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "wprof") && i + 3 < argc) {
+            wprof_n = std::atoi(argv[++i]);
+            wprof_k = std::atoi(argv[++i]);
+            wprof_s = std::max(1, std::atoi(argv[++i]));
+        }
+        else if (!std::strcmp(argv[i], "wshape") && i + 3 < argc) {
+            const int n = std::atoi(argv[++i]), k = std::atoi(argv[++i]), sl = std::max(1, std::atoi(argv[++i]));
+            wshapes.emplace_back(n, k, sl);
+            do_wide = true;
+        }
         else if (!std::strcmp(argv[i], "prompt") && i + 1 < argc) prompt_rows = std::atoi(argv[++i]);
         else dir = argv[i];
     }
@@ -1549,6 +1810,10 @@ int main(int argc, char** argv) {
             std::printf("FAIL cannot read %s (run make_fixture.py)\n", p.c_str());
             return 1;
         }
+    }
+    if (wprof_n > 0) {   // for a kernel trace (lab/ktrace): the wide graphs of one shape, no checks, no result
+        speed_wide(fx[0], wprof_n, wprof_k, 1, wprof_s, forms, true);
+        return 0;
     }
     if (prof_rows != 0) {   // for Nsight Compute: rounds of one slot, no checks, no result
         Bench B(fx[0]);
@@ -1569,7 +1834,12 @@ int main(int argc, char** argv) {
     // Correctness first, always: speed numbers of kernels that are not proven are not printed.
     bool ok = true;
     if (do_check || do_speed || do_log || do_wide)   // speed numbers only after the exactness checks
-        for (int l = 0; l < 2; ++l) ok = check(fx[l], true) && ok;
+        for (int l = 0; l < 2; ++l) {
+            ok = check(fx[l], true) && ok;
+            // prep_wide with the row handoff (sections 1-8 again: rows, states and the flags)
+            ok = check(fx[l], false, 1, true) && ok;
+            ok = check_wide_prep(fx[l]) && ok;
+        }
     if (do_wy)
         for (int l = 0; l < 2; ++l) ok = check_wy(fx[l]) && ok;
     if (!ok) {
@@ -1584,8 +1854,14 @@ int main(int argc, char** argv) {
                                std::tuple{4, 3, 4}, std::tuple{1, 1, 8}, std::tuple{4, 3, 8}})
             speed_log(fx[0], N, K, S, tls);
     }
-    if (do_speed || do_wide)   // wide copy rounds (README "Wide decode windows"): fresh, and replaying all rows kept
-        for (auto [N, K] : {std::pair{64, 64}, std::pair{128, 0}, std::pair{128, 128}}) speed_wide(fx[0], N, K, 3);
+    if (!wshapes.empty()) {
+        for (auto [N, K, S] : wshapes) speed_wide(fx[0], N, K, wreps, S, forms);
+    } else if (do_speed || do_wide) {   // wide copy rounds (README "Wide decode windows"): fresh, and replaying all rows kept
+        for (auto [N, K] : {std::pair{64, 64}, std::pair{128, 0}, std::pair{128, 128}}) speed_wide(fx[0], N, K, wreps, 1, forms);
+        // 64-row windows of many slots (docs/LEVERS.md 20), each slot replaying its previous round's kept rows
+        if (!wide1)
+            for (auto [S, K] : {std::pair{16, 3}, std::pair{32, 1}}) speed_wide(fx[0], 64, K, wreps, S, forms);
+    }
     if (do_speed) {
         measure_ceiling();
         for (int N : {1, 4, 8, 16, 32}) speed(fx[0], N, 1);

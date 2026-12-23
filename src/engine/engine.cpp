@@ -48,6 +48,11 @@ constexpr int kDefaultSnapshots = -1;
 // a 104K document then reads 6K tokens instead of all of it (README "Snapshots along long reads").
 constexpr int kDefaultSnapStride = 8192;
 
+// The automatic slice's server default (lever 22, README "The automatic slice"): off, as every new speed option (the
+// user's rule): an agent's stream a person watches would pause beside a long read. `--agent-slice-ms 600`, the slice
+// that took 8 agents' first token from 18.5 to 4.0 s (README "Many readers behind writers"), turns it on.
+constexpr double kAgentSliceMs = 0;
+
 // Ultra mode's defaults (README "Ultra mode", docs/LEVERS.md U1): lossy acceptance of a greedy row's draft in its
 // top 3 with at least a tenth of the best's probability (the Nibbler-Ultra fork's setting; +5.6 % one request, +11-13 %
 // four and eight, 2026-12-22).
@@ -84,28 +89,24 @@ engine::CoreOptions core_options(const Settings& s) {
     // --tables-gpu is the 64 GB machines' start (docs/memory.md): there the share has well under 1 GiB to spare, so the
     // two defaults that cost room, wide copy rounds (+0.49 GiB at one slot) and Key16 (5.3 % of the pool's tokens),
     // stay off unless asked for.
-    const char* tg = std::getenv("NIBBLER_TABLES_GPU");
-    const bool tight = s.tables_gpu || (tg && std::string_view(tg) == "1");
-    o.prompt_r16 = server_default(s.prompt_r16, "NIBBLER_PROMPT_R16", 1);
-    o.prompt_hc2 = server_default(s.prompt_hc2, "NIBBLER_PROMPT_HC2", 1);
-    // --hc2-level: the level prompt_hc2 runs when it is on (NIBBLER_PROMPT_HC2=0 still turns it off)
-    if (s.hc2_level > 0 && o.prompt_hc2 != 0) {
-        const char* e = std::getenv("NIBBLER_PROMPT_HC2");
-        if (o.prompt_hc2 > 0 || !(e && std::string_view(e) == "0")) o.prompt_hc2 = s.hc2_level;
-    }
+    const bool tight = s.tables_gpu;
+    // The 8-bit prompt path's gated forms (docs/LEVERS.md 39): always on in the server, a NIBBLER_PROMPT_* variable
+    // that is set decides its form instead (the tests, nibbler-run and the quality gate select them so); a16 acts
+    // only with kv8, and without dense_w4 (--no-w4) the path and its forms are off (core.cpp configure)
+    o.prompt_r16 = server_default(-1, "NIBBLER_PROMPT_R16", 1);
+    o.prompt_hc2 = server_default(-1, "NIBBLER_PROMPT_HC2", 1);
     // the kernel forms of 2026-12-21 (on, the same bits): the settings turn them off; -1 leaves them to the variables
     if (s.prompt_qfuse >= 0) o.prompt_qfuse = s.prompt_qfuse;
     o.k8_tma = s.k8_tma;
     o.expert_sc5 = s.expert_sc5;
-    o.sel8 = s.sel8;
     o.pick_parts = s.pick_parts;
-    o.prompt_gdnc = server_default(s.prompt_gdnc, "NIBBLER_PROMPT_GDNC", 1);
-    if (s.prompt_k4x2 >= 0) o.prompt_k4x2 = s.prompt_k4x2;   // else NIBBLER_PROMPT_K4X2 (on by default)
-    o.prompt_a16 = server_default(s.prompt_a16, "NIBBLER_PROMPT_A16", 1);   // acts only with kv8
-    o.wide = server_default(s.copy_wide, "NIBBLER_COPY_WIDE", tight ? 0 : 128);
-    if (s.host_cache_gib >= 0) o.host_cache_gib = s.host_cache_gib;   // else NIBBLER_HOST_CACHE_GIB (off)
+    o.prompt_gdnc = server_default(-1, "NIBBLER_PROMPT_GDNC", 1);
+    // prompt_k4x2 stays -1: the core's own default is on (NIBBLER_PROMPT_K4X2=0 off)
+    o.prompt_a16 = server_default(-1, "NIBBLER_PROMPT_A16", 1);   // acts only with kv8
+    o.wide = s.copy_wide >= 0 ? s.copy_wide : tight ? 0 : 128;
+    o.host_cache_gib = std::max(0.0, s.host_cache_gib);
     o.qsa_key16 = server_default(s.qsa_key16, "NIBBLER_QSA_KEY16", tight ? 0 : 1);
-    if (s.tables_gpu) o.tables_gpu = 1;   // else -1: NIBBLER_TABLES_GPU decides (off by default)
+    o.tables_gpu = s.tables_gpu;
     o.ngram_ssd = s.ngram_ssd;            // the n-gram table on the SSD (off by default)
     o.ngram_cache_mib = s.ngram_cache_mib;
     o.gdn16 = s.gdn16;                    // 16-bit GDN state (Ultra mode, off by default)
@@ -131,7 +132,6 @@ engine::CoreOptions core_options(const Settings& s) {
     }
     o.chunk_parts = o.slots > 1;
     o.multi_draft = o.slots > 1;
-    o.block_verify = s.block_verify;   // lever 67: exact, off by default
     // Ultra mode (README "Ultra mode"): the master switch with its defaults, each tuning -1 = default, 0 = off
     if (s.ultra) {
         o.ultra_accept_k = s.ultra_accept_k >= 0 ? s.ultra_accept_k : kUltraAcceptK;
@@ -256,6 +256,10 @@ struct Request {
     std::vector<int32_t> unnumbered;         // RequestSpec::unnumbered
     std::shared_ptr<const chat::CallNames> names;   // RequestSpec::call_names
     bool names_now = false;
+    RequestSpec::GrammarSpec grammar;               // RequestSpec::grammar (README "Grammar masks")
+    bool think_open = false;                        // RequestSpec::think.thinking, also without ThinkControl
+    bool one_call = false;                          // RequestSpec::one_call, where the Generator can follow it
+    bool watched = true;                            // RequestSpec::watched (lever 22: the automatic slice)
     Sink* sink = nullptr;
     std::atomic<bool> cancel{false};
     Clock::time_point submitted;
@@ -309,6 +313,16 @@ public:
                              spec.prediction.begin() + std::min<ptrdiff_t>(std::ssize(spec.prediction), settings_.max_context));
         r->unnumbered.assign(spec.unnumbered.begin(), spec.unnumbered.end());   // drawn from the prompt, so it fits
         r->names = spec.call_names, r->names_now = spec.call_names_now;
+        // structured output: the device masks rows only with the stage-2 head; a request the engine cannot keep inside
+        // its grammar is refused rather than answered unconstrained
+        if (spec.grammar.program) {
+            if (!masks_) return std::unexpected(Error{"structured output needs the stage-2 head (masked rows); this engine runs without it"});
+            if (spec.grammar.start == RequestSpec::GrammarSpec::Start::on_trigger &&
+                (spec.grammar.trigger < 0 || spec.grammar.trigger >= engine::kVocab))
+                return std::unexpected(Error{"structured output: the grammar's trigger id is out of range"});
+            r->grammar = spec.grammar;
+            r->think_open = spec.think.thinking;
+        }
         if (think_control_ && spec.think.thinking) {
             engine::ThinkConfig& t = r->think;
             t.thinking = true;
@@ -318,6 +332,10 @@ public:
             t.close.assign(spec.think.close.begin(), spec.think.close.end());
             t.after.assign(spec.think.after.begin(), spec.think.after.end());
         }
+        // the Generator knows where the thinking ends only through ThinkControl; without it a </tool_call> inside
+        // an open thinking would end the request
+        r->one_call = spec.one_call && (!spec.think.thinking || r->think.thinking);
+        r->watched = spec.watched;
         r->sink = sink;
         r->submitted = Clock::now();
         {
@@ -385,6 +403,7 @@ private:
         }
         n_ctx_ = std::min(core_->max_context(), core_->kv_tokens());
         dense_w4_ = (core_->stage2() & engine::kStageDenseW4) != 0;
+        masks_ = core_->masks();
         cache_ = std::make_unique<engine::ConvCache>(*core_);
         const bool ultra_gdn16 = settings_.ultra && o.gdn16 > 0;
         if (o.ultra_accept_k > 0 || o.ultra_accept_sampled_k > 0 || ultra_gdn16) {
@@ -400,26 +419,23 @@ private:
         } else if (settings_.ultra) {
             std::printf("engine: ultra mode on with every Ultra lever off\n");
         }
-        if (o.block_verify)
-            std::printf("engine: block verification of sampled drafts (the drafted block's kept length decided jointly; "
-                        "exact)\n");
         engine::BatchConfig bc;
         bc.snap_stride = o.snap_stride;   // core_options: the setting, else NIBBLER_SNAP_STRIDE, else 8,192
         if (bc.snap_stride > 0 && core_->prompt_chunk() > 0)
             std::printf("engine: snap_stride %d (snapshots every %d tokens of a long read, and at the cached prefix's end)\n",
                         bc.snap_stride, (bc.snap_stride + core_->prompt_chunk() - 1) / core_->prompt_chunk() * core_->prompt_chunk());
-        // prompt work between two decode rounds (README "Many readers behind writers"): the setting, else
-        // NIBBLER_PROMPT_SLICE_MS, else 0 (one chunk part per round)
-        bc.prompt_slice_ms = settings_.prompt_slice_ms;
-        if (bc.prompt_slice_ms < 0) {
-            const char* e = std::getenv("NIBBLER_PROMPT_SLICE_MS");
-            bc.prompt_slice_ms = e && *e ? std::atof(e) : 0.0;
-        }
-        bc.prompt_slice_ms = std::clamp(bc.prompt_slice_ms, 0.0, 60000.0);
+        // prompt work between two decode rounds (README "Many readers behind writers"); 0: one chunk part per round
+        bc.prompt_slice_ms = std::clamp(settings_.prompt_slice_ms, 0.0, 60000.0);
         if (bc.prompt_slice_ms > 0)
             std::printf("engine: prompt_slice_ms %.0f (while others write, a prompt read goes on for up to %.0f ms "
                         "between two decode rounds)\n",
                         bc.prompt_slice_ms, bc.prompt_slice_ms);
+        // the automatic slice (lever 22, README "The automatic slice"): the same, only while no writer is watched
+        bc.agent_slice_ms = std::clamp(settings_.agent_slice_ms < 0 ? kAgentSliceMs : settings_.agent_slice_ms, 0.0, 60000.0);
+        if (bc.agent_slice_ms > bc.prompt_slice_ms)
+            std::printf("engine: agent_slice_ms %.0f (while no writing request is watched, a prompt read goes on for up "
+                        "to %.0f ms between two decode rounds; a chat's rounds never wait for it)\n",
+                        bc.agent_slice_ms, bc.agent_slice_ms);
         // the cross-request copy corpus (README "Copy corpus"; off by default)
         bc.copy_corpus_mib = std::clamp(settings_.copy_corpus_mib, 0, 4096);
         batch_ = std::make_unique<engine::Batch>(*core_, cache_.get(), bc);
@@ -477,10 +493,21 @@ private:
         cfg.max_tokens = r->max_tokens;
         cfg.n_ctx = n_ctx_;
         cfg.think = r->think;
+        cfg.one_call = r->one_call;
         cfg.prediction = std::move(r->prediction);
         cfg.unnumbered = std::move(r->unnumbered);
         // a forced call's name (README "Call names"): the device's masked rows need the stage-2 head
         if (r->names && !r->names->empty() && core_->masks()) cfg.names = r->names, cfg.names_now = r->names_now;
+        // structured output (README "Grammar masks"): the program and where it starts
+        if (r->grammar.program) {
+            using S = RequestSpec::GrammarSpec::Start;
+            cfg.grammar = r->grammar.program;
+            cfg.grammar_start = r->grammar.start == S::after_think  ? engine::GrammarStart::after_think
+                                : r->grammar.start == S::on_trigger ? engine::GrammarStart::on_trigger
+                                                                    : engine::GrammarStart::now;
+            cfg.grammar_trigger = r->grammar.trigger;
+            cfg.grammar_think = r->think_open;
+        }
         // the server samples with speculative sampling (design A14, the user's choice 2026-12-08: about +7 % in think
         // mode, a seed no longer repeats the text); NIBBLER_SPEC=match brings back seed-exact output
         cfg.spec = std::getenv("NIBBLER_SPEC") ? -1 : 1;
@@ -488,6 +515,7 @@ private:
         b.route_tag = r->id;
         b.salt = r->salt;
         b.cache = r->cache;
+        b.watched = r->watched;
         r->fin.prompt_tokens = static_cast<int32_t>(r->ids.size());
         const auto t0 = Clock::now();
         b.cancelled = [r] { return r->cancel.load(std::memory_order_relaxed); };
@@ -633,6 +661,7 @@ private:
     mutable std::mutex snap_mu_;
     StatusSnapshot snap_;
     bool dense_w4_ = true;   // the side file in use (set once after Core::open): StatusSnapshot::dense_w4
+    bool masks_ = false;     // Core::masks() (set once after Core::open, before submit can run): structured output works
 };
 
 }  // namespace

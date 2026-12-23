@@ -19,10 +19,9 @@ constexpr int kBF16 = 0;    // K0: BF16 weights as shipped x BF16-rounded activa
 constexpr int kNVFP4 = 1;   // K3: NVFP4 weights in fragment order, decoded to f16 x f16-rounded activations
 constexpr int kInt8 = 2;    // K8 (k8.h): int8 rows in 8-bit fragment order, decoded to bf16 x BF16-rounded activations
                             // (tile_core.cuh only; the 1..32-row loop is k8_core.cuh)
-constexpr int kI8A8 = 3;    // K8 W8A8 (k8.h prod8a8): the same int8 codes x int8 activation rows (one scale per row),
-                            // int8 mma with int32 sums (exact: order-free); tile_core.cuh only
 constexpr int kI8G = 4;     // K8 W8A8 with a power-of-two scale per 32 activation values (k8.h prod8g): one int8 mma
                             // per group (exact s32 sum), float(sum) 2^e added into an f32 accumulator in k order
+                            // (3 was kI8A8, the W8A8 row form, removed 2026-12-22)
 constexpr int kMaxRows = 32;    // activation rows per product: 4 n8 tiles of the mma
 constexpr int kMaxChains = 8;   // K-chains per tile
 constexpr int kMaxWarps = 8;    // per CTA (__launch_bounds__(256))

@@ -95,9 +95,9 @@ DraftModel draft_model(const DraftWeights& w);
 inline constexpr int kDraftScreenK = 32;
 size_t draft_screen_bytes(int hot = 0);
 
-// Hot vocabulary (README "Hot vocabulary", env NIBBLER_DRAFT_VOCAB in the engine): the screen holds only the rows of
-// draft_hot_rows(hot) ids: the 33 added tokens 248044..248076 (chat template, thinking, tool calls), the ids most
-// frequent in the model's own replies, then in local code and text (hot_vocab.inc, tools/hot_vocab.py), then the
+// Hot vocabulary (README "Hot vocabulary"; the engine: 131,072, core.cpp kDraftVocab): the screen holds only the
+// rows of draft_hot_rows(hot) ids: the 33 added tokens 248044..248076 (chat template, thinking, tool calls), the ids
+// most frequent in the model's own replies, then in local code and text (hot_vocab.inc, tools/hot_vocab.py), then the
 // lowest ids (the tokenizer's merge ranks). Drafts then never propose another id; the target verifies every row as
 // before, so the output does not change (greedy: the same tokens; sampled: q = 0 outside the candidates, as for any id the drafter did not offer).
 // Returns the row count (hot rounded up to 128) or 0 (hot <= 0 or not below the vocabulary: the full screen).
@@ -113,16 +113,19 @@ inline constexpr int kDraftExtra = 512;
 cudaError_t draft_hot_select(const float* z, int T, int rows, const int* nrows, const int* hot, int* sid,
                              cudaStream_t stream, bool pdl = true, const float* xz = nullptr, const int* xid = nullptr,
                              const int* xn = nullptr);
-// The hot screen at 9..64 rows (draft_walk from 3 slots, lever 18b): draft_prod_rows of the one-chain screen (M % 128
-// == 0), and per row r < n the largest selection key (the float order, -0 below +0) of ids 128 c .. 128 c + 127 into
-// ck[r][c] (ldc >= M / 128). Then draft_hot_pick selects from z and ck what draft_hot_select selects from z alone (the
-// same ids in the same order, extras xz / xid / xn included), reading only the chunks that can hold one of the 32 best:
-// 4,096 <= T <= 262,144, T % 128 == 0.
+// The hot screen at 9..128 rows (draft_walk from 3 slots, lever 18b; above 64 rows lever 20f): draft_prod_rows of the
+// one-chain screen (M % 128 == 0), and per row r < n the largest selection key (the float order, -0 below +0) of ids
+// 128 c .. 128 c + 127 into ck[r][c] (ldc >= M / 128). Then draft_hot_pick selects from z and ck what
+// draft_hot_select selects from z alone (the same ids in the same order, extras xz / xid / xn included), reading only
+// the chunks that can hold one of the 32 best: 4,096 <= T <= 262,144, T % 128 == 0.
 // With `run` ([ncap][32], zero before the call) it skips the y of chunks that a lower bound of the 32nd largest chunk
 // key already rules out (draft_hot_pick never reads them; rows.cu, ScreenKeys).
 cudaError_t draft_screen_rows(const ProdMatrix& m, const uint16_t* x16, int ldx, float* y, int ldy, int ncap,
                               const int* n_live, uint32_t* ck, int ldc, cudaStream_t stream, bool pdl = true,
                               uint32_t* run = nullptr);
+// Tests (lever 20h): -1 (default) draft_screen_rows above 64 rows on 128 x 128 tensor-core tiles with the keys in
+// their epilogue; 0 the staged rows kernel there too. Same ck, same y.
+extern int g_draft_screen_tiles;
 cudaError_t draft_hot_pick(const float* z, int T, const uint32_t* ck, int ldc, int rows, const int* nrows, const int* hot,
                            int* sid, cudaStream_t stream, bool pdl = true, const float* xz = nullptr,
                            const int* xid = nullptr, const int* xn = nullptr);
@@ -130,6 +133,10 @@ cudaError_t draft_hot_pick(const float* z, int T, const uint32_t* ck, int ldc, i
 extern int g_draft_hot_pick;
 // Tests: -1 (default) the block's 512-row products (kp) at 33..64 rows as prod() per 32 rows; 0 draft_prod_rows.
 extern int g_draft_kp_split;
+// Tests (lever 20f, 9..16 slots: 128 block rows, 112 screen rows): -1 (default) the hot pick there too
+// (draft_screen_rows up to 128 rows) and per matrix the tile shape that measured fastest (gate|up 128 x 128; q|k|v, o
+// and down 128 x 64); 0 the forms before lever 20f (prod_rows' default 64 x 128 tiles, hot_select). Same bits.
+extern int g_draft_many;
 
 // The drafter's own matrices (fc and the 9 products of each layer; not hidden_projection) converted IN PLACE to
 // NVFP4 (as the screen) in the memory of their BF16 weights, which are gone afterwards (no extra memory: codes and
@@ -212,21 +219,22 @@ inline constexpr int kDraftAlt = 8;
 
 // Speculative sampling (design A14 "rs", README "Sampled drafts"). Per pass slot (device memory, read after the PDL
 // wait): on != 0 makes the walk draw each draft from its row's distribution q instead of taking the first maximum.
-// q_e = the request's sampler (temperature, top-k, top-p, min-p; no penalties) on the row's 16 selector scores
-// (src = 0: the lattice row of the drawn predecessor, so q_e depends on d_{e-1}; src = 1: the head values of the row
-// alone) at temperature `temperature * qtemp`. The draw of d_{e+1} at position P = pos + 1 + e uses Philox keyed by
-// the seed with counter (P, kDraftStream, pos, 0). The drafts' q[] output is then the row's largest share (the
-// calibration input; it does not depend on the row's own draw); alt[0..1] = the two best candidates of row 0 other
-// than d_1 (by score) with their q (0 when cut), alt[2..7] = -1.
+// q_e = the request's sampler (temperature, top-k, top-p, min-p; no penalties) on the row's 16 selector scores (the
+// lattice row of the drawn predecessor, so q_e depends on d_{e-1}) at temperature `temperature * kDraftQTemp`. The
+// draw of d_{e+1} at position P = pos + 1 + e uses Philox keyed by the seed with counter (P, kDraftStream, pos, 0).
+// The drafts' q[] output is then the row's largest share (the calibration input; it does not depend on the row's own
+// draw); alt[0..1] = the two best candidates of row 0 other than d_1 (by score) with their q (0 when cut),
+// alt[2..7] = -1.
 inline constexpr uint32_t kDraftStream = 3;   // Philox stream of the drafter's draw (0: target, 1: test, 2: residual)
+// q's temperature as a multiple of the request's (engine README "Speculative sampling": the largest sum min(p, q) on
+// recorded rows)
+inline constexpr float kDraftQTemp = 0.8f;
 struct DraftSample {
     int32_t on;
     uint32_t seed_lo, seed_hi;
     float temperature, top_p, min_p;
     int32_t top_k;
-    int32_t src;
-    float qtemp;
-    int32_t pad[3];
+    int32_t pad[5];
 };
 static_assert(sizeof(DraftSample) == 48);
 // What the accept of the next round needs (one per ring = conversation slot, device memory): the anchor position the
@@ -257,7 +265,7 @@ struct DraftOut {
 // tag in [max(lo, P - 2047), p - 1] for a row at P), writes nothing into them. 92 launches up to 4 slots. The NVFP4
 // products and the screen run as draft_prod_rows where it measured faster (rows_path in draft.cu: most of them at
 // ncap 4 and 8, gate|up and down already at 1), the rest above 4 slots as prod_rows tiles (each weight read once for
-// all 8 ncap rows); the candidate selection and rescoring above 4 slots in groups of 32 rows (a few launches more). A
+// all 8 ncap rows; at 9..16 slots in the tile shape that measured fastest, lever 20f); the candidate selection and rescoring above 4 slots in groups of 32 rows (a few launches more). A
 // slot's results have the same bits for any ncap.
 cudaError_t draft_round(const DraftModel& m, const DraftRings& rings, const DraftSlot* slots, int ncap,
                         const int* n_live, const DraftOut& out, void* scratch, cudaStream_t stream, bool pdl = true);

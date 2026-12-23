@@ -8,12 +8,19 @@
 //   kern_head2_tests approx [rows] [h.f32]         the approximate head (Head2::approx, README "Approximate head") for
 //     C = 32, 64, 128: screened rows == full rows (masked) bit for bit, the masked full rows' finite logits == the exact
 //     full pass, top-K against the exact head (rows: the h.f32 file's rows, f32 [n][2048], e.g. gate_run with
-//     NIBBLER_DUMP_H, every n/rows-th; else make_rows), rows identical to the row alone, and speed against head2.
+//     NIBBLER_DUMP_H, every n/rows-th; else make_rows), rows identical to the row alone, and speed against head2; the
+//     engine's many-row head (head2_screen_rows, then head2 screened per 32 rows) with and without the screen's maxima
+//     per 128 ids (lever 20h): bits and time.
 //   kern_head2_tests mask                          masked rows (kHead2Masked, the forced tool call's name constraint),
 //     exact head and approximate head C = 128 with exact_full (the engine's): top-K, argmax, lse and log-probabilities
 //     of the listed ids against the exact full pass restricted to them (1 to 2048 ids, with and without the row's own
 //     argmax), the same bits twice and for the row alone, every other row (screened and full) bit-identical to a call
 //     without masks; then the cost of a masked row against none.
+//   kern_head2_tests bits                          bitmask rows (kHead2Bits, kHead2BitsFull: structured output's masks,
+//     src/grammar), exact head and approximate head C = 128 with exact_full: every id given is allowed with the full
+//     pass's z, top-K against the exact full pass restricted to the mask, lse and log-probabilities of the full-pass rows
+//     over the allowed ids, the fallback (more candidates than kHead2MaxCand), an all-ones mask == no mask, the same bits
+//     twice and for the row alone, every other row bit-identical to a call without bits; then the cost of a bitmask row.
 #include "src/kern/draft/draft.h"
 #include "src/kern/head/head2.h"
 #include <cstdarg>
@@ -231,7 +238,7 @@ int main(int argc, char** argv) {
     // ---- the approximate head's NVFP4 screen, from the BF16 head (before the conversion) ----
     ProdMatrix screen{};
     void* screen_buf = nullptr;
-    if (mode == "approx" || mode == "mask") {
+    if (mode == "approx" || mode == "mask" || mode == "bits") {
         CK(cudaMalloc(&screen_buf, draft_screen_bytes(0)));
         DraftModel tmp{};
         tmp.w.lm_head = dW;
@@ -661,6 +668,110 @@ int main(int argc, char** argv) {
                   "%d differ)", ibad, tbad);
             CK(cudaFree(nl));
         }
+        {   // The engine's many-row head (lever 20h): head2_screen_rows for all rows, then head2(screened) per 32-row
+            // slice, without and with the screen's maxima per 128 ids (pmax): y bit for bit, pmax = the maxima of y, and
+            // every slice's results, tau and candidate counts bit for bit; then both forms' time.
+            Head2 ma = m;
+            ma.screen = screen, ma.approx = 128;
+            const int K = 20, RM = kHead2PmaxRows;
+            float *y0, *y1, *pm;
+            uint16_t* x16;
+            int* nl;
+            CK(cudaMalloc(&y0, size_t(RM) * V * 4));
+            CK(cudaMalloc(&y1, size_t(RM) * V * 4));
+            CK(cudaMalloc(&pm, size_t(RM) * kHead2Pieces * 4));
+            CK(cudaMalloc(&x16, size_t(RM) * H * 2));
+            CK(cudaMalloc(&nl, 8 * 4));
+            std::vector<float> hm(size_t(RM) * H);
+            for (int j = 0; j < RM; ++j) std::memcpy(&hm[size_t(j) * H], &ha[size_t(j % na) * H], H * 4);
+            float* dm = kt::dev_upload(hm);
+            Dev d1;
+            // the slices' live counts at nl[1 + g], the whole call's at nl[0]
+            auto slices = [&](int R, float* y, const float* p, Dev& dv, cudaStream_t s) {
+                for (int g = 0; g * 32 < R; ++g) {
+                    HeadOut o = dv.out();
+                    o.logits = y + size_t(g) * 32 * V;
+                    CK(head2(ma, XFmt::f32, dm + size_t(g) * 32 * H, H, 32, nl + 1 + g, K, nullptr, nullptr, o, dv.full, scr, s,
+                             true, true, nullptr, nullptr, p ? p + size_t(g) * 32 * kHead2Pieces : nullptr));
+                }
+            };
+            int ybad = 0, pbad = 0, rbad = 0, cases = 0;
+            const std::pair<int, int> checks[] = {{40, 40}, {64, 50}, {64, 64}, {112, 100}, {128, 128}};
+            for (const auto& rl : checks) {
+                const int R = rl.first, L = rl.second;
+                std::vector<int> hl(8, 0);
+                hl[0] = L;
+                for (int g = 0; g < 4; ++g) hl[1 + g] = std::clamp(L - 32 * g, 0, 32);
+                CK(cudaMemcpy(nl, hl.data(), 8 * 4, cudaMemcpyHostToDevice));
+                CK(head2_screen_rows(ma, dm, H, R, nl, y0, V, x16, nullptr, true));
+                CK(head2_screen_rows(ma, dm, H, R, nl, y1, V, x16, nullptr, true, pm));
+                CK(cudaDeviceSynchronize());
+                const std::vector<float> a = kt::dev_download(y0, size_t(L) * V), b = kt::dev_download(y1, size_t(L) * V);
+                const std::vector<float> p = kt::dev_download(pm, size_t(L) * kHead2Pieces);
+                ybad += std::memcmp(a.data(), b.data(), a.size() * 4) != 0;
+                for (int j = 0; j < L; ++j)
+                    for (int q = 0; q < kHead2Pieces; ++q) {
+                        float mx = -INFINITY;
+                        for (int i = 0; i < 128; ++i) mx = std::fmax(mx, a[size_t(j) * V + q * 128 + i]);
+                        pbad += !(mx == p[size_t(j) * kHead2Pieces + q]);
+                    }
+                // slices: old form into d (y0), new into d1 (y1); compare per slice (the scratch is shared: fetch after each)
+                for (int g = 0; g * 32 < R; ++g) {
+                    const int n = hl[1 + g];
+                    HeadOut o = d.out(), o1 = d1.out();
+                    o.logits = y0 + size_t(g) * 32 * V, o1.logits = y1 + size_t(g) * 32 * V;
+                    CK(head2(ma, XFmt::f32, dm + size_t(g) * 32 * H, H, 32, nl + 1 + g, K, nullptr, nullptr, o, d.full, scr,
+                             nullptr, true, true));
+                    CK(cudaDeviceSynchronize());
+                    const Res r0 = fetch(d, std::max(n, 1), K);
+                    const std::vector<float> t0 = kt::dev_download(head2_debug_tau(scr), 32);
+                    const std::vector<int> c0 = kt::dev_download(head2_debug_counts(scr), 32);
+                    CK(head2(ma, XFmt::f32, dm + size_t(g) * 32 * H, H, 32, nl + 1 + g, K, nullptr, nullptr, o1, d1.full, scr,
+                             nullptr, true, true, nullptr, nullptr, pm + size_t(g) * 32 * kHead2Pieces));
+                    CK(cudaDeviceSynchronize());
+                    const Res r1 = fetch(d1, std::max(n, 1), K);
+                    const std::vector<float> t1 = kt::dev_download(head2_debug_tau(scr), 32);
+                    const std::vector<int> c1 = kt::dev_download(head2_debug_counts(scr), 32);
+                    for (int j = 0; j < n; ++j, ++cases)
+                        rbad += !same_top(r0, j, r1, j) || r0.full[j] != r1.full[j] || std::memcmp(&t0[j], &t1[j], 4) != 0 ||
+                                c0[j] != c1[j];
+                }
+            }
+            check(ybad == 0 && pbad == 0 && rbad == 0,
+                  "approx C = 128, many-row head (lever 20h): head2_screen_rows with pmax (40, 50 and 64 of 64, 100 of 112, 128 "
+                  "rows) y == without (%d calls differ), pmax == y's maxima per 128 ids (%d differ); head2(screened) per slice "
+                  "with pmax == without in %d of %d rows (results, full pass, tau, candidates)", ybad, pbad, cases - rbad, cases);
+            // speed: the screen alone, and screen + 4 slices (the engine's head at 128 rows), without / with pmax
+            const std::pair<int, int> speeds[] = {{64, 64}, {128, 128}, {128, 100}};
+            for (const auto& rl : speeds) {
+                const int R = rl.first, L = rl.second;
+                std::vector<int> hl(8, 0);
+                hl[0] = L;
+                for (int g = 0; g < 4; ++g) hl[1 + g] = std::clamp(L - 32 * g, 0, 32);
+                CK(cudaMemcpy(nl, hl.data(), 8 * 4, cudaMemcpyHostToDevice));
+                double us[2][2];
+                for (int f2 = 0; f2 < 2; ++f2)
+                    for (int w = 0; w < 2; ++w) {
+                        const kt::Timing t = kt::time_graph([&](cudaStream_t s) {
+                            for (int q = 0; q < 3; ++q) {
+                                CK(head2_screen_rows(ma, dm, H, R, nl, f2 ? y1 : y0, V, x16, s, true, f2 ? pm : nullptr));
+                                if (w) slices(R, f2 ? y1 : y0, f2 ? pm : nullptr, f2 ? d1 : d, s);
+                            }
+                        }, 7);
+                        us[f2][w] = 1000.0 * t.median_ms / 3;
+                    }
+                std::printf("SPEED many-row head %d of %d rows (median of 7 graphs of 3): screen %7.1f -> %7.1f us, screen + "
+                            "%d slices %7.1f -> %7.1f us (without -> with pmax)\n", L, R, us[0][0], us[1][0], (R + 31) / 32,
+                            us[0][1], us[1][1]);
+                std::fflush(stdout);
+            }
+            CK(cudaFree(y0));
+            CK(cudaFree(y1));
+            CK(cudaFree(pm));
+            CK(cudaFree(x16));
+            CK(cudaFree(nl));
+            CK(cudaFree(dm));
+        }
         {   // speed: head2 exact vs approx, N = 1..32, k = 20 and 1
             const int Cn = 6;
             for (int n : {1, 2, 4, 8, 16, 32}) {
@@ -806,6 +917,187 @@ int main(int argc, char** argv) {
             CK(cudaFree(dm0));
         }
         for (void* p : {(void*)dh, (void*)dmask, (void*)dfr, (void*)dfrb, (void*)dmask1, (void*)dfr1}) CK(cudaFree(p));
+        CK(cudaFree(screen_buf));
+    }
+    if (mode == "bits") {
+        float* dh = kt::dev_upload(std::vector<float>(hs.begin() + 34 * H, hs.begin() + 66 * H));
+        Dev d, d2, b, f;
+        CK(head2_full(m, XFmt::f32, dh, H, 32, nullptr, 20, f.out(), scr, nullptr, true));
+        CK(cudaDeviceSynchronize());
+        const Res rf = fetch(f, 32, 20, true);
+        // Bitmask rows (kHead2Bits): random masks of 90 / 50 / 5 % of the ids, 2,100 random ids (just past a list), 3 ids
+        // (fewer than K), 3,000 ids in 6 neighbouring chunks (more candidates than kHead2MaxCand: the full pass), every id
+        // but the row's argmax, every id; kHead2BitsFull rows (logprobs) of 50 % and 5 %; rows 6 and 20 plain full rows.
+        enum Kind { kNone, kRand, kCount, kCluster, kNoArg, kAll };
+        struct Spec {
+            int row, fr, kind;
+            double p;
+        };
+        const Spec specs[10] = {{1, kHead2Bits, kRand, 0.9},     {5, kHead2Bits, kRand, 0.5},    {9, kHead2Bits, kRand, 0.05},
+                                {13, kHead2Bits, kCount, 2100},  {17, kHead2Bits, kCount, 3},    {21, kHead2Bits, kCluster, 3000},
+                                {25, kHead2Bits, kNoArg, 0},     {29, kHead2Bits, kAll, 0},      {3, kHead2BitsFull, kRand, 0.5},
+                                {11, kHead2BitsFull, kRand, 0.05}};
+        std::vector<uint32_t> bits(size_t(32) * kHead2BitsLd, 0u);
+        std::vector<int> fr(32, 0), frb(32, 0), kind(32, kNone);
+        kt::Rng rg{1223};
+        for (const Spec& sp : specs) {
+            uint32_t* w = &bits[size_t(sp.row) * kHead2BitsLd];
+            auto set = [&](int v) { w[v >> 5] |= 1u << (v & 31); };
+            if (sp.kind == kRand)
+                for (int v = 0; v < V; ++v) {
+                    if (rg.uni() < sp.p) set(v);
+                }
+            else if (sp.kind == kCount)
+                for (int c = 0; c < int(sp.p);) {
+                    const int v = rg.below(V);
+                    if (!((w[v >> 5] >> (v & 31)) & 1u)) set(v), ++c;
+                }
+            else if (sp.kind == kCluster)
+                for (int v = 100 * 512; v < 100 * 512 + int(sp.p); ++v) set(v);
+            else
+                for (int v = 0; v < V; ++v)
+                    if (sp.kind == kAll || v != rf.argmax[sp.row]) set(v);
+            fr[sp.row] = sp.fr, kind[sp.row] = sp.kind;
+        }
+        fr[6] = fr[20] = frb[6] = frb[20] = 1;
+        auto ok_id = [&](int j, int v) { return (bits[size_t(j) * kHead2BitsLd + (v >> 5)] >> (v & 31)) & 1u; };
+        uint32_t* dbits = kt::dev_upload(bits);
+        int* dfr = kt::dev_upload(fr);
+        int* dfrb = kt::dev_upload(frb);
+        // the row alone: row 9's mask as row 0 of a call with n = 1
+        uint32_t* dbits1 = kt::dev_upload(std::vector<uint32_t>(bits.begin() + size_t(9) * kHead2BitsLd,
+                                                                bits.begin() + size_t(10) * kHead2BitsLd));
+        int* dfr1 = kt::dev_upload(std::vector<int>{kHead2Bits});
+        const int K = 20;
+        // the reference of a bitmask row: the exact full pass restricted to its ids, by (z desc, id asc)
+        std::vector<std::vector<int>> ref(32);
+        std::vector<double> ref_lse(32, 0.0);
+        for (int j = 0; j < 32; ++j) {
+            if (kind[j] == kNone) continue;
+            const float* z = &rf.logits[size_t(j) * V];
+            std::vector<int> L;
+            for (int v = 0; v < V; ++v)
+                if (ok_id(j, v)) L.push_back(v);
+            const int kk = std::min(int(L.size()), K);
+            std::partial_sort(L.begin(), L.begin() + kk, L.end(), [&](int x, int y) { return z[x] > z[y] || (z[x] == z[y] && x < y); });
+            double mx = -1e30, sum = 0;
+            for (int v : L) mx = std::max(mx, double(z[v]));
+            for (int v : L) sum += std::exp(double(z[v]) - mx);
+            ref_lse[j] = mx + std::log(sum);
+            L.resize(kk);
+            ref[j] = L;
+        }
+        for (int a = 0; a < 2; ++a) {
+            Head2 mh = m;
+            if (a) mh.screen = screen, mh.approx = 128, mh.exact_full = true;
+            CK(head2(mh, XFmt::f32, dh, H, 32, nullptr, K, nullptr, dfr, d.out(), d.full, scr, nullptr, true, false, nullptr, dbits));
+            CK(cudaDeviceSynchronize());
+            const Res ra = fetch(d, 32, K, true);
+            CK(head2(mh, XFmt::f32, dh, H, 32, nullptr, K, nullptr, dfr, d2.out(), d2.full, scr, nullptr, true, false, nullptr, dbits));
+            CK(cudaDeviceSynchronize());
+            const Res ra2 = fetch(d2, 32, K);
+            CK(head2(mh, XFmt::f32, dh, H, 32, nullptr, K, nullptr, dfrb, b.out(), b.full, scr, nullptr, true));
+            CK(cudaDeviceSynchronize());
+            const Res rb = fetch(b, 32, K, true);
+            CK(head2(mh, XFmt::f32, dh + size_t(9) * H, H, 1, nullptr, K, nullptr, dfr1, d2.out(), d2.full, scr, nullptr, true, false,
+                     nullptr, dbits1));
+            CK(cudaDeviceSynchronize());
+            const Res r1 = fetch(d2, 1, K);
+            int tbad = 0, idbad = 0, zbad = 0, lpbad = 0, lgbad = 0, again = 0, ubad = 0, allbad = 0, fullbad = 0, agree = 0, nscr = 0;
+            double lerr = 0;
+            for (int j = 0; j < 32; ++j) {
+                const size_t o = size_t(j) * K;
+                if (kind[j] == kNone) {   // every other row: the bits of the call without bits
+                    ubad += !same_top(ra, j, rb, j) || ra.full[j] != rb.full[j] || std::memcmp(&ra.lse[j], &rb.lse[j], 4) != 0 ||
+                            std::memcmp(&ra.top_lp[o], &rb.top_lp[o], K * 4) != 0;
+                    if (fr[j] == 1) ubad += std::memcmp(&ra.logits[size_t(j) * V], &rb.logits[size_t(j) * V], size_t(V) * 4) != 0;
+                    continue;
+                }
+                const float* z = &rf.logits[size_t(j) * V];
+                const std::vector<int>& L = ref[j];
+                const int kk = int(L.size());
+                const bool ran_full = ra.full[j] != 0;
+                // every id given is allowed and carries the exact full pass's z
+                for (int r = 0; r < K; ++r) {
+                    const int id = ra.top_id[o + r];
+                    if (r >= kk) {
+                        idbad += id != -1 || ra.top_logit[o + r] != -INFINITY;
+                        continue;
+                    }
+                    idbad += id < 0 || id >= V || !ok_id(j, id);
+                    if (id >= 0 && id < V) zbad += std::memcmp(&ra.top_logit[o + r], &z[id], 4) != 0;
+                }
+                // the exact head (and every row that ran the full pass): top-K == the reference
+                bool same = ra.argmax[j] == L[0];
+                for (int r = 0; r < kk; ++r) same = same && ra.top_id[o + r] == L[r];
+                agree += same;
+                if (!a || ran_full || fr[j] == kHead2BitsFull) tbad += !same;
+                if (ran_full) {   // lse over the allowed ids, log-probabilities z - lse, every other id at -inf
+                    lerr = std::max(lerr, std::fabs(double(ra.lse[j]) - ref_lse[j]));
+                    for (int r = 0; r < kk; ++r) {
+                        const float lw = ra.top_logit[o + r] - ra.lse[j];
+                        lpbad += std::memcmp(&ra.top_lp[o + r], &lw, 4) != 0;
+                    }
+                    const float* zl = &ra.logits[size_t(j) * V];
+                    for (int v = 0; v < V; ++v)
+                        lgbad += ok_id(j, v) ? std::memcmp(&zl[v], &z[v], 4) != 0 : zl[v] != -INFINITY;
+                } else {
+                    ++nscr;
+                    lpbad += !std::isnan(ra.lse[j]);
+                }
+                // which rows run the full pass: the BitsFull rows and the 3,000 neighbouring ids, no other
+                fullbad += ran_full != (fr[j] == kHead2BitsFull || kind[j] == kCluster);
+                if (kind[j] == kAll)   // every id allowed: the bits of the row without a mask
+                    allbad += !same_top(ra, j, rb, j) || ra.full[j] != rb.full[j];
+                again += !same_top(ra, j, ra2, j) || std::memcmp(&ra.lse[j], &ra2.lse[j], 4) != 0 ||
+                         std::memcmp(&ra.top_lp[o], &ra2.top_lp[o], K * 4) != 0;
+            }
+            again += !same_top(ra, 9, r1, 0) || ra.full[9] != r1.full[0];
+            check(idbad == 0 && zbad == 0 && tbad == 0 && lpbad == 0 && lgbad == 0 && lerr < 1e-4 && again == 0 && ubad == 0 &&
+                      allbad == 0 && fullbad == 0,
+                  "%s head, 10 bitmask rows (90/50/5 %%, 2,100, 3, 3,000 clustered, all but the argmax, all; 2 of them "
+                  "kHead2BitsFull), rows 6 and 20 full, k = 20: every id allowed (%d bad) with the full pass's z (%d differ); "
+                  "top-K == the exact full pass restricted to the mask in %d of 10 rows (%s, %d differ); full-pass rows: "
+                  "lse within %.2g of float64, top_logprob == z - lse, other ids -inf (%d / %d differ), screened rows lse NaN; "
+                  "the full pass where expected (%d wrong); all-ones mask == no mask (%d differ); same bits twice and alone "
+                  "(%d differ); the 20 other rows bit-identical to a call without bits (%d differ)",
+                  a ? "approximate (C = 128, exact_full)" : "exact", idbad, zbad, agree,
+                  a ? "required for the full-pass rows; screened: the C best screened allowed ids" : "required for every row",
+                  tbad, lerr, lpbad, lgbad, fullbad, allbad, again, ubad);
+            std::printf("INFO %s head: %d bitmask rows screened within the mask\n", a ? "approximate" : "exact", nscr);
+        }
+        {   // cost: the engine's head (C = 128, exact_full), one bitmask row against none; the words from mapped memory
+            Head2 mh = m;
+            mh.screen = screen, mh.approx = 128, mh.exact_full = true;
+            uint32_t *hb = nullptr, *db = nullptr;
+            CK(cudaHostAlloc(&hb, size_t(32) * kHead2BitsLd * 4, cudaHostAllocMapped));
+            CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&db), hb, 0));
+            const int rows_of[4] = {0, 5, 9, 17};   // none, 50 %, 5 %, 3 ids
+            for (int n : {1, 4, 32}) {
+                double us[6];
+                for (int c = 0; c < 6; ++c) {   // c = 5: a plain full row (logprobs without a mask), the base of c = 4
+                    std::vector<int> f0(32, 0);
+                    if (c) f0[0] = c == 5 ? 1 : c == 4 ? kHead2BitsFull : kHead2Bits;
+                    const int src = c == 4 ? 5 : rows_of[c];
+                    std::memcpy(hb, &bits[size_t(src) * kHead2BitsLd], size_t(kHead2BitsLd) * 4);
+                    int* df0 = kt::dev_upload(f0);
+                    const int Cn = 6;
+                    const kt::Timing t = kt::time_graph([&](cudaStream_t s) {
+                        for (int q = 0; q < Cn; ++q)
+                            CK(head2(mh, XFmt::f32, dh, H, n, nullptr, K, nullptr, df0, d.out(), d.full, scr, s, true, false, nullptr, db));
+                    }, 5);
+                    us[c] = 1000.0 * t.best_ms / Cn;
+                    CK(cudaFree(df0));
+                }
+                std::printf("SPEED bits N=%-2d head2 (C=128) no mask %7.1f us | row 0 a bitmask row: 50 %% %7.1f (%+6.1f), 5 %% "
+                            "%7.1f (%+6.1f), 3 ids %7.1f (%+6.1f) | row 0 with logprobs (the full pass): no mask %7.1f, 50 %% "
+                            "%7.1f (%+6.1f)\n",
+                            n, us[0], us[1], us[1] - us[0], us[2], us[2] - us[0], us[3], us[3] - us[0], us[5], us[4], us[4] - us[5]);
+                std::fflush(stdout);
+            }
+            CK(cudaFreeHost(hb));
+        }
+        for (void* p : {(void*)dh, (void*)dbits, (void*)dfr, (void*)dfrb, (void*)dbits1, (void*)dfr1}) CK(cudaFree(p));
         CK(cudaFree(screen_buf));
     }
     if (mode == "prof") {   // for Nsight Systems: a graph of head2 calls, N = 1 and 32, k = 20

@@ -12,11 +12,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstring>
 #include <format>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -364,10 +366,22 @@ PowerGate::~PowerGate() = default;
 // a process may ask for only with CAP_SYS_NICE or a raised RLIMIT_NICE; without them the call fails and the thread
 // keeps its priority, which is not an error. Not measured on Linux: under WSL the cores are virtual ones that
 // Windows moves about, so a core chosen here says nothing about the DGX Spark.
+namespace {
+// The first pinned thread's cores before pin_launch_thread narrowed them (unpin_helper_thread): written once, before
+// that thread starts any helper.
+cpu_set_t g_unpinned;
+std::once_flag g_unpinned_once;
+std::atomic<bool> g_have_unpinned{false};
+}  // namespace
+
 Result<int> pin_launch_thread(int preferred_logical) {
     cpu_set_t allowed;
     CPU_ZERO(&allowed);
     if (sched_getaffinity(0, sizeof allowed, &allowed) != 0) return fail("sched_getaffinity failed ({})", errno);
+    std::call_once(g_unpinned_once, [&] {
+        g_unpinned = allowed;
+        g_have_unpinned.store(true, std::memory_order_release);
+    });
     int pick = -1;
     long fastest = -1;
     for (int c = 0; c < CPU_SETSIZE; ++c) {
@@ -383,6 +397,14 @@ Result<int> pin_launch_thread(int preferred_logical) {
     if (sched_setaffinity(0, sizeof one, &one) != 0) return fail("sched_setaffinity failed ({})", errno);
     (void)setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), -5);
     return pick;
+}
+
+// Without it the start's helpers all ran on the launch thread's one core: the 16 fault-in threads of Arena::mapped
+// at one core's speed (~2.2 GiB/s under WSL against up to 18 with 16 cores, lab/pin), and the side file's hash
+// beside a launch thread that spins in cudaDeviceSynchronize.
+void unpin_helper_thread() {
+    if (!g_have_unpinned.load(std::memory_order_acquire)) return;   // nothing was pinned: the thread runs anywhere
+    (void)sched_setaffinity(0, sizeof g_unpinned, &g_unpinned);
 }
 
 }  // namespace fp4::gpu

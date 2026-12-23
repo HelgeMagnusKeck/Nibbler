@@ -372,220 +372,10 @@ void tiles(Mat& m, const std::vector<int>& ns) {
     CK(cudaFree(w16));
 }
 
-// W8A8 (prod8a8_*): the activation quantization against the host (every code and scale), every tile shape against a
-// host int64 sum times the scales (bit for bit), then the prompt-chunk speed against the K8 tiles: TFLOPS of the
-// tiles alone and with the quantization kernel in front (interleaved rounds, medians).
-void a8(Mat& m, const std::vector<int>& ns, bool check_only) {
-    const int nmax = std::max(*std::max_element(ns.begin(), ns.end()), 100);
-    std::vector<uint16_t> hx(static_cast<size_t>(nmax) * m.K);
-    kt::Rng rng{91};
-    for (auto& v : hx) v = kt::f_to_bf16(static_cast<float>(rng.gauss() * (rng.uni() < 0.01 ? 8.0 : 1.0)));
-    for (int c = 0; c < m.K; ++c) hx[static_cast<size_t>(5) * m.K + c] = 0;   // an all-zero row
-    uint16_t* x = kt::dev_upload(hx);
-    int8_t* q;
-    float *xs, *y;
-    CK(cudaMalloc(&q, static_cast<size_t>(nmax) * m.K));
-    CK(cudaMalloc(&xs, static_cast<size_t>(nmax) * 4));
-    CK(cudaMalloc(&y, static_cast<size_t>(nmax) * m.M * 4));
-    const K8Matrix k = m.k8();
-    {   // checks on 100 rows
-        const int N = 100;
-        CK(prod8a8_quantize(XFmt::x16, x, m.K, m.K, q, m.K, xs, N, nullptr, nullptr, false));
-        CK(cudaDeviceSynchronize());
-        std::vector<int8_t> hq(static_cast<size_t>(N) * m.K);
-        CK(cudaMemcpy(hq.data(), q, hq.size(), cudaMemcpyDeviceToHost));
-        const std::vector<float> hs = kt::dev_download(xs, N);
-        size_t bad_q = 0;
-        for (int n = 0; n < N; ++n) {
-            float a = 0;
-            for (int c = 0; c < m.K; ++c) a = std::max(a, std::fabs(kt::bf16_to_f(hx[static_cast<size_t>(n) * m.K + c])));
-            const float sc = a / 127.0f;
-            if (std::memcmp(&sc, &hs[n], 4)) ++bad_q;
-            for (int c = 0; c < m.K; ++c) {
-                const float v = kt::bf16_to_f(hx[static_cast<size_t>(n) * m.K + c]);
-                int qq = sc > 0 ? static_cast<int>(std::nearbyint(v / sc)) : 0;
-                qq = std::max(-127, std::min(127, qq));
-                if (hq[static_cast<size_t>(n) * m.K + c] != qq) ++bad_q;
-            }
-        }
-        // host reference: exact int sums
-        std::vector<int8_t> wq(static_cast<size_t>(m.M) * m.K);
-        for (int r = 0; r < m.M; ++r)
-            for (int c = 0; c < m.K; ++c) wq[static_cast<size_t>(r) * m.K + c] = static_cast<int8_t>(static_cast<int>(m.h8[k8_offset(r, c, m.K)]) - 128);
-        std::vector<float> ref(static_cast<size_t>(N) * m.M);
-        for (int n = 0; n < N; ++n)
-            for (int r = 0; r < m.M; ++r) {
-                const int8_t* a = hq.data() + static_cast<size_t>(n) * m.K;
-                const int8_t* b = wq.data() + static_cast<size_t>(r) * m.K;
-                int acc = 0;
-                for (int c = 0; c < m.K; ++c) acc += a[c] * b[c];
-                ref[static_cast<size_t>(n) * m.M + r] = static_cast<float>(acc) * m.hs[r] * hs[n];
-            }
-        int bad_shapes = 0;
-        for (int shape = 1; shape <= 7; ++shape) {
-            CK(cudaMemset(y, 0xff, static_cast<size_t>(nmax) * m.M * 4));
-            CK(prod8a8_rows(k, q, m.K, xs, y, m.M, N, nullptr, nullptr, false, Prod8RowsLaunch{64, shape}));
-            CK(cudaDeviceSynchronize());
-            const std::vector<float> hy = kt::dev_download(y, static_cast<size_t>(N) * m.M);
-            size_t bad = 0;
-            same_bits(hy.data(), ref.data(), hy.size(), &bad);
-            if (bad) ++bad_shapes, std::printf("  shape %d: %zu values differ\n", shape, bad);
-        }
-        // the 1..32-row loop (decode) and 32-row slices: f32 rows quantized (rounded to bf16 first: the same codes),
-        // several launch shapes, n_live: the same bits as the tiles
-        {
-            std::vector<float> xf(static_cast<size_t>(N) * m.K);
-            for (size_t i = 0; i < xf.size(); ++i) xf[i] = kt::bf16_to_f(hx[i]);
-            float* dxf = kt::dev_upload(xf);
-            int8_t* q2;
-            float* xs2;
-            int* nl;
-            CK(cudaMalloc(&q2, static_cast<size_t>(N) * m.K));
-            CK(cudaMalloc(&xs2, static_cast<size_t>(N) * 4));
-            CK(cudaMalloc(&nl, 4));
-            const int live = 77;
-            CK(cudaMemcpy(nl, &live, 4, cudaMemcpyHostToDevice));
-            CK(prod8a8_quantize(XFmt::f32, dxf, m.K, m.K, q2, m.K, xs2, N, nullptr, nullptr, false));
-            CK(cudaDeviceSynchronize());
-            std::vector<int8_t> hq2(hq.size());
-            CK(cudaMemcpy(hq2.data(), q2, hq2.size(), cudaMemcpyDeviceToHost));
-            if (std::memcmp(hq2.data(), hq.data(), hq.size()) || kt::dev_download(xs2, N) != hs) ++bad_q;
-            int cases = 0;
-            auto cmp = [&](int rows, const char* what) {
-                CK(cudaDeviceSynchronize());
-                const std::vector<float> hy = kt::dev_download(y, static_cast<size_t>(N) * m.M);
-                size_t bad = 0, extra = 0;
-                for (size_t i = 0; i < hy.size(); ++i) {
-                    if (i < static_cast<size_t>(rows) * m.M) bad += std::memcmp(&hy[i], &ref[i], 4) != 0;
-                    else extra += !std::isnan(hy[i]);
-                }
-                ++cases;
-                if (bad || extra) ++bad_shapes, std::printf("  %s, %d rows: %zu differ, %zu written beyond\n", what, rows, bad, extra);
-            };
-            for (int n : {1, 3, 8, 13, 16, 24, 32})
-                for (Prod8Launch L : {Prod8Launch{}, Prod8Launch{1, 2, 2}, Prod8Launch{0, 4, 1}, Prod8Launch{0, 8, 2}}) {
-                    if (L.G && (m.K / 64 / k.chains) % L.G) continue;
-                    CK(cudaMemset(y, 0xff, static_cast<size_t>(nmax) * m.M * 4));
-                    CK(prod8a8(k, q2, m.K, xs2, y, m.M, n, nullptr, nullptr, false, 0, L));
-                    cmp(n, "prod8a8");
-                }
-            CK(cudaMemset(y, 0xff, static_cast<size_t>(nmax) * m.M * 4));
-            CK(prod8a8_rows(k, q2, m.K, xs2, y, m.M, N, nullptr, nullptr, false, Prod8RowsLaunch{128, 0}));
-            cmp(N, "slices");
-            CK(cudaMemset(y, 0xff, static_cast<size_t>(nmax) * m.M * 4));
-            CK(prod8a8_rows(k, q2, m.K, xs2, y, m.M, N, nl, nullptr, true, Prod8RowsLaunch{128, 0}));
-            cmp(live, "slices, n_live");
-            CK(cudaMemset(y, 0xff, static_cast<size_t>(nmax) * m.M * 4));
-            CK(prod8a8_rows(k, q2, m.K, xs2, y, m.M, N, nl, nullptr, true, Prod8RowsLaunch{64, 3}));
-            cmp(live, "tiles, n_live");
-            // behind a row gate: writer -> gated quantization -> gated tiles (the engine's out_proj behind the scan),
-            // PDL graph twice and stream order, all rows and 77 of 100; every gate word zero again
-            {
-                uint16_t* dst;
-                unsigned* words;
-                CK(cudaMalloc(&dst, static_cast<size_t>(N) * m.K * 2));
-                CK(cudaMalloc(&words, 64 * 4));
-                CK(cudaMemset(words, 0, 64 * 4));
-                const RowGate gin{words, 32, words + 32}, gout{words + 40, 16, words + 56};
-                for (int shape : {1, 3})
-                    for (int lv : {N, live})
-                        for (int rep = 0; rep < 3; ++rep) {
-                            const bool pdl = rep < 2;
-                            CK(cudaMemcpy(nl, &lv, 4, cudaMemcpyHostToDevice));
-                            size_t bad = 0;
-                            const bool ok = kt::gate_case(x, dst, m.K, m.M, N, lv, y, ref.data(), words, pdl,
-                                                          [&](cudaStream_t s, bool p) {
-                                                              CK(prod8a8_quantize_gated(dst, m.K, m.K, q2, m.K, xs2, N, nl,
-                                                                                        gin, gout, s, p));
-                                                              CK(prod8a8_rows(k, q2, m.K, xs2, y, m.M, N, nl, s, p,
-                                                                              Prod8RowsLaunch{64, shape}, &gout));
-                                                          },
-                                                          &bad);
-                            std::vector<unsigned> wv(64);
-                            CK(cudaMemcpy(wv.data(), words, 64 * 4, cudaMemcpyDeviceToHost));
-                            for (unsigned w : wv) bad += w != 0;
-                            ++cases;
-                            if (!ok || bad) {
-                                ++bad_shapes;
-                                std::printf("  gated: shape %d, %d live, %s: %zu values or words differ\n", shape, lv,
-                                            pdl ? "PDL graph" : "stream order", bad);
-                                CK(cudaMemset(words, 0, 64 * 4));
-                            }
-                        }
-                CK(cudaFree(dst));
-                CK(cudaFree(words));
-            }
-            std::printf("CHECK %-48s W8A8 1..32-row loop, slices, n_live: %d cases == tiles\n", m.name.c_str(), cases);
-            CK(cudaFree(dxf));
-            CK(cudaFree(q2));
-            CK(cudaFree(xs2));
-            CK(cudaFree(nl));
-        }
-        // error of W8A8 against the BF16 product (relative to the row's rms of the exact result)
-        double e2 = 0, r2 = 0;
-        for (int n = 0; n < 8; ++n)
-            for (int r = 0; r < m.M; ++r) {
-                double d = 0;
-                for (int c = 0; c < m.K; ++c)
-                    d += static_cast<double>(kt::bf16_to_f(m.w[static_cast<size_t>(r) * m.K + c])) * kt::bf16_to_f(hx[static_cast<size_t>(n) * m.K + c]);
-                const double e = ref[static_cast<size_t>(n) * m.M + r] - d;
-                e2 += e * e, r2 += d * d;
-            }
-        std::printf("CHECK %-48s W8A8: quantization %zu differ, 7 tile shapes x 100 rows == host int sums: %s; "
-                    "rel. rms error vs BF16 %.2f %%\n", m.name.c_str(), bad_q, bad_q || bad_shapes ? "FAIL" : "ok",
-                    100 * std::sqrt(e2 / r2));
-        if (bad_q || bad_shapes) ++g_fail;
-    }
-    if (check_only) {
-        CK(cudaFree(x));
-    CK(cudaFree(q));
-    CK(cudaFree(xs));
-    CK(cudaFree(y));
-        return;
-    }
-    for (int N : ns) {
-        const double fl = 2.0 * m.M * m.K * N;
-        auto tf = [&](const std::function<void(cudaStream_t)>& f) {
-            constexpr int P = 4;
-            const kt::Timing t = kt::time_graph([&](cudaStream_t s) {
-                for (int i = 0; i < P; ++i) f(s);
-            });
-            return fl * P / (t.median_ms * 1e-3) / 1e12;
-        };
-        std::vector<std::pair<std::string, std::function<void(cudaStream_t)>>> v;
-        v.push_back({"K8 tiles", [&](cudaStream_t s) { CK(prod8_rows(k, x, m.K, y, m.M, N, nullptr, s, true, nullptr, {})); }});
-        v.push_back({"quant+A8", [&](cudaStream_t s) {
-                         CK(prod8a8_quantize(XFmt::x16, x, m.K, m.K, q, m.K, xs, N, nullptr, s, true));
-                         CK(prod8a8_rows(k, q, m.K, xs, y, m.M, N, nullptr, s, true));
-                     }});
-        v.push_back({"quant", [&](cudaStream_t s) { CK(prod8a8_quantize(XFmt::x16, x, m.K, m.K, q, m.K, xs, N, nullptr, s, true)); }});
-        for (int shape = 1; shape <= 7; ++shape)
-            v.push_back({"A8 s" + std::to_string(shape),
-                         [&, shape](cudaStream_t s) { CK(prod8a8_rows(k, q, m.K, xs, y, m.M, N, nullptr, s, true, Prod8RowsLaunch{64, shape})); }});
-        constexpr int R = 5;
-        std::vector<std::vector<double>> r(v.size());
-        for (int it = 0; it < R; ++it)
-            for (size_t i = 0; i < v.size(); ++i) r[i].push_back(tf(v[i].second));
-        std::printf("A8 %-44s N=%d TFLOPS-equiv (median of %d):", m.name.c_str(), N, R);
-        for (size_t i = 0; i < v.size(); ++i) {
-            std::sort(r[i].begin(), r[i].end());
-            const double t = r[i][R / 2];
-            if (v[i].first == "quant") std::printf(" | quant %.1f us", fl / t / 1e6);
-            else std::printf(" | %s %.1f", v[i].first.c_str(), t);
-        }
-        std::printf("\n");
-        std::fflush(stdout);
-    }
-    CK(cudaFree(x));
-    CK(cudaFree(q));
-    CK(cudaFree(xs));
-    CK(cudaFree(y));
-}
-
 // W8A8 groups (prod8g_*): the quantization against the host (every code in group order and every group scale), every
 // tile shape, the 1..32-row loop (launch shapes, f32 rows), slices, n_live and the gated path against a host
 // recomputation of the defined arithmetic (per chain: groups ascending, acc += float(s_G) p_G; the pairwise tree; the
-// row scale), bit for bit; then the speed against the row form (D1) and the K8 tiles.
+// row scale), bit for bit; then the speed against the K8 tiles.
 float pow2_at_least_h(float v) {
     int ex;
     const float f = std::frexp(v, &ex);
@@ -601,12 +391,10 @@ void a8g(Mat& m, const std::vector<int>& ns, bool check_only) {
     for (int c = 64; c < 96; ++c) hx[static_cast<size_t>(7) * m.K + c] = kt::f_to_bf16(1e-30f * (c - 80));   // tiny
     for (int c = 96; c < 128; ++c) hx[static_cast<size_t>(8) * m.K + c] = kt::f_to_bf16(1e-37f * (c - 110));   // subnormal p
     uint16_t* x = kt::dev_upload(hx);
-    int8_t *q, *q1;
-    float *xs, *xs1, *y;
+    int8_t* q;
+    float *xs, *y;
     CK(cudaMalloc(&q, static_cast<size_t>(nmax) * m.K));
-    CK(cudaMalloc(&q1, static_cast<size_t>(nmax) * m.K));
     CK(cudaMalloc(&xs, static_cast<size_t>(nmax) * kg * 4));
-    CK(cudaMalloc(&xs1, static_cast<size_t>(nmax) * 4));
     CK(cudaMalloc(&y, static_cast<size_t>(nmax) * m.M * 4));
     const K8Matrix k = m.k8();
     {
@@ -689,7 +477,7 @@ void a8g(Mat& m, const std::vector<int>& ns, bool check_only) {
             CK(cudaMemcpy(hq2.data(), q2, hq2.size(), cudaMemcpyDeviceToHost));
             if (std::memcmp(hq2.data(), hq.data(), hq.size()) || kt::dev_download(xs2, static_cast<size_t>(N) * kg) != hs) ++bad_q;
             // decode windows (<= 64 rows) take a warp per 256-value step (k8.cu quant_g32s_kernel): the same codes and
-            // scales as the row form above, bf16 and f32 rows, with and without n_live (rows past it stay untouched)
+            // scales as the warp per row above, bf16 and f32 rows, with and without n_live (rows past it stay untouched)
             for (int n : {1, 5, 8, 17, 32, 64})
                 for (int f32 = 0; f32 < 2; ++f32)
                     for (int lv : {n, (n + 1) / 2}) {
@@ -806,11 +594,6 @@ void a8g(Mat& m, const std::vector<int>& ns, bool check_only) {
             };
             std::vector<std::pair<std::string, std::function<void(cudaStream_t)>>> v;
             v.push_back({"K8 tiles", [&](cudaStream_t s) { CK(prod8_rows(k, x, m.K, y, m.M, N, nullptr, s, true, nullptr, {})); }});
-            v.push_back({"row q+A8", [&](cudaStream_t s) {
-                             CK(prod8a8_quantize(XFmt::x16, x, m.K, m.K, q1, m.K, xs1, N, nullptr, s, true));
-                             CK(prod8a8_rows(k, q1, m.K, xs1, y, m.M, N, nullptr, s, true));
-                         }});
-            v.push_back({"row A8", [&](cudaStream_t s) { CK(prod8a8_rows(k, q1, m.K, xs1, y, m.M, N, nullptr, s, true)); }});
             v.push_back({"grp q+A8", [&](cudaStream_t s) {
                              CK(prod8g_quantize(XFmt::x16, x, m.K, m.K, q, m.K, xs, N, nullptr, s, true));
                              CK(prod8g_rows(k, q, m.K, xs, y, m.M, N, nullptr, s, true));
@@ -835,9 +618,7 @@ void a8g(Mat& m, const std::vector<int>& ns, bool check_only) {
         }
     CK(cudaFree(x));
     CK(cudaFree(q));
-    CK(cudaFree(q1));
     CK(cudaFree(xs));
-    CK(cudaFree(xs1));
     CK(cudaFree(y));
 }
 
@@ -1071,12 +852,6 @@ int main(int argc, char** argv) {
         for (Mat& m : mats) sweep(m);
     if (mode == "occ")
         for (Mat& m : mats) occ(m, argc > 2 ? std::atoi(argv[2]) : 5);
-    if (mode == "a8" || mode == "a8check" || mode == "a81") {   // W8A8: a8 [N ..]; a8check: checks only; a81: first matrix
-        std::vector<int> ns;
-        for (int i = 2; i < argc; ++i) ns.push_back(std::atoi(argv[i]));
-        if (ns.empty()) ns = {4096, 8192};
-        for (size_t i = 0; i < (mode == "a81" ? 1 : mats.size()); ++i) a8(mats[i], ns, mode == "a8check");
-    }
     if (mode == "a8g" || mode == "a8gcheck" || mode == "a8g1") {   // W8A8 groups: a8g [N ..]; a8gcheck; a8g1: first matrix
         std::vector<int> ns;
         for (int i = 2; i < argc; ++i) ns.push_back(std::atoi(argv[i]));

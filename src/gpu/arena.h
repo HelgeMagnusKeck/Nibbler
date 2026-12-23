@@ -70,8 +70,14 @@ public:
     // Allocates the device block (`device_capacity` bytes, one cudaMalloc) before anything else the caller
     // allocates, and writes it once (cudaMemset) so that Windows commits every page now: the counters then show
     // where all of it lives. Fails if the share has not enough room left for it (adapter counters).
-    static Result<std::unique_ptr<Arena>> create(size_t device_capacity);
+    // `commit_later` (the engine, lever 38): create() returns while the GPU still writes the block (1.08 s for
+    // 44 GiB, lab/startup), so the host can pin its mapped memory meanwhile; settle() waits for the write, and
+    // nothing may touch the block on the GPU before it (the loader settles before its first conversion kernel).
+    static Result<std::unique_ptr<Arena>> create(size_t device_capacity, bool commit_later = false);
     ~Arena();
+    // Waits for create()'s write of the block if it is still running (commit_later); else nothing. Returns the
+    // seconds it waited.
+    Result<double> settle();
     Arena(const Arena&) = delete;
     Arena& operator=(const Arena&) = delete;
 
@@ -104,6 +110,7 @@ private:
     void* base_ = nullptr;
     size_t capacity_ = 0;
     size_t used_ = 0;
+    cudaEvent_t committed_ = nullptr;   // commit_later: recorded after the block's memset, until settle()
     MemoryCounters before_;
 #ifndef _WIN32
     uint64_t pool_used_before_ = 0;   // of the memory the GPU allocates from, all programs, before the block

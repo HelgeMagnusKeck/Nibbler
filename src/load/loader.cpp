@@ -93,6 +93,7 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
     } else {
         st.pin_how += ", beside the reads";
         helper = std::jthread([&] {
+            gpu::unpin_helper_thread();   // not on the launch thread's one core (gpu.h)
             const auto a = Clock::now();
             pin_result = pin_all();
             st.mapped_alloc_s = seconds(a, Clock::now());
@@ -205,6 +206,11 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
 
     const auto io_start = Clock::now();
     FP4_TRY(issue());
+    // The block's first write (Arena::create with commit_later) ends before the first conversion writes into it; it
+    // ran on the GPU while the mapped regions were pinned (lever 38). The first reads are already under way.
+    auto settled = arena.settle();
+    if (!settled) return std::unexpected(settled.error());
+    if (*settled > 0) mark("block written");
     std::vector<ReadQueue::Done> completions(buffers);
     auto io_end = io_start;
     while (done < n) {

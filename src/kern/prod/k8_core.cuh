@@ -84,11 +84,9 @@ struct Unit {
 //   const uint8_t* tile(int item) const     the tile's codes (K / 64 steps of 1,024 bytes)
 //   const XT* xrow(int item, int col) const
 //   void store(int item, int col, int r, float v_r, float v_r8) const   raw f32 sums (the scale is the policy's)
-// XT = int8_t: W8A8 (k8.h prod8a8): int8 activation rows, mma m16n8k32 s8 on the codes flipped to two's complement,
-// int32 sums (the chains meet as exact integer sums), store(item, col, r, int, int): the tile form's bits.
 // W8A8 groups (policy with kG32, k8.h prod8g): XT = int8_t rows in group order (k8.h), const float* xscale(item, col)
 // the row's group scales (or nullptr), f32 accumulation per chain (mma_s8g, groups ascending) and K0's tree, as the
-// kI8G tiles; store(item, col, r, float, float).
+// kI8G tiles. (The row form, int32 sums of int8 rows with one scale per row, was removed 2026-12-22.)
 template <int NT, int G, class XT, int RB = kMaxWarps, class P>
 __device__ __forceinline__ void run(P& pol, const int K, const int C, float* smem, int vblock = -1,
                                     int vgrid = -1) {
@@ -96,9 +94,7 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
         if constexpr (requires { P::kG32; }) return P::kG32;
         else return false;
     }();
-    constexpr bool A8 = std::is_same_v<XT, int8_t> && !G32;   // int32 sums
-    static_assert(!G32 || std::is_same_v<XT, int8_t>);
-    using Acc = std::conditional_t<A8, int, float>;
+    static_assert(G32 == std::is_same_v<XT, int8_t>, "int8 rows: the group form (kG32) only");
     static_assert(NT >= 1 && NT * 8 <= kMaxRows);
     static_assert(G == 2 || G == 4 || G == 8);
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -129,11 +125,11 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
         }
     };
 
-    Acc d[NT][4];
+    float d[NT][4];
 #pragma unroll
     for (int n = 0; n < NT; ++n)
 #pragma unroll
-        for (int i = 0; i < 4; ++i) d[n][i] = Acc(0);
+        for (int i = 0; i < 4; ++i) d[n][i] = 0.f;
     const XT* xp[NT];
     const float* sp[G32 ? NT : 1][2];   // G32: the group scales of columns 8 nt + 2 t, + 1
     int ncol = 0;
@@ -173,29 +169,6 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
                     mma_s8g(d[nt], A0, B0, sa.x, sb.x);
                     mma_s8g(d[nt], A1, B1, sa.y, sb.y);
                 }
-            } else if constexpr (A8) {
-                // as tile_core's kI8A8: k32 step i takes words 2 i, 2 i + 1 of the lane's 16 values on both sides
-                constexpr uint32_t kX = 0x80808080u;
-                const uint4 ga = u.w[2 * jj], gb = u.w[2 * jj + 1];
-                const uint32_t wa[4] = {ga.x ^ kX, ga.y ^ kX, ga.z ^ kX, ga.w ^ kX};
-                const uint32_t wb[4] = {gb.x ^ kX, gb.y ^ kX, gb.z ^ kX, gb.w ^ kX};
-#pragma unroll
-                for (int nt = 0; nt < NT; ++nt) {
-                    if (nt > 0 && 8 * nt >= ncol) break;
-                    uint4 xv = make_uint4(0, 0, 0, 0);
-                    if (xp[nt]) xv = *reinterpret_cast<const uint4*>(xp[nt] + k0 + 16 * t);
-                    const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
-#pragma unroll
-                    for (int i = 0; i < 2; ++i) {
-                        const uint32_t A[4] = {wa[2 * i], wb[2 * i], wa[2 * i + 1], wb[2 * i + 1]};
-                        const uint32_t B[2] = {xw[2 * i], xw[2 * i + 1]};
-                        asm volatile(
-                            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-                            "{%0,%1,%2,%3};"
-                            : "+r"(d[nt][0]), "+r"(d[nt][1]), "+r"(d[nt][2]), "+r"(d[nt][3])
-                            : "r"(A[0]), "r"(A[1]), "r"(A[2]), "r"(A[3]), "r"(B[0]), "r"(B[1]));
-                    }
-                }
             } else {
                 // lane (g, t) holds K 16t..16t+15 of the step for rows g and g+8; mma i takes K 16t+4i..16t+4i+3 (K0)
                 uint32_t wa[8], wb[8];
@@ -233,20 +206,15 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    if constexpr (A8) pb[(chain * E + nt * 4 + i) * 32 + lane] = __int_as_float(d[nt][i]);
-                    else pb[(chain * E + nt * 4 + i) * 32 + lane] = d[nt][i];
-                }
+                for (int i = 0; i < 4; ++i) pb[(chain * E + nt * 4 + i) * 32 + lane] = d[nt][i];
             prodcore::group_bar<RB>(gi, C * 32);
             for (int q = chain; q < 2 * NT; q += C) {
                 const int e0 = (q >> 1) * 4 + (q & 1);
-                Acc a[kMaxChains], b[kMaxChains];
+                float a[kMaxChains], b[kMaxChains];
 #pragma unroll
                 for (int c = 0; c < kMaxChains; ++c) {
-                    const float fa = c < C ? pb[(c * E + e0) * 32 + lane] : 0.f;
-                    const float fb = c < C ? pb[(c * E + e0 + 2) * 32 + lane] : 0.f;
-                    if constexpr (A8) a[c] = __float_as_int(fa), b[c] = __float_as_int(fb);
-                    else a[c] = fa, b[c] = fb;
+                    a[c] = c < C ? pb[(c * E + e0) * 32 + lane] : 0.f;
+                    b[c] = c < C ? pb[(c * E + e0 + 2) * 32 + lane] : 0.f;
                 }
 #pragma unroll
                 for (int s = 1; s < kMaxChains; s *= 2)
@@ -262,7 +230,7 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
 #pragma unroll
         for (int n = 0; n < NT; ++n)
 #pragma unroll
-            for (int i = 0; i < 4; ++i) d[n][i] = Acc(0);
+            for (int i = 0; i < 4; ++i) d[n][i] = 0.f;
     };
 
     Unit<G> A, B;
