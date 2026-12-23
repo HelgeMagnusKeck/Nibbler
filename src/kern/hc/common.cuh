@@ -213,6 +213,61 @@ __device__ __forceinline__ Octet octet(const float (&x)[8], const uint16_t* norm
     return o;
 }
 
+// The octet's weights loaded once per kernel (before the PDL wait) instead of once per row (the window kernel's phase
+// 0) or after the row's values (chunk.cu's prep_s): the raw injection words (BF16: 8 values per stream; E4: 8 codes
+// and the exponent byte), decoded per row exactly as inject8.
+template <bool E4>
+__device__ __forceinline__ void inject_load(const uint16_t* inject, int fi, uint4 (&r)[4]) {
+    if constexpr (E4) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(inject);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const uint2 cv = __ldg(reinterpret_cast<const uint2*>(p + (size_t)c * kWidth + fi));
+            r[c] = make_uint4(cv.x, cv.y, __ldg(p + kE4Inj + ((size_t)c * kWidth + fi) / 32), 0);
+        }
+    } else {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) r[c] = __ldg(reinterpret_cast<const uint4*>(inject + (size_t)c * kWidth + fi));
+    }
+}
+// octet() on preloaded weights: the same operations in the same order.
+template <bool E4>
+__device__ __forceinline__ Octet octet_pre(const float (&x)[8], const uint4& gv, const uint4 (&ir)[4], bool inject) {
+    Octet o;
+    const uint32_t gw[4] = {gv.x, gv.y, gv.z, gv.w};
+#pragma unroll
+    for (int i = 0; i < 8; i += 2)
+        o.xg[i >> 1] = pack_x<E4>(__fmul_rn(x[i], gain(gw[i >> 1] & 0xFFFFu)), __fmul_rn(x[i + 1], gain(gw[i >> 1] >> 16)));
+    o.ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o.ss = __fmaf_rn(x[i], x[i], o.ss);
+#pragma unroll
+    for (int c = 0; c < 4; ++c) o.u[c] = 0.f;
+    if (inject) {
+        float w[4][8];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if constexpr (E4) {
+                const uint32_t sc = e4_scale2(ir[c].z);
+                const uint32_t h[4] = {e4_pair(ir[c].x, sc), e4_pair(ir[c].x >> 16, sc), e4_pair(ir[c].y, sc), e4_pair(ir[c].y >> 16, sc)};
+#pragma unroll
+                for (int i = 0; i < 8; ++i) w[c][i] = (i & 1) ? x_hi<true>(h[i >> 1]) : x_lo<true>(h[i >> 1]);
+            } else {
+                const uint32_t h[4] = {ir[c].x, ir[c].y, ir[c].z, ir[c].w};
+#pragma unroll
+                for (int i = 0; i < 8; ++i) w[c][i] = (i & 1) ? bf_hi(h[i >> 1]) : bf_lo(h[i >> 1]);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float xgv = (i & 1) ? x_hi<E4>(o.xg[i >> 1]) : x_lo<E4>(o.xg[i >> 1]);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) o.u[c] = __fmaf_rn(w[c][i], xgv, o.u[c]);
+        }
+    }
+    return o;
+}
+
 // rsqrt(mean square + eps) of one stream from its 12 slice partials, summed in slice order.
 __device__ __forceinline__ float stream_scale(const float (&p)[kStreamCtas]) {
     float sum = p[0];

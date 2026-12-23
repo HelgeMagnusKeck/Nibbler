@@ -669,9 +669,6 @@ bool Encoder::Impl::read_request(const Value& req, Prompt& out, std::string* err
         }
         i = j;
     }
-    if (opt.late_system_as_user)
-        for (size_t i = 0; i < msgs.size(); ++i)
-            if (msgs[i].role == Role::system && msgs[i].source > 0) msgs[i].role = Role::user;
     if (!out.preserve_thinking) {
         // thinking survives only on and after the last user turn; without a user turn all of it stays
         ptrdiff_t last_user = -1;

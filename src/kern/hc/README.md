@@ -376,6 +376,82 @@ Tried and not kept (same bits in each; plain graph, no prefetch rows unless note
   and lo inside down were measured slower before (above). The sub-chunk's DRAM floor is about 20 MB (~75 us); the
   four kernels now take ~127 us.
 
+## Chain quarters at up to 64 rows (2026-12-23, docs/LEVERS.md 20e, branch pr-l20e)
+
+The engine's many-row decode windows (33-64 rows in the 64-row graph) read the hyper-connections on this path, and
+down's grid there is 2 x 6 x 1 = 12 CTAs: each CTA does the work of a full 256-row sub-chunk's CTA (22 chunks of its
+segment and parity over 64 columns), ~19 us of the read's ~45 (ktrace, plain graph, 40 rows: prep 8.3, down 18.9, lo
+1.6, up 16.7 us), against 35 us for the whole 32-row window kernel. The window kernel run twice would cost ~60 us,
+widened to 64 rows a rewrite of the most tuned kernel here (acc and staging sized for 32 rows at 512 threads).
+
+Instead down splits each chain parity once more: the tree over a parity's 8 chains is ((cH + cH+8) + (cH+4 + cH+12))
++ (the same for H + 2), so 4 chain groups H = 0..3 (walk step i takes chain H + 4 bitrev2(i), two merge levels) give
+the quarters Q0..Q3, and lo adds (Q0 + Q2) + (Q1 + Q3), the tree's last two adds in their order: the same bits
+(`down_kernel<E4, false, QC>`, `lo_kernel<E4, true>`). The 24 z slots (segment, piece, quarter) of 128 rows fill the
+12 slots' room, so the workspace is unchanged. `read_chunk` takes them for sub-chunks of at most 64 rows, over 64
+columns: 2 x 12 x 1 = 24 CTAs; `NIBBLER_HC_DNQ=0` (tests) keeps the parity tiles.
+
+`kern_hc_tests chunkspeed e4m3 rows=N`, us per read with PDL, parity -> quarters over 64 / 32 columns (one session):
+
+| rows | parity | 64 columns (24 CTAs) | 32 columns (48 CTAs) |
+|---|---|---|---|
+| 40 | 48.8-50.1 | 43.1-43.4 | 39.8-42.0 |
+| 64 | 48.3-48.9 | 44.0-44.5 | 40.1-42.0 |
+| 96 / 128 | 57.3 / 64.7 | - / 65.7 | 52.9-54.0 / 68.4-68.7 |
+
+32 columns win alone but lose in the engine's round: the 48 down CTAs (120 registers each) keep the up kernel's CTAs
+off the SMs until down ends, so up loads its W_up registers inside lo's time (lo 2.0 -> 5.8 us per read); with 12 or
+24 down CTAs up's CTAs launch beside them and load during down. ktrace, B A A B in one lock, hc kernels per round:
+64 columns 3,839-3,864 against 32 columns 4,014-4,026 us at 8 x 5 rows, equal at 32 x 2 (64 rows). Above 64 rows the
+quarters did not gain (128 rows: +1 to +3 us), so 65+ rows keep the parity tiles. In the round the hc reads at 33-64
+rows went 4.2-4.8 -> 4.0-4.3 ms (src/engine README "Dense products and hc reads at 33-64 rows"); the window kernel's
+2.9 ms at 32 rows is still ~1 ms below: up (~15 us after lo, two 32-row tiles per CTA in series) and prep (~13 us)
+are what is left (the next section).
+
+Tests: `kern_hc_tests` (BF16 and `e4m3`): 40 shuffled rows in a 64-row chunk and 21 in a 32-row chunk equal the
+window kernel bit for bit, as do the 320-row chunk (its last sub-chunk of 64 rows takes the quarters) and the
+nrows = 0 case.
+
+## prep and up at up to 64 rows (2026-12-23, docs/LEVERS.md 20h, branch pr-l20h)
+
+What the quarters left. In the round, between two reads, the block streams its weights through L2, so prep finds
+the row's R in DRAM, and its 8 warps waited for it slice after slice, six times per row; up ran both 32-row tiles of a
+CTA in full, also the second one at 40 rows, which holds 8 live rows.
+
+- `prep_s_kernel` (f32 streams, sub-chunks of at most 64 rows): 16 warps, 3 slices each. Before the PDL wait it
+  prefetches the row's R into L2 (`cp.async.bulk.prefetch.L2`, 1 KB per lane of two warps; the CTAs of rows 0..47
+  also take row + 48, whose CTA starts only when one of the first ends: 116 registers x 512 threads is one CTA per SM)
+  and loads the slices' norm gains and injection words (`inject_load`, now in common.cuh with `octet_pre`); after the
+  wait each warp issues its 3 slices' loads before it computes. The prefetch reads R and nrows before the wait, which
+  is safe only as a hint: the loads after the wait are what counts. Every slice takes the same operations (octet_pre is
+  octet), the partials land in the same psq / upart slots, the tail is prep's: the same bits.
+- `up_kernel<E4, false, 0, false, true>` (S): a tile stages, folds, multiplies and mixes only its n8 tiles with live
+  rows. The skipped columns were dropped before; the others see the same operations.
+
+`read_chunk` takes both for a read of at most 64 rows without R16; `NIBBLER_HC_SMALL=0` (tests only) keeps prep and
+up. Tried and dropped: the gains and injection words through an L1 prefetch instead of registers (62 registers, two
+CTAs per SM: 64 rows -150 us per round, but 40 rows +250; the 64-row graph serves both, so registers won), and both up
+tiles' loads issued at once (no gain).
+
+`kern_hc_tests chunkspeed e4m3 rows=N`, us per read with PDL (plain graph in brackets), before -> after: 40 rows
+42.2-42.6 -> 28.4-29.0 (39.3 -> 32.0); 64 rows 42.7-43.7 -> 39.0-40.1 (38.6 -> 40.7-41.7: two waves of prep_s CTAs
+without the PDL overlap).
+
+In the round (ktrace of `batch_probe serve rounds 5 slots=8,32 w=2,4,5`, the served checkpoint and defaults, old and
+new B A A B in one lock, the hc kernels' exclusive time per round, medians):
+
+| rows | hc before | hc after | prep | up | lo |
+|---|---|---|---|---|---|
+| 40 (8 x 5) | 3,984-4,062 us | 2,716-2,777 us | 1,142-1,196 -> 429-455 | 1,365-1,381 -> 936-954 | 337-344 -> 180-189 |
+| 64 (32 x 2) | 4,118-4,312 us | 3,515-3,726 us | 1,568-1,664 -> 772-949 | 1,050-1,074 -> 1,169-1,216 | ~ |
+
+At 40 rows a read now costs ~31.5 us (prep_s 4.7, down 12.6, lo 2.1, up 12.1), below the 32-row window kernel (~36
+us); at 64 rows ~45-47 us (up gains nothing there: both tiles are live, and the faster prep moves part of up's W_up
+load wait into up). 32-row (window) and 128-row reads are unchanged.
+
+Tests: `kern_hc_tests quick` (BF16, 49 checks) and `quick e4m3` (45 checks): the chain quarters' 40-row and 21-row
+chunks, the 320-row chunk and nrows = 0 bit for bit against the window kernel, on the new forms.
+
 ## Correctness (tests/kern/hc, `kern_hc_tests`)
 
 Real weights of layers 0, 5 and the final mixer, embedding rows from the checkpoint; fixture `gen_hc.py`
@@ -582,9 +658,9 @@ Tools (kept):
   the environment variable `CUDAFLAGS=-DHC_CHUNK_TIMER`): thread 0 of every CTA adds its `%globaltimer` time per
   phase to a table in the chunk workspace; `HC_CTIME=1 kern_hc_tests chunkspeed e4m3 r16 rows=8192 plain` prints it
   (`CTIME` lines).
-- `kern_hc_tests chunkspeed e4m3 r16 rows=N [plain] hc2=A ab=B`: the reads with `Read::hc2 = A` and `= B` timed in
-  turn in one process (A B B A, four rounds, median and best ratio). The GPU's clock moves by 30 % with heat while
-  other jobs run, so separate runs do not compare.
+- `kern_hc_tests chunkspeed e4m3 r16 rows=N [plain] hc2=A ab=B`: the reads with `Read::hc2 = A` and `= B` (0, 1 or
+  3 today) timed in turn in one process (A B B A, four rounds, median and best ratio). The GPU's clock moves by 30 %
+  with heat while other jobs run, so separate runs do not compare.
 - `lab/l2req`: what a request for L2-resident data costs one SM (README there).
 
 The budget of the R16 path (E4M3 weights, per 256-row sub-chunk, us of thread 0 per CTA, cool GPU, plain graph;
@@ -607,14 +683,17 @@ in L2 cost the same per row as 8,192, so the path is not bound by DRAM any more)
 - The largest phase of the read was element-wise: up's epilogue, 16 exact sigmoids per thread and tile (expf with
   range reduction and an IEEE division with a slow-path branch each).
 
-`Read::hc2` (read_chunk with R16 only; 0: the R16 path, the same bits as before):
+`Read::hc2` (read_chunk with R16 only; 0: the R16 path, the same bits as before; today's levels are 0, 1 and 3,
+level 2 below is history):
 
 - Level 1: prep folds and stores R' (the bits of fold16, as before); up (`up_kernel<E4, true, 1>`) stages R', does
   not fold and stores no streams, and its gates are `sigmoid_fast` (common.cuh: the hardware's `ex2.approx` and
   `rcp.approx`, two instructions instead of about 22 and a branch). up: 46 -> 25.5 us per CTA (epilogue 18.9 -> 4.5,
   fold 5.9 -> 0.1, load issue 7.0 -> 5.3, output stores 0.9 -> 2.4). The read: x 0.81-0.85 (PDL 0.84, plain 0.81).
-- Level 2 (what the engine's option ran until level 3, below): also `prep2_kernel`, 48 CTAs of 256 threads, one thread per
-  8 d of all four streams. A thread keeps its gains and injection weights in registers (220 registers, loaded before
+  Only kern_hc_tests runs level 1 today: the engine's `prompt_hc2 = 1` means `kHc2Level`.
+- Level 2 (what the engine's option ran until level 3, below; removed 2026-12-22, level 3 gives its bits from faster
+  kernels): also `prep2_kernel`, 48 CTAs of 256 threads, one thread per 8 d of all four streams. A thread keeps its
+  gains and injection weights in registers (220 registers, loaded before
   the PDL wait), y is read once per row and not once per stream, CTA b takes rows b, b + 48, .. and loads the next
   row while it computes this one. Sum of squares and injection: per thread, the warp's tree, the 8 warps in order
   (other orders than prep's slices). The read against level 1: PDL x 0.86, plain x 0.90-0.95; against the R16 path:
@@ -649,8 +728,9 @@ lever 28 (next section).
 
 ## Tensor copies in the chunk path: hc2 level 3 (lever 28, 2026-12-21, branch pr-lv28; measured: hc reads x 0.93-0.95, prompt reads +2.4-3.4 % at 8K, +1.7-2.2 % at 32K)
 
-`Read::hc2 = 3` (`kHc2Level` now, what `prompt_hc2` runs; `NIBBLER_PROMPT_HC2=2` still picks the level-2 kernels)
-gives level 2's bits from three changed kernels:
+`Read::hc2 = 3` (`kHc2Level` now, what `prompt_hc2` runs) gives level 2's bits from three changed kernels. Level 2
+stayed selectable (`NIBBLER_PROMPT_HC2=2`, `--hc2-level 2`) until 2026-12-22; then its kernel form (prep2 V 0) and
+launch branch were removed, and `read_chunk` refuses `hc2 = 2`.
 
 - **prep2, V 1.** Level 2 gave each warp its row's four injection weights through lane 0 and `__shfl_sync`. The
   shuffle waits for lane 0's load, and with it for the whole row's loads issued before it, so the next row's loads did
@@ -678,7 +758,11 @@ cuda.h's 128 under GCC) as the first parameter. compute-sanitizer does not run o
 showed the offset.
 
 Tests: `kern_hc_tests quick e4m3` 49 checks and `quick` (BF16) 53, 0 failed. New check per case: every output bit of
-hc2=3 (R', mixed, the bf16 and f16 rows, w) equals hc2=2's. The chunk-order and R16 checks run at level 3 too. The
+hc2=3 (R', mixed, the bf16 and f16 rows, w) equals hc2=2's (removed with level 2 on 2026-12-22: level 3 now meets
+level 2's own checks directly, against the R16 read: 640 rows in one chunk equal the same rows shuffled in 128-row
+chunks of 80 and in 64-row chunks of 7 bit for bit, R' equals the R16 read's, the 16-bit rows are the RN rounding of
+the f32 rows, mixed within 1e-3 of the row RMS and w within 1e-5 of the R16 read). The chunk-order and R16 checks
+run at level 3 too. The
 Linux build (`build.sh`, CUDA 13.0, GCC 14) passes `kern_hc_tests quick e4m3` with 49 checks in WSL (the tensor copies
 there go without the L2 hint, `FP4_HC_CP_ASYNC_HINT`). With the serving stage set, prompt_r16 and level 3:
 `forward_tests prompt identity short` 51 passed (prompt_gdnc off), `cache k8` 59 passed (prompt_gdnc on). Decode does

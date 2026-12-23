@@ -16,7 +16,7 @@ Tests: `tests/chat` (target `chat_tests`). Build: `build.cmd chat src/json+src/t
 
 | What | Meaning |
 |---|---|
-| `Encoder(tok, EncoderOptions)` | One per server; thread-safe. Precomputes the ids of the fixed parts of the format. Options: `default_effort` (high), `late_system_as_user` (false), `cache_bytes` (256 MB), `cache_min_bytes` (256). |
+| `Encoder(tok, EncoderOptions)` | One per server; thread-safe. Precomputes the ids of the fixed parts of the format. Options: `default_effort` (high), `cache_bytes` (256 MB), `cache_min_bytes` (256). |
 | `encode(request, prompt, &error, EncodeOptions)` | `request` is the root object of the body. Fills `prompt`; `false` with one sentence for an HTTP 400 in `error`. `EncodeOptions`: `want_text` (also fill `Prompt::text`), `add_generation_prompt` (true). |
 | `Prompt` | `ids`; `turns` (message index or `kServerTurn` / `kGenerationPrompt`, role, `token_begin`/`token_end`); `segments` (token and byte range, `special`); `media` (image/video parts: message, part, index of the pad token, the part as sent); `tools` (`ToolSpec`: name and function object, views into the request); `text`; `effort`, `thinking()`; `preserve_thinking`; `tool_choice`, `forced_tool`; `cached_bytes`. Reuse one `Prompt` per connection: its scratch makes later encodes allocation-free. |
 | `Encoder::forced_opening(name)` | For `tool_choice` required (one tool) or named: `"<tool_call>\n<function=NAME>\n"`, which the server feeds to the model and to the parser (`encode_with_special`). An empty name gives `"<tool_call>\n<function="`. Required among several tools (`forced_tool` empty) opens with `"<tool_call>\n<function"` and the model writes the name, held to the offered names by `CallNames` (below). |
@@ -41,10 +41,10 @@ Tests: `tests/chat` (target `chat_tests`). Build: `build.cmd chat src/json+src/t
 
 | What | Meaning |
 |---|---|
-| `Parser(tok)`, `reset(thinking, tools)` | One per generation, reused. `thinking`: the prompt ends in an open `<think>` (`Prompt::thinking()`). `tools`: `Prompt::tools`; their schemas decide which values stay text. |
+| `Parser(tok)`, `reset(thinking, tools, unknown, think_calls)` | One per generation, reused. `thinking`: the prompt ends in an open `<think>` (`Prompt::thinking()`). `tools`: `Prompt::tools`; their schemas decide which values stay text. `unknown` (default `Unknown::call`): what a call to a name outside `tools` becomes. `think_calls` (default true): false keeps a `<tool_call>` in the thinking as thinking text (`tool_choice` required or named). |
 | `push(id, events)` | `events` is cleared and gets what the token produced; the views stay valid until the next call. Returns true when the token ended the reply (`<\|im_end\|>`, `<\|endoftext\|>`). |
 | `finish(reason, events)` | The reply ends without an end token (`EndReason::length`, `cancelled`): flushes held bytes, closes an open call, sends `end`. |
-| `Event` | `reasoning` / `content` (text), `tool_start` (text = name), `tool_args` (a piece of compact JSON), `tool_end` (text = the arguments as `json.dumps`; `complete` false for a call cut off, then `raw` = `"<tool_call>"` + body as written), `end` (`reason`). `call` is the call's index. |
+| `Event` | `reasoning` / `content` (text), `tool_start` (text = name), `tool_args` (a piece of compact JSON), `tool_end` (text = the arguments as `json.dumps`; `raw` = the call as written: `"<tool_call>"`, the body and `"</tool_call>"` when it came; `complete` false for a call cut off), `end` (`reason`). `call` is the call's index. |
 | `finish_reason()` | `"tool_calls"`, `"length"` or `"stop"` (rule below). Also `ended()`, `in_thinking()`, `calls_complete()`, `call_cut()`. |
 
 ### Usage
@@ -148,7 +148,7 @@ call id and every `tool_call_id` a non-empty string, no id twice on either side,
 the run keeps its order. Nothing else moves.
 
 **Late system messages.** A system message after the first message stays a system turn (the checkpoint's encoder
-and template). `late_system_as_user` makes it a user turn, as Basalt does.
+and template); Basalt makes it a user turn.
 
 **Preserve thinking.** With `preserve_*` false, the thinking of every assistant message before the last user
 message is dropped (with no user message, all is kept).
@@ -206,9 +206,15 @@ flushes an unfinished character as U+FFFD.
   current line holds only white space so far and is not code (below), and only once the text after it, left-stripped,
   starts with `<function=`; until that is known nothing is sent, and if it does not, `<tool_call>` and the held text
   are reasoning. A call opened in the thinking ends the thinking early: text after the call stays `reasoning` up to
-  `</think>`.
+  `</think>`. Not at all (`<tool_call>` is reasoning) when `Parser::reset`'s `think_calls` is false (the server's
+  request forces its call after the thinking: `tool_choice` required or named), nor with no tools and `Unknown::text`
+  (no call could be valid). A call opened in the thinking that turns out to be none (invalid, below, or `</think>`
+  before its name's `>`) is reasoning, and the reply is back in the thinking as if the `<tool_call>` had opened
+  nothing; until its name is decided `in_thinking()` stays true, so the server's thinking budget and
+  `reasoning_tokens` never take such a body for the answer.
 - Answer: text is `content`; `</think>` and `</tool_call>` are text; `<tool_call>` opens a call.
-- After a call, `\n` characters at the start of the following text are dropped.
+- After a call, `\n` characters at the start of the following text are dropped; after a call that became text they
+  are text too.
 
 **Code in the thinking** (Basalt's CodeTracker, per line). A line whose first non-white run is 3 or more backticks or
 tildes opens a fence, unless a run of 3 of that character follows later text on the line; a fence closes on a line
@@ -222,7 +228,10 @@ the paragraph.
 
 1. Left-stripped, it must start with `<function=`; the name runs to the first `>`. Otherwise (or if the body ends
    first) the call is invalid: `"<tool_call>"`, the body and `"</tool_call>"` are sent as text (content, or
-   reasoning after a call in the thinking), as soon as that is known.
+   reasoning after a call in the thinking), as soon as that is known. `Parser::reset`'s `Unknown` (2026-12-23; the
+   server's choice, src/server/README.md "Tool calls") makes a name outside the request's tools invalid too:
+   `text` every such name, `name_like` one that is not a function name (`tool_name_like`: letters, digits, `_`,
+   `-`, `.`, 1 to 128 bytes); `call` (the default, Basalt's rule) none.
 2. Between parameters: white space is skipped; `<parameter=NAME>` opens one; `</function>` ends the arguments; other
    text is skipped up to the next of those two tags; the end of the body ends the arguments, also inside a tag
    that never closes (`<parameter=x` at the end).
@@ -254,7 +263,8 @@ Joined and read as JSON they equal the final arguments (a repeated key appears t
 
 **The end.** At an end token or `finish()`: held bytes are flushed; a call still open whose arguments were complete
 (`</function>` seen, only `</tool_call>` missing) is a complete call; one cut earlier ends with `tool_end`
-`complete = false`, its arguments as far as they were read and `raw` = `"<tool_call>"` + body; an open call with no
+`complete = false`, its arguments as far as they were read and `raw` = `"<tool_call>"` + body (a complete one's
+`raw` ends with `"</tool_call>"` when that came); an open call with no
 name yet is text. `finish_reason`: `"length"` for the token cap; `"tool_calls"` when an end token came after at
 least one call and every call is complete; else `"stop"`.
 
@@ -264,7 +274,7 @@ least one call and every call is complete; else `"stop"`.
 |---|---|---|---|---|
 | Tool-result order | sorts runs by call id also when partial, with duplicates, numeric ids as text, ids from earlier runs; falls back to a result's `id` | like the encoder, but only text-only runs, no `id` fallback | complete, unambiguous runs only | Basalt (the ported test cases name each difference) |
 | Arguments that are not JSON / not an object | error (`strict_arguments`); list of objects merged | error | `{"arguments": value}` | Basalt |
-| Late system messages | system turn | system turn | user turn | system (option `late_system_as_user`) |
+| Late system messages | system turn | system turn | user turn | system |
 | `reasoning` (instead of `reasoning_content`) | read | not read | dropped | read |
 | `reasoning_content` that is not a string | read (parts joined, else JSON) | - | 400 | read as the encoder does |
 | Bare string content parts | text | - | dropped | text |
@@ -313,9 +323,16 @@ dir is `D:\Nibbler\RadixArk-Qwen4-35B-A3B-NVFP4` since 2026-12-11):
   hand-made replies, each also byte by byte (unterminated calls at an end token and at the cap, missing
   `</function>`, garbage bodies, names that never close, values by schema, repeated parameters, unknown tools,
   `</parameter>` inside values, quoted calls, calls in the thinking at line start / mid-line / in a fence, control
-  text where it means nothing, cut characters); string-value hold-back; a forced call; 4,000 random token streams
+  text where it means nothing, cut characters); string-value hold-back; a forced call; 27 checks of unknown names and
+  calls in the thinking (a complete call's `raw` text, with and without its `</tool_call>`; a name in pieces with its
+  `>` in a later token, as tokens and byte by byte, under
+  `name_like`, `text` and with no tools; names of 128 and 129 bytes; an offered non-ASCII name and one not offered;
+  the newlines after a call that became text; in the thinking with no tools and `Unknown::text`, with `think_calls`
+  false and true, without the name's `>` before `</think>`, a name that is no function name: thinking text and
+  `in_thinking()` true at every token up to `</think>`); 4,000 random token streams
   (tag pieces, control tokens, any id) checked for invariants (final arguments are a JSON object printed as
-  `json.dumps` prints it; streamed pieces read as the same JSON; valid UTF-8; byte-by-byte feeding reads the same).
+  `json.dumps` prints it; streamed pieces read as the same JSON; every call carries its `raw` text; valid UTF-8;
+  byte-by-byte feeding reads the same).
 - **speed**: the table above, with checks that hostile inputs stay linear and encoding costs under 10 ms beyond
   tokenizing. These are timing checks: with other agents' builds busy on the machine (2026-12-11) one run in five
   failed "encoding costs 117 ms beyond tokenizing" and passed when run again.

@@ -92,3 +92,13 @@ add_executable(engine_snapvictim_tests snapvictim_tests.cpp)
 add_executable(engine_reopen_tests reopen_tests.cpp)
 target_link_libraries(engine_reopen_tests PRIVATE fp4_engine fp4_text)
 target_compile_definitions(engine_reopen_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
+
+# engine_grammar_tests: structured output's masks (src/engine/README "Grammar masks", docs/LEVERS.md 45) with toy
+# grammars: `cpu` the toys against a brute-force scan (no GPU); `single` Generator::round on one slot (every token
+# allowed, the toy's text, drafts kept, greedy / rs / match, logprobs, after_think, on_trigger, call names, costs);
+# `batch` a constrained and a free slot, the free one as alone; `rsdist` a measurement of rs against match under a mask;
+# `ultra` single with Ultra's lossy acceptance and block verification. Loads the model (except cpu): run through
+# tools\gpu.ps1.
+add_executable(engine_grammar_tests grammar_tests.cpp ../forward/common.h)
+target_link_libraries(engine_grammar_tests PRIVATE fp4_engine fp4_json fp4_text fp4_chat CUDA::cudart)
+target_compile_definitions(engine_grammar_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")

@@ -101,6 +101,19 @@ struct RowGate {
 cudaError_t prod_rows_gated(const ProdMatrix& m, const uint16_t* x16, int ldx, float* y, int ldy, int ncap,
                             const int* n_live, cudaStream_t stream, bool pdl, const RowGate& gate);
 
+// 33..64 f16 rows of an NVFP4 matrix (the many-row decode windows, lever 20e): prod_rows with the bits of prod() per
+// row, by the form that measured fastest for the matrix's shape (README "33-64 rows"). n as in prod_rows; slice_n:
+// the live rows of rows 0..31 and 32..63 (min(32, n), n - 32 clamped to 0..32); part / ctr: scratch of the forms with
+// partial sums (prod_rows_mid_part_bytes(m, ncap, form) bytes and prod_rows_mid_counters(m, form) ints, zero before
+// the first call; every call leaves them zero; both 0: the form needs none). form (tests): 0 = the default, 1 = the
+// tiles, 2 = rows_core's all-chains form (C 2 or 4), 3 = 4 of 8 chains per CTA, 4 = one chain per CTA, 5 = prod()
+// per 32-row slice.
+cudaError_t prod_rows_mid(const ProdMatrix& m, const uint16_t* x16, int ldx, float* y, int ldy, int ncap,
+                          const int* n_live, const int* slice_n, float* part, int* ctr, cudaStream_t stream,
+                          bool pdl = true, int form = 0);
+size_t prod_rows_mid_part_bytes(const ProdMatrix& m, int ncap, int form = 0);
+int prod_rows_mid_counters(const ProdMatrix& m, int form = 0);
+
 // The default launch shape prod() uses for this matrix and ncap (exposed for tests and sweeps).
 ProdLaunch prod_default_launch(const ProdMatrix& m, int ncap);
 

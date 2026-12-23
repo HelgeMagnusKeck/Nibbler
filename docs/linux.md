@@ -99,24 +99,25 @@ the start, with `--service` once the server answers) and the installer's last li
 the first IPv4 address of `hostname -I`. It is an address, not the host name: without an API key the server answers
 IP addresses and `localhost`, and host names only when `allowedHosts` lists them. When `apiKey` is empty they also
 print `No API key is set: anyone on your network can use this server. Set "apiKey" in settings.json.` With one
-specific address in `listen` (say `<lan-address>`), the server answers only there: `--service` waits for it at that
+specific address in `listen` (say `10.0.0.20`), the server answers only there: `--service` waits for it at that
 address, and the dashboard line names it.
 
 **Settings** are in `settings.json` in the install folder, with the same keys as on Windows: `port`, `ctx`, `slots`,
 `listen` (`0.0.0.0` for the local network, then also set `apiKey`), `apiKey`, and the optional ones the comment at
 the top of `start-nibbler.sh` lists. `start-nibbler.sh` turns them into the server's options exactly as
 `start-nibbler.ps1` does; `start-nibbler.sh --print-only` shows the command line. Options for `nibbler` itself can
-follow `--`: `start-nibbler.sh -- --kv8`. Settings apply at the next start.
+follow `--`: `start-nibbler.sh -- --kv8`. Settings apply at the next start. Keys of options the server no longer
+has (`lateSystemAsUser`, `buildInfo`, `promptR16`, `promptHc2`, `promptGdnc`, `promptK4x2`, `promptA16`, `hc2Level`,
+`sel8`, `blockVerify`) are ignored.
 
-**Ultra mode, block verification, the copy corpus and the expert scale codes** (2026-12-22): five more keys, as on
-Windows; all but `sc5` off by default. Options after `--` win over them for one start:
-`start-nibbler.sh -- --no-ultra`.
+**Ultra mode, the copy corpus and the expert scale codes** (2026-12-22): four more keys, as on Windows; all but
+`sc5` off by default (block verification, once the key `blockVerify`, is always on since the same day). Options
+after `--` win over them for one start: `start-nibbler.sh -- --no-ultra`.
 
 | Key | Option | What it does |
 | --- | --- | --- |
 | `ultra` | `--ultra` | Ultra mode: speed levers that change the written text a little (lossy). A drafted token the exact test refused is still kept when it is among the model's 3 most likely with at least a tenth of the best one's probability, for greedy and for sampled requests; never at end, think or tool-call tokens. Also turns on `gdn16`. On the laptop: new code +6 % at one request, +11-13 % at four and eight. The start log's `engine: ultra mode:` line says what runs; `--ultra-accept K,A` and `--ultra-accept-sampled K,A` (after `--`) tune the two acceptances |
 | `gdn16` | `--gdn16` | the linear attention layers' state in 16 bits: 31.5 MB less per slot and per snapshot (8 slots and 128 snapshots: about 4.2 GB less, mostly pinned memory, which on a DGX Spark comes out of the same 128 GB); the text changes slightly. `false` (`--no-gdn16`) keeps 32 bits under Ultra mode |
-| `blockVerify` | `--block-verify` | sampled requests (temperature > 0) check a drafted block as a whole instead of token by token: the same distribution of text (exact), at least as many drafts kept on average; no memory. `false`: `--no-block-verify` |
 | `copyCorpusMib` | `--copy-corpus N` | N MiB of RAM (1..4096; 64 hold about 4M tokens) that keep what earlier requests read new and wrote, as drafts for later ones: a retried request, or a file a subagent wrote and the parent writes again, comes faster; the same tokens. A request's speed then shows whether another user's text continued the same way, so it stays off on a server that others use; requests with a `cache_salt` neither add to it nor read from it. `0` or absent: off (nothing is passed). The start log's `engine: copy corpus` line says what runs |
 | `sc5` | `--no-sc5` when `false` | on by default: the routed experts' 8-bit block scales are re-coded at start as 5-bit codes, the same tokens with about 4 % fewer expert bytes per round. `false` keeps them as loaded; `true` passes `--sc5`. The start log's `expert scales:` line says what runs |
 
@@ -160,11 +161,12 @@ The settings.json keys (all optional; `start-nibbler.sh` and `start-nibbler.ps1`
 | `kvGib` | `--kv-gib G` | the cache's size; absent: auto. On Linux, since 0.4.7, auto takes every slot's whole context and a quarter more (at most 64 GiB, keeping 10 GiB free for other programs): 8 x 256K with kv8 29 GiB, 2.67M tokens (before: 16 GiB, 1.47M) | absent, or 32 |
 | `snapshots` | `--snapshots N` | resume points (74.4 MiB of memory each, up to 4 per conversation); a full pool drops whole idle conversations, whose next turn reads everything again. Absent: auto; since 0.4.7 8 per slot when the cache is larger than 4 GiB (at least 64, at most 128), half as many again with `snapStride` (8 slots: 96) | absent, or 96 |
 | `snapStride` | `--snap-stride N` | long reads also keep a snapshot every N tokens and where a prompt leaves the cached part; since 2026-12-20 on by default at 8192 (0 off) | 32768 |
-| `promptSliceMs` | `--prompt-slice-ms N` | while others write, a prompt read goes on for up to N ms between two of their rounds (0, the default: a 20th of a prompt chunk per round) | 600 |
+| `promptSliceMs` | `--prompt-slice-ms N` | while others write, a prompt read goes on for up to N ms between two of their rounds (0, the default: a 20th of a prompt chunk per round) | absent (`agentSliceMs` gives agents the same, chats not) |
+| `agentSliceMs` | `--agent-slice-ms N` | the same, but only while no writing request is watched: agents (requests with tools) and answers sent whole get it, a chat's stream never waits for it (since 2026-12-23; absent or 0: off, the default; 600 recommended for machines that serve coding agents) | 600 |
 | `ctx`, `slots` | `--ctx`, `--slots` | context per conversation, requests at once | 262144, 8 |
 
 ```json
-{ "ctx": 262144, "slots": 8, "kv8": true, "snapStride": 32768, "promptSliceMs": 600 }
+{ "ctx": 262144, "slots": 8, "kv8": true, "snapStride": 32768, "agentSliceMs": 600 }
 ```
 
 `start-nibbler.sh --plan` shows what the cache and the snapshot pool come to. `/metrics` (`engine.cache`) counts the
@@ -181,8 +183,17 @@ meanwhile. The owner's runs (8 agents to 240K, 32 GiB kv8 cache): the first toke
 (8 agents to 96K, ~12K tokens per turn, 2026-12-20, src/engine/README.md "Many readers behind writers"): the first
 token 18.5 s -> 9.2 s (150) -> 4.0 s (600), a turn 25 -> 21 s, the whole run 195-224 s -> 171-189 s; 8 short
 prompts at once 550-559 -> 535-580 tok/s, within the runs' spread. It stays off by default because a single writer beside a
-long read suffers: beside a 64K-token read its stream slowed from 28-51 to 4-7 chunks a second, with 0.7 s pauses. Use
-it for agents, which wait for whole answers, not for a chat that streams while long documents are read.
+long read suffers: beside a 64K-token read its stream slowed from 28-51 to 4-7 chunks a second, with 0.7 s pauses.
+
+**`agentSliceMs`, the automatic form (since 2026-12-23; off by default, `"agentSliceMs": 600` turns it on, recommended
+for machines that serve coding agents).** The server tells the agents from the chats:
+a request that offers tools (every coding agent does), has no stream, or sends `"service_tier": "flex"` is not
+watched; a stream without tools, or `"service_tier": "priority"`, is. While no writing request is watched, a read gets
+the set slice; while one is, one part per round as before. So 8 agents get the earlier first token without
+`promptSliceMs`, and a chat beside an agent's long read keeps its smooth stream (src/engine/README.md "The automatic
+slice" has the numbers, measured with 600). The price: an agent's stream that a person watches pauses for up to the
+slice (0.7 s with 600) while another long read runs; such a client can send `"service_tier": "priority"`. It is off by
+default as every new speed option is. `promptSliceMs` still applies beside every writer, chats included.
 
 **Snapshots and the cache.** In the owner's runs the defaults (a set `--kv-gib 32`, so 32 snapshots, no
 `--snap-stride`, which was off by default until 2026-12-20) took 34 min with a median first token of 119 s; `--snap-stride 32768` with 96 snapshots 8.7 min. On
@@ -206,9 +217,12 @@ The start log says how it went:
 
 - `load pinning:` how the memory was pinned and how long it took;
 - `start steps (s):` the engine's start by step, in seconds each: `gpu` (CUDA and the kernels' own set-up), `plan`
-  (the file headers, the `dense_w4` side file's hash, the memory plan), `arena` (the device block), `load`,
-  `buffers`, `re-layout` (the experts), `stage 2` (conversions after the load), `slots`, `graphs` (CUDA graphs);
-- `load steps (s since the load began):` the load by step, `mapped regions` being the pinning;
+  (the file headers, the memory plan), `arena` (the device block; since 2026-12-23 its first write runs on, beside the
+  pinning), `snapshot pool` (pinning it), `load`, `side file` (waiting for the `dense_w4` side file's hash, which
+  runs on a thread of its own from the plan on), `buffers`, `re-layout` (the experts), `stage 2` (conversions after
+  the load), `slots`, `graphs` (CUDA graphs);
+- `load steps (s since the load began):` the load by step, `mapped regions` being the pinning, `block written` the
+  end of the device block's first write when the loader had to wait for it;
 - `nibbler: start`, just before `nibbler: engine`: the whole start from the process's first instruction, in parts
   (finding the model files, the tokenizer and the GPU, the vision tower, the engine, opening the port).
 
@@ -223,7 +237,11 @@ for the service, in a drop-in, see [Use](#use)):
 | `NIBBLER_PIN_HUGE` | `0` | `1`: asks for transparent huge pages (`MADV_HUGEPAGE`). Under WSL 1.0-1.2 s for 20 GiB instead of 1.7-2.5 s. Off by default: with memory full of the page cache (after copying the model files, say) the kernel may compact memory to make huge pages, which nobody has timed. On a GB10 (issue #6, one start each): 53 s instead of 5.0 s. Leave it off |
 | `NIBBLER_PIN_OVERLAP` | `1` (since 0.4.8) | `1`: pins on a helper thread while the loader reads the weights that go to the GPU's block; the blocks of the n-gram table and the embedding wait for it. Only the faulting-in overlaps: the `cudaHostRegister` call stops the process's other CUDA calls while it runs (lab/pin). On a GB10 with the model on a SATA disk (~1 GB/s; issue #6, two starts each) the pinning (4.3-5.8 s) hid behind the reads: start 49.7-49.8 s against 52.6-53.7 s with `0`. At worst, with reads faster than the pinning, it is as slow as pinning first. `0`: pinning first, as in 0.4.7 |
 
-`NIBBLER_TABLES_GPU=1` (`--tables-gpu`) puts the n-gram table and the embedding into the GPU's block instead
+Through 0.4.13 the threads that fault the pages in (and the loader's other helpers) ran on one core in a server start:
+the engine pins its launch thread to one core before the load, and Linux hands that affinity on to every thread the
+launch thread starts. They take the launch thread's cores from before its pin now (`gpu::unpin_helper_thread`).
+
+`--tables-gpu` (settings.json `"tablesGpu": true`) puts the n-gram table and the embedding into the GPU's block instead
 (`cudaMalloc`), so they need no pinning at all. On a DGX Spark both come out of the same memory; whether that starts
 faster, and how it changes the speed, has not been measured there.
 
@@ -322,8 +340,10 @@ there, in Ubuntu 24.04 (arm64), from the same work tree as the Windows build.
   ```
 
   `wslgpu.cmd` runs `tools/gpu.sh -t 110` inside WSL; `NIBBLER_GPU_SEC` on the Windows side sets another limit.
-- **Model files** are the Windows ones, seen through `/mnt/<drive>`: set `NIBBLER_MODELS` and `NIBBLER_MODEL_DIR` to
-  them. Never copy or link them. Reading through `/mnt` is slow: a model load takes minutes.
+- **Model files** are copied onto WSL's own disk (`~/models`), and the tests read them there: through `/mnt/<drive>`
+  a load runs at 0.22 GB/s (the Qwen checkpoint in 210 s), from WSL's ext4 in 5.5 s (8 GB/s). The copy goes as a
+  tar stream through `wsl.exe` (536 MB/s; `cp` through `/mnt` manages 95). Point `NIBBLER_MODELS` and `NIBBLER_MODEL_DIR` at the
+  copies.
 - **Memory:** WSL has only the memory Windows gives it (30 GB on the laptop), and CUDA under WSL does not see what
   the Windows programs use of the GPU share. The installer's memory check fails there: `install.sh --min-ram-gb 1`
   or `--force` for a test installation.
@@ -438,7 +458,7 @@ What a user sees:
 | `--model-dir`, `--source`, `--checkpoint`, `settings.json` | the same meaning on both | |
 | Signals | Ctrl+C | SIGINT, SIGTERM and SIGHUP stop cleanly; a second signal ends a stop that hangs |
 | Server's own host names | the computer name and its DNS name | the kernel's host name, its first label and `<label>.local` |
-| Picture downloads by URL | WinHTTP: system proxy; its timer fires late (a 1.5 s limit after about 3.4 s) | libcurl: proxy from `http_proxy`, `https_proxy`, `no_proxy`; limits on time; errors without a WinHTTP twin read `libcurl error N` |
+| Picture downloads by URL | WinHTTP: system proxy; its timer fires late (a 1.5 s limit after about 3.4 s); public addresses only unless `--image-fetch-private`: the server looks the name up, has WinHTTP connect to a checked address and reads the connected address back after sending; certificate checking fetches no AIA URLs (a site without its intermediate certificate fails unless Windows has it); through a proxy, https names the host (the proxy must refuse private destinations) | libcurl: proxy from `http_proxy`, `https_proxy`, `all_proxy`, `no_proxy` (read by the server, libcurl's own reading off); limits on time; errors without a WinHTTP twin read `libcurl error N`; public addresses only unless `--image-fetch-private`: direct, checked on the address of each connection before it is made; through a proxy, the name looked up here (refused when it does not resolve or an address is not public) and the proxy given the checked address (plain http in the request line, https and SOCKS as the target) |
 | A client that pipelines a request and then closes | not noticed until the request ends | noticed at once |
 | Per-process GPU memory (dashboard) | shown | not available (it needs NVML) |
 

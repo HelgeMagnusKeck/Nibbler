@@ -6,10 +6,11 @@
 //   kern_hc_tests [quick] [nochunk] everything (nochunk: without the prompt-chunk path)
 //   kern_hc_tests prof <rows> [m1] three plain reads of the fold case (for Nsight Compute)
 //   kern_hc_tests nocheck          only the speeds (no checks)
-//   kern_hc_tests chunkspeed [r16] [rows=N] [plain]   only the speed of the prompt-chunk path (no checks; for Nsight Systems);
-//                                   r16: with BF16 streams (Read::R16) and the engine's outputs (bf16 + f16 rows, no
-//                                   f32 rows); rows: rows per read (default 4,096); plain: only
-//                                   the graph without PDL
+//   kern_hc_tests chunkspeed [r16] [rows=N] [plain] [hc2=A] [ab=B]   only the speed of the prompt-chunk path (no
+//                                   checks; for Nsight Systems); r16: with BF16 streams (Read::R16) and the engine's
+//                                   outputs (bf16 + f16 rows, no f32 rows); rows: rows per read (default 4,096); plain:
+//                                   only the graph without PDL; hc2=A: the read with Read::hc2 = A (0, 1 or 3; r16
+//                                   only), ab=B: also the hc2 = B read, timed in turn (A B B A)
 //   kern_hc_tests embspeed          only the speed of layer 0's embedding read (kEmbed), without and with Read::emb_x
 //   kern_hc_tests dump <file> / cmpdump <file>   every case's outputs on the three paths, written by one build and
 //                                   compared byte for byte by another (cmpdump also with Read::emb_x set)
@@ -18,7 +19,9 @@
 //   add --model-dir <checkpoint folder> where the checkpoint is not at fixture.h's default path
 // The checks include virtual ids (hc.h): rows reading staged rows Read::emb_x against the same content in the table,
 // and prompt_r16 (hc.h Read::R16): 640 rows in one chunk equal the same rows shuffled in 128-row chunks, R' equals the
-// host's BF16 fold, embed and plain equal the f32 chunk path, fold and final are compared with it (dump: R16 too).
+// host's BF16 fold, embed and plain equal the f32 chunk path, fold and final are compared with it (dump: R16 too);
+// prompt_hc2 (hc.h Read::hc2, levels 1 and 3): the same row and 16-bit checks, R' equal to the R16 read's, mixed and w
+// within README "hc2"'s bounds of it.
 #include <algorithm>
 #include <cstdlib>
 #include <random>
@@ -304,7 +307,7 @@ int compare_sections(const std::vector<Section>& got, const std::vector<Section>
 // ---- prompt_r16 (hc.h Read::R16): read_chunk with BF16 streams. Logical row r takes input row r % kInRows of a case,
 // its streams rounded to BF16 (rows from kInRows on: R and y scaled by 0.75, so they differ from the first copy).
 constexpr int kR16Rows = 640;   // more than one sub-chunk of 256 and of 512 rows
-constexpr int kHc2Levels = 3;  // Read::hc2 levels checked (hc.h)
+constexpr int kHc2Levels[] = {1, hc::kHc2Level};   // Read::hc2 levels checked (hc.h; level 2 removed 2026-12-22)
 uint16_t host_bf16(float v) {
     const __nv_bfloat16 h = __float2bfloat16_rn(v);
     return *reinterpret_cast<const uint16_t*>(&h);
@@ -835,6 +838,16 @@ int main(int argc, char** argv) {
         part = differ(o77, 77, wref, sh77, inj);
         ck.check(bad + part == 0, "%-5s prompt chunk: %d rows (%d differ) and 77 shuffled rows in a 128-row chunk (%d differ) "
                  "equal the window kernel bit for bit", c.name, kChunkRows, bad, part);
+        // Chunks of at most 64 rows take down's chain quarters (chunk.cu "down"):
+        // 40 shuffled rows in a 64-row chunk, 21 in a 32-row chunk.
+        {
+            std::vector<int> sh40(sh77.begin(), sh77.begin() + 40), sh21(sh77.begin() + 40, sh77.begin() + 61);
+            const Out o40 = run(b, *c.m, c.src, emb_d, sh40, in, {Path::chunk, 64});
+            const Out o21 = run(b, *c.m, c.src, emb_d, sh21, in, {Path::chunk, 32});
+            const int b40 = differ(o40, 40, wref, sh40, inj), b21 = differ(o21, 21, wref, sh21, inj);
+            ck.check(b40 + b21 == 0, "%-5s prompt chunk, chain quarters: 40 shuffled rows in a 64-row chunk (%d differ), 21 in "
+                     "a 32-row chunk (%d differ) equal the window kernel bit for bit", c.name, b40, b21);
+        }
         // 16-bit rows (Read::mixed_bf16 / mixed_f16): the RN rounding of the window kernel's f32 rows, also without
         // the f32 rows (mixed = nullptr: R and w unchanged, the f32 buffer not written).
         int xbad = x16_differ(full, kChunkRows, wref.mixed, iota(kChunkRows)) + x16_differ(o77, 77, wref.mixed, sh77);
@@ -906,22 +919,18 @@ int main(int argc, char** argv) {
                  "differ); 16-bit rows vs RN of f32 (%zu differ); vs the f32 chunk path on %d rows: %d rows differ, mixed RMS "
                  "of the difference at most %.2e of the row RMS, w at most %.2e apart (%s)", c.name, kR16Rows, bad, rbad,
                  xbad, kChunkRows, fdiff, worst, wworst, exact ? "must be equal" : "bound 5e-2");
-        // hc2 (hc.h Read::hc2, levels 1..kHc2Levels): the faster kernels of the R16 read. Same checks of a row's
-        // independence (one chunk vs shuffled 128-row chunks: every bit) and of the 16-bit rows; R' must equal the R16
-        // read's bit for bit (the same fold16), mixed and w are compared with it (other summation orders, approximate
-        // exp2 and reciprocal in the gates: bounds 1e-3 of the row RMS and 1e-5;
-        // a scale one ulp apart moves a few lo values across an f16 rounding step).
-        Out16 lv2;
-        for (int lv = 1; lv <= kHc2Levels; ++lv) {
+        // hc2 (hc.h Read::hc2, kHc2Levels: level 1 and kHc2Level, what the engine runs): the faster kernels of the R16
+        // read, against the R16 read just checked (the exact form: its R' is the host's fold16, its embed and plain rows
+        // are the f32 chunk path's). Bit for bit: a row's outputs do not depend on its chunk (one chunk vs shuffled in
+        // 128-row chunks of 80 rows and in 64-row chunks of 7), R' equals the R16 read's (the same fold16), the 16-bit
+        // rows are the RN rounding of the f32 rows. mixed and w within README "hc2"'s bounds of the R16 read (other
+        // summation orders, approximate exp2 and reciprocal in the gates: 1e-3 of the row RMS and 1e-5; a scale one ulp
+        // apart moves a few lo values across an f16 rounding step). Until 2026-12-22 level 3 was also compared bit for
+        // bit with level 2 (the same arithmetic in slower kernels, removed).
+        for (const int lv : kHc2Levels) {
             const Out16 a2 = run16(b16, *c.m, c.src, emb_d, h, iota(kR16Rows), kR16Rows, kR16Rows, lv);
-            if (lv == 2) lv2 = a2;
-            if (lv > 2) {   // level 3 (lever 28): other kernels with level 2's arithmetic, every output bit equal
-                const bool same = a2.R == lv2.R && a2.xb == lv2.xb && a2.xh == lv2.xh &&
-                                  same_bits(a2.mixed.data(), lv2.mixed.data(), a2.mixed.size()) &&
-                                  (!inj || same_bits(a2.w.data(), lv2.w.data(), a2.w.size()));
-                ck.check(same, "%-5s hc2=%d: every output bit equals hc2=2's (R', mixed, bf16 / f16 rows, w)", c.name, lv);
-            }
-            const int bad2 = differ16(run16(b16, *c.m, c.src, emb_d, h, sh, 80, 128, lv), kR16Rows, a2, sh, inj);
+            const int bad2 = differ16(run16(b16, *c.m, c.src, emb_d, h, sh, 80, 128, lv), kR16Rows, a2, sh, inj) +
+                             differ16(run16(b16, *c.m, c.src, emb_d, h, sh, 7, 64, lv), kR16Rows, a2, sh, inj);
             size_t rbad2 = 0, xbad2 = 0;
             double worst2 = 0, wworst2 = 0;
             for (size_t k = 0; k < a2.R.size(); ++k) rbad2 += a2.R[k] != all.R[k];
@@ -937,7 +946,7 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < 4; ++i) wworst2 = std::max(wworst2, (double)std::fabs(a2.w[r * 4 + i] - all.w[r * 4 + i]));
             }
             ck.check(bad2 == 0 && rbad2 == 0 && xbad2 == 0 && worst2 < 1e-3 && wworst2 < 1e-5,
-                     "%-5s hc2=%d: %d rows in one chunk vs shuffled in 128-row chunks (%d rows differ); R' vs the R16 read (%zu "
+                     "%-5s hc2=%d: %d rows in one chunk vs shuffled in 128-row and 64-row chunks (%d rows differ); R' vs the R16 read (%zu "
                      "differ); 16-bit rows vs RN of f32 (%zu differ); mixed vs the R16 read: RMS of the difference at most %.2e "
                      "of the row RMS (bound 1e-3), w at most %.2e apart (bound 1e-5)", c.name, lv, kR16Rows, bad2, rbad2, xbad2,
                      worst2, wworst2);

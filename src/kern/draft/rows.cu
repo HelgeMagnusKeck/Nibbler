@@ -6,11 +6,16 @@
 #include "src/kern/draft/draft.h"
 
 #include "src/kern/prod/rows_core.cuh"
+#include "src/kern/prod/tile_core.cuh"
+
+#include <algorithm>
+#include <cstdlib>
 
 namespace fp4::kern {
 
 int g_draft_rows_tree = -1;
 int g_draft_rows_cl = -1;
+int g_draft_screen_tiles = -1;
 
 size_t draft_rows_part_bytes(const ProdMatrix& m, int ncap) {
     if (m.chains <= 1) return 0;
@@ -116,13 +121,116 @@ struct ScreenKeys {
             }
     }
 };
+
+// The same epilogue on src/kern/prod/tile_core.cuh's 128 x 128 tiles (lever 20h, above 64 rows): a job is one m-tile of
+// 128 ids (one chunk) against all rows (BN 128 >= ncap), so the CTA holds the chunk's every value of every row. Per
+// row the largest key over its 4 m16 tiles in registers, the 8 lanes of a column by shuffles, the 2 warps of a
+// column in shared memory; then ck, run and the kept y as ScreenKeys. The tiles give prod()'s bits per row as the
+// staged kernel does, y = sum * scale2 as both: the same keys and the same y.
+struct ScreenTile {
+    const uint8_t* w;
+    const uint8_t* s;
+    float scale2;
+    int M, K;
+    const uint16_t* x;
+    int ldx;
+    float* y;
+    int ldy;
+    const int* n_live;
+    int n;   // ncap until jobs()
+    uint32_t* ck;
+    int ldc;
+    uint32_t* run;
+    static constexpr bool kTileOut = true;
+    __device__ int jobs() {
+        if (n_live) n = min(n, *n_live);
+        return n > 0 ? M / 128 : 0;
+    }
+    __device__ tilecore::Job job(int i) const { return {i * 8, 0, 0}; }
+    __device__ bool m16_valid(const tilecore::Job&, int m16) const { return m16 * 16 < M; }
+    __device__ prodcore::TileRef tile(const tilecore::Job&, int m16) const { return prodcore::tile_nvfp4(w, s, K, m16); }
+    __device__ const uint16_t* xrow(const tilecore::Job&, int col) const {
+        return col < n ? x + static_cast<size_t>(col) * ldx : nullptr;
+    }
+    // the n8 tiles past the live rows skip their mma (the engine's second call at 17..32 slots: 112 rows, few live)
+    __device__ int ncols(const tilecore::Job&) const { return n; }
+    template <class G>
+    __device__ __forceinline__ void tile_out(const tilecore::Job& jb, int wm, int wn, int g, int t,
+                                             const float (&cur)[G::kMI][G::kNI][4]) const {
+        static_assert(G::BM == 128 && G::BN == 128, "one chunk of 128 ids against every row");
+        constexpr int MI = G::kMI, NI = G::kNI, WM = G::kWM;
+        __shared__ uint32_t red[WM][G::BN];
+        __shared__ bool keep[G::BN];
+        const int grp = jb.m16_0 >> 3;
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                uint32_t k = 0;
+#pragma unroll
+                for (int mi = 0; mi < MI; ++mi)
+                    k = max(k, max(screen_key(cur[mi][ni][p] * scale2), screen_key(cur[mi][ni][p + 2] * scale2)));
+#pragma unroll
+                for (int s2 = 4; s2 < 32; s2 <<= 1) k = max(k, __shfl_xor_sync(0xffffffffu, k, s2));
+                if (g == 0) red[wm][wn * NI * 8 + ni * 8 + 2 * t + p] = k;
+            }
+        __syncthreads();
+        for (int col = threadIdx.x; col < G::BN; col += G::NT) {
+            if (col >= n) continue;
+            uint32_t k = red[0][col];
+#pragma unroll
+            for (int w2 = 1; w2 < WM; ++w2) k = max(k, red[w2][col]);
+            ck[static_cast<size_t>(col) * ldc + grp] = k;
+            bool kp = true;
+            if (run) {
+                uint32_t* r = run + col * 32;
+                atomicMax(r + (grp & 31), k);
+                uint32_t lb = 0xffffffffu;
+#pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    const uint4 v = __ldcg(reinterpret_cast<const uint4*>(r) + q);
+                    lb = min(lb, min(min(v.x, v.y), min(v.z, v.w)));
+                }
+                kp = k >= lb;
+            }
+            keep[col] = kp;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int col = wn * NI * 8 + ni * 8 + 2 * t + p;
+                if (col >= n || !keep[col]) continue;
+                float* yc = y + static_cast<size_t>(col) * ldy + (jb.m16_0 + wm * MI) * 16 + g;
+#pragma unroll
+                for (int mi = 0; mi < MI; ++mi)
+                    yc[mi * 16] = cur[mi][ni][p] * scale2, yc[mi * 16 + 8] = cur[mi][ni][p + 2] * scale2;
+            }
+    }
+};
 }  // namespace
 
 cudaError_t draft_screen_rows(const ProdMatrix& m, const uint16_t* x16, int ldx, float* y, int ldy, int ncap,
                               const int* n_live, uint32_t* ck, int ldc, cudaStream_t st, bool pdl, uint32_t* run) {
     if (m.fmt != WFmt::nvfp4 || !m.w || !m.s || m.chains != 1 || m.M % (16 * rowscore::kWarps) || m.K % 256 || !x16 ||
-        !y || !ck || ncap < 9 || ncap > 64 || ldx < m.K || ldx % 8 || ldy < m.M || ldc < m.M / (16 * rowscore::kWarps))
+        !y || !ck || ncap < 9 || ncap > kDraftRowsMax || ldx < m.K || ldx % 8 || ldy < m.M ||
+        ldc < m.M / (16 * rowscore::kWarps))
         return cudaErrorInvalidValue;
+    // Above 64 rows (9..16 drafted slots: 112 rows) the 128 x 128 tiles with the keys in their epilogue (lever 20h):
+    // kern_draft_tests rowspeed hotscreen, us per call with the running maxima, staged -> tiles: 112 rows 1,529-1,574
+    // -> 1,228-1,279, 84 of 112 live 1,269 -> 1,120, 56 of 112 1,014 -> 931, 28 of 112 748 -> 791 (README "The hot
+    // screen on tiles"). NIBBLER_SCREEN_EPI=0 (tests only, as g_draft_screen_tiles 0) keeps the staged rows.
+    static const bool env_on = [] {
+        const char* e = std::getenv("NIBBLER_SCREEN_EPI");
+        return !(e && e[0] == '0');
+    }();
+    if (ncap > 64 && g_draft_screen_tiles != 0 && env_on) {
+        using G = tilecore::Cfg<prodcore::kNVFP4, 1, 2, 4, 4, 4, 3>;
+        const ScreenTile p{static_cast<const uint8_t*>(m.w), static_cast<const uint8_t*>(m.s), m.scale2, m.M, m.K, x16, ldx,
+                           y, ldy, n_live, ncap, ck, ldc, run};
+        return tilecore::launch<G>(p, m.K, std::min(m.M / 128, 48), st, pdl);
+    }
     const rowscore::Args a{static_cast<const uint8_t*>(m.w), static_cast<const uint8_t*>(m.s), m.scale2, m.M, m.K, 1,
                            x16, ldx, y, ldy, ncap, n_live, nullptr, nullptr};
     return rowscore::chains(a, ScreenKeys{ck, ldc, run}, st, pdl);

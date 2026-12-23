@@ -208,37 +208,7 @@ __device__ bool relax_sampled(const AcceptArgs& a, const AcceptSlot& p, int32_t 
     return false;
 }
 
-// Speculative sampling for row j (AcceptSlot::spec): the row's distribution p over id[0..keep) (weights pr, sum), the
-// draft d with its proposal row (qid, qq: 16 ids and their q). Returns the row's token; *kept = 1 when it is d.
-// Reuses z as the residual's weights.
-__device__ int32_t spec_row(const AcceptSlot& p, int keep, float sum, int32_t d, const int32_t* qid, const float* qq,
-                            uint32_t draw_pos, int32_t* id, float* z, const float* pr, int32_t* kept) {
-    float qd = 0.0f, pd = 0.0f;
-    for (int c = kern::kDraftCand - 1; c >= 0; --c)
-        if (qid[c] == d) qd = qq[c];
-    for (int i = 0; i < keep; ++i)
-        if (id[i] == d) pd = pr[i];
-    const uint32_t anchor = static_cast<uint32_t>(p.pos0);
-    // keep d with probability min(1, p(d) / q(d)), p(d) = pd / sum
-    if (__fmul_rn(__fmul_rn(gpu::philox_uniform(draw_pos, 1, anchor, p.seed_lo, p.seed_hi), qd), sum) < pd) {
-        *kept = 1;
-        return d;
-    }
-    *kept = 0;
-    float total = 0.0f;
-    for (int i = 0; i < keep; ++i) {
-        float qi = 0.0f;
-        for (int c = kern::kDraftCand - 1; c >= 0; --c)
-            if (qid[c] == id[i]) qi = qq[c];
-        z[i] = fmaxf(__fsub_rn(__fdiv_rn(pr[i], sum), qi), 0.0f);
-        total = __fadd_rn(total, z[i]);
-    }
-    if (!(total > 0.0f))   // p <= q everywhere in f32 (p == q): the test above keeps d almost surely; draw from p
-        return draw(id, pr, keep, sum, gpu::philox_uniform(draw_pos, 0, 0, p.seed_lo, p.seed_hi));
-    return draw(id, z, keep, total, gpu::philox_uniform(draw_pos, 2, anchor, p.seed_lo, p.seed_hi));
-}
-
-// Block verification (AcceptArgs::block_verify): the residual mass sum_i max(0, s p(x_i) - q(x_i)) over a row's kept
+// Block verification (kernels.h, lever 67): the residual mass sum_i max(0, s p(x_i) - q(x_i)) over a row's kept
 // candidates x_i (p = pr / sum; qa: q at the same ids; ids outside p's support add nothing).
 __device__ float block_mass(int keep, float sum, const float* pr, const float* qa, float s) {
     float r = 0.0f;
@@ -246,8 +216,8 @@ __device__ float block_mass(int keep, float sum, const float* pr, const float* q
     return r;
 }
 
-// The draw from norm(max(0, s p - q)) over the row's kept candidates (inverse CDF, stream 2 like the token rule's
-// residual); an empty residual in f32 draws from p (stream 0).
+// The draw from norm(max(0, s p - q)) over the row's kept candidates (inverse CDF, stream 2); an empty residual in f32
+// draws from p (stream 0).
 __device__ int32_t block_residual(const AcceptSlot& p, int keep, float sum, const int32_t* id, const float* pr,
                                   const float* qa, float s, uint32_t draw_pos) {
     const float total = block_mass(keep, sum, pr, qa, s);
@@ -287,16 +257,16 @@ __global__ void __launch_bounds__(32) accept_kernel(AcceptArgs a) {
     if (nrows <= 0) return;
     AcceptOut& o = a.out[blockIdx.x];
     const int nleaf = p.mode == kAcceptMatch ? p.nleaf : 0, nchain = nrows - nleaf;
-    // speculative sampling: sampled chain rows of a match slot whose drafts come from the ring's DraftQ; leaves keep
-    // the match rule on row 0's token (a leaf is taken when the rule drew its id, after d_1 was refused)
+    // speculative sampling (kSpecRs, block verification, lever 67): the leading chain rows of a sampled match slot
+    // whose drafts are the ring's DraftQ form one block, rows 0..nb-1; leaves keep the match rule on row 0's token (a
+    // leaf is taken when nothing of the block was kept and the residual drew its id)
     const kern::DraftQ* dq = p.spec == kSpecRs && p.mode == kAcceptMatch && p.temperature > 0.0f && a.qtab
                                  ? static_cast<const kern::DraftQ*>(a.qtab) + p.state
                                  : nullptr;
-    // block verification (lever 67): the leading rows whose DraftQ matches form one block, rows 0..nb-1
     __shared__ int32_t bkeep[kern::kDraftDrafts];
     __shared__ float bsum[kern::kDraftDrafts], bratio[kern::kDraftDrafts];
     int nb = 0;
-    if (a.block_verify && dq && dq->on && dq->pos == p.pos0)
+    if (dq && dq->on && dq->pos == p.pos0)
         while (nb < kern::kDraftDrafts && nb + 1 < nchain && dq->draft[nb] == a.ids[p.row0 + nb + 1]) ++nb;
     for (int j = lane; j < nrows; j += 32) {
         const int row = p.row0 + j;
@@ -307,7 +277,6 @@ __global__ void __launch_bounds__(32) accept_kernel(AcceptArgs a) {
         const float* tz = a.top_logit + static_cast<size_t>(row) * kAcceptCand;
         const bool has_next = !leaf && j + 1 < nchain;
         const int32_t d = has_next ? a.ids[row + 1] : -1;
-        const bool rs = dq && has_next && j < kern::kDraftDrafts && dq->on && dq->pos == p.pos0 && dq->draft[j] == d;
         if (j < nb) {   // a block row: p's candidates, q at their ids (in cz), the draft's p / q; lane 0 decides below
             float sum = 0.0f;
             int32_t gr = a.argmax[row];
@@ -328,17 +297,6 @@ __global__ void __launch_bounds__(32) accept_kernel(AcceptArgs a) {
             // q(d) = 0 cannot happen for a drawn draft; then p / q counts as large (s stays 0 once it is 0)
             bratio[j] = qd > 0.0f ? pd / (sum * qd) : pd > 0.0f ? 3.0e38f : 0.0f;
             t[j] = d, go[j] = 1;   // provisional
-        } else if (rs) {
-            float sum = 0.0f;
-            int32_t g = a.argmax[row], kept = 0;
-            const int keep = dist(p, a.argmax[row], tid, tz, hist, pos, -1, cid[j], cz[j], cpr[j], &sum, &g);
-            t[j] = spec_row(p, keep, sum, d, dq->id[j], dq->q[j], static_cast<uint32_t>(pos + 1), cid[j], cz[j], cpr[j],
-                            &kept);
-            go[j] = kept;
-            // Ultra mode's lossy acceptance of sampled rows (AcceptArgs::relax_s_k): a refused draft the row's own
-            // distribution finds plausible is kept (cid, cpr still hold p's candidates; spec_row reused only cz)
-            if (a.relax_s_k > 0 && !kept && relax_sampled(a, p, a.argmax[row], t[j], d, keep, cid[j], cpr[j]))
-                t[j] = d, go[j] = 1;
         } else {
             int keep = 0;
             t[j] = choose(p, a.argmax[row], tid, tz, hist, pos, leaf ? a.ids[row] : -1, static_cast<uint32_t>(pos + 1),
@@ -368,7 +326,7 @@ __global__ void __launch_bounds__(32) accept_kernel(AcceptArgs a) {
     }
     __syncwarp();
     if (lane != 0) return;
-    if (nb > 0) {   // block verification (kernels.h AcceptArgs::block_verify): the block's kept length tau
+    if (nb > 0) {   // block verification (kernels.h, lever 67): the block's kept length tau
         const uint32_t anchor = static_cast<uint32_t>(p.pos0);
         int b = 0;
         for (uint32_t restart = 0; b < nb; ++restart) {

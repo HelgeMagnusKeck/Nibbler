@@ -72,6 +72,11 @@ function Get-Arguments([string]$Json) {
         Raw = @("start-nibbler.ps1 (exit $psCode):") + $ps + @("start-nibbler.sh (exit $shCode):") + $sh
     }
 }
+# The options of keys the server no longer has (2026-12-22): a settings.json that still holds them must start the server,
+# which ends on an unknown option, so neither script may pass one
+$Removed = @('--prompt-r16', '--no-prompt-r16', '--prompt-hc2', '--no-prompt-hc2', '--prompt-gdnc', '--no-prompt-gdnc',
+             '--prompt-k4x2', '--no-prompt-k4x2', '--prompt-a16', '--no-prompt-a16', '--late-system-as-user', '--build-info',
+             '--hc2-level', '--sel8', '--block-verify', '--no-block-verify')
 function Test-Same([string]$Name, [string]$Json, [string[]]$Has = @(), [string[]]$HasNot = @()) {
     $r = Get-Arguments $Json
     $same = $r.Ok -and (($r.Ps -join "`n") -ceq ($r.Sh -join "`n"))
@@ -86,34 +91,44 @@ function Test-Same([string]$Name, [string]$Json, [string[]]$Has = @(), [string[]
     $line = ' ' + ($r.Ps -join ' ') + ' '
     foreach ($h in $Has) { Expect ($line.Contains(" $h ")) "${Name}: $h" @($line) }
     foreach ($h in $HasNot) { Expect (-not $line.Contains(" $h")) "${Name}: no $h" @($line) }
+    $left = @($Removed | Where-Object { $line.Contains(" $_ ") })
+    Expect ($left.Count -eq 0) "${Name}: no option of a removed key" @(('passed: ' + ($left -join ' ')), $line)
 }
 
 try {
-    # Every key, set to on (or a value); the W4 file does not exist on either side: a note, not an option
+    # Every key, set to on (or a value), with the keys of removed options; the W4 file does not exist on either side: a
+    # note, not an option
     Test-Same 'all on' @'
 {"port": 8123, "ctx": 524288, "slots": 4, "listen": "0.0.0.0", "apiKey": "se cret", "kvGib": 12.5, "promptK8": "off",
  "alias": "my 'model'", "images": true, "imageMaxPixels": 1048576, "imageCacheMib": 64, "imageFetch": true,
+ "imageFetchPrivate": true, "unknownCallsAsText": true,
  "thinkingLoop": 0, "answerRoom": -1, "lateSystemAsUser": true, "allowedHosts": ["spark.local", "*"],
  "trustedOrigins": ["http://a"], "buildInfo": "x y", "promptChunk": 16384, "kv8": true, "promptR16": true,
  "promptHc2": true, "promptGdnc": true, "promptK4x2": true, "promptA16": true, "promptK8Min": 0, "copyWide": 128,
- "snapStride": 8192, "promptSliceMs": 600, "hostCacheGib": 8, "qsaKey16": true, "tablesGpu": true, "snapshots": 8,
- "w4File": "/nowhere/dense.safetensors", "w4": true, "k8Tma": true, "qfuse": true, "hc2Level": 3, "sel8": "v3",
+ "snapStride": 8192, "promptSliceMs": 600, "agentSliceMs": 900, "hostCacheGib": 8, "qsaKey16": true, "tablesGpu": true,
+ "snapshots": 8, "w4File": "/nowhere/dense.safetensors", "w4": true, "k8Tma": true, "qfuse": true, "hc2Level": 3, "sel8": "v3",
  "pickParts": true, "ultra": true, "ngramSsd": true, "ngramCacheMib": 512, "gdn16": true, "blockVerify": true,
- "copyCorpusMib": 64, "sc5": true}
-'@ @('--ultra', '--block-verify', '--copy-corpus 64', '--sc5', '--gdn16', '--k8-tma') @('--no-sc5', '--w4-file')
-    # Every key, set to off (0, false, empty)
+ "copyCorpusMib": 64, "sc5": true, "ultraAccept": "4,0.2", "ultraAcceptSampled": "0"}
+'@ @('--ultra --ultra-accept 4,0.2 --ultra-accept-sampled 0', '--copy-corpus 64', '--sc5', '--gdn16', '--k8-tma', '--kv8', '--qsa-key16', '--image-fetch-private', '--unknown-calls-as-text', '--agent-slice-ms 900') @('--no-sc5', '--w4-file')
+    # Every key, set to off (0, false, empty), with the keys of removed options
     Test-Same 'all off' @'
 {"port": 8123, "ctx": 196608, "slots": 8, "listen": "127.0.0.1", "apiKey": "", "kvGib": 0, "alias": "",
- "images": false, "imageFetch": false, "thinkingLoop": 0, "answerRoom": 0, "lateSystemAsUser": false,
+ "images": false, "imageFetch": false, "imageFetchPrivate": false, "unknownCallsAsText": false, "thinkingLoop": 0, "answerRoom": 0, "lateSystemAsUser": false,
  "allowedHosts": [], "trustedOrigins": [], "buildInfo": "", "promptChunk": 0, "kv8": false, "promptR16": false,
  "promptHc2": false, "promptGdnc": false, "promptK4x2": false, "promptA16": false, "copyWide": 0, "snapStride": 0,
- "promptSliceMs": 0, "hostCacheGib": 0, "qsaKey16": false, "tablesGpu": false, "snapshots": 0, "w4": false,
+ "promptSliceMs": 0, "agentSliceMs": 0, "hostCacheGib": 0, "qsaKey16": false, "tablesGpu": false, "snapshots": 0, "w4": false,
  "k8Tma": false, "qfuse": false, "hc2Level": 2, "sel8": "v1", "pickParts": false, "ultra": false, "ngramSsd": false,
- "ngramCacheMib": 512, "gdn16": false, "blockVerify": false, "copyCorpusMib": 0, "sc5": false}
-'@ @('--no-sc5', '--no-block-verify', '--no-gdn16', '--no-w4') @('--copy-corpus', '--ultra', '--sc5', '--ngram-cache-mib')
+ "ngramCacheMib": 512, "gdn16": false, "blockVerify": false, "copyCorpusMib": 0, "sc5": false, "ultraAccept": "4,0.2",
+ "ultraAcceptSampled": ""}
+'@ @('--no-sc5', '--no-gdn16', '--no-w4', '--no-kv8', '--no-qsa-key16', '--agent-slice-ms 0') @('--copy-corpus', '--ultra', '--sc5', '--ngram-cache-mib', '--image-fetch-private', '--unknown-calls-as-text')
+    # Only the keys of removed options: the defaults' command line, as with no keys
+    Test-Same 'removed keys only' @'
+{"lateSystemAsUser": true, "buildInfo": "x y", "promptR16": false, "promptHc2": false, "promptGdnc": false,
+ "promptK4x2": false, "promptA16": false, "hc2Level": 2, "sel8": "v1", "blockVerify": true}
+'@ @('--port 8085', '--host 127.0.0.1') @('--no-', '--kv8', '--ultra')
     Test-Same 'copyCorpusMib 64 only' '{"copyCorpusMib": 64}' @('--copy-corpus 64') @('--no-sc5', '--sc5')
     Test-Same 'sc5 false only' '{"sc5": false}' @('--no-sc5') @('--copy-corpus', '--sc5')
-    Test-Same 'no keys' '{}' @() @('--copy-corpus', '--no-sc5', '--sc5', '--ultra')
+    Test-Same 'no keys' '{}' @() @('--copy-corpus', '--no-sc5', '--sc5', '--ultra', '--agent-slice-ms')
 } finally {
     if (-not $Keep) { Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue } else { Write-Host "kept $Work" }
 }

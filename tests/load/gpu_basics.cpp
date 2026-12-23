@@ -4,6 +4,11 @@
 // Exit 0 = pass. About a second.
 #include <algorithm>
 #include <cstring>
+#ifndef _WIN32
+#include <sched.h>
+
+#include <thread>
+#endif
 
 #include "src/gpu/kernels.h"
 #include "tests/load/common.h"
@@ -42,15 +47,50 @@ int main() {
     print_memory("after start", *after);
     ck.expect(after->share > 0 && after->ram_total > 0 && after->ram_free > 0 && after->ram_free <= after->ram_total,
               "system_memory() has no share or no RAM");
+#ifndef _WIN32
+    cpu_set_t start_mask;
+    CPU_ZERO(&start_mask);
+    sched_getaffinity(0, sizeof start_mask, &start_mask);
+#endif
     auto core = gpu::pin_launch_thread();
     if (!core) return test::die(core.error());
     std::printf("launch thread on logical processor %d\n", *core);
+#ifndef _WIN32
+    {   // a thread the pinned launch thread starts inherits its one core until it calls unpin_helper_thread (gpu.h)
+        int inherited = -1, unpinned = -1;
+        std::thread([&] {
+            cpu_set_t m;
+            CPU_ZERO(&m);
+            sched_getaffinity(0, sizeof m, &m);
+            inherited = CPU_COUNT(&m);
+            gpu::unpin_helper_thread();
+            CPU_ZERO(&m);
+            sched_getaffinity(0, sizeof m, &m);
+            unpinned = CPU_COUNT(&m);
+        }).join();
+        std::printf("helper thread: %d CPU(s) inherited from the launch thread, %d after unpin_helper_thread (%d before "
+                    "the pin)\n", inherited, unpinned, CPU_COUNT(&start_mask));
+        ck.expect(inherited == 1 && unpinned == CPU_COUNT(&start_mask),
+                  "a helper thread gets the cores back that the launch thread had before its pin");
+    }
+#endif
     auto gate = gpu::PowerGate::open();
     if (!gate) return test::die(gate.error());
     ck.expect((*gate)->gpu_allowed(), "power gate says no GPU work (display off or suspended?)");
 
     auto arena = gpu::Arena::create(64u << 20);
     if (!arena) return test::die(arena.error());
+#ifndef _WIN32
+    {   // the fault-in threads of a mapped allocation made by the pinned launch thread, as the server's start makes
+        // them (under `taskset -c N` the process has one core: the start before unpin_helper_thread)
+        const auto t = test::Clock::now();
+        auto big = (*arena)->mapped(2ull << 30, "test: 2 GiB pinned from the launch thread");
+        if (!big) return test::die(big.error());
+        const double s = test::since(t);
+        std::printf("RESULT mapped 2 GiB from the pinned launch thread: %.3f s, %.2f GiB/s (%s)\n", s, 2.0 / s,
+                    (*arena)->pin_how().c_str());
+    }
+#endif
     auto values = (*arena)->device(64 * sizeof(uint32_t), 256, "test: chain values");
     auto step = (*arena)->mapped(4096, "test: per-step input");
     if (!values || !step) return test::die({"arena allocation failed"});

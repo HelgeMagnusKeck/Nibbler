@@ -90,34 +90,11 @@ cudaError_t prod8_quantize(const uint16_t* bf16, int M, int K, uint8_t* w8, floa
 // The default launch shape of prod8 (tests, sweeps).
 Prod8Launch prod8_default_launch(const K8Matrix& m, int ncap);
 
-// ---- W8A8 (2026-12-09, stage-2 group dense_a8): the same K8 matrices times int8 activation rows.
-// y[n][r] = (float(sum_k q[r][k] * a[n][k]) * scale[r]) * xs[n], the sum exact in int32 (|sum| < 2^31 for K <= 65,536),
-// so it does not depend on k order, chains or tile shape: every form (tiles, 1..32-row loop) gives the same bits.
-// a[n][k] = clamp(rn(bf16(x[n][k]) / xs[n]), -127, 127), xs[n] = amax_k |bf16(x[n][k])| / 127 (f32 division; an
-// all-zero row gets xs = 0 and codes 0): prod8a8_quantize, the same for f32 rows (rounded to bf16 first, RN) and
-// bf16 rows. Activation rows: `ldq` bytes apart (ldq % 16 == 0, >= K), 16-byte aligned.
-cudaError_t prod8a8_quantize(XFmt xf, const void* x, int ldx, int K, int8_t* q, int ldq, float* xs, int ncap,
-                             const int* n_live, cudaStream_t stream, bool pdl = true);
-// The same quantization of bf16 rows behind a row gate (prod.h RowGate `in`, e.g. the GDN scan), publishing its own
-// progress in `out` (out.nwords CTAs, one word each; out.exits is the gated product's), for prod8a8_rows(..., &out)
-// behind it: the W8A8 out_proj runs behind the scan as the K8 one does. K = 2,048 or 4,096. Same codes and scales.
-cudaError_t prod8a8_quantize_gated(const uint16_t* x16, int ldx, int K, int8_t* q, int ldq, float* xs, int ncap,
-                                   const int* n_live, const RowGate& in, const RowGate& out, cudaStream_t stream,
-                                   bool pdl = true);
-// 1..32 rows (decode windows), as prod8: rows q + (row0 + i) ldq, xs[row0 + i] -> y + (row0 + i) ldy. The int8
-// mma loop of k8_core.cuh (XT = int8_t); the int32 sums equal the tiles' exactly.
-cudaError_t prod8a8(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
-                    const int* n_live, cudaStream_t stream, bool pdl = true, int row0 = 0, Prod8Launch launch = {});
-// Many rows (ncap >= 1), as prod8_rows: up to 32 prod8a8, up to loop_rows 32-row slices, above the int8 tensor-core
-// tiles (mma m16n8k32 s8, int32 sums; shape 0 = prod8a8_default_shape, 1-7 see k8.cu). `gate` as prod8_rows.
-int prod8a8_default_shape(const K8Matrix& m, int ncap);
-cudaError_t prod8a8_rows(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
-                         const int* n_live, cudaStream_t stream, bool pdl = true, Prod8RowsLaunch launch = {},
-                         const RowGate* gate = nullptr);
-
-// ---- W8A8 groups (2026-12-09, dense_a8's default arithmetic; NIBBLER_A8_GROUP=row selects the row form above): a
-// power-of-two scale per 32 activation values. Group G = values 32 G .. 32 G + 31 of a row: p = the smallest 2^e >=
-// amax_G / 127 (f32 division; 0 for an all-zero group), a[k] = clamp(rn(bf16(x[k]) / p), -127, 127) (exact division).
+// ---- W8A8 groups (2026-12-09, stage-2 group dense_a8): the same K8 matrices times int8 activation rows with a
+// power-of-two scale per 32 activation values (the row form, one f32 scale per row, was removed 2026-12-22). Group
+// G = values 32 G .. 32 G + 31 of a row: p = the smallest 2^e >= amax_G / 127 (f32 division; 0 for an all-zero group),
+// a[k] = clamp(rn(bf16(x[k]) / p), -127, 127) (exact division); f32 rows are rounded to bf16 first (RN), bf16 rows
+// (XFmt::x16) taken as they are.
 // y[n][r] = scale[r] * acc, acc = the K-plan's pairwise tree (k8.h chains, as K8) of the chain sums, a chain's sum
 // starting at 0 and adding float(s_G) p_G for its groups in ascending order (one fma: s_G = sum_k q[r][k] a[k] over
 // the group, exact in int32 and in f32 since |s_G| < 2^19, times 2^e exact). Every form (tiles, 1..32-row loop) does
@@ -127,17 +104,25 @@ cudaError_t prod8a8_rows(const K8Matrix& m, const int8_t* q, int ldq, const floa
 // of both groups). Scales: xs[n * K / 32 + G] (f32).
 cudaError_t prod8g_quantize(XFmt xf, const void* x, int ldx, int K, int8_t* q, int ldq, float* xs, int ncap,
                             const int* n_live, cudaStream_t stream, bool pdl = true);
+// The same quantization of bf16 rows behind a row gate (prod.h RowGate `in`, e.g. the GDN scan), publishing its own
+// progress in `out` (out.nwords CTAs, one word each; out.exits is the gated product's), for prod8g_rows(..., &out)
+// behind it: the W8A8 out_proj runs behind the scan as the K8 one does. K = 2,048 or 4,096. Same codes and scales.
 cudaError_t prod8g_quantize_gated(const uint16_t* x16, int ldx, int K, int8_t* q, int ldq, float* xs, int ncap,
                                   const int* n_live, const RowGate& in, const RowGate& out, cudaStream_t stream,
                                   bool pdl = true);
+// 1..32 rows (decode windows), as prod8: rows q + (row0 + i) ldq with their group scales -> y + (row0 + i) ldy. The
+// int8 mma loop of k8_core.cuh, or the staged rows (Prod8Launch::staged).
 cudaError_t prod8g(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
                    const int* n_live, cudaStream_t stream, bool pdl = true, int row0 = 0, Prod8Launch launch = {});
 // Whether prod8g runs this matrix at ncap rows with the staged rows by default (README "W8A8 groups at 16-32 rows"),
 // and whether it can at all (the slice in 99 KB of shared memory, K / 64 / chains a multiple of 4).
 bool prod8g_staged_default(const K8Matrix& m, int ncap);
 bool prod8g_staged_fits(const K8Matrix& m, int ncap);
-// Tiles: shape 0 = prod8g_default_shape, 1-5 as prod8a8_rows (128-row shapes 3-5 only for K-plans of <= 4 chains,
-// else shape 1), 6 = the TMA tiles below (matrices of 2 chains; others take the default).
+// Many rows (ncap >= 1), as prod8_rows: up to 32 prod8g, up to loop_rows 32-row slices, above the int8 tensor-core
+// tiles (one mma m16n8k32 s8 per group). Tiles: shape 0 = prod8g_default_shape, 1 = 64 x 128, 2 = 128 x 64, 3 = 128 x
+// 128 (4 stages), 4 = 128 x 128 with 2 steps per barrier, 5 = 128 x 128 (5 stages) (128-row shapes 3-5 only for
+// K-plans of <= 4 chains, else shape 1), 6 = the TMA tiles below (matrices of 2 chains; others take the default).
+// `gate` as prod8_rows (shapes 1 and 3).
 int prod8g_default_shape(const K8Matrix& m, int ncap);
 cudaError_t prod8g_rows(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
                         const int* n_live, cudaStream_t stream, bool pdl = true, Prod8RowsLaunch launch = {},
@@ -145,9 +130,10 @@ cudaError_t prod8g_rows(const K8Matrix& m, const int8_t* q, int ldq, const float
 // The same product for matrices of 2 chains on TMA-fed tiles (k8tma.cu, lever 23: one thread feeds the stages by
 // TMA, ldmatrix weight fragments, 64 x 64 warp tiles, the two chains on two warp groups): the bits of the tiles
 // above. prod8g_rows takes it by default from 1,024 rows without a gate (prod8g_default_shape -> 6) unless
-// NIBBLER_K8_TMA=0. Needs q, xs and the codes 16-byte aligned (prod8g_tma_ok); y rows col < n are written.
+// prod8g_tma_select(0). Needs q, xs and the codes 16-byte aligned (prod8g_tma_ok); y rows col < n are written.
 bool prod8g_tma_enabled();
-// Tests and lab: 1 / 0 force the TMA tiles on / off for calls made or captured after it, -1 the environment again.
+// The engine (CoreOptions::k8_tma), tests and lab: 1 / 0 the TMA tiles on / off for calls made or captured after it,
+// -1 the default (on) again.
 void prod8g_tma_select(int on);
 bool prod8g_tma_ok(const K8Matrix& m, int ncap, const int8_t* q, int ldq, const float* xs);
 cudaError_t prod8g_tma_rows(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,

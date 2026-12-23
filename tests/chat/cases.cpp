@@ -18,9 +18,7 @@ void test_cases(const text::Tokenizer& tok, const std::string& repo) {
     EncoderOptions o;
     o.cache_min_bytes = 16;   // most client segments go through the cache
     Encoder basalt_like(tok, o);
-    o.late_system_as_user = true;
-    Encoder late(tok, o);
-    int lates = 0, valid = 0, valid_ok = 0, invalid = 0, invalid_ok = 0, segments = 0, orders = 0;
+    int valid = 0, valid_ok = 0, invalid = 0, invalid_ok = 0, segments = 0, orders = 0;
     Prompt p, again;
     std::vector<TokenId> ids;
     for (const json::Value& c : f.root().items()) {
@@ -29,8 +27,7 @@ void test_cases(const text::Tokenizer& tok, const std::string& repo) {
         EncodeOptions eo;
         eo.want_text = true;
         eo.add_generation_prompt = c["generation"].as_bool();
-        const Encoder& enc = c["late_system_as_user"].as_bool() ? late : basalt_like;
-        lates += c["late_system_as_user"].as_bool();
+        const Encoder& enc = basalt_like;
         const bool ok = enc.encode(c["request"], p, &error, eo);
         if (c["error"].as_bool()) {
             ++invalid;
@@ -85,10 +82,9 @@ void test_cases(const text::Tokenizer& tok, const std::string& repo) {
         valid_ok += same;
     }
     const CacheStats cs = basalt_like.cache_stats();
-    std::printf("cases: %d/%d generated requests give the expected %d segments (%d tool-order cases, %d with late system "
-                "messages as user turns), "
+    std::printf("cases: %d/%d generated requests give the expected %d segments (%d tool-order cases), "
                 "%d/%d invalid ones refused; cache %llu hits, %llu misses; %.2f s\n",
-                valid_ok, valid, segments, orders, lates, invalid_ok, invalid, static_cast<unsigned long long>(cs.hits),
+                valid_ok, valid, segments, orders, invalid_ok, invalid, static_cast<unsigned long long>(cs.hits),
                 static_cast<unsigned long long>(cs.misses), now_s() - t0);
 
     // One encoder shared by 8 threads, with a cache so small that it evicts all the time: every prompt must still

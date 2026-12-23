@@ -474,12 +474,22 @@ bool Batch::read_piece(Running& r, bool alone, std::string* error) {
     return true;
 }
 
+// How long a prompt slice beside writers may go on (lever 22, README "The automatic slice"): the longer agent slice
+// only while no decoding slot is watched, so a chat's rounds never wait more than one chunk part for a read.
+double Batch::slice_ms() const {
+    if (cfg_.agent_slice_ms <= cfg_.prompt_slice_ms) return cfg_.prompt_slice_ms;
+    for (const auto& r : slots_)
+        if (r && r->state == State::decoding && r->req.watched) return cfg_.prompt_slice_ms;
+    return cfg_.agent_slice_ms;
+}
+
 bool Batch::prompt_slice(bool alone, std::string* error) {
     const auto t0 = Clock::now();
+    const double limit = alone ? 0 : slice_ms();
     do {
         Running& r = *slots_[static_cast<size_t>(reading_)];
         if (!read_piece(r, alone, error)) return false;
-    } while (!alone && reading_ >= 0 && slots_[static_cast<size_t>(reading_)] && ms_since(t0) < cfg_.prompt_slice_ms);
+    } while (!alone && reading_ >= 0 && slots_[static_cast<size_t>(reading_)] && ms_since(t0) < limit);
     return true;
 }
 
@@ -493,8 +503,10 @@ bool Batch::decode_round(std::string* error) {
     std::vector<Generator::Proposal> prop(static_cast<size_t>(n));
     std::vector<int> drafts(static_cast<size_t>(n), 0), leaves(static_cast<size_t>(n), 0);
     // wide copy rounds (core.h kMaxWide): one decoding slot and no prompt being read (a read's chunk shares the wide
-    // window's scratch, and its slices alternate with these rounds)
-    const int max_rows = n == 1 && reading_ < 0 && core_.wide_rows() > 0 ? core_.wide_rows() : kMaxWindow;
+    // window's scratch, and its slices alternate with these rounds); several slots: many-row windows (multi_rows)
+    const int max_rows = reading_ >= 0 ? kMaxWindow
+                         : n == 1      ? (core_.wide_rows() > 0 ? core_.wide_rows() : kMaxWindow)
+                                       : core_.multi_rows();
     for (int i = 0; i < n; ++i) {
         prop[static_cast<size_t>(i)] = slots_[static_cast<size_t>(ds[static_cast<size_t>(i)])]->gen->propose(max_rows, n > 1 ? &cost_ : nullptr);
         if (prop[static_cast<size_t>(i)].budget <= 0) {
@@ -511,49 +523,87 @@ bool Batch::decode_round(std::string* error) {
         p.forced -= cut, forced -= cut;
         if (cut > 0) p.drafter = false;   // its last choice will be replaced by a forced id
     }
+    // Many-row windows of several slots (README "Many-row windows of several slots", docs/LEVERS.md 20): up to
+    // Core::multi_rows() rows, as the wide copy round only while no prompt is being read (a read's chunk shares their
+    // scratch), not when a slot's rows may carry masks (the many-row graphs pass none to the head) and not in a round
+    // with forced rows (rare, and trimmed for 32 rows above)
+    int multi_cap = n > 1 && forced == 0 ? max_rows : kMaxWindow;
+    for (const auto& p : prop)
+        if (p.masks) multi_cap = kMaxWindow;
     if (n == 1) {
         drafts[0] = prop[0].drafts;
         leaves[0] = std::min(prop[0].leaves, core_.leaf_capacity());
     } else {
-        // design A13 joint: add rows by the largest chance while  c * T(R) >= E(R) * (T(R + 1) - T(R)), 32 in all
+        // design A13 joint: add rows by the largest chance while  c * T(R) >= E(R) * (T(R + 1) - T(R)), 32 in all.
+        // The draft tree: a slot's next leaf (with >= 1 draft) competes by its chance, core_.leaf_capacity() in all.
         bool drafter = false;
         for (const auto& p : prop) drafter |= p.drafter;
-        // the draft tree: a slot's next leaf (with >= 1 draft) competes by its chance, core_.leaf_capacity() in all
-        int R = n + forced, free_leaves = core_.leaf_capacity();
-        double E = n;
-        for (;;) {
-            int best = -1;
-            bool leaf = false;
-            double c = 0;
-            for (int i = 0; i < n; ++i) {
-                const auto& p = prop[static_cast<size_t>(i)];
-                const int d = drafts[static_cast<size_t>(i)], l = leaves[static_cast<size_t>(i)];
-                if (d < p.drafts && p.chance[d] > c) c = p.chance[d], best = i, leaf = false;
-                if (d >= 1 && l < kMaxLeaves && free_leaves > 0 && p.leaf_chance[l] > c)
-                    c = p.leaf_chance[l], best = i, leaf = true;
+        struct Share {
+            int R = 0, free_leaves = 0;
+            double E = 0;
+        };
+        // rows by the largest chance up to `cap` rows; marginal: stop by the rule above, else take `upto` rows
+        auto share = [&](int cap, int leaf_room, bool marginal, int upto, std::vector<int>& d_out, std::vector<int>& l_out,
+                         std::vector<double>* e_at) {
+            std::fill(d_out.begin(), d_out.end(), 0), std::fill(l_out.begin(), l_out.end(), 0);
+            Share sh{n + forced, leaf_room, static_cast<double>(n)};
+            for (;;) {
+                if (e_at) e_at->push_back(sh.E);   // E of sh.R rows: (*e_at)[R - n - forced]
+                int best = -1;
+                bool leaf = false;
+                double c = 0;
+                for (int i = 0; i < n; ++i) {
+                    const auto& p = prop[static_cast<size_t>(i)];
+                    const int d = d_out[static_cast<size_t>(i)], l = l_out[static_cast<size_t>(i)];
+                    if (d < p.drafts && p.chance[d] > c) c = p.chance[d], best = i, leaf = false;
+                    if (d >= 1 && l < kMaxLeaves && sh.free_leaves > 0 && p.leaf_chance[l] > c)
+                        c = p.leaf_chance[l], best = i, leaf = true;
+                }
+                if (best < 0 || sh.R + 1 > cap || (!marginal && sh.R >= upto)) break;
+                if (marginal) {
+                    const double t = cost_.ms(sh.R, drafter), t1 = cost_.ms(sh.R + 1, drafter);
+                    if (c * t < sh.E * (t1 - t)) break;
+                }
+                ++(leaf ? l_out : d_out)[static_cast<size_t>(best)];
+                sh.free_leaves -= leaf;
+                ++sh.R;
+                sh.E += c;
             }
-            if (best < 0 || R + 1 > kMaxWindow) break;
-            const double t = cost_.ms(R, drafter), t1 = cost_.ms(R + 1, drafter);
-            if (c * t < E * (t1 - t)) break;
-            ++(leaf ? leaves : drafts)[static_cast<size_t>(best)];
-            free_leaves -= leaf;
-            ++R;
-            E += c;
+            return sh;
+        };
+        Share sh = share(kMaxWindow, core_.leaf_capacity(), true, 0, drafts, leaves, nullptr);
+        // Many-row windows: the same order of rows, no leaves, the R in 33..multi_cap with the most tokens per ms
+        // (the step from the 32-row graph to the 64-row one would stop the marginal rule at 32); kept when its E / T
+        // beats the 32-row plan's.
+        if (multi_cap > kMaxWindow) {
+            std::vector<int> d2(static_cast<size_t>(n)), l2(static_cast<size_t>(n));
+            std::vector<double> e_at;
+            const Share all = share(multi_cap, 0, false, multi_cap, d2, l2, &e_at);
+            int best_r = 0;
+            double best_v = sh.E / cost_.ms(sh.R, drafter);
+            for (int r = kMaxWindow + 1; r <= all.R; ++r) {
+                const double v = e_at[static_cast<size_t>(r - n - forced)] / cost_.ms(r, drafter);
+                if (v > best_v) best_v = v, best_r = r;
+            }
+            if (best_r > 0) sh = share(multi_cap, 0, false, best_r, d2, l2, nullptr), drafts = std::move(d2), leaves = std::move(l2);
         }
-        for (int i = 0; i < n; ++i) {   // tree = 2 (tests): both leaves for every drafted slot while they fit
+        for (int i = 0; i < n && sh.R <= kMaxWindow; ++i) {   // tree = 2 (tests): both leaves for every drafted slot while they fit
             int& l = leaves[static_cast<size_t>(i)];
             while (prop[static_cast<size_t>(i)].leaves_always && drafts[static_cast<size_t>(i)] >= 1 && l < kMaxLeaves &&
-                   free_leaves > 0 && R + 1 <= kMaxWindow)
-                ++l, --free_leaves, ++R;
+                   sh.free_leaves > 0 && sh.R + 1 <= kMaxWindow)
+                ++l, --sh.free_leaves, ++sh.R;
         }
     }
-    // The drafter block drafts for the next round, whose window has kMaxWindow - n rows for drafts: it serves at most
-    // that many slots (and at most kDraftSlotsPerCall), none when fewer than kMinDraftRows rows are left (a block for
-    // one or two slots costs more than the drafts it could add to a round of ~30 slots). Up to 16 slots this keeps
-    // every slot's block. The first slots in window order keep theirs.
+    // The drafter block drafts for the next round, whose window has multi_cap - n rows for drafts: it serves at most
+    // that many slots (and at most kDraftSlotsPerCall, in a window of more than 32 rows Core::multi_drafts()), none
+    // when fewer than kMinDraftRows rows are left (a block for one or two slots costs more than the drafts it could
+    // add to a round of ~30 slots). Up to 16 slots this keeps every slot's block, with many-row windows up to 32. The
+    // first slots in window order keep theirs.
     {
-        const int spare = kMaxWindow - n;
-        int allow = spare >= kMinDraftRows ? std::min(kDraftSlotsPerCall, spare) : 0;
+        int R = n + forced;
+        for (int i = 0; i < n; ++i) R += drafts[static_cast<size_t>(i)] + leaves[static_cast<size_t>(i)];
+        const int spare = multi_cap - n;
+        int allow = spare >= kMinDraftRows ? std::min(R > kMaxWindow ? core_.multi_drafts() : kDraftSlotsPerCall, spare) : 0;
         for (auto& p : prop)
             if (p.drafter) {
                 if (allow > 0) --allow;
@@ -586,7 +636,10 @@ bool Batch::decode_round(std::string* error) {
         in.back().full_head = slots_[static_cast<size_t>(ds[static_cast<size_t>(i)])]->req.want_info;
         row0[static_cast<size_t>(i)] = rows;
         rows += static_cast<int>(in.back().tokens.size() + in.back().leaves.size());   // a slot's leaves follow its chain
-        any_drafter |= in.back().draft;
+    }
+    for (size_t k = 0; k < in.size(); ++k) {   // a window that plan() left narrower than the rule: 16 drafted at most
+        if (rows <= kMaxWindow && k >= static_cast<size_t>(kDraftSlotsPerCall)) in[k].draft = false;
+        any_drafter |= in[k].draft;
     }
     std::vector<WindowOut> out(in.size());
     std::string err;

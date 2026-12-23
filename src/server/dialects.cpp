@@ -26,7 +26,9 @@ constexpr std::string_view kPassKeys[] = {"model",
                                           "enable_thinking",
                                           "reasoning_budget",
                                           "cache_salt",
-                                          "cache_prompt"};
+                                          "cache_prompt",
+                                          "service_tier",
+                                          "parallel_tool_calls"};
 
 bool fail(DialectError& e, std::string message, std::string param = {}, std::string code = {}) {
     e.message = std::move(message);
@@ -343,17 +345,29 @@ bool anthropic_to_chat(const json::Value& req, std::string& out, DialectError& e
                 return fail(e, "tools[" + std::to_string(i) + "] (" + std::string(name.as_string()) +
                                    R"(): "input_schema" must be an object (the JSON schema of its parameters), not )" +
                                    std::string(type_name(schema)));
+            // strict tool use: the call's input held to input_schema (structured.h); the chat form's function.strict
+            const json::Value& strict = t["strict"];
+            if (!strict.is_null() && !strict.is_bool())
+                return fail(e, "tools[" + std::to_string(i) + "].strict must be a boolean", "tools[" + std::to_string(i) + "].strict");
             j.obj().kv("type", "function").key("function").obj().kv("name", name.as_string());
             if (t["description"].is_string() && !t["description"].as_string().empty()) j.key("description").value(t["description"]);
             else j.kv("description", "");
             j.key("parameters");
             if (schema.is_object() && schema.size() > 0) j.value(schema);
             else j.raw("{}");
+            if (strict.as_bool()) j.kv_bool("strict", true);
             j.end_obj().end_obj();
         }
         j.end_arr();
     }
-    if (const json::Value* tc = req.find("tool_choice")) j.key("tool_choice").value(*tc);
+    if (const json::Value* tc = req.find("tool_choice")) {
+        j.key("tool_choice").value(*tc);
+        if (tc->is_object() && (*tc)["disable_parallel_tool_use"].as_bool()) j.kv_bool("parallel_tool_calls", false);
+    }
+    // Structured output: output_config.format, or the beta's output_format (deprecated), {"type": "json_schema",
+    // "schema": {...}}, read as the chat path's response_format (structured.h reads the flat shape).
+    if (const json::Value* fmt = req["output_config"].find("format"); fmt && !fmt->is_null()) j.key("response_format").value(*fmt);
+    else if (const json::Value* old = req.find("output_format"); old && !old->is_null()) j.key("response_format").value(*old);
 
     // Thinking: "thinking": {"type": "disabled" | "enabled", "budget_tokens"} and "output_config": {"effort"}; a
     // request that says nothing thinks at the template's default (Basalt's default for this route).
@@ -712,6 +726,12 @@ bool responses_to_chat(const json::Value& req, std::string& out, ResponsesInfo& 
         if (!custom && !p.is_null() && !p.is_object())
             return fail(e, "tool \"" + std::string(name.as_string()) + "\": \"parameters\" must be an object (its JSON schema)",
                         param + ".parameters");
+        // strict: the call's arguments held to parameters (structured.h), the chat form's function.strict. OpenAI's
+        // Responses API treats a function tool without it as strict; here only "strict": true does (src/server README
+        // "Structured output").
+        const json::Value& strict = tool["strict"];
+        if (!custom && !strict.is_null() && !strict.is_bool())
+            return fail(e, "tool \"" + std::string(name.as_string()) + "\": strict must be a boolean", param + ".strict");
         const json::Value& fmt = tool["format"];
         if (custom && fmt["type"].as_string() == "grammar" && truthy_json(fmt["definition"])) {
             if (!fmt["definition"].is_string() || (!fmt["syntax"].is_null() && !fmt["syntax"].is_string()))
@@ -726,8 +746,9 @@ bool responses_to_chat(const json::Value& req, std::string& out, ResponsesInfo& 
             t.value(p);
         else
             t.raw(R"({"type": "object", "properties": {}})");
+        if (!custom && strict.as_bool()) t.kv_bool("strict", true);
         t.end_obj().end_obj();
-        info.tools.push_back({flat, std::string(ns), std::string(name.as_string()), custom});
+        info.tools.push_back({flat, std::string(ns), std::string(name.as_string()), custom, param});
         return true;
     };
     for (size_t i = 0; i < given.size(); ++i) {
@@ -768,10 +789,10 @@ bool responses_to_chat(const json::Value& req, std::string& out, ResponsesInfo& 
         if (!fmt.is_object()) return fail(e, "text.format must be an object", "text.format");
         const std::string_view kind = fmt["type"].as_string();
         if (!fmt["type"].is_null() && kind != "text") {
-            if (kind == "json_object" || kind == "json_schema")
-                return fail(e, "text.format json_schema and json_object (structured output) need a grammar, and this "
-                               "server has none: ask for JSON in the instructions instead", "text.format");
-            return fail(e, "text.format.type must be text, json_object or json_schema", "text.format.type");
+            if (kind != "json_object" && kind != "json_schema")
+                return fail(e, "text.format.type must be text, json_object or json_schema", "text.format.type");
+            // structured output: the flat {"type": "json_schema", name, schema, strict}, read as response_format
+            j.key("response_format").value(fmt);
         }
     } else if (const json::Value* tx = req.find("text"); tx && !tx->is_null() && !tx->is_object()) {
         return fail(e, "text must be an object", "text");

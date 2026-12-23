@@ -38,6 +38,10 @@ struct BatchConfig {
                                     // writers finish sooner, the writers get fewer rounds (README "Many readers behind
                                     // writers": 8 agents, 600 ms, first token 18.5 -> 4.5 s; a lone writer beside a
                                     // 64K read stalls 0.7 s at a time)
+    double agent_slice_ms = 0;      // lever 22 (README "The automatic slice"): the slice while no decoding slot is
+                                    // watched (BatchRequest::watched); the larger of this and prompt_slice_ms applies
+                                    // then. So agents get their first token sooner and a chat beside a read never
+                                    // waits more than one chunk part. 0: off (the server's default too)
     int window_prompt_max = kMaxWindow;   // prompt pieces up to this many tokens go through 32-row windows
     int interleave_chunk = 0;       // while other slots decode, prompt segments of at most this many tokens (shorter
                                     // chunk parts: shorter gaps for the writers, slower reads; 0: no limit)
@@ -105,6 +109,10 @@ struct BatchRequest {
     // cache_prompt: false bypasses the conversation cache as if it were off (a cold read, no snapshots, nothing kept
     // at the end); only make_room may still evict idle conversations when the KV pool has no pages for the read
     bool cache = true;
+    // Someone watches its tokens arrive (a chat; RequestSpec::watched): while it writes, other requests' prompt reads
+    // take one chunk part per decode round, never BatchConfig::agent_slice_ms. False: an agent or a client that waits
+    // for the whole answer, whose rounds may wait for a longer slice. Only when the slice is taken, never the tokens.
+    bool watched = true;
 };
 
 class Batch {
@@ -147,6 +155,7 @@ private:
     bool prepare_read(int s, bool wait, std::string* error);
     bool open_read(int s, std::string* error);
     bool prompt_slice(bool alone, std::string* error);
+    double slice_ms() const;
     bool read_piece(Running& r, bool alone, std::string* error);
     bool decode_round(std::string* error);
     int next_read();

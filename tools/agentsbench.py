@@ -6,7 +6,13 @@
 # server's own cache counters (/metrics engine.cache) before and after when it has them.
 # Stdlib only. Usage:
 #   python -I tools\agentsbench.py --port 8090 [--agents 8] [--target-tokens 98304] [--turn-tokens 6000]
-#          [--answer-tokens 200] [--out result.json] [--label A]
+#          [--answer-tokens 200] [--tools] [--salt S] [--out result.json] [--label A]
+# --tools sends a read_file tool with every request, as real agents do, with tool_choice "none" (the template then
+# renders no tools: the prompts and answers stay those of a run without it): the server treats the agents as unwatched
+# (src/server/README.md "Watched requests") and gives their reads the automatic slice (when the server runs with
+# --agent-slice-ms N, off by default); without it the streams count as chats someone reads, whose rounds never wait
+# for a read. --salt sends a cache_salt: runs with
+# different salts never resume from each other's conversations (two runs against one server start cold alike).
 import argparse, json, os, statistics, sys, threading, time, urllib.request
 
 ap = argparse.ArgumentParser(description="N synthetic coding agents with growing conversations (see the file's head).")
@@ -20,6 +26,8 @@ ap.add_argument("--first-tokens", type=int, default=0, help="tokens of the first
 ap.add_argument("--answer-tokens", type=int, default=200, help="max_tokens of each answer (asked for about 2/3 of it)")
 ap.add_argument("--stagger", type=float, default=0.5, help="seconds between the agents' starts")
 ap.add_argument("--think", action="store_true", help="let the model think (default: enable_thinking false)")
+ap.add_argument("--tools", action="store_true", help="send a read_file tool (tool_choice none) in every request, as agents do")
+ap.add_argument("--salt", default="", help="a cache_salt for every request (runs with different salts share nothing)")
 ap.add_argument("--timeout", type=float, default=1800, help="seconds one request may take")
 ap.add_argument("--label", default="", help="a name for this run in the output")
 ap.add_argument("--out", default="", help="the results as JSON (every turn)")
@@ -77,6 +85,10 @@ QUESTIONS = ["What does this part do, and what should we read next?",
              "Summarize the data flow in this part.",
              "What would you change here first, and what would you check before?"]
 
+TOOL = {"type": "function", "function": {"name": "read_file", "description": "Read a file of the repository.",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "the file's path"}},
+                       "required": ["path"]}}}
+
 def tool_block(parts, turn):
     out = []
     for path, piece in parts:
@@ -90,6 +102,10 @@ def chat(messages):
             "stream_options": {"include_usage": True}}
     if not args.think:
         body["chat_template_kwargs"] = {"enable_thinking": False}
+    if args.tools:
+        body["tools"], body["tool_choice"] = [TOOL], "none"
+    if args.salt:
+        body["cache_salt"] = args.salt
     req = urllib.request.Request(BASE + "/v1/chat/completions", data=json.dumps(body).encode(), headers=HEADERS)
     sent = time.perf_counter()
     first, text, usage, err = None, [], None, None
@@ -105,7 +121,7 @@ def chat(messages):
                 for ch in d.get("choices") or []:
                     dl = ch.get("delta") or {}
                     c = (dl.get("content") or "")
-                    if c or dl.get("reasoning_content"):
+                    if c or dl.get("reasoning_content") or dl.get("tool_calls"):
                         if first is None: first = time.perf_counter()
                         text.append(c)
                 if d.get("usage"): usage = d["usage"]
@@ -192,7 +208,7 @@ read = prompt_sum - cached_sum
 # a cold turn: the cache gave less than half of what the conversation's previous turn had already read
 cold = [t for t in ok if t["turn"] > 0 and t["prev_prompt"] > 0 and t["cached"] < 0.5 * t["prev_prompt"]]
 summary = {
-    "label": args.label, "agents": args.agents, "target_tokens": args.target_tokens, "turn_tokens": args.turn_tokens,
+    "label": args.label, "agents": args.agents, "tools": args.tools, "target_tokens": args.target_tokens, "turn_tokens": args.turn_tokens,
     "answer_tokens": args.answer_tokens, "turns": len(turns), "errors": len(turns) - len(ok),
     "wall_s": wall,
     "ttft_mean": statistics.mean(ttft) if ttft else None, "ttft_p50": pct(ttft, 0.5), "ttft_p90": pct(ttft, 0.9),
@@ -212,8 +228,9 @@ if before and after:
 
 def f(v, fmt="%.1f"): return fmt % v if v is not None else "-"
 print()
-print("agentsbench %s: %d agents to %d tokens, ~%d tokens per turn, answers up to %d" %
-      (args.label, args.agents, args.target_tokens, args.turn_tokens, args.answer_tokens))
+print("agentsbench %s: %d agents to %d tokens, ~%d tokens per turn, answers up to %d%s" %
+      (args.label, args.agents, args.target_tokens, args.turn_tokens, args.answer_tokens,
+       ", a tool offered" if args.tools else ""))
 print("  whole run        %s s (%d turns, %d errors)" % (f(wall), len(turns), len(turns) - len(ok)))
 print("  first token      mean %s s  p50 %s  p90 %s  max %s  (turns after the first: mean %s, p90 %s)" %
       (f(summary["ttft_mean"], "%.2f"), f(summary["ttft_p50"], "%.2f"), f(summary["ttft_p90"], "%.2f"),

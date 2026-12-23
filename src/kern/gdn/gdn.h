@@ -138,7 +138,16 @@ struct Layer {
     // + r * kLogFloats (as many rows as the host lets Slot::nlog + pkeep grow to). nullptr: nlog and lput are ignored.
     float* log = nullptr;
     size_t log_stride = 0;
+    // Optional (window mode; README "Wide prep"): [rows][kReadyFlags] u32, zero before the first launch. prep_wide
+    // raises a row's flags as it finishes the row, and the window's producers start a tile of their own rows as soon
+    // as its flags are up (instead of waiting for all of prep), then lower them again, so they are zero after every
+    // window. A prep_wide launched with it must be followed by this layer's window with it in the same graph, and a
+    // window with it must follow its prep_wide (prep() refuses it: cudaErrorInvalidValue). One buffer per layer.
+    unsigned* ready = nullptr;
 };
+// Row handoff flags of one window row: one per (value head h of the window, input it waits for): qs of key head h / 2
+// at kReadyQ + h, kn at kReadyK + h, v at kReadyV + h, dec / beta at kReadyGate + h.
+inline constexpr int kReadyQ = 0, kReadyK = 32, kReadyV = 64, kReadyGate = 96, kReadyFlags = 128;
 
 // Launches. All kernels are graph-capturable, allocate nothing, use PDL (launch_dependents at the start, wait before
 // reading anything produced in the same graph). rows_cap = rows the graph was built for; padded rows cost nothing.
@@ -163,16 +172,20 @@ struct Layer {
 //         and Slot::snap = k it also stores the state after the first k rows there (S from the registers as the
 //         scan passes row k - 1, hist at the end); the arithmetic is unchanged.
 cudaError_t prep(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
+// prep_wide: prep's job and bits in 32 CTAs (README "Wide prep"): a warp per (channel group, run of 4 rows), the runs
+//         taken in row order, the conv taps slid in registers from row to row of a slot; max_slots <= 32 (else
+//         cudaErrorInvalidValue). With Layer::ready the window takes each row as it lands. For one-slot windows of
+//         32-128 rows; for many slots of few rows prep is faster (measured at 64 rows, 16 and 32 slots).
+cudaError_t prep_wide(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
 cudaError_t window(const Layer& L, cudaStream_t s, bool pdl = true);
 cudaError_t commit(const Layer& L, cudaStream_t s, bool pdl = true);
 cudaError_t chunk(const Layer& L, cudaStream_t s, bool pdl = true);
 // chunk_wy: chunk()'s job (same Layer, Slot, outputs, snapshot, progress words and launch contract) in chunked (WY)
 //         form on tensor cores (README "Chunked form on tensor cores"; engine prompt_gdnc, 2026-12-16): runs of 16 rows,
-//         f16 operands, f32 sums, the state f32 in registers. NOT bit-identical to chunk() or to decoding: a prompt read
-//         with it continues decoding from a state that differs by the f16 roundings. split: 1 the state operand as
-//         hi + lo f16 halves (twice the state products, ~f32-exact reads of S), 0 one f16 half, -1 NIBBLER_GDNC_SPLIT.
-cudaError_t chunk_wy(const Layer& L, cudaStream_t s, bool pdl = true, int split = -1);
-bool chunk_wy_split();   // NIBBLER_GDNC_SPLIT=1 (read once): what chunk_wy does with split = -1
+//         f16 operands (the state rounded to one f16 half), f32 sums, the state f32 in registers. NOT bit-identical to
+//         chunk() or to decoding: a prompt read with it continues decoding from a state that differs by the f16
+//         roundings.
+cudaError_t chunk_wy(const Layer& L, cudaStream_t s, bool pdl = true);
 
 // Lanes per state column (a column's 128 rows are split over this many lanes). Part of the arithmetic, together with
 // the summation order of README "The step"; every kernel uses the same, so window, commit and chunk stay bit-identical.

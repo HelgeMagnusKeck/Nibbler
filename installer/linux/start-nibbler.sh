@@ -15,20 +15,23 @@
 # settings.json keys, the same as on Windows: port, ctx, slots, listen, apiKey, kvGib, w4File, modelDir (the folder
 # that holds the checkpoint's files when they are not in models/qwen4-nvfp4: --model-dir), promptK8 ("on"/"off":
 # NIBBLER_PROMPT_K8), alias, images (false: --no-vision), imageMaxPixels, imageCacheMib, imageFetch (false:
-# --no-image-fetch), thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists), buildInfo,
-# promptChunk, kv8, promptR16, promptHc2, promptGdnc, promptK4x2, promptA16 and qsaKey16 (false: --no-prompt-r16 ..
-# --no-qsa-key16; the server's default is on for all six since 2026-12-20), promptK8Min, copyWide and snapStride (0:
-# off; absent: the server's 128 rows and 8,192 tokens), promptSliceMs, hostCacheGib, tablesGpu (experimental, for 64 GB
+# --no-image-fetch), imageFetchPrivate (true: --image-fetch-private, pictures from the local network too),
+# unknownCallsAsText (true: --unknown-calls-as-text), thinkingLoop, answerRoom, allowedHosts and trustedOrigins (lists), promptChunk, kv8 and qsaKey16
+# (false: --no-kv8, --no-qsa-key16; on by default since 2026-12-20), promptK8Min, copyWide and snapStride (0:
+# off; absent: the server's 128 rows and 8,192 tokens), promptSliceMs, agentSliceMs (ms: --agent-slice-ms, 600
+# recommended for coding agents; absent or 0: off), hostCacheGib, tablesGpu (experimental, for 64 GB
 # machines), ngramSsd (true: --ngram-ssd, the n-gram table on the SSD) and ngramCacheMib (MiB, with ngramSsd), gdn16
 # (true: --gdn16, the linear attention state in 16 bits, lossy; false: --no-gdn16, 32 bits also under Ultra mode),
 # snapshots (entries; absent: auto), w4 (false: --no-w4, the dense W4 side file is not read; absent or true:
 # it is used), and the kernel forms of 2026-12-21, on by default: k8Tma, qfuse and pickParts (false: --no-k8-tma,
-# --no-qfuse, --no-pick-parts), hc2Level (2: --hc2-level 2), sel8 ("v1": --sel8 v1), ultra (true: --ultra, Ultra
-# mode: lossy speed levers, off by default), blockVerify (true: --block-verify, block verification of sampled drafts,
-# exact, off by default; false: --no-block-verify), copyCorpusMib (MiB: --copy-corpus, earlier requests' text as
-# lookup drafts for later ones, exact, off by default: a timing side channel between users; absent or 0: off), sc5
-# (false: --no-sc5, the routed experts' block scales as loaded instead of 5-bit codes, the same tokens; on by
-# default). A key that is absent leaves the server's default.
+# --no-qfuse, --no-pick-parts), ultra (true: --ultra, Ultra mode: lossy speed levers, off by default), ultraAccept and
+# ultraAcceptSampled ("K,A" or "0", with ultra only: --ultra-accept, --ultra-accept-sampled; absent: the server's
+# 3,0.1), copyCorpusMib
+# (MiB: --copy-corpus, earlier requests' text as lookup drafts for later ones, exact, off by default: a timing side
+# channel between users; absent or 0: off), sc5 (false: --no-sc5, the routed experts' block scales as loaded instead
+# of 5-bit codes, the same tokens; on by default). A key that is absent leaves the server's default. Keys of options
+# the server no longer has are ignored: promptR16, promptHc2, promptGdnc, promptK4x2, promptA16 (those forms are
+# always on), lateSystemAsUser, buildInfo, hc2Level, sel8 and blockVerify.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -90,23 +93,20 @@ kv = number(s.get('kvGib'), float)
 if kv and kv > 0: a += ['--kv-gib', text(kv)]
 chunk = number(s.get('promptChunk'), int)
 if chunk and chunk > 0: a += ['--prompt-chunk', chunk]
-# on by default since 2026-12-20 (as promptK4x2 since 0.4.2): true says so, false turns it off
+# on by default since 2026-12-20: true says so, false turns it off
 def switch(key, flag):
     global a
     if s.get(key) is True: a += [flag]
     elif s.get(key) is False: a += [flag.replace('--', '--no-', 1)]
 switch('kv8', '--kv8')
-switch('promptR16', '--prompt-r16')
-switch('promptHc2', '--prompt-hc2')
-switch('promptGdnc', '--prompt-gdnc')
-if s.get('promptK4x2') is False: a += ['--no-prompt-k4x2']
-switch('promptA16', '--prompt-a16')
 wide = number(s.get('copyWide'), int)
 if wide is not None and wide >= 0: a += ['--copy-wide', wide]
 stride = number(s.get('snapStride'), int)
 if stride is not None and stride >= 0: a += ['--snap-stride', stride]
 slice_ms = number(s.get('promptSliceMs'), float)
 if slice_ms and slice_ms > 0: a += ['--prompt-slice-ms', text(slice_ms)]
+agent_ms = number(s.get('agentSliceMs'), float)
+if agent_ms is not None and agent_ms >= 0: a += ['--agent-slice-ms', text(agent_ms)]
 switch('qsaKey16', '--qsa-key16')
 if s.get('tablesGpu') is True: a += ['--tables-gpu']
 if s.get('ngramSsd') is True:
@@ -124,16 +124,15 @@ k8min = number(s.get('promptK8Min'), int)
 if k8min is not None and k8min >= 0: a += ['--prompt-k8-min', k8min]
 host_cache = number(s.get('hostCacheGib'), float)
 if host_cache and host_cache > 0: a += ['--host-cache-gib', text(host_cache)]
-# the kernel forms of 2026-12-21 (on by default, the same tokens): false / 2 / "v1" go back to the forms before them
+# the kernel forms of 2026-12-21 (on by default, the same tokens): false goes back to the forms before them
 switch('k8Tma', '--k8-tma')
 switch('qfuse', '--qfuse')
-hc2_level = number(s.get('hc2Level'), int)
-if hc2_level in (2, 3): a += ['--hc2-level', hc2_level]
-elif hc2_level: notes.append('Note: hc2Level %s is not 2 or 3; the server\'s default is used.' % hc2_level)
-if s.get('sel8') in ('v3', 'v1'): a += ['--sel8', s['sel8']]
 switch('pickParts', '--pick-parts')
-if s.get('ultra') is True: a += ['--ultra']   # Ultra mode (lossy speed levers; off by default)
-switch('blockVerify', '--block-verify')       # block verification of sampled drafts (exact; off by default)
+if s.get('ultra') is True:
+    a += ['--ultra']   # Ultra mode (lossy speed levers; off by default)
+    # its acceptance, top K and ratio A, for greedy and sampled requests: only with it, as start-nibbler.ps1
+    for key, flag in (('ultraAccept', '--ultra-accept'), ('ultraAcceptSampled', '--ultra-accept-sampled')):
+        if str(s.get(key) or '').strip(): a += [flag, str(s[key]).strip()]
 corpus_mib = number(s.get('copyCorpusMib'), int)   # the copy corpus (exact; off by default: a side channel between users)
 if corpus_mib and corpus_mib > 0: a += ['--copy-corpus', corpus_mib]   # 0 is the server's off: nothing, as the app
 switch('sc5', '--sc5')   # the experts' 5-bit scale codes (on by default, the same tokens): false gives --no-sc5
@@ -158,15 +157,15 @@ for key, flag in (('imageMaxPixels', '--image-max-pixels'), ('imageCacheMib', '-
     v = number(s.get(key), int)
     if v is not None: a += [flag, v]
 if s.get('imageFetch') is False: a += ['--no-image-fetch']
+if s.get('imageFetchPrivate') is True: a += ['--image-fetch-private']
+if s.get('unknownCallsAsText') is True: a += ['--unknown-calls-as-text']
 for key, flag in (('thinkingLoop', '--thinking-loop'), ('answerRoom', '--answer-room')):
     v = number(s.get(key), int)
     if v is not None: a += [flag, v]
-if s.get('lateSystemAsUser') is True: a += ['--late-system-as-user']
 for key, flag in (('allowedHosts', '--allowed-host'), ('trustedOrigins', '--trusted-origin')):
     v = s.get(key)
     for item in (v if isinstance(v, list) else [v]):
         if item: a += [flag, item]
-if s.get('buildInfo'): a += ['--build-info', s['buildInfo']]
 out('ok', '\n'.join(notes), port, ctx, slots, listen, k8, *a)
 PYEOF
 )

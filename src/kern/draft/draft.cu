@@ -37,7 +37,7 @@ constexpr float kEps = 1e-6f;
 constexpr int kCellElems = 2 * kDraftKvHeads * D;                // 512 bf16 per layer and position
 constexpr int kQkv = N + 512;                                    // row of the fused q | k | v product (NVFP4)
 constexpr int kRowsCounters = 256;                               // draft_prod_rows: one per 8 tiles (gate|up: 96)
-constexpr int kPickBound = 64 * 32;                              // hot screen at 9..64 rows: 32 running chunk maxima per row
+constexpr int kPickBound = kDraftMaxSlots * kDraftDrafts * 32;   // hot screen from 9 rows: 32 running chunk maxima per row
 
 // ---------------------------------------------------------------------------------------------- scratch layout
 struct Layout {
@@ -1049,24 +1049,23 @@ __global__ void __launch_bounds__(512) lattice_kernel(const Lattice a) {
     }
 }
 // Speculative sampling (DraftSample on, README "Sampled drafts"): the walk draws d_{e+1} from q_e = the request's
-// sampler on row e's 16 scores (the lattice row of the drawn predecessor, or the head values alone). Every lane
-// computes the same sums in rank order (value desc, candidate index asc), so q is one exact set of f32 numbers,
-// written to the ring's DraftQ for the accept of the next round. The draw: the first rank r with u * sum < cum_r
+// sampler on row e's 16 scores (the lattice row of the drawn predecessor). Every lane computes the same sums in rank
+// order (value desc, candidate index asc), so q is one exact set of f32 numbers, written to the ring's DraftQ for the
+// accept of the next round. The draw: the first rank r with u * sum < cum_r
 // over the kept ranks; u from Philox keyed by the seed, counter (position of the draft, kDraftStream, anchor
 // position, 0). All loops over ranks are unrolled (no local memory).
 __device__ void walk_sampled(const Lattice& a, int s, int lane) {
     const DraftSample sp = a.out.sample[s];
     const DraftSlot slot = a.slots[s];
     DraftQ* qt = a.out.qtab + slot.ring;
-    const float T = __fmul_rn(sp.temperature, sp.qtemp > 0.f ? sp.qtemp : 1.f);
+    const float T = __fmul_rn(sp.temperature, kDraftQTemp);
     const int kk = sp.top_k <= 0 || sp.top_k > kDraftCand ? kDraftCand : sp.top_k;
     const int c = lane & (kDraftCand - 1);
     const bool live = lane < kDraftCand;
     int prev = 0;
     for (int e = 0; e < kDraftDrafts; ++e) {
         const int row7 = s * kDraftDrafts + e;
-        const float v = sp.src == 1 ? __ldcg(a.un + row7 * kDraftCand + c)
-                                    : __ldcg(a.lattice + (size_t(row7) * kDraftCand + prev) * kDraftCand + c);
+        const float v = __ldcg(a.lattice + (size_t(row7) * kDraftCand + prev) * kDraftCand + c);
         int rank = 0;
         for (int o = 0; o < kDraftCand; ++o) {
             const float w = __shfl_sync(0xffffffffu, v, o);
@@ -1828,6 +1827,7 @@ cudaError_t draft_hot_pick(const float* z, int T, const uint32_t* ck, int ldc, i
 }
 int g_draft_hot_pick = -1;
 int g_draft_kp_split = -1;
+int g_draft_many = -1;
 
 int draft_hot_rows(int hot) {
     if (hot <= 0) return 0;
@@ -2097,6 +2097,13 @@ cudaError_t draft_block(const DraftModel& m, const DraftRings& rings, const Draf
             }
             return cudaSuccess;
         }
+        if (P.fmt == WFmt::nvfp4 && P.M > 512 && R > 64 && g_draft_many != 0) {
+            // 9..16 slots, 128 rows (lever 20f; kern_draft_tests rows, us, default 64 x 128 tiles against the shape
+            // taken): gate|up on 128 x 128 tiles (113.8 -> 99.5), q|k|v, o and down on 128 x 64 (26.7 / 25.7 / 67.7 ->
+            // 25.3 / 24.5 / 63.8). kp stays on the default tiles: draft_prod_rows was faster alone (23.7 -> 19.9) but
+            // not in the round (ktrace, 259 against 260 us per call). Every shape gives prod()'s bits per row.
+            return prod_rows_tiles(P, x, ldx, y, ldy, R, cnt, st, pdl, ProdTileLaunch{P.chains <= 4 ? 3 : 2});
+        }
         return rows_path(P, R) ? draft_prod_rows(P, x, ldx, y, ldy, R, cnt, rpart, cnt + 16, st, pdl)
                                : prod_rows(P, XFmt::x16, x, ldx, y, ldy, R, cnt, st, pdl);
     };
@@ -2237,9 +2244,13 @@ cudaError_t draft_walk(const DraftModel& m, const DraftSlot* slots, int ncap, co
         const int ldz = m.hot ? m.screen.M : kVocab;
         // hot screen on the staged rows kernel: its epilogue also writes each 128 ids' largest key, and the selection
         // reads only the chunks that can hold one of the 32 best (lever 18b; hot_select read all of z)
-        const bool pick = m.hot && rows_path(m.screen, R7) && m.screen.chains == 1 && m.screen.M % kPickChunk == 0 &&
-                          m.screen.M / kPickChunk >= kDraftScreenK && m.screen.M / kPickChunk <= kPickMaxChunks &&
-                          g_draft_hot_pick != 0;
+        // At 9..16 slots (112 rows, lever 20f) too: there the staged rows kernel alone is slower than the tiles
+        // (kern_draft_tests rowspeed: 1,328 against 1,205 us), but the pick instead of hot_select's pass over all of z
+        // and the skipped stores pay more (kern_draft_tests many: candidates + walk -22 %).
+        const bool wide = R7 > 64 && R7 <= kDraftRowsMax && g_draft_many != 0;
+        const bool pick = m.hot && (rows_path(m.screen, R7) || wide) && m.screen.chains == 1 &&
+                          m.screen.M % kPickChunk == 0 && m.screen.M / kPickChunk >= kDraftScreenK &&
+                          m.screen.M / kPickChunk <= kPickMaxChunks && g_draft_hot_pick != 0;
         uint32_t* ck = at<uint32_t>(scratch, L.ck);
         if ((e = pick ? draft_screen_rows(m.screen, h7h, N, ho.logits, ldz, R7, cnt + 1, ck, kPickMaxChunks, st, pdl,
                                           reinterpret_cast<uint32_t*>(cnt + 16 + kRowsCounters))

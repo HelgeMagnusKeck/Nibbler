@@ -12,7 +12,7 @@ Today it runs on the Blackwell chip with unified memory, the **NVIDIA RTX / DGX 
 under Windows 11 on Arm, and the DGX Spark, whose GB10 is the same chip, under Linux. Other Blackwell GPUs, such as
 the RTX 5090, are not supported yet. The models it runs are listed under [Features](#features).
 
-On the RTX Spark laptop it writes new code at 230-260 tokens a second and rewrites a file at up to 1,305: faster than
+On the RTX Spark laptop it writes new code at 230-260 tokens a second and rewrites a file at up to 1,379: faster than
 every other engine we have measured there with the same model ([Speed](#speed)). The server is an 8 MB download: one
 program, with no Python, no runtime and no CUDA libraries to install. It loads a model in 10 to 15 seconds. It is
 made for coding agents, and it runs entirely on your machine, with no cloud and no account.
@@ -25,7 +25,7 @@ made for coding agents, and it runs entirely on your machine, with no cloud and 
 - **Linux (DGX Spark):** unpack the release tar.gz and run `./install.sh`.
 
 <p align="center">
-  <img src="docs/readme/stats.svg" alt="Qwen4 NVFP4 on the RTX Spark (Windows) and DGX Spark (Linux), 64 or 128 GB; 1,305 tok/s rewriting a C++ file, 589 tok/s editing a file, 264 tok/s writing new code, 620 tok/s with 8 requests at once, 9,170 tok/s prefill at its peak, 423 tok/s mean speed of 15 writing tests; nvidia/Qwen4-35B-A3B-NVFP4, NVIDIA&#39;s NVFP4 checkpoint, the one Nibbler runs: GPQA Diamond 86.7 (BF16 86.5), KL divergence to BF16 on code 0.0275 (llama.cpp 0.0299)" width="100%">
+  <img src="docs/readme/stats.svg" alt="Qwen4 NVFP4 on the RTX Spark (Windows) and DGX Spark (Linux), 64 or 128 GB; 1,379 tok/s rewriting a C++ file, 589 tok/s editing a file, 268 tok/s writing new code, 1,037 tok/s with 32 requests at once (620 with 8), 9,170 tok/s prefill at its peak, 436 tok/s mean speed of 15 writing tests; nvidia/Qwen4-35B-A3B-NVFP4, NVIDIA&#39;s NVFP4 checkpoint, the one Nibbler runs: GPQA Diamond 86.7 (BF16 86.5), KL divergence to BF16 on code 0.0275 (llama.cpp 0.0299)" width="100%">
   <br><sub>All figures with Ultra mode off (quality gate on).</sub>
 </p>
 
@@ -54,13 +54,13 @@ made for coding agents, and it runs entirely on your machine, with no cloud and 
 
 **Speed and quality**
 
-- **Fast at every task** (measured on the RTX Spark laptop): 562-1,305 tok/s rewriting or editing a file with wide
+- **Fast at every task** (measured on the RTX Spark laptop): 562-1,379 tok/s rewriting or editing a file with wide
   copy rounds on (520-830 without), 140-170 tok/s writing prose, 8,500-9,200 tok/s prefill (reading the prompt) up to
   128K tokens and 6,214 at 1M ([Speed](#speed)).
 - **Speculative decoding, chosen every round:** the DFlash 2 drafter guesses 7 tokens, or prompt lookup up to 31 when
   the answer copies the prompt (up to 127 once a copy is confirmed, with wide copy rounds on). Sampled requests use
   speculative sampling.
-- **Several requests at once:** 8 slots by default (up to 32), 620 tok/s in total with 8.
+- **Several requests at once:** 8 slots by default (up to 32): 620 tok/s in total with 8, 1,037 with 32.
 - **Conversation cache:** an agent sends its whole conversation with every request; Nibbler reads only the new
   tokens, for several conversations at once.
 - **Quality checked:** every 4-bit or 8-bit shortcut passes a gate against the same model run without shortcuts
@@ -77,8 +77,9 @@ made for coding agents, and it runs entirely on your machine, with no cloud and 
 - **Thinking under control:** reasoning effort `off`, `low`, `high` or `xhigh`, thinking budgets, and a thinking that
   runs too long or in a loop is wrapped up so the model still answers.
 - **Tool calls,** forced ones too. A client that shuffles its tools between requests keeps its cached prompt.
-- **Images and video:** pictures in all three chat APIs, video when FFmpeg is on the PATH. Text is read and written
-  as fast as without image support ([Pictures and video](#pictures-and-video)).
+- **Images and video:** pictures in all three chat APIs (WebP and other formats beyond JPEG, PNG, BMP and GIF when
+  FFmpeg is on the PATH), video when FFmpeg is on the PATH. Text is read and written as fast as without image
+  support ([Pictures and video](#pictures-and-video)).
 
 **Seeing what it does**
 
@@ -99,7 +100,7 @@ All numbers are tokens per second, as each server's own timings report them, on 
 running, all three with the same coding speed test ([How it is measured](#how-it-is-measured)) and the same 4-bit
 model. Nibbler on the RTX Spark was measured as server 0.1 with its defaults of then, and with its speed options: the
 best of the user's runs of server 0.4.2, 0.4.3 (with one more of them, `--prompt-hc2`), two of 0.4.11 (faster prompt
-kernels; the speed options are the defaults since 0.4.9) and two of 0.4.12. Nibbler on the DGX Spark ran as 0.4.8 (below). Every
+kernels; the speed options are the defaults since 0.4.9), two of 0.4.12 and one of 0.4.13. Nibbler on the DGX Spark ran as 0.4.8 (below). Every
 number, with charts for every test: **[Benchmarks](BENCHMARKS.md)**.
 
 ```
@@ -112,13 +113,13 @@ Writing new code, one request             (█ = 10 tok/s, ▒ = spread over C++
 Rewriting a whole file                    (█ = 20 tok/s, ▒ = spread over C++ / C# / JS)
   llama.cpp          FP4  ████ 74-81
   Basalt             FP4  ███████████████▒▒▒ 291-358
-  Nibbler RTX Spark  FP4  ██████████████████████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 596-1,358 (wide copy rounds on)
+  Nibbler RTX Spark  FP4  ██████████████████████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 596-1,379 (wide copy rounds on)
   Nibbler DGX Spark  FP4  ██████████████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 440-754
 
 Writing prose: story, essay, letter, translation  (█ = 5 tok/s, mean of 6 tests)
   llama.cpp          FP4  ██████████ 48
   Basalt             FP4  █████████████████████ 103
-  Nibbler RTX Spark  FP4  █████████████████████████████████████ 185
+  Nibbler RTX Spark  FP4  █████████████████████████████████████ 186
   Nibbler DGX Spark  FP4  ██████████████████████████████ 152
 
 8 requests at once, all together          (█ = 20 tok/s)
@@ -150,22 +151,22 @@ The full run:
 
 | Test (C++ / C# / JS) | Nibbler RTX Spark, speed options | Nibbler RTX Spark 0.1, defaults | Nibbler DGX Spark | Basalt 0.8.0 | llama.cpp b13358 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Write new code | 238 / 268 / 254 | 232 / 257 / 254 | 198 / 228 / 215 | 149 / 151 / 166 | 57 / 58 / 58 |
-| Rewrite a whole file | **1,358** / 596 / 739 | 832 / 520 / 559 | 754 / 440 / 494 | 358 / 291 / 304 | 81 / 74 / 77 |
+| Write new code | 238 / 268 / 258 | 232 / 257 / 254 | 198 / 228 / 215 | 149 / 151 / 166 | 57 / 58 / 58 |
+| Rewrite a whole file | **1,379** / 596 / 739 | 832 / 520 / 559 | 754 / 440 / 494 | 358 / 291 / 304 | 81 / 74 / 77 |
 | Edit a file as an agent does | 575 / 576 / 589 | 544 / 520 / 530 | 499 / 457 / 481 | 314 / 284 / 287 | 81 / 78 / 77 |
 | Write tests | 264 / 311 / 300 | 236 / 299 / 311 | 202 / 260 / 260 | 161 / 206 / 204 | 51 / 66 / 61 |
 | Think, then code | 205 / 192 / 203 | 185 / 184 / 191 | 163 / 155 / 148 | 119 / 99 / 110 | 51 / 50 / 46 |
 | **Writing, mean of the 15 tests' speeds** | **436** | 377 | 330 | 214 | 64 |
 | Writing, all tokens over their writing time | 286 | 272 | 218 | 152 | 57 |
-| Prose, mean of the 6 tests' speeds (story, essay, explanation, letter, rewrite, translation) | 185 | not measured | 152 | 103 | 48 |
+| Prose, mean of the 6 tests' speeds (story, essay, explanation, letter, rewrite, translation) | 186 | not measured | 152 | 103 | 48 |
 | Prefill, a 4K / 32K / 128K-token prompt | 8,511 / 9,114 / 8,862 | 6,070 / 6,232 / 5,826 | 5,789 / 6,473 / 6,332 | 7,571 / 7,198 / 7,301 | 2,444 / 2,547 / 2,279 |
 | Prefill, a 256K / 512K / 1M-token prompt | 8,287 / 7,329 / 6,214 | not measured | 6,066 / 5,644 / 4,946 | 6,665 / 5,469 / 4,051 | 2,000 / 1,623 / out of memory |
 | 1 / 2 / 4 / 8 requests at once, all together | 262 / 458 / 501 / 620 | 256 / 344 / 451 / 589 | 229 / 389 / 445 / 525 | 155 / 257 / 370 / 481 | 49 / 89 / 138 / 134 |
 
 - **Nibbler RTX Spark, speed options:** the Surface Laptop Ultra under Windows, the app's benchmark. Each figure is
-  the best of the user's runs of server 0.4.2, 0.4.3, 0.4.11 and 0.4.12; each mean is the best run's own (the 15
-  writing tests: 0.4.12's 436.0, against 434.3 in its other run, 0.4.11's 423.1 and 409.8 and 0.4.2's 411.4; prose:
-  0.4.12's 184.5, against 184.0, 0.4.11's 179.4, 174.4 and 171.3 and 0.4.2's 176 and 172). Requests at once are the
+  the best of the user's runs of server 0.4.2, 0.4.3, 0.4.11, 0.4.12 and 0.4.13; each mean is the best run's own (the
+  15 writing tests: 0.4.12's 436.0, against 434.3 in its other run, 0.4.13's 433.4, 0.4.11's 423.1 and 409.8 and
+  0.4.2's 411.4; prose: 0.4.13's 185.7, against 0.4.12's 184.5 and 184.0, 0.4.11's 179.4, 174.4 and 171.3 and 0.4.2's 176 and 172). Requests at once are the
   runs with one seed for every request (0.4.11; see [Benchmarks](BENCHMARKS.md#several-requests-at-once)). 0.4.2: 128K context, 4 slots, wide copy rounds at 128, the 16-bit
   index copy (Key16) and the 8-bit prompt path with the chunked GDN scan and the two-term 4-bit experts; requests at
   once in a second run with 8 slots. 0.4.3 (0.4.2 plus `--prompt-hc2`, the faster hyper-connection kernels for prompt
@@ -176,7 +177,8 @@ The full run:
   mean and the writing tests where it was faster. 0.4.12 (the levers of 2026-12-22): the release package, 1M context, 8 slots, the defaults, two runs. [Benchmarks](BENCHMARKS.md) has every test (reads: mean 8,395), with Nibbler's seven sections of the App's benchmark. Rewrites and edits gain from wide copy rounds; new code, tests
   and thinking never take a wide pass, and their differences from the defaults run are within the run-to-run noise
   below.
-- **Ultra mode** (0.4.12, `--ultra --block-verify`, off by default; lossy: the text changes a little): writing mean
+- **Ultra mode** (0.4.12, measured as `--ultra --block-verify`; block verification is now always on; off by default;
+  lossy: the text changes a little): writing mean
   453 (+4 %; new code up to +20 %, think then code +16 to +18 %), prose 199 (+8 %), 2 / 4 / 8 requests at once +10 to
   +12 % (697 with 8, each request with a seed of its own), reads and first tokens unchanged
   ([Benchmarks](BENCHMARKS.md#nibbler-0412-the-defaults-and-ultra-mode)).
@@ -366,11 +368,11 @@ that costs in answer quality.
 - **What does cost precision is gated and documented.** A few options for faster reading of prompts of 4,096 tokens
   and more trade a little precision: 16-bit inner streams, the chunked linear-attention scan, the faster
   hyper-connection kernels and, with the 8-bit cache, 16-bit attention weights. Each passed the quality gate in the
-  prompt form on its own, and since 0.4.9 they are on by default (each can be turned off: `--no-prompt-r16`,
-  `--no-prompt-gdnc`, `--no-prompt-hc2`, `--no-prompt-a16`); their measured cost is written next to them in
-  [src/engine](src/engine/README.md). Writing (decoding) keeps its own form. The two-term 4-bit expert inputs for those
-  prompts were on by default before, because they move long prompts *closer* to the model without shortcuts (KL
-  divergence 0.0115 against 0.0185 without them, and reading about 4-5 % faster).
+  prompt form on its own, and they are on (by default since 0.4.9, without a switch since the release after
+  0.4.12); their measured cost is written next to them in [src/engine](src/engine/README.md). Writing (decoding)
+  keeps its own form. The two-term 4-bit expert inputs for those prompts were on by default before, because they
+  move long prompts *closer* to the model without shortcuts (KL divergence 0.0115 against 0.0185 without them, and
+  reading about 4-5 % faster).
 
 The speed comes from engineering for one chip instead: kernels that stream the 4-bit weights at the GPU's read
 ceiling, one CUDA graph per round with no idle gaps, the 16-bit layers trimmed to 4 or 8 bits only where the gate
@@ -408,7 +410,7 @@ So the speed comes down to three things:
   experts), so every pass checks the last token together with up to 31 drafted guesses, and keeps all the guesses
   that were right.
   On new code a pass of about 18 ms keeps about 4 tokens: some 230-260 tok/s. When the answer copies the prompt
-  (rewrites, edits), it keeps many more: 520-830 tok/s, and up to 1,305 with wide copy rounds (an option: once a
+  (rewrites, edits), it keeps many more: 520-830 tok/s, and up to 1,379 with wide copy rounds (an option: once a
   copy is confirmed, a pass checks up to 128 drafted tokens instead of 32).
 
 The engine is designed by this byte budget (4.84 GiB per token, read at a measured 272-297 GB/s): every decision
@@ -443,7 +445,7 @@ every decision with its measurement.
   128K tokens and 6,200 at 1M. Reads shorter
   than 4,096 tokens use the 4-bit path, so the drafter sees the same states as in decoding.
 - **Several requests at once:**
-  - up to 32 slots in one round (the server's default is 8);
+  - up to 32 slots in one round (the server's default is 8): 1,037 tok/s in total with 32 requests at once;
   - prompt reading interleaved with other slots' decode rounds;
   - a conversation cache with snapshots and reference-counted KV pages, so a follow-up request reads only its new
     tokens.
@@ -459,7 +461,7 @@ of the Nibbler App's benchmark ([Benchmarks](BENCHMARKS.md#the-tests)):
 - reading prompts at every context length the Nibbler App offers, from 4K to 1M tokens;
 - the time to the first token: a short prompt, a cached next turn, a long prompt, four prompts at once;
 - an agent's session of five turns with tools;
-- 1 to 8 requests at once.
+- 1 to 8 requests at once (16 and 32 too on a server with 32 slots).
 
 Every request uses seed 42 with the prompt cache off (requests sent at the same moment 42, 43, 44, ... since the
 Nibbler App 0.3.10), and every reading prompt starts with a fresh mark, so no engine answers from a cache; the cached
@@ -611,8 +613,8 @@ cd Nibbler-<version>-linux-arm64
 ```
 
 The server listens on `http://127.0.0.1:8085`, with the same APIs, dashboard and `settings.json` keys as on Windows.
-Video needs FFmpeg on the PATH (`sudo apt install ffmpeg`). `uninstall.sh` removes it again and asks whether to keep
-the model files. Everything else, and the differences from Windows: [docs/linux.md](docs/linux.md). Several coding agents with long conversations at once:
+Video, and pictures other than JPEG, PNG, BMP and GIF (WebP), need FFmpeg on the PATH (`sudo apt install ffmpeg`).
+`uninstall.sh` removes it again and asks whether to keep the model files. Everything else, and the differences from Windows: [docs/linux.md](docs/linux.md). Several coding agents with long conversations at once:
 [docs/linux.md, "Many agents, long contexts"](docs/linux.md#many-agents-long-contexts) (`snapStride`, `snapshots`,
 `kv8`, `kvGib`, `promptSliceMs`).
 
@@ -649,13 +651,12 @@ so `-W4` turns it on again without a download (and downloads it when it is missi
 setting is kept; a first install asks, yes by default. The Nibbler app's setup offers the same switch, and on Linux
 `install.sh --no-w4` / `--w4` do the same.
 
-**If a new kernel misbehaves:** five kernel forms of 2026-12-21 are on by default. Each gives the same tokens as the
+**If a new kernel misbehaves:** three kernel forms of 2026-12-21 are on by default. Each gives the same tokens as the
 form before it, and each has a switch back to that form: `--no-k8-tma` (8-bit products of long prompts on the older
-tiles), `--no-qfuse` (a separate quantization pass), `--hc2-level 2` (the older hyper-connection kernels), `--sel8
-v1` (the older 8-bit attention kernel for long prompts) and `--no-pick-parts` (writing past 256K tokens picks keys
-with one block per row). In `settings.json` they are `"k8Tma": false`, `"qfuse": false`, `"hc2Level": 2`, `"sel8":
-"v1"` and `"pickParts": false`. Each one costs 1-3 % of reading speed, or of writing speed past 256K tokens. The start
-log's `kernel forms:` line says which forms are running.
+tiles), `--no-qfuse` (a separate quantization pass) and `--no-pick-parts` (writing past 256K tokens picks keys with
+one block per row). In `settings.json` they are `"k8Tma": false`, `"qfuse": false` and `"pickParts": false`. Each one
+costs 1-3 % of reading speed, or of writing speed past 256K tokens. The start log's `kernel forms:` line says which
+forms are running.
 
 **Uninstall:** Start Menu → Nibbler → Uninstall Nibbler. It asks whether to keep the model files. A model folder of
 your own is never touched.
@@ -680,10 +681,10 @@ model id `qwen4-35b-a3b-nibbler`.
 
 | API | Routes | What works |
 | --- | --- | --- |
-| OpenAI Chat Completions | `/v1/chat/completions` | streaming, `tools` and `tool_choice`, `reasoning_effort`, stop strings, `logprobs` / `top_logprobs`, `seed`, sampling settings, usage in the stream, `image_url` and `video_url` parts |
-| OpenAI Completions | `/v1/completions` | raw prompts, streaming |
-| OpenAI Responses | `/v1/responses` | stateless: input items, `input_image`, function and custom tools, `reasoning.effort`, encrypted reasoning; no `previous_response_id` |
-| Anthropic Messages | `/v1/messages`, `/v1/messages/count_tokens` | text, `image` (base64 or url source), thinking, `tool_use` and `tool_result` blocks, `tool_choice`, `thinking` with `budget_tokens`, `stop_sequences`, typed stream events |
+| OpenAI Chat Completions | `/v1/chat/completions` | streaming, `tools` and `tool_choice`, `response_format` (JSON mode, `json_schema`), strict tools, `reasoning_effort`, stop strings, `logprobs` / `top_logprobs`, `seed`, sampling settings, usage in the stream, `image_url` and `video_url` parts |
+| OpenAI Completions | `/v1/completions` | raw prompts, streaming, `response_format` |
+| OpenAI Responses | `/v1/responses` | stateless: input items, `input_image`, function and custom tools (`strict` too), `text.format` JSON, `reasoning.effort`, encrypted reasoning; no `previous_response_id` |
+| Anthropic Messages | `/v1/messages`, `/v1/messages/count_tokens` | text, `image` (base64 or url source), thinking, `tool_use` and `tool_result` blocks, `tool_choice`, strict tools, `output_config.format` JSON, `thinking` with `budget_tokens`, `stop_sequences`, typed stream events |
 | llama.cpp server style | `/tokenize`, `/detokenize`, `/apply-template`, `/props`, `/slots`, `/health` | as llama-server and Basalt answer them |
 | Models and metrics | `/v1/models`, `/metrics` (JSON) | |
 | Nibbler's own | `/api/routes`, `/api/agents`, `/api/monitor` | each token's routed experts per layer (the model view), the agents and the requests as they stream (the dashboard) |
@@ -695,14 +696,18 @@ chat, completions, Messages or Responses body to keep requests apart: only reque
 prompts. A user's id as the salt keeps users apart; a fresh random salt per request also gives cold reads on servers
 that ignore `cache_prompt`.
 
-**Not supported:** JSON mode and structured output (`response_format`), `logit_bias`, embeddings, audio and image
-generation. Requests for them get a clear error, not a wrong answer.
+**Structured output:** a JSON format or a tool with `"strict": true` holds the reply to that JSON schema token by token,
+as the request's own field asks (details: [src/server/README.md](src/server/README.md#structured-output-structuredh-lever-45)).
+
+**Not supported:** `logit_bias`, embeddings, audio and image generation. Requests for them get a clear error, not a
+wrong answer.
 
 How pictures and videos are sent: [Pictures and video](#pictures-and-video).
 
 ## Pictures and video
 
-Pictures (JPEG, PNG, BMP, GIF and more) work in all three chat APIs; video works when FFmpeg is on the PATH. The
+Pictures work in all three chat APIs: JPEG, PNG, BMP and GIF always, WebP and other formats when FFmpeg (`ffmpeg`
+and `ffprobe`) is on the PATH; video works when FFmpeg is on the PATH. The
 model's vision tower reads a 1024 x 1024 picture in about 0.1 s and a 2048 x 2048 one in 0.75 s, and a picture sent
 again comes from a cache.
 
@@ -714,6 +719,31 @@ try.
 
 A tool result that holds a picture read as text (an agent's fetch tool that decodes every download as text, such as
 Cline's `fetch_web_content`) gets the picture itself after it, and a note in place of the unreadable bytes.
+
+Nibbler fetches from public addresses only: a URL that leads to the machine itself, the local network, a cloud's
+metadata address (169.254.169.254) or another special address is refused, also by way of a name or a redirect that
+leads there. `--image-fetch-private` (settings.json `"imageFetchPrivate": true`) allows them (for pictures on your
+own network, when only trusted clients reach the server). This machine's own addresses count as private too, and so do the networks it reaches without a router:
+its interfaces' prefixes, routes without a gateway, and the /64 around each of its IPv6 addresses. When the system
+gives no list of them, no URL is fetched (except with `--image-fetch-private`). An internal network with public
+(global) addresses that lies behind a router, common with IPv6, cannot be told from the internet and is not refused.
+The client is told only that a URL does not lead to a public address; the address and its kind go to the server's log.
+
+Through a proxy the server looks the name up itself and refuses it unless every address is public, also when it does
+not resolve here (`--image-fetch-private` leaves such names to the proxy). The proxy is then given the checked
+address: plain http in the request line, https on Linux as the CONNECT or SOCKS target. On Windows an https request
+through a proxy names the host, and the proxy resolves it again, so the proxy should refuse private destinations
+itself. The same holds for a proxy that resolves names differently from this machine (split-horizon DNS) and for a
+local agent proxy (a zero-trust client listening on 127.0.0.1) that opens a company network: with either, only the
+proxy can keep requests out of internal networks.
+
+A URL to your router's public (WAN) address cannot be told from any other public address. A client learns that
+address from a first fetch of a server of its own, and many routers answer their admin pages on it: when untrusted
+clients reach Nibbler, turn off the router's admin access on the WAN side or run with `--no-image-fetch`.
+
+On Windows certificate checking does not fetch the certificate URLs a site's certificate names (AIA), since those
+requests would pass by the address check: a site that leaves out its intermediate certificate then fails unless Windows
+has that certificate already, as on Linux, where libcurl never fetches them.
 
 `--no-image-fetch` (settings.json `"imageFetch": false`) turns fetching off: then URLs are refused and tool results
 stay as sent. A picture larger than 4.2 megapixels is scaled down (`--image-max-pixels`), never refused.
@@ -770,9 +800,12 @@ folder, when it is not `qwen4-nvfp4` in the models folder) and `-W4File <file>` 
 installation reads `modelDir` and `w4File` from its settings.json, as the Nibbler app does), `-NoW4` (without the
 side file: `--no-w4`; installed: settings.json `"w4": false`). The model loads in about
 10-15 s. `nibbler.exe` itself also takes `--no-vision`, `--image-max-pixels` (default 4,194,304),
-`--image-cache-mib` (default 512) and `--no-image-fetch` (no downloads: picture URLs are refused).
-`-SnapStride`, `-Snapshots` and `-PromptSliceMs` (`--prompt-slice-ms`: how long a prompt read goes on between two
-rounds of the requests that are writing) are for many agents at once
+`--image-cache-mib` (default 512), `--no-image-fetch` (no downloads: picture URLs are refused) and
+`--image-fetch-private` (picture URLs may also lead to this machine and the local network).
+`-SnapStride`, `-Snapshots`, `-PromptSliceMs` (`--prompt-slice-ms`: how long a prompt read goes on between two
+rounds of the requests that are writing) and `-AgentSliceMs` (`--agent-slice-ms`, off by default, 600 recommended for
+machines that serve coding agents: the same while no writing request is watched, so agents' reads get it and a chat's
+stream does not) are for many agents at once
 ([docs/linux.md](docs/linux.md#many-agents-long-contexts)); `tools\agentsbench.py` measures that case.
 
 **Switches** (environment, read at start):
@@ -851,8 +884,9 @@ the Qwen4-35B-A3B checkpoint and the DFlash 2 drafter are downloaded separately 
 test data in `tests/` holds text and numbers that the model produced (some of it through Basalt), not code.
 
 The image support uses code by others, under licenses that let Nibbler stay MIT ([third_party](third_party/README.md)):
-stb_image (MIT or public domain) is built in ([notices](installer/THIRD-PARTY-NOTICES.md)); FFmpeg, for video, is an
-external program that Nibbler runs when it is on the PATH, never linked or shipped.
+stb_image (MIT or public domain) is built in ([notices](installer/THIRD-PARTY-NOTICES.md)); FFmpeg, for video and for
+pictures beyond JPEG, PNG, BMP and GIF, is an external program that Nibbler runs when it is on the PATH, never linked
+or shipped.
 
 ---
 

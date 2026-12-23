@@ -279,70 +279,6 @@ void check(const kt::Ckpt& ck) {
                     cases, N, bad, bad ? "FAIL" : "ok");
         if (bad) ++g_fail;
     }
-    // (2c) dense_a8: the shared expert on int8 activations. moe() rows equal the row alone, moe_prompt (f32 and x16
-    // rows, n = 33, 300, N, n_live in a PDL graph) equals moe() per row; the error against K8 and BF16 (report)
-    {
-        int8_t* q;
-        float* qs;
-        CK(cudaMalloc(&q, static_cast<size_t>(N) * (kH + kI)));
-        CK(cudaMalloc(&qs, static_cast<size_t>(N) * 8));
-        MoeScratch ds0 = B.ds;
-        MoePromptScratch ps0 = B.ps;
-        B.ds.a8x = q, B.ds.a8xs = qs, B.ds.a8h = q + static_cast<size_t>(N) * kH, B.ds.a8hs = qs + N;
-        B.ps.a8x = q, B.ps.a8xs = qs, B.ps.a8h = q + static_cast<size_t>(N) * kH, B.ps.a8hs = qs + N;
-        const std::vector<float> wa8 = B.decode(L8);
-        size_t bad = 0;
-        std::vector<float> one(kH);
-        for (int n : {1, 3, 8, 13, 32}) {
-            CK(moe(L8, B.x, kH, B.out, kH, n, nullptr, B.ds, nullptr, false));
-            CK(cudaDeviceSynchronize());
-            const std::vector<float> got = kt::dev_download(B.out, static_cast<size_t>(n) * kH);
-            for (int i = 0; i < n; ++i) {
-                CK(moe(L8, B.x + static_cast<size_t>(i) * kH, kH, B.out, kH, 1, nullptr, B.ds, nullptr, false));
-                CK(cudaDeviceSynchronize());
-                CK(cudaMemcpy(one.data(), B.out, kH * 4, cudaMemcpyDeviceToHost));
-                bad += std::memcmp(one.data(), &got[static_cast<size_t>(i) * kH], kH * 4) != 0;
-            }
-        }
-        for (int n : {33, 300, N})
-            for (bool x16 : {false, true}) {
-                const std::vector<float> got = B.prompt(L8, n, x16);
-                const size_t d = differ(got, wa8, static_cast<size_t>(n) * kH);
-                if (d) std::printf("  W8A8 moe_prompt n = %d %s: %zu values differ\n", n, x16 ? "x16" : "f32", d);
-                bad += d;
-            }
-        int* nl;
-        const int live = N - 77;
-        CK(cudaMalloc(&nl, 4));
-        CK(cudaMemcpy(nl, &live, 4, cudaMemcpyHostToDevice));
-        CK(cudaMemset(B.out, 0xFF, static_cast<size_t>(N) * kH * 4));
-        kt::run_graph_once([&](cudaStream_t s) {
-            CK(moe_prompt(L8, B.xb, B.xh, kH, B.out, kH, N, nl, B.ps, s, true));
-            CK(moe_prompt(L8, B.xb, B.xh, kH, B.out, kH, N, nl, B.ps, s, true));
-        });
-        const std::vector<float> got = kt::dev_download(B.out, static_cast<size_t>(N) * kH);
-        bad += differ(got, wa8, static_cast<size_t>(live) * kH);
-        for (size_t i = static_cast<size_t>(live) * kH; i < got.size(); ++i) {
-            uint32_t u;
-            std::memcpy(&u, &got[i], 4);
-            bad += u != 0xFFFFFFFFu;
-        }
-        CK(cudaFree(nl));
-        B.ds = ds0, B.ps = ps0;
-        const std::vector<float> bf = B.decode(W.L);
-        double e8 = 0, ea = 0, r2 = 0;
-        for (size_t i = 0; i < bf.size(); ++i) {
-            e8 += (static_cast<double>(want[i]) - bf[i]) * (static_cast<double>(want[i]) - bf[i]);
-            ea += (static_cast<double>(wa8[i]) - bf[i]) * (static_cast<double>(wa8[i]) - bf[i]);
-            r2 += static_cast<double>(bf[i]) * bf[i];
-        }
-        std::printf("CHECK W8A8 shared expert: moe() rows == row alone, moe_prompt == moe() per row (f32, x16, n_live in a "
-                    "PDL graph): %zu differ: %s; block rel. rms error vs BF16: K8 %.3e, W8A8 %.3e\n",
-                    bad, bad ? "FAIL" : "ok", std::sqrt(e8 / r2), std::sqrt(ea / r2));
-        if (bad) ++g_fail;
-        CK(cudaFree(q));
-        CK(cudaFree(qs));
-    }
     // (3) error against the BF16 block (report)
     {
         const std::vector<float> bf = B.decode(W.L);
@@ -380,51 +316,40 @@ void speed(const kt::Ckpt& ck) {
         L8[c] = with_k8(Lb[c], extra);
     }
     Bufs B(32 * C, 12345);
-    int8_t* q8;
-    float* qs;
-    CK(cudaMalloc(&q8, 4096ull * (kH + kI)));
-    CK(cudaMalloc(&qs, 4096ull * 8));
-    MoeScratch dsa = B.ds;
-    dsa.a8x = q8, dsa.a8xs = qs, dsa.a8h = q8 + 4096ull * kH, dsa.a8hs = qs + 4096;
     for (int N : {1, 2, 4, 8, 16, 32}) {
-        double us[3], med[3];
-        for (int k = 0; k < 3; ++k) {   // BF16, K8, K8 W8A8 (dense_a8)
+        double us[2], med[2];
+        for (int k = 0; k < 2; ++k) {   // BF16, K8
             const std::vector<MoeLayer>& Ls = k ? L8 : Lb;
-            const MoeScratch& ds = k == 2 ? dsa : B.ds;
             const kt::Timing t = kt::time_graph([&](cudaStream_t st) {
                 for (int c = 0; c < C; ++c)
                     CK(moe(Ls[c], B.x + static_cast<size_t>(c) * 32 * kH, kH, B.out + static_cast<size_t>(c) * 32 * kH, kH, N,
-                           nullptr, ds, st, true));
+                           nullptr, B.ds, st, true));
             });
             us[k] = 1000.0 * t.best_ms / C, med[k] = 1000.0 * t.median_ms / C;
         }
-        std::printf("SPEED moe N=%-2d: BF16 shared %7.2f us/layer (median %7.2f), K8 shared %7.2f (median %7.2f): %+6.2f us, "
-                    "W8A8 %7.2f (median %7.2f)\n", N, us[0], med[0], us[1], med[1], us[1] - us[0], us[2], med[2]);
+        std::printf("SPEED moe N=%-2d: BF16 shared %7.2f us/layer (median %7.2f), K8 shared %7.2f (median %7.2f): %+6.2f us\n",
+                    N, us[0], med[0], us[1], med[1], us[1] - us[0]);
         std::fflush(stdout);
     }
     Bufs P(4096, 777);
     uint16_t* w16;
     CK(cudaMalloc(&w16, (static_cast<size_t>(kGuRows) * kH + static_cast<size_t>(kH) * kI) * 2));
     for (int n : {256, 1024, 4096}) {
-        double us[4], med[4];
-        for (int k = 0; k < 4; ++k) {   // BF16, K8 int8 tiles, K8 expanded (M9 path), W8A8
+        double us[3], med[3];
+        for (int k = 0; k < 3; ++k) {   // BF16, K8 int8 tiles, K8 expanded (M9 path)
             const MoeLayer& L = k ? L8[0] : Lb[0];
             MoePromptScratch ps = P.ps;
             ps.w16 = k == 2 ? w16 : nullptr;
-            if (k == 3) ps.a8x = q8, ps.a8xs = qs, ps.a8h = q8 + 4096ull * kH, ps.a8hs = qs + 4096;
             const kt::Timing t = kt::time_graph([&](cudaStream_t s) {
                 for (int i = 0; i < 4; ++i) CK(moe_prompt(L, P.xb, P.xh, kH, P.out, kH, n, nullptr, ps, s, true));
             }, 5);
             us[k] = 1000.0 * t.best_ms / 4, med[k] = 1000.0 * t.median_ms / 4;
         }
         std::printf("SPEED moe_prompt N=%-4d: BF16 shared %8.1f us/layer (median %8.1f), K8 int8 tiles %8.1f (%8.1f), "
-                    "K8 expanded %8.1f (%8.1f), W8A8 %8.1f (%8.1f)\n", n, us[0], med[0], us[1], med[1], us[2], med[2], us[3],
-                    med[3]);
+                    "K8 expanded %8.1f (%8.1f)\n", n, us[0], med[0], us[1], med[1], us[2], med[2]);
         std::fflush(stdout);
     }
     CK(cudaFree(w16));
-    CK(cudaFree(q8));
-    CK(cudaFree(qs));
     for (void* p : extra) CK(cudaFree(p));
     W.release();
 }

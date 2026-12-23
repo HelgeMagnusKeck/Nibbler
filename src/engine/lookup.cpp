@@ -108,12 +108,21 @@ namespace {
 // The confirmed class (lookup.h): 0.99, so the first wide round after a held copy is tried; it learns from there.
 constexpr double kPrior[WindowPolicy::kClasses] = {0.20, 0.35, 0.50, 0.60, 0.70, 0.80, 0.95, 0.99, 0.95};
 constexpr double kPriorWeight = 4.0;
+// The confirmed class's prior weighs more (lever 10b, README "cat -n edits"): in an edit a confirmed copy may end at
+// its very first draft (the edit right behind the round that confirmed it). At weight 4 that one refusal took the
+// class from 0.99 to 0.79, and the request's next copy ran in 7- to 25-row rounds until the class had relearnt (the
+// App's cat -n edit: 13 lookup rounds, 500 ms; the other forms 7-8, 314-350 ms). At 16 it stays at 0.93; how far a
+// copy goes is CopyRuns' part, which learns from that run too.
+constexpr double kConfirmedPriorWeight = 16.0;
 constexpr double kMemory = 64.0;   // counts are scaled down beyond this many observations (recent rounds weigh more)
 
 }  // namespace
 
 WindowPolicy::WindowPolicy() {
-    for (int c = 0; c < kClasses; ++c) ok_[c] = kPrior[c] * kPriorWeight, bad_[c] = (1.0 - kPrior[c]) * kPriorWeight;
+    for (int c = 0; c < kClasses; ++c) {
+        const double w = c == kConfirmed ? kConfirmedPriorWeight : kPriorWeight;
+        ok_[c] = kPrior[c] * w, bad_[c] = (1.0 - kPrior[c]) * w;
+    }
 }
 
 int WindowPolicy::length_class(int L, bool confirmed, bool edit) {

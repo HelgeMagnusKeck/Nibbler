@@ -13,7 +13,7 @@ name=${1:-relbuild}
 case $name in '' | */* | .*) echo "build-release.sh: not a build name: $name" >&2; exit 2 ;; esac
 # The components nibbler needs (the test programs and labs are not built), as build-release.ps1 lists them.
 # src/vision (the vision tower) is linked by the server only when it is in the build.
-components='src/gpu+src/json+src/net+src/text+src/chat+src/media+src/model+src/load+src/kern/prod+src/kern/moe+'
+components='src/gpu+src/json+src/net+src/text+src/chat+src/grammar+src/media+src/model+src/load+src/kern/prod+src/kern/moe+'
 components+='src/kern/gdn+src/kern/qsa+src/kern/hc+src/kern/head+src/kern/draft+src/kern/ple+src/vision+src/engine+src/server'
 
 # Where build.sh puts its builds (its own rule), named here so that both scripts mean the same folder

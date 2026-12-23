@@ -24,13 +24,14 @@ Build: `build.cmd <name> src/gpu` (with `src/json+src/model+src/load+tests/load`
 | `system_memory()` | The machine's memory for the start's plan (src/engine memplan.h), without a CUDA context: DXGI's dedicated video memory (the share) and shared system memory (the GPU's shared segment, a fixed fraction of Windows' RAM that mapped memory has to fit) of the NVIDIA adapter (CUDA's after `start()`, else the one with the largest share), the adapter's Dedicated and Shared Usage, Windows' RAM and its free part (`GlobalMemoryStatusEx`), the modules (`GetPhysicallyInstalledSystemMemory`). |
 | `dev_share_free()`, `ballast_bytes()` | Development only (issue #4, 2026-12-20): `NIBBLER_DEV_SHARE_FREE_GIB=<GiB>` makes the share look like one with that much free. `start()` cudaMallocs and touches a ballast of the free share less `<GiB>` right after the context and says so on stderr (`DEVELOPMENT: ... ballast ...`); `DeviceInfo::share_bytes`, `adapter_dedicated_used()` and `system_memory()` then leave it out (a smaller share, the same use). Without a context (`--plan`) `system_memory()` reports the share as its use plus `<GiB>`. Windows only. It reproduces the share's free bytes, not a smaller machine's RAM: Windows here still has ~60 GiB and spills what does not fit the share into it, where a 64 GB machine may have no room. |
 | `pin_launch_thread(preferred = 19)` | Calling thread onto one X925 core by CPU set (`SetThreadSelectedCpuSets`, highest `EfficiencyClass`), `THREAD_PRIORITY_HIGHEST` (base 10). Returns the logical processor. |
+| `unpin_helper_thread()` | For a thread the pinned launch thread started: Linux gives it the cores the launch thread had before its pin (a new thread inherits its creator's affinity there); Windows does nothing (selected CPU sets are not inherited). The start's helpers call it: the side file's hash, `Arena::mapped`'s fault-in threads, the loader's pinning helper, the reader threads. |
 | `PowerGate::open()` | Display-state and suspend/resume callbacks (`PowerSettingRegisterNotification(GUID_CONSOLE_DISPLAY_STATE)`, `PowerRegisterSuspendResumeNotification`). `gpu_allowed()` is false from display-off or suspend until display-on or resume: start no new GPU work then (S15 checklist 2; the 0x19C crashes). |
 
 `src/gpu/arena.h`:
 
 | What | Meaning |
 |---|---|
-| `Arena::create(device_capacity)` | Checks that the share has room (adapter counter; if not, a message for people: GiB needed and free, and "NVIDIA app > System > Advanced > GPU memory (set at least N GB), then restart", N = block + 2.5 GiB in steps of 8, at least 32), then ONE `cudaMalloc` of the whole capacity, written once with `cudaMemset` so Windows commits every page now (21.69 GiB: 0.57 s). Call it before any other device allocation. |
+| `Arena::create(device_capacity)` | Checks that the share has room (adapter counter; if not, a message for people: GiB needed and free, and "NVIDIA app > System > Advanced > GPU memory (set at least N GB), then restart", N = block + 2.5 GiB in steps of 8, at least 32), then ONE `cudaMalloc` of the whole capacity, written once with `cudaMemset` so Windows commits every page now (21.69 GiB: 0.57 s; 44.18 GiB: 51 ms malloc + 1.08 s memset, lab/startup). Call it before any other device allocation. `create(bytes, commit_later = true)` (the engine, lever 38): returns while the GPU still writes the block, so the host can pin meanwhile; `settle()` waits for the write (the loader calls it before its first conversion kernel; `~Arena` too). Nothing may touch the block on the GPU before `settle()`. |
 | `device(bytes, align, tag)` | A bump-allocated piece of that block. Start-up only. |
 | `mapped(bytes, tag)` | A new `cudaHostAlloc(Mapped \| Portable)` allocation: `HostSpan{host, dev, bytes}`. Thread-safe. On Windows never `cudaHostRegister`, never managed memory (lab/memory 2); Linux registers (below). |
 | `verify(tolerance = 64 MiB)` | `Placement`: dedicated growth since `create` must equal the block (+- tolerance) and shared growth must not exceed the mapped allocations (+ tolerance). `ok`, the numbers and a report. |
@@ -132,5 +133,9 @@ any other build `FP4_PROBE(b)` is the constant false and the rest is `#ifdef`, s
   stops the start before the load; `pin_how()` names it for the load report.
 - **`keep_awake`, `high_qos`, `PowerGate`** do nothing (the reasons are in `device_linux.cpp`); the gate is always open.
 - **`pin_launch_thread()`**: hard affinity to a core with the highest `cpu_capacity`, nice -5 if the process may.
+  It keeps the thread's mask from before the first pin for **`unpin_helper_thread()`**: Linux copies a thread's
+  affinity into the threads it creates, so until 2026-12-23 every helper of a server start (the 16 fault-in threads of
+  `Arena::mapped` above, the loader's pinning helper and reader threads) ran on the launch thread's one core.
+  `gpu_basics` checks that a helper gets the old mask back and times 2 GiB of `Arena::mapped` from the pinned thread.
 - Measured under WSL (2026-12-19): `gpu_basics` launch to done word median 58 us, p99 137 us (Windows the same day:
   28 us, p99 611 us). Nothing here ran on a DGX Spark.

@@ -41,6 +41,8 @@ distance is the same or smaller (below); states saved by the old kernels continu
   `nleaf`, `take`: the draft tree (Leaves, below). `nleaf = 0, take = 0` is the old behaviour. Since 2026-12-22 also
   `buf, pkeep, prow0, palt` (Lazy commit), `snap` (chunk snapshot) and `nlog, lput` ("Log" below): 64 bytes.
 - `Layer::log`, `log_stride` (optional, window mode): the slots' logs, a row of 24,832 B (`kLogFloats`) per layer.
+- `prep_wide` (2026-12-23): prep's job and bits in 32 CTAs, for one-slot windows of 32-128 rows; `Layer::ready`
+  (optional, window mode): the row handoff's flags, [rows][`kReadyFlags` = 128] u32 per layer ("Wide prep" below).
 
 ## What the engine must know
 
@@ -70,6 +72,12 @@ distance is the same or smaller (below); states saved by the old kernels continu
 - **Progress words (`Layer::done`, 2026-12-09).** Chunk mode only: the scan publishes its finished rows for a
   row-gated out_proj ("Out product behind the scan" below). Null: nothing is stored.
 - `tune::` (test-only variants) is gone; the engine never used it.
+- **Row handoff (`Layer::ready`, 2026-12-23).** One flag buffer per layer, zeroed once before the first launch. Each
+  window lowers every flag that its prep_wide raised, so the flags are zero again after every window. A prep_wide with
+  `ready` must be followed in the same graph by this layer's window with the same `ready`, and a window with `ready`
+  must follow its prep_wide. `prep()` refuses `ready`. The window reads its own rows once their flags are up, so
+  nothing else may write a window's own rows' inputs (stage, qs, z, b, a) between prep_wide and the window: true in
+  every round. With `ready` null nothing changes.
 
 ## Lazy commit (2026-12-08)
 
@@ -274,7 +282,7 @@ barriers are initialised before a cluster barrier at the start of the kernel.
 - Expected gain: one of the three conv + L2 producer jobs per CTA is gone (producers ~16.5 % of the scan's issue
   slots, research note estimate 0.3-1 us per token). Not measured on its own: an A B B A against
   `NIBBLER_GDN_KSHARE=0` is not recorded.
-- `NIBBLER_GDN_KSHARE=0` (read once, at the first `chunk()` call) launches the old form.
+- The only chunk form since 2026-12-22: `NIBBLER_GDN_KSHARE=0` and the old form it launched were removed.
 
 ## Chunked form on tensor cores (2026-12-16, built in 1e158b5, measured; engine `prompt_gdnc`, default off)
 
@@ -306,9 +314,9 @@ through DRAM but m, z in and r out.
   row. The snapshot (Slot::snap = k) is the run's state after row k - 1: G_k S0 + K^T diag(P[k][.]) D, 16 more mma
   into temporaries, once per chunk; its hist as in `chunk()`.
 - Why f16, not BF16: the same mma rate, 10 instead of 7 mantissa bits. Ranges: |S| <= ~1.2, q and k are normalised, R
-  and D are of the size of v (spec 02 4.7). `split` (NIBBLER_GDNC_SPLIT=1, read once; the test runs both) adds the
-  rounding rest of S0 as a second f16 operand (hi + lo): the reads of the state become nearly f32-exact for 32 more
-  mma per run and warp. Default off until the gate says it is needed.
+  and D are of the size of v (spec 02 4.7). The state operand is one f16 half. A second form that added the rounding
+  rest of S0 as a second f16 operand (hi + lo, `NIBBLER_GDNC_SPLIT=1`: nearly f32-exact reads of the state for 32
+  more mma per run and warp) was never served, as the gate never needed it (removed 2026-12-22).
 - Not exact: a read with it is no longer bit-identical to `chunk()` or to decoding, and differs from a read cut into
   other chunks (the run grid starts at each chunk's first row). The same launch gives the same bits (fixed fragment
   and summation orders). Decode, windows and commits keep the serial scan.
@@ -324,11 +332,11 @@ through DRAM but m, z in and r out.
 
 Test (`kern_gdn_tests wy`, part of the default run): the fixtures' real rows in a shuffled order, from the FP64
 reference state after 96 tokens, lengths 16, 37, 300, 1,000 and 4,096 with snapshots inside a run (21, 150, 997,
-4,093) and at the end (16), one f16 half and hi + lo: r, o, S and the snapshot's S against
+4,093) and at the end (16): r, o, S and the snapshot's S against
 `chunk()` within 5e-2 of the largest value and 1e-2 rms (relative; errors printed), hist and the snapshot's hist
 bit-identical, no row after the chunk written; the same launch twice bit-identical; two slots and an idle one in one
 launch with progress words (all done, idle state untouched); from S = 0 against the FP64 fixture. Then the prompt
-timing at 1,024 and 4,096 rows: chunk, chunk_wy (one half, hi + lo).
+timing at 1,024 and 4,096 rows: chunk, chunk_wy.
 
 ### Value columns over more CTAs: measured, not built (2026-12-17)
 
@@ -428,7 +436,93 @@ What does cost in a wide round besides the steps: `prep`. At 128 rows it takes 4
 128-row round: a window CTA (384 threads x 168 registers, a whole SM) can start on an SM only once every prep CTA there
 has left, so its S load and its replay of the pending rows, both before `griddepcontrol.wait`, cannot hide prep. A
 quick try (prep looping over rows in 16-64 CTA rows, same per-row code) was inconclusive: the loop itself made the
-row-per-CTA form slower (41 -> 61 us), so the comparison says nothing about the original; not pursued here.
+row-per-CTA form slower (41 -> 61 us), so the comparison says nothing about the original; not pursued here. Done
+since as lever 13b: prep_wide with the row handoff (next section).
+
+### Wide prep, with the row handoff (2026-12-23, docs/LEVERS.md 13b, branch pr-l13b)
+
+The wide copy rounds now run `prep_wide` with `Layer::ready` (src/engine `record`, rows > 32, one slot). Exact: every
+row gets prep's taps and prep's functions on the same values, and the window steps the same rows in the same order.
+
+Why prep could not just get faster: at 128 rows it moves ~12 MB per layer (m read 4 MB, stage and qs written 8 MB)
+and takes 41 us alone, about its byte floor. Every wider form measured is slower alone (47-80 us: fewer CTAs, fewer
+bytes in flight). Its cost in the chain is waiting. The window's own rows waited for the whole prep grid
+(`griddepcontrol.wait`), and the window CTAs (whole SMs) could start only where prep's 1,024 CTAs had left. A CUPTI
+trace (lab/ktrace, `kern_gdn_tests wprof 128 128 1`, medians per layer): the row form ended 56.8 us after the previous
+window, the window's first CTA started at +38.3 us, and the window ended 144 us after prep. With 16-CTA wide forms
+(no handoff) the window started 12.5 us earlier but still ended 112-140 us after prep's end. Its own rows were still
+in series behind prep's last row.
+
+- **prep_wide** (`gdn.h`): 32 CTAs of 4 warps. A warp owns one channel group (as prep's warps do) and a run of 4 window
+  rows, the runs taken in row order (two at a time per group, each warp every second run). It loads the run's m rows
+  and the 3 taps before them, convolves the 4 rows with `conv_silu_n<4>` (the chunk producers' form, the same
+  arithmetic per row as prep), and slides the taps in registers into the slot's next run. Slots: lane k holds slot k's
+  fields; a warp-min finds the next owned row, so any table of up to 32 slots works (leaves, gaps, flush and idle
+  entries, any order). It uses 128 registers, no spills; prep is unchanged (40).
+- **Row handoff** (`Layer::ready`, [rows][128] u32 per layer, zero between launches). There is one flag per (row,
+  value head, input): qs / kn of the key head, v, and the gates. After storing its part of a row, a prep_wide warp
+  raises that row's flags (`__syncwarp`, then `st.release.gpu` by one lane per flag). The window's producer warp for an
+  input polls the flags of its tile's rows (lane r row r: `ld.relaxed.gpu`, then `fence.acq_rel.gpu`), lowers them (it
+  is their only reader) and loads the tile. z is the product's output: the gate flag comes after prep's own wait, so
+  z is complete too. The window calls `griddepcontrol.wait` only before its hist shift (prep has read hist then) and
+  on its early exit. So the window steps row 0 while prep still writes row 100. A flag that never comes (a window
+  launched without its prep_wide) traps after 2^19 polls instead of hanging the GPU. `prep()` refuses a Layer with
+  `ready` (cudaErrorInvalidValue), because only prep_wide raises flags. Narrow rounds never set it, and with ready
+  null the window runs as before (168 registers, 16 B stack, the same as master).
+
+`kern_gdn_tests wide reps 5 forms -1,0,1` (30 layers per round, us per layer and round, best of 5 runs; S slots of
+N / S rows replaying the previous round's K kept rows; 2026-12-23, the GPU shared with other jobs through gpu.ps1):
+
+| N, K, slots | window alone | prep + window | prep_wide + window | prep_wide + handoff | change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 64, 64, 1 | 58.9 | 98.1 | 84.8 | **73.7** | -24.4 us (-25 %) |
+| 128, 0, 1 | 80.3 | 147.9 | 176.0 | **119.6** | -28.3 us (-19 %) |
+| 128, 128, 1 | 106.9 | 201.6 | 209.5 | **169.3** | -32.3 us (-16 %) |
+| 64, 3, 16 slots x 4 | 302.1 | **336.0** | 348.6 | 354.6 | +5.5 % |
+| 64, 1, 32 slots x 2 | 572.5 | **608.0** | 628.0 | 639.2 | +5.1 % |
+
+prep alone: 19.9 / 41.2 / 41.3 / 22.5 / 28.6 us; prep_wide alone 29.6 / 61.1 / 60.8 / 29.0 / 38.3. What prep adds
+on top of the window alone falls from 39 / 68 / 95 us to 15 / 39 / 62 us per layer at one slot, so about 0.7-1.0 ms
+per round of 30 layers. A one-slot 32-row window (`wshape 32 32 1`, a tuning run): 56.4 -> 45.9 us (-19 %). With many
+slots of few rows prep's 512+ CTAs fill the GPU better and the windows are long anyway, so prep wins there. Lever 20's
+64-row windows of 16-32 slots keep `prep()` without the handoff.
+
+Shape (all with the handoff, best of 5, two tuning runs on the same day; P = rows per piece, the run 4 rows unless
+noted): 32 CTAs x 4 warps 72.4-75.9 / 114.4-121.8 / 165.0-165.9 us at (64, 64) / (128, 0) / (128, 128). The
+alternatives: 64 x 2 warps 76.3 / 123.1 / 172.9; 32 x 4 with P 8 78.8 / 126.6 / 177.1; 48 x 4 79.4 / 120.6 / 189.0;
+16 x 8 74.4-76.4 / 113.3-122.4 / 190.3-192.9; 64 x 4 94.4 / 126.5 / 196.0; 32 x 2 85.9 / 179.7 / 214.2; 8-16 CTAs
+of 4-8 warps 78.7-81.4 / 141-161 / 199-207. Without the handoff the best wide form had CTAs of 16 warps and a run of
+16 rows per warp (32 CTAs at 128 rows): -10 us at K 64-128, nothing at K 0. Every shape is the same code and the same
+bits.
+
+Tests: `kern_gdn_tests check` with prep_wide + handoff in every window section (W 1..32, five slots, the lazy
+commit, the log with 16-bit S, leaves, two slots; the flags must be down after every window), 4,377 checks per layer.
+Then prep_wide against prep on 274 slot tables at 64 and 128 rows: one slot of 1-128 rows at odd first rows with 0-4
+pending rows (palt 1 / 3), in place or not; 16 x 4, 32 x 2, 8 x 16, 5 x 25 slots with leaves, in table order and
+reversed; gaps, flush and idle entries, also in the 16-bit layout; 120 random tables of up to 32 slots. Every word of
+both stage buffers and qs, the rows no form may write included, and the flags: all 128 up on owned rows, none
+elsewhere. All passed (15,288 checks). The engine: `engine_wide_tests single` 22 checks passed (wide rounds of up
+to 128 rows equal 32-row rounds, tokens and slot state).
+
+In the engine (lab/ktrace on `engine_wide_tests profile approx`, served stage set with Key16, the NVIDIA checkpoint;
+one build, the old path through a throwaway switch, traces taken back to back; medians over 15 launches x 30 layers,
+us after in_proj's end):
+
+| rows | prep end | window start | window end | next kernel's end | in_proj | pass span |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64, prep | 14.9 | 8.6 | 95.2 | 98.4 | 187.9 | 53.67 ms |
+| 64, prep_wide + handoff | 45.3 | -41.0 | 82.5 | 86.8 | 190.0 | 53.45 ms |
+| 128, prep | 42.1 | 26.9 | 159.0 | 176.1 | 200.2 | 66.51 ms |
+| 128, prep_wide + handoff | 88.6 | -36.5 | 127.7 | 155.3 | 207.2 | 65.83 ms |
+
+So at 128 rows the window ends 31 us sooner per layer and the layer ends 21 us sooner. The difference: in_proj grows
+by 7 us (prep_wide's CTAs and the early window CTAs take SMs while its last CTAs finish), and the kernel after the
+window ends later after it. The traced pass is -0.68 ms (-1.0 %). Untraced (`Core::profile`, same runs): GDN family
+12.42 -> 11.62 ms and the pass 67.92 -> 67.13 ms (-1.2 %). At 64 rows: -12 us per layer, pass -0.2 ms (-0.4 %). The
+gain at 64 rows is smaller than in the kernel test, because in the engine the old prep's CTAs already launch during
+in_proj and wait there, so prep overlapped better. An earlier untraced A B B A gave -25 % for the 64-row GDN family,
+but unchanged families moved by -5..-17 % in the same runs. That was noise and is not counted. The unchanged 32-row
+rounds measured within 1 % in both builds.
 
 ### Decode prep: the history taps before the wait (2026-12-21, lever 6, branch pr-lv6)
 

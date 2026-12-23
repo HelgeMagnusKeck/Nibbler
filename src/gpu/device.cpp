@@ -302,6 +302,9 @@ Result<int> pin_launch_thread(int preferred_logical) {
     return pick->logical;
 }
 
+void unpin_helper_thread() {}   // selected CPU sets are not inherited: a new thread already runs anywhere
+
+
 // ---------------------------------------------------------------------------------------------- PowerGate
 
 unsigned long __stdcall PowerGate::on_display(void* context, unsigned long type, void* setting) {
