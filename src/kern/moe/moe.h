@@ -1,4 +1,4 @@
-// moe.h - the mixture-of-experts block of spec 04 for 1..32 rows (decode and windows): router + top-8, the routed
+// moe.h - the mixture-of-experts block of spec 04 for 1..64 rows (decode and windows): router + top-8, the routed
 // NVFP4 experts gathered by index with f16 activations (design A8, W4A16), the shared expert with its sigmoid gate,
 // and the rank-order combine (design A4). Six PDL kernels, graph-capturable, no allocation. Every row's bits are
 // those of the row alone: grouping rows by expert never changes a row's order of summation. See README.md.
@@ -14,7 +14,12 @@
 namespace fp4::kern {
 
 inline constexpr int kMoeHidden = 2048, kMoeExperts = 256, kMoeTopK = 8, kMoeInner = 512;
-inline constexpr int kMoeMaxRows = 32;
+inline constexpr int kMoeMaxRows = 32;   // rows of one product (4 n8 tiles): the dense stages run 32-row slices
+// The most rows of one moe() call, with a scratch sized for them (lever 20g, README "33-64 rows"): the router, the
+// shared expert and the combine run their tiles once per 32-row slice of the call (the slice's weights again from
+// L2); the routed experts keep jobs of up to 32 pairs: an expert with more pairs takes two jobs, side by side in the
+// grid, so the second job's weight reads mostly hit L2.
+inline constexpr int kMoeMidRows = 64;
 inline constexpr int kMoeLogitsLd = 264;   // router row: 256 expert logits, then z = wsg . x at index 256
 
 // Per-expert sizes of the load-time layouts (README "Layouts"): gate+up fused and row-interleaved, then fragment
@@ -61,18 +66,15 @@ struct MoeLayer {
     // below 160 on the gate's text, f16 holds 65,504; f16 passed the gate with half bf16's KLD). moe() and
     // moe_prompt() round alike, so their rows keep equal bits (A1).
     int yfmt = 0;
-    // Stage 2 (moe_a8, README "W4A8"): the routed experts as W4A8 on the 8-bit tensor rate: x (and in form E1 h) as
-    // MXFP8 (E4M3, UE8M0 per 32), the NVFP4 weights transcoded to E4M3 with a UE8M0 per 32 (moe_a8.cuh). Not the bits of
-    // A16 (a budgeted quality loss). moe() and moe_prompt() alike: their rows keep equal bits (A1). 0 = off; the value
-    // picks the prompt kernel's warp tile (same bits): 2 = 4 warps x 32 rows (the engine's, fastest), 1 = 8 x 16,
-    // 3 = 2 x 64.
+    // Stage 2 (moe_a8, README "W4A8"): the routed experts on the 8-bit tensor rate (form H4): gate+up as W4A8, x as
+    // MXFP8 (E4M3, UE8M0 per 32), the NVFP4 weights transcoded to E4M3 with a UE8M0 per 32 (moe_a8.cuh); h as int8 with
+    // a power of two per 32, the down weights as int8 likewise (transcoded in registers), s8 x s8 (inside the quality
+    // budget, tests/gate README "h forms"). Not the bits of A16 (a budgeted quality loss). moe() and moe_prompt()
+    // alike: their rows keep equal bits (A1). 0 = off; the value picks the prompt kernel's warp tile (same bits): 2 = 4
+    // warps x 32 rows (the engine's, fastest), 1 = 8 x 16, 3 = 2 x 64. (Forms E1, h MXFP8 with a W4A8 down, and E2, h
+    // f16 with the A16 down, were removed 2026-12-22.)
     int a8 = 0;
-    // With a8, the form of h and the down product (README "W4A8"): kMoeA8H4 (the default) h as int8 with a power of
-    // two per 32, down weights as int8 likewise (transcoded in registers), s8 x s8 (inside the quality budget, tests/gate
-    // README "h forms"); kMoeA8E1 h as MXFP8, down W4A8 (over the budget; NIBBLER_MOE_A8=full); kMoeA8E2 h f16, down
-    // on the A16 kernels (NIBBLER_MOE_A8=gu).
-    int a8form = 0;
-    // Tests only (kern_moe_tests storea8): with a8 = 2 and H4, time the prompt kernel as if the down (1) / gate+up (2)
+    // Tests only (kern_moe_tests storea8): with a8 = 2, time the prompt kernel as if the down (1) / gate+up (2)
     // / both (3) weights were stored pre-converted (moe_a8_prompt.cuh SIM; the outputs are garbage).
     int a8sim = 0;
     // prompt_k4x2 (moe_prompt() only, README "k4x2"): the routed experts' activations x and h each as two NVFP4 terms
@@ -94,14 +96,13 @@ struct MoeLayer {
 // at 16 t: term 0 values 8t..8t+7 and 32+8t..39+8t, then term 1 the same; nibble i = value 8t+i), then K / 8 bytes of
 // E4M3 block scales (per step 8 bytes: term 0's for values 0-15, 16-31, 32-47, 48-63, then term 1's).
 __host__ __device__ inline constexpr int moe_a4_row_bytes(int K) { return K + K / 8; }
-inline constexpr int kMoeA8H4 = 0, kMoeA8E1 = 1, kMoeA8E2 = 2;
 inline constexpr int kMoeYf32 = 0, kMoeYf16 = 1;
 
 // At most kMoeJobRows (row, rank) pairs of one expert, built on the device by the top-k kernel: experts ascending,
 // pairs ascending, an expert with more pairs gets consecutive jobs. pair = row * 8 + rank. A row picks an expert at
-// most once, so with 32 rows every expert is one job. Jobs of 8 pairs (one n8 tile each, the expert's later jobs
-// from L2) were tried: 1.5-5 % slower at 1-32 rows (kern_moe_tests speed, interleaved), the extra jobs cost more than
-// the smaller tiles save. The top-k kernel and the stages take any value of 8, 16 or 32.
+// most once, so with 32 rows every expert is one job (with 64 rows at most two). Jobs of 8 pairs (one n8 tile each,
+// the expert's later jobs from L2) were tried: 1.5-5 % slower at 1-32 rows (kern_moe_tests speed, interleaved), the
+// extra jobs cost more than the smaller tiles save. The top-k kernel and the stages take any value of 8, 16 or 32.
 inline constexpr int kMoeJobRows = kMoeMaxRows;
 struct MoeJob {
     int expert;
@@ -109,36 +110,31 @@ struct MoeJob {
     uint16_t pair[kMoeJobRows];
 };
 
-// Device scratch of one MoE call for up to 32 rows (moe_scratch_bytes(), 256-byte aligned base). Every buffer is
-// overwritten by each call; the readable results besides `out` are the routing (idx, w) and the router logits.
+// Device scratch of one MoE call for up to `rows` rows (32 or kMoeMidRows; moe_scratch_bytes(rows), 256-byte aligned
+// base). Every buffer is overwritten by each call; the readable results besides `out` are the routing (idx, w) and
+// the router logits. R = rows below.
 struct MoeScratch {
-    float* logits;    // [32][kMoeLogitsLd]: l[0..255] raw f32 router sums, [256] = z
-    int* idx;         // [32][8] experts in rank order (rank 0 = largest probability)
-    float* w;         // [32][8] renormalised weights
-    MoeJob* jobs;     // [256] (an expert with c pairs takes ceil(c / kMoeJobRows) jobs: at most 256)
+    int rows;         // the row capacity: moe() takes ncap <= rows
+    float* logits;    // [R][kMoeLogitsLd]: l[0..255] raw f32 router sums, [256] = z
+    int* idx;         // [R][8] experts in rank order (rank 0 = largest probability)
+    float* w;         // [R][8] renormalised weights
+    MoeJob* jobs;     // [256 + R / 4] (an expert with c pairs takes ceil(c / kMoeJobRows) jobs)
     int* njobs;       // [1]
     int* nexp;        // [1] distinct experts of the call
-    uint16_t* h;      // f16 [32 * 8][512] silu(gate) * up of each (row, rank)
-    float* y;         // [32 * 8][2048] each (row, rank)'s expert output, times down's weight_scale_2 (f16 in the
+    uint16_t* h;      // f16 [R * 8][512] silu(gate) * up of each (row, rank)
+    float* y;         // [R * 8][2048] each (row, rank)'s expert output, times down's weight_scale_2 (f16 in the
                       // front half with MoeLayer::yfmt = kMoeYf16)
-    uint16_t* hs;     // [32][512] shared expert's silu(gate) * up: bf16, f16 with sh_gu4
-    uint16_t* xh;     // f16 [32][2048] x rounded once, the routed experts' input
+    uint16_t* hs;     // [R][512] shared expert's silu(gate) * up: bf16, f16 with sh_gu4
+    uint16_t* xh;     // f16 [R][2048] x rounded once, the routed experts' input
     unsigned* start_cnt;   // [1] the decode start kernel's arrival counter (0 between calls; moe_scratch zeroes it)
-    uint8_t* xq;      // stage 2 moe_a8: [32][2048] x as E4M3 (lane order), then [32][64] UE8M0 scales (h: 8-bit
+    uint8_t* xq;      // stage 2 moe_a8: [R][2048] x as E4M3 (lane order), then [R][64] UE8M0 scales (h: 8-bit
                       // rows in h, 512 code bytes per pair, then 16 scale bytes per pair)
-    // dense_a8 (W8A8 shared expert, src/kern/prod k8.h prod8a8; set by the caller, nullptr = off): int8 rows and
-    // row scales of x (a8x [rows][2048], a8xs [rows]) and of hs (a8h [rows][512], a8hs [rows]). With them a K8 shared
-    // expert multiplies int8 activations (int32 sums), in moe() and moe_prompt() alike (A1).
-    int8_t* a8x = nullptr;
-    float* a8xs = nullptr;
-    int8_t* a8h = nullptr;
-    float* a8hs = nullptr;
 };
-size_t moe_scratch_bytes();
-MoeScratch moe_scratch(void* base);
+size_t moe_scratch_bytes(int rows = kMoeMaxRows);
+MoeScratch moe_scratch(void* base, int rows = kMoeMaxRows);
 
 // out[i][0..2047] (row stride ldo) = MoE(x[i]) for i < n (x row stride ldx floats, 16-byte aligned rows).
-// n = ncap, or min(ncap, *n_live) read on the device after the previous kernel finished; 1 <= ncap <= 32.
+// n = ncap, or min(ncap, *n_live) read on the device after the previous kernel finished; 1 <= ncap <= s.rows.
 cudaError_t moe(const MoeLayer& L, const float* x, int ldx, float* out, int ldo, int ncap, const int* n_live,
                 const MoeScratch& s, cudaStream_t stream, bool pdl = true);
 
@@ -170,13 +166,12 @@ struct MoePromptScratch {
     // [1024 * 2048 + 2048 * 512] bf16 buffer (6 MiB), a K8 shared expert runs the M9 reference path instead of the
     // int8 tiles: both matrices expanded to bf16 (prod8_expand) into it, then the BF16 tiles. Same bits.
     uint16_t* w16 = nullptr;
-    // dense_a8 (W8A8 shared expert, src/kern/prod k8.h prod8a8; set by the caller, nullptr = off): int8 rows and
-    // row scales of x (a8x [rows][2048], a8xs [rows]) and of hs (a8h [rows][512], a8hs [rows]). With them a K8 shared
-    // expert multiplies int8 activations (int32 sums), in moe() and moe_prompt() alike (A1).
-    int8_t* a8x = nullptr;
-    float* a8xs = nullptr;
-    int8_t* a8h = nullptr;
-    float* a8hs = nullptr;
+    // Optional (src/engine README "Shared expert beside the routed ones"; nullptr from moe_prompt_scratch): the
+    // shared expert's gate+up on a graph branch beside the router, the routing and the routed experts: `side` a second
+    // stream, `fork` and `join` two events (no timing) of a fork and join; inside a stream capture they only add
+    // edges. The shared down, which adds both, waits for the join. Same kernels on the same rows: the same bits.
+    cudaStream_t side = nullptr;
+    cudaEvent_t fork = nullptr, join = nullptr;
 };
 // yfmt kMoeYf16: y sized as f16 (115.6 KiB per row), for layers that all store y as f16 (moe_prompt refuses a
 // kMoeYf32 layer on such a scratch).

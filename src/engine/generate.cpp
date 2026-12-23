@@ -21,6 +21,7 @@ constexpr int kChunkMin = kMaxWindow;
 constexpr int kSkipDrafterRows = 8;
 constexpr double kSkipDrafterAcceptance = 0.8;
 constexpr int32_t kThinkEnd = 248069;   // </think>
+constexpr int32_t kToolCallEnd = 248059;   // </tool_call>
 // Wide copy rounds (core.h kMaxWide): a lookup round that kept all of at least this many drafts makes the next 16+
 // match a confirmed one (lookup.h WindowPolicy), the only class that may grow a round past 32 rows.
 constexpr int kConfirmDrafts = 15;
@@ -32,6 +33,12 @@ constexpr int kPassiveMatch = 32;
 // common code (`    return 0;\n}\n`) whose continuation in another request's text is another; a retry or a copied
 // file matches longer within a few tokens.
 constexpr int kCorpusMinMatch = 12;
+
+static_assert(kMaskWords == grammar::kMaskWords && kVocab == grammar::kVocab);
+static_assert(kMaxWindow <= grammar::kMaxRollback);   // the plan's walk is taken back at most a window at once
+
+using Clock = std::chrono::steady_clock;
+double us_since(Clock::time_point t) { return std::chrono::duration<double, std::micro>(Clock::now() - t).count(); }
 
 }  // namespace
 
@@ -47,11 +54,7 @@ bool Generator::begin(std::span<const int32_t> prompt, const GenConfig& cfg, std
     cost_ = RoundCost();
     calib_ = DraftCalibration();
     alt_cal_ = AltCalibration();
-    tree_ = cfg_.tree;
-    if (tree_ < 0) {
-        const char* e = std::getenv("NIBBLER_TREE");
-        tree_ = e && *e ? std::clamp(std::atoi(e), 0, 2) : 1;
-    }
+    tree_ = cfg_.tree < 0 ? 1 : cfg_.tree;
     dflash_ = cfg_.dflash && core_.has_drafter();
     int spec = cfg_.spec;
     if (spec < 0) {
@@ -59,12 +62,6 @@ bool Generator::begin(std::span<const int32_t> prompt, const GenConfig& cfg, std
         spec = e && std::string_view(e) == "rs" ? 1 : 0;
     }
     rs_ = spec == 1 && dflash_ && cfg_.sampling.temperature > 0.0f;
-    // NIBBLER_LOOKUP_PASSIVE=0: off (measurement; README "Both draft sources in one round")
-    static const bool passive = [] {
-        const char* e = std::getenv("NIBBLER_LOOKUP_PASSIVE");
-        return !(e && std::string_view(e) == "0");
-    }();
-    passive_ = passive;
     have_drafts_ = have_alt_ = false;
     wide_ = core_.wide_rows();
     confirmed_ = plan_confirmed_ = false;
@@ -106,9 +103,15 @@ bool Generator::begin(std::span<const int32_t> prompt, const GenConfig& cfg, std
     forced_at_ = 0;
     forced_round_ = false;
     think_stops_.clear();
-    if (in_think_ && !cfg_.think.after.empty()) {
+    if (in_think_ && (!cfg_.think.after.empty() || cfg_.one_call)) {
         think_stops_.push_back(kThinkEnd);
         think_stops_.insert(think_stops_.end(), cfg_.stop_ids.begin(), cfg_.stop_ids.end());
+    }
+    call_stops_.clear();
+    call_stop_ = false;
+    if (cfg_.one_call) {   // first, so the device always takes it (kMaxStopIds)
+        call_stops_.push_back(kToolCallEnd);
+        call_stops_.insert(call_stops_.end(), cfg_.stop_ids.begin(), cfg_.stop_ids.end());
     }
     // a forced call's name (README "Call names"): from the first round when the prompt ends with the opening, else
     // once ThinkControl's `after` (the opening) has been written
@@ -116,6 +119,39 @@ bool Generator::begin(std::span<const int32_t> prompt, const GenConfig& cfg, std
     name_ = names_ && cfg_.names_now ? 0 : kNameOff;
     name_armed_ = false;
     allow_.clear();
+    // structured output (README "Grammar masks"): its State and where it starts; a forced call's name is not used beside it
+    gram_ = Gram::off;
+    gstate_.reset();
+    think_seen_ = gplan_ = garmed_ = false;
+    gwalk_ = gextra_ = gmasked_ = 0;
+    gstop_done_ = -1;
+    gram_us_ = 0, gram_rows_ = gram_bit_rows_ = 0;
+    if (cfg_.grammar) {
+        if (!core_.masks()) {
+            if (error) *error = "structured output needs the stage-2 head (masked rows)";
+            return false;
+        }
+        if (cfg_.grammar_start == GrammarStart::on_trigger && (cfg_.grammar_trigger < 0 || cfg_.grammar_trigger >= kVocab)) {
+            if (error) *error = "structured output: the grammar's trigger id is out of range";
+            return false;
+        }
+        if (names_) std::fprintf(stderr, "engine: slot %d: a request with a grammar and call names: the names are not used\n", slot_);
+        names_ = nullptr, name_ = kNameOff;
+        if (gbits_.empty()) {
+            gbits_.resize(static_cast<size_t>(kGramRows) * kMaskWords);
+            for (auto& l : glist_) l.reserve(kMaxMaskIds);
+        }
+        // without an open thinking (or with it already closed in the prompt) the answer starts right after the prompt;
+        // inside the thinking an on_trigger grammar's trigger is text (as the reply parser reads it): it arms where the
+        // answer starts, as after_think does
+        const bool thinks = cfg_.think.thinking || cfg_.grammar_think;
+        switch (cfg_.grammar_start) {
+        case GrammarStart::now: gram_ = Gram::on; break;
+        case GrammarStart::after_think: gram_ = thinks ? Gram::wait : Gram::on; break;
+        case GrammarStart::on_trigger: gram_ = thinks ? Gram::wait : Gram::idle; break;
+        }
+        if (gram_ == Gram::on) gstate_ = cfg_.grammar->start();
+    }
     return true;
 }
 
@@ -154,6 +190,8 @@ Generator::Proposal Generator::propose(int max_rows, const RoundCost* cost_in) {
     p.budget = std::max(0, budget);
     match_ = PromptLookup::Match{};
     plan_edit_ = plan_edit_class_ = false;
+    // plan() may give the rows masks (README "Call names", "Grammar masks"): a forced call's name, its armed opening
+    p.masks = gram_ != Gram::off || (names_ && (name_ >= 0 || name_armed_));
     if (budget <= 0) return p;
     if (forced_pending() > 0) {   // ThinkControl: the engine's own ids go in as forced rows, no drafts
         p.forced = std::max(0, std::min({forced_pending(), kMaxWindow - 1, max_rows - 1, budget - 1}));
@@ -192,8 +230,10 @@ Generator::Proposal Generator::propose(int max_rows, const RoundCost* cost_in) {
         }
     }
     // wide copy rounds: lookup drafts may fill up to the wide rows (not when the request itself narrowed its rounds,
-    // nor while a forced call's name is written: masked rows need a window of at most kMaxWindow rows)
-    const bool wide = wide_ > 0 && cfg_.wide && max_rows > kMaxWindow && cfg_.max_window >= kMaxWindow && name_ < 0;
+    // nor while a forced call's name or a grammar's rows are written: masked rows need a window of at most kMaxWindow
+    // rows)
+    const bool wide = wide_ > 0 && cfg_.wide && max_rows > kMaxWindow && cfg_.max_window >= kMaxWindow && name_ < 0 &&
+                      gram_ != Gram::on;
     const int max_look = wide ? std::max(0, std::min({std::min(max_rows, wide_) - 1, budget - 1})) : max_drafts;
     const bool confirmed = wide && confirmed_;
     if (cfg_.draft) {
@@ -284,9 +324,18 @@ WindowIn Generator::plan(const Proposal& p, int drafts, int leaves) {
         const std::span<const int32_t> from = lookup_.proposal(match_);
         rows_.insert(rows_.end(), from.begin(), from.begin() + plan_drafts_);
     }
+    allow_.clear();
+    gplan_ = garmed_ = false;
+    gwalk_ = gextra_ = gmasked_ = 0;
+    gstop_done_ = -1;
+    if (gram_ != Gram::off) gram_plan();   // the grammar's masks; may end the window early (README "Grammar masks")
     dp_ = cfg_.sampling;
     dp_.budget = std::min(p.budget, think_cap());
-    dp_.stop_ids = in_think_ && !think_stops_.empty() ? std::span<const int32_t>(think_stops_) : cfg_.stop_ids;
+    call_stop_ = cfg_.one_call && !in_think_;
+    dp_.stop_ids = in_think_ && !think_stops_.empty() ? std::span<const int32_t>(think_stops_)
+                   : call_stop_                       ? std::span<const int32_t>(call_stops_)
+                                                      : std::span<const int32_t>(cfg_.stop_ids);
+    if (gram_ != Gram::off) dp_.stop_ids = gram_stops(dp_.stop_ids);
     WindowIn wi{slot_, rows_, &dp_};
     wi.draft = plan_.drafter;
     if (rs_) {   // the drafter draws this slot's drafts from q; DFlash drafts of such a block are accepted by the rule
@@ -299,18 +348,18 @@ WindowIn Generator::plan(const Proposal& p, int drafts, int leaves) {
     // rows past the name's end or past a draft that leaves the names get none: a draft outside its row's list is never
     // kept (the row's choice, every rule's, is a listed id), so nothing after it is emitted. Drafts are not cut there:
     // that would make the drafts offered depend on d_j, which the rs rule must not see. Leaves follow row 0.
-    allow_.clear();
     if (names_ && name_ >= 0 && !forced_round_) {
         allow_.resize(rows_.size() + static_cast<size_t>(plan_leaves_));
         int s = name_;
-        allow_[0] = names_->allowed(s);
+        allow_[0].ids = names_->allowed(s);
         for (size_t j = 1; j < rows_.size() && s >= 0; ++j)
-            if ((s = names_->next(s, rows_[j])) >= 0) allow_[j] = names_->allowed(s);
+            if ((s = names_->next(s, rows_[j])) >= 0) allow_[j].ids = names_->allowed(s);
         for (int k = 0; k < plan_leaves_; ++k)
-            if (const int32_t sl = names_->next(name_, alt_[k]); sl >= 0) allow_[rows_.size() + static_cast<size_t>(k)] = names_->allowed(sl);
+            if (const int32_t sl = names_->next(name_, alt_[k]); sl >= 0)
+                allow_[rows_.size() + static_cast<size_t>(k)].ids = names_->allowed(sl);
     } else if (names_ && name_armed_ && forced_round_ && static_cast<int>(rows_.size()) - 1 == forced_pending()) {
         allow_.resize(rows_.size());   // the round writes the rest of the opening: its last row chooses the name's start
-        allow_.back() = names_->allowed(0);
+        allow_.back().ids = names_->allowed(0);
     }
     if (!allow_.empty()) wi.allow = allow_;
     return wi;
@@ -365,7 +414,8 @@ bool Generator::finish(const WindowOut& o, int row0, double ms, bool observe, bo
                 out->info.emplace_back();
                 if (!core_.row_result(row0 + W - 1, &out->info.back(), error)) return false;
             }
-            if (t == kEndOfTurn || t == kEndOfText || std::find(cfg_.stop_ids.begin(), cfg_.stop_ids.end(), t) != cfg_.stop_ids.end())
+            if (t == kEndOfTurn || t == kEndOfText || (call_stop_ && t == kToolCallEnd) ||
+                std::find(cfg_.stop_ids.begin(), cfg_.stop_ids.end(), t) != cfg_.stop_ids.end())
                 out->finish = kFinishStop;
         }
     } else {
@@ -397,6 +447,7 @@ bool Generator::finish(const WindowOut& o, int row0, double ms, bool observe, bo
         if (out->finish == kFinishLength && e < plan_.budget) out->finish = kFinishNone;   // the thinking's cap
         if (in_think_) think_tokens(out, want_info);
     }
+    if (gram_ != Gram::off) gram_finish(out);   // README "Grammar masks": the State follows the delivered tokens
     const int e = static_cast<int>(out->tokens.size());
     if (out->finish == kFinishNone && e >= plan_.budget) out->finish = kFinishLength;
     out->rows = W + plan_leaves_;
@@ -428,7 +479,7 @@ bool Generator::finish(const WindowOut& o, int row0, double ms, bool observe, bo
     }
     if (source == kSourceLookup)
         policy_.update(match_.length, d, out->accepted, rejected, plan_confirmed_, plan_edit_class_);
-    else if (passive_ && !forced_round_ && out->forced.empty() && match_.length >= kPassiveMatch && match_.avail > 0) {
+    else if (!forced_round_ && out->forced.empty() && match_.length >= kPassiveMatch && match_.avail > 0) {
         // A DFlash round beside a long lookup match: what the lookup proposed is checked against what the round wrote
         // (the target's own tokens: greedy, or drawn from the target's distribution), so the class keeps learning
         // while DFlash wins. Otherwise one refused copy draft can lock a copy of hundreds of tokens into 8-row DFlash
@@ -599,6 +650,263 @@ void Generator::think_tokens(Round* out, bool want_info) {
         out->finish = kFinishNone;
         take_forced(out, want_info);
     }
+}
+
+// ---------------------------------------------------------------------------------------------- structured output
+// README "Grammar masks". gstate_ has accepted every token delivered since the grammar started, the anchor included, so
+// row 0's allowed ids are its fill(); row j's are the fill() after the drafts d_1..d_j, which the plan accepts and
+// finish() takes back as far as the round did not keep them.
+
+// Buffer b's mask from the State as it stands: a list of at most kMaxMaskIds ids, or a bitmask. False: it allows
+// nothing (a State does so only once done()).
+bool Generator::gram_fill(int b) {
+    std::vector<int32_t>& l = glist_[b];
+    uint32_t* bits = gbits_.data() + static_cast<size_t>(b) * kMaskWords;
+    const int n = gstate_->fill(std::span<uint32_t>(bits, static_cast<size_t>(kMaskWords)), l, kMaxMaskIds);
+    gmask_[b] = RowMask{};
+    if (n > 0 && n <= kMaxMaskIds && static_cast<size_t>(n) <= l.size()) gmask_[b].ids = std::span<const int32_t>(l.data(), static_cast<size_t>(n));
+    else if (n < 0) gmask_[b].bits = bits;
+    else return false;
+    return true;
+}
+
+// The round's masks (plan, after the rows are chosen). The window ends at the first draft past which the masks cannot
+// follow: one the State refuses, one that completes a now / after_think grammar (nothing is allowed after it), and,
+// outside an on_trigger grammar's part, the trigger (the rows after it would need a new State). A slot whose drafts
+// the match rule judges drops that draft: its row's choice, greedy or drawn from the target by position, is the same
+// with or without the draft, so the output is too. A slot whose DFlash drafts the rs rule accepts keeps a refused or
+// completing draft as its last row (a trigger stays in the window: the device stops there), so the rule tests it as the
+// uncut window would: p of the row before is 0 at a refused draft, which the rule therefore refuses surely, drawing
+// the same residual; a completing draft becomes a stop id of the round (gstop_done_). Cutting before such a draft
+// would make the rs rule's drafts depend on their own values, which it must not see.
+void Generator::gram_plan() {
+    const auto t0 = Clock::now();
+    const size_t W = rows_.size();
+    const bool trig = cfg_.grammar_start == GrammarStart::on_trigger;
+    int nb = 0;
+    if (forced_round_) {
+        // ThinkControl's ids (every row kept): fed while the grammar is on; the model's choice after the last row is
+        // delivered only when the queue ends in this round, and then that row is masked
+        const bool last = static_cast<int>(W) - 1 == forced_pending();
+        if (gram_ == Gram::on) {
+            gplan_ = true;
+            bool open = true;
+            for (size_t j = 1; j < W && open; ++j) {
+                if (!gstate_->accept(rows_[j])) {
+                    gstate_->rollback(gwalk_);
+                    gwalk_ = 0;
+                    gram_drop("a forced id is outside the grammar", rows_[j]);
+                    gram_us_ += us_since(t0);
+                    return;
+                }
+                ++gwalk_;
+                open = !gstate_->done();
+            }
+            if (open && last && gram_fill(kMaxWindow - 1)) nb = 1;
+        } else if (gram_ == Gram::wait && !trig && thinking_over() && last) {
+            gstate_ = cfg_.grammar->start();   // the answer starts with this round's last choice
+            garmed_ = true;
+            if (gram_fill(kMaxWindow - 1)) nb = 1;
+        }
+        if (nb) {
+            allow_.assign(W, RowMask{});
+            allow_.back() = gmask_[kMaxWindow - 1];
+        }
+    } else {
+        const bool keep = rs_ && plan_.source == kSourceDflash && plan_drafts_ > 0;   // the rs rule accepts these drafts
+        size_t cut = W;
+        if (gram_ == Gram::on) {
+            gplan_ = true;
+            for (size_t j = 0; j < W; ++j) gmask_[j] = RowMask{};   // rows the walk does not reach stay free
+            for (int k = 0; k < kMaxLeaves; ++k) gmask_[kMaxWindow + k] = RowMask{};
+            if (!gram_fill(0)) {
+                gram_drop("the grammar allows nothing and is not done", -1);
+                gram_us_ += us_since(t0);
+                return;
+            }
+            // leaves (children of row 0): a prefix of alt_ the State accepts and that leaves something allowed (an
+            // on_trigger grammar's part may end with a leaf: its row is free); a refused leaf could never be taken
+            int nl = 0;
+            for (; nl < plan_leaves_; ++nl) {
+                if (!gstate_->accept(alt_[nl])) break;
+                const bool ok = gstate_->done() ? trig : gram_fill(kMaxWindow + nl);
+                gstate_->rollback(1);
+                if (!ok) break;
+            }
+            plan_leaves_ = nl;
+            bool free_rest = false;   // on_trigger: the grammar's part ended inside the window; the rows after are free
+            for (size_t j = 1; j < W; ++j) {
+                const int32_t d = rows_[j];
+                if (free_rest) {
+                    if (d == cfg_.grammar_trigger && !keep) {
+                        cut = j;
+                        break;
+                    }
+                    continue;
+                }
+                if (!gstate_->accept(d)) {
+                    cut = keep ? j + 1 : j;
+                    break;
+                }
+                ++gwalk_;
+                if (gstate_->done()) {
+                    if (trig) {
+                        free_rest = true;
+                        continue;
+                    }
+                    if (keep) {
+                        cut = j + 1, gstop_done_ = d;
+                    } else {
+                        gstate_->rollback(1), --gwalk_;
+                        cut = j;
+                    }
+                    break;
+                }
+                if (!gram_fill(static_cast<int>(j))) {   // not done, yet nothing allowed: a broken grammar
+                    gstate_->rollback(gwalk_);
+                    gwalk_ = 0, gplan_ = false;
+                    gram_drop("the grammar allows nothing and is not done", d);
+                    gram_us_ += us_since(t0);
+                    return;
+                }
+            }
+        } else if (gram_ == Gram::idle && !keep) {
+            for (size_t j = 1; j < W; ++j)
+                if (rows_[j] == cfg_.grammar_trigger) {
+                    cut = j;
+                    break;
+                }
+        }
+        if (cut < W) {
+            rows_.resize(cut);
+            plan_drafts_ = static_cast<int>(cut) - 1;
+            if (plan_drafts_ < 1) plan_leaves_ = 0;
+        }
+        if (gplan_) {
+            const size_t n = rows_.size();
+            allow_.resize(n + static_cast<size_t>(plan_leaves_));
+            for (size_t j = 0; j < n; ++j) allow_[j] = gmask_[j];
+            for (int k = 0; k < plan_leaves_; ++k) allow_[n + static_cast<size_t>(k)] = gmask_[kMaxWindow + k];
+            for (const RowMask& m : allow_) nb += !m.empty();
+        }
+    }
+    gmasked_ = nb;
+    gram_rows_ += nb;
+    for (const RowMask& m : allow_) gram_bit_rows_ += m.bits != nullptr;
+    if (nb == 0) allow_.clear();
+    gram_us_ += us_since(t0);
+}
+
+// The round's stop ids with the grammar's own first: an armed on_trigger grammar's trigger (the rows after it need the
+// grammar), </think> while the grammar waits for the thinking's end, a completing rs draft (gram_plan). The device
+// takes the first kMaxStopIds, so these are always among them.
+std::span<const int32_t> Generator::gram_stops(std::span<const int32_t> base) {
+    int32_t extra[3];
+    int n = 0;
+    if (cfg_.grammar_start == GrammarStart::on_trigger && gram_ != Gram::wait) extra[n++] = cfg_.grammar_trigger;
+    if (gram_ == Gram::wait && !thinking_over() && (base.empty() || base[0] != kThinkEnd)) extra[n++] = kThinkEnd;
+    if (gstop_done_ >= 0) extra[n++] = gstop_done_;
+    gextra_ = n;
+    if (n == 0) return base;
+    gstops_.assign(extra, extra + n);
+    gstops_.insert(gstops_.end(), base.begin(), base.end());
+    return gstops_;
+}
+
+// After the round: the plan's walk taken back to what the round kept, then every delivered token through the State (or
+// the trigger and </think> watched for), so the State matches the text exactly.
+void Generator::gram_finish(Round* out) {
+    const auto t0 = Clock::now();
+    std::vector<int32_t>& tok = out->tokens;
+    out->masked = gmasked_;
+    // the device stopped at an id only the grammar asked for: not the end of the request
+    if (!forced_round_ && gextra_ > 0 && out->finish == kFinishStop && !tok.empty()) {
+        const int32_t last = tok.back();
+        const bool own = std::find(gstops_.begin(), gstops_.begin() + gextra_, last) != gstops_.begin() + gextra_;
+        const bool real = last == kEndOfTurn || last == kEndOfText || (call_stop_ && last == kToolCallEnd) ||
+                          std::find(cfg_.stop_ids.begin(), cfg_.stop_ids.end(), last) != cfg_.stop_ids.end();
+        if (own && !real) out->finish = kFinishNone;
+    }
+    size_t from = 0;
+    bool fed = true;
+    if (gplan_) {
+        size_t common = 0;   // the walk's tokens the round delivered as they were
+        while (common < static_cast<size_t>(gwalk_) && common < tok.size() && rows_[1 + common] == tok[common]) ++common;
+        gstate_->rollback(gwalk_ - static_cast<int>(common));
+        from = common;
+        // a walk stops at a completing token, so the State is done only after all of it (the done transition)
+        if (common > 0 && common == static_cast<size_t>(gwalk_) && gstate_->done()) {
+            fed = gram_done(out);
+            if (!fed) tok.resize(common);
+        }
+    } else if (garmed_) {
+        gram_ = Gram::on;   // started for the forced round's last row: the model's choice there is its first token
+        from = tok.size() - 1;
+    }
+    for (size_t i = from; fed && i < tok.size(); ++i)
+        if (!gram_step(tok[i], !out->forced.empty() && out->forced[i], out)) {   // a now / after_think grammar is done
+            tok.resize(i + 1);
+            break;
+        }
+    if (out->forced.size() > tok.size()) out->forced.resize(tok.size());
+    if (out->info.size() > tok.size()) out->info.resize(tok.size());
+    if (gram_ == Gram::wait && thinking_over() && forced_pending() == 0) {   // the answer starts with the next token
+        if (cfg_.grammar_start == GrammarStart::on_trigger) {
+            gram_ = Gram::idle;
+        } else {
+            gstate_ = cfg_.grammar->start();
+            gram_ = Gram::on;
+        }
+    }
+    gplan_ = garmed_ = false;
+    gwalk_ = 0;
+    gram_us_ += us_since(t0);
+}
+
+// One delivered token. False: the request ends here (a now / after_think grammar is complete).
+bool Generator::gram_step(int32_t t, bool forced, Round* out) {
+    switch (gram_) {
+    case Gram::on:
+        if (!gstate_->accept(t)) {   // every row that may emit a grammar token is masked: a broken invariant
+            gram_drop("a delivered token left the grammar", t);
+            return true;
+        }
+        return gstate_->done() ? gram_done(out) : true;
+    case Gram::idle:   // the model's trigger starts a part (a forced one does not: the model did not write it)
+        if (t == cfg_.grammar_trigger && !forced) gstate_ = cfg_.grammar->start(), gram_ = Gram::on;
+        return true;
+    case Gram::wait:   // the thinking's end: </think> (the model's or ThinkControl's), then its forced `after` ids
+        if (t == kThinkEnd) {
+            think_seen_ = true;
+        } else if (think_seen_ && !forced && cfg_.grammar_start == GrammarStart::on_trigger) {
+            gram_ = Gram::idle;   // the answer's first token (a forced round's last choice): the trigger counts from here
+            return gram_step(t, forced, out);
+        }
+        return true;
+    case Gram::off: break;
+    }
+    return true;
+}
+
+// The State is done(): an on_trigger grammar's part ends (free text until the next trigger); any other grammar ends the
+// request (its last terminal is <|im_end|> as a rule; another one still ends it). False: the request ends.
+bool Generator::gram_done(Round* out) {
+    gstate_.reset();
+    if (cfg_.grammar_start == GrammarStart::on_trigger) {
+        gram_ = Gram::idle;
+        return true;
+    }
+    gram_ = Gram::off;
+    out->finish = kFinishStop;
+    return false;
+}
+
+void Generator::gram_drop(const char* why, int32_t t) {
+    std::fprintf(stderr, "engine: slot %d: structured output: %s (token %d); the rest of the reply is not masked\n", slot_, why, t);
+    gram_ = Gram::off;
+    gstate_.reset();
+    gplan_ = garmed_ = false;
+    allow_.clear();
 }
 
 }  // namespace fp4::engine

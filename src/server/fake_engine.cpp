@@ -15,6 +15,7 @@
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <deque>
@@ -36,6 +37,7 @@ constexpr int32_t kImEnd = 248046;
 constexpr int32_t kEndOfText = 248044;
 constexpr int32_t kThink = 248068;
 constexpr int32_t kThinkEnd = 248069;
+constexpr int32_t kToolCallEnd = 248059;
 
 struct Job {
     SlotId id = 0;
@@ -55,6 +57,18 @@ struct Job {
     bool name_armed = false;
     int64_t overridden = 0;
     size_t seen_at = 0;   // its entry in Impl::seen (by submit count), for names_overridden
+    bool one_call = false;   // RequestSpec::one_call, where it applies: the first </tool_call> outside the thinking ends it
+
+    // RequestSpec::grammar (structured output): the State the rows are held to while `gactive`; armed at once (now),
+    // after the thinking's </think> and the engine's own `after` (after_think), or by each trigger (on_trigger)
+    std::shared_ptr<const grammar::Program> gprogram;
+    std::unique_ptr<grammar::State> gstate;
+    RequestSpec::GrammarSpec::Start gstart = RequestSpec::GrammarSpec::Start::now;
+    int32_t gtrigger = -1;
+    bool gactive = false, gwait = false, garm_after_inject = false, gdone = false;
+    int64_t grefused = 0;          // planned ids the grammar did not allow
+    std::vector<uint32_t> gbits;
+    std::vector<int32_t> glist;
 
     // RequestSpec::think, copied when the engine honours it.
     bool in_think = false;
@@ -132,13 +146,41 @@ TokenInfo made_up_info(int32_t id, int32_t n_top) {
 
 constexpr int32_t kNameOff = -3;
 
-// fake:callname=NAME: the name, or empty
-std::string_view callname(std::string_view text) {
-    const size_t at = text.rfind("fake:callname=");
+// key + NAME (fake:callname=, fake:thinkcall=): the name, or empty
+std::string_view name_after(std::string_view text, std::string_view key) {
+    const size_t at = text.rfind(key);
     if (at == std::string_view::npos) return {};
-    const size_t b = at + 14;
+    const size_t b = at + key.size();
     size_t e = b;
-    while (e < text.size() && (std::isalnum(static_cast<unsigned char>(text[e])) || text[e] == '_' || text[e] == '-' || text[e] == '.')) ++e;
+    while (e < text.size() && (std::isalnum(static_cast<unsigned char>(text[e])) || text[e] == '_' || text[e] == '-' ||
+                               text[e] == '.' || text[e] == '+'))
+        ++e;
+    return text.substr(b, e - b);
+}
+
+// fake:callname=NAME, a "+" in it written as a space (a name that is no function name: "look+first")
+std::string callname(std::string_view text) {
+    std::string n(name_after(text, "fake:callname="));
+    std::replace(n.begin(), n.end(), '+', ' ');
+    return n;
+}
+
+// The answer the turn being written already holds (a later pass's prompt): the text after the turn's </think>, or
+// after its header line without one, newlines at its start left out.
+std::string_view answer_so_far(std::string_view turn) {
+    size_t at = turn.rfind("</think>");
+    at = at != std::string_view::npos ? at + 8 : turn.find('\n');
+    if (at == std::string_view::npos) return {};
+    while (at < turn.size() && turn[at] == '\n') ++at;
+    return turn.substr(at);
+}
+
+// fake:say=TEXT: the answer's text, to the end of its message (empty: none)
+std::string_view said(std::string_view text) {
+    const size_t at = text.rfind("fake:say=");
+    if (at == std::string_view::npos) return {};
+    const size_t b = at + 9;
+    const size_t e = std::min(text.find("<|im_end|>", b), text.size());
     return text.substr(b, e - b);
 }
 
@@ -256,13 +298,27 @@ struct FakeEngine::Impl {
 #endif
     }
 
-    // The text of a call to the tool `want` (the first tool when empty) of the prompt's tool block, with its first
-    // required (else first) parameter set to a value of its type; empty without such a tool.
-    static std::string call_body(std::string_view text, std::string_view want) {
+    // The text of a call to the tool `want` (empty: the offered tools' `index`-th, counted round) of the prompt's tool
+    // block, with its first required (else first) parameter set to a value of its type; empty without such a tool.
+    static std::string call_body(std::string_view text, std::string_view want, int64_t index = 0) {
         size_t at = text.find("\n<tools>\n");
         if (at == std::string_view::npos) return {};
         const size_t end = text.find("\n</tools>", at);
         at += 9;
+        if (want.empty() && index > 0) {   // the index-th of the block's tools, counted round
+            int64_t n = 0;
+            for (size_t a = at; a < end;) {
+                const size_t e = text.find('\n', a);
+                if (e == std::string_view::npos || e > end + 1) break;
+                json::Document doc;
+                if (doc.parse(text.substr(a, e - a))) {
+                    const json::Value& fn = doc.root()["function"].is_object() ? doc.root()["function"] : doc.root();
+                    if (!fn["name"].as_string().empty()) ++n;
+                }
+                a = e + 1;
+            }
+            if (n > 0) index %= n;
+        }
         while (at < end) {
             const size_t e = text.find('\n', at);
             if (e == std::string_view::npos || e > end + 1) break;
@@ -271,7 +327,9 @@ struct FakeEngine::Impl {
                 const json::Value& root = doc.root();
                 const json::Value& fn = root["function"].is_object() ? root["function"] : root;
                 const std::string_view name = fn["name"].as_string();
-                if (!name.empty() && (want.empty() || want == name)) {
+                if (!name.empty() && want.empty() && index > 0) {
+                    --index;
+                } else if (!name.empty() && (want.empty() || want == name)) {
                     const json::Value& params = fn["parameters"];
                     std::string body = "<tool_call>\n<function=" + std::string(name) + ">\n";
                     std::string_view key;
@@ -302,11 +360,23 @@ struct FakeEngine::Impl {
         if (const size_t f = opening.find("<function="); f != std::string_view::npos) {
             const size_t e = opening.find('>', f);
             if (e != std::string_view::npos) want = opening.substr(f + 10, e - f - 10);
-        } else if (const std::string_view wish = callname(text); !wish.empty() && opening.ends_with("<function")) {
-            return "=" + std::string(wish) + ">\n</function>\n</tool_call>";
+        } else if (const std::string wish = callname(text); !wish.empty() && opening.ends_with("<function")) {
+            return "=" + wish + ">\n</function>\n</tool_call>";
         }
         const std::string body = call_body(text, want);
-        return body.starts_with(opening) ? body.substr(opening.size()) : std::string();
+        return body.starts_with(opening) ? body.substr(opening.size()) + more_calls(text) : std::string();
+    }
+
+    // fake:calls=N: the calls after the first, "\n" + a call each, to the offered tools in turn (the 2nd, the 3rd, ...).
+    static std::string more_calls(std::string_view text) {
+        const int64_t calls = directive(text, "fake:calls=", 1);
+        std::string s;
+        for (int64_t k = 1; k < calls; ++k) {
+            const std::string body = call_body(text, {}, k);
+            if (body.empty()) break;
+            s += "\n" + body;
+        }
+        return s;
     }
 
     // A planned id the name constraint refuses: the model's wish is overridden by the first offered name that goes on
@@ -389,20 +459,35 @@ struct FakeEngine::Impl {
                 j.head.push_back(kImEnd);
                 return;
             }
+            if (const std::string_view tc = name_after(text, "fake:thinkcall="); !tc.empty()) {
+                std::string body = call_body(text, tc);
+                if (body.empty()) body = "<tool_call>\n<function=" + std::string(tc) + ">\n</function>\n</tool_call>";
+                tok.encode_with_special("\n" + body + "\n", j.head);
+            }
             j.head.push_back(kThinkEnd);
         }
 
-        // A call to the first tool when the conversation ends with a user turn (fake:callname: to that name).
+        // A call to the first tool when the conversation ends with a user turn (fake:callname: to that name), and
+        // fake:calls' further calls.
+        // A later pass whose prompt already holds the start of that answer (the server went on after the engine's
+        // one-call stop) gets the rest of it.
         if (role == "user" && !nocall) {
-            const std::string_view wish = callname(text);
+            const std::string wish = callname(text);
             const std::string body = wish.empty() ? call_body(text, {})
-                                                  : "<tool_call>\n<function=" + std::string(wish) + ">\n</function>\n</tool_call>";
+                                                  : "<tool_call>\n<function=" + wish + ">\n</function>\n</tool_call>";
             if (!body.empty()) {
-                tok.encode_with_special(body, j.head);
+                std::string rest = body + more_calls(text);
+                if (const std::string_view so_far = answer_so_far(turn); !so_far.empty() && rest.starts_with(so_far))
+                    rest.erase(0, so_far.size());
+                tok.encode_with_special(rest, j.head);
                 return;
             }
         }
 
+        if (const std::string_view say = said(text); !say.empty()) {   // fake:say: this answer, then the end token
+            tok.encode(say, j.head);
+            return;
+        }
         std::vector<int32_t> prefix;
         tok.encode("Fake reply to a prompt of " + std::to_string(j.prompt.size()) + " tokens. ", prefix);
         const int64_t n = std::max<int64_t>(0, answer);
@@ -484,8 +569,13 @@ struct FakeEngine::Impl {
         }
         {
             std::lock_guard lock(mu);
-            for (Seen& s : seen)   // the names the constraint overrode, for the tests
-                if (s.at == j.seen_at) s.s.names_overridden = j.overridden;
+            for (Seen& s : seen)   // the names the constraint overrode and the grammar's work, for the tests
+                if (s.at == j.seen_at) {
+                    s.s.names_overridden = j.overridden;
+                    s.s.grammar_refused = j.grefused;
+                    s.s.grammar_done = j.gdone;
+                    s.s.written = j.emitted;
+                }
         }
         Sink* sink = j.sink;
         slot_job.reset();
@@ -563,13 +653,51 @@ struct FakeEngine::Impl {
         return false;
     }
 
+    // RequestSpec::grammar: the id the grammar lets through where the plan has `planned` (-1: the plan is over): the
+    // planned one when it is allowed, else the end token when that is, else the first allowed id (the device would
+    // have chosen among the allowed ones). -1: the grammar allows nothing.
+    int32_t held(Job& j, int32_t planned) {
+        if (planned >= 0 && j.gstate->accept(planned)) return planned;
+        ++j.grefused;
+        j.gbits.assign(grammar::kMaskWords, 0u);
+        const int n = j.gstate->fill(j.gbits, j.glist, 64);
+        int32_t id = -1;
+        if (n > 0 && !j.glist.empty()) {
+            const auto end = j.glist.begin() + std::min<ptrdiff_t>(n, static_cast<ptrdiff_t>(j.glist.size()));
+            id = std::binary_search(j.glist.begin(), end, kImEnd) ? kImEnd : j.glist[0];
+        } else if (n < 0) {
+            if (j.gbits[kImEnd >> 5] >> (kImEnd & 31) & 1u) id = kImEnd;
+            for (int w = 0; w < grammar::kMaskWords && id < 0; ++w)
+                if (j.gbits[static_cast<size_t>(w)] != 0) id = w * 32 + std::countr_zero(j.gbits[static_cast<size_t>(w)]);
+        }
+        return id >= 0 && j.gstate->accept(id) ? id : -1;
+    }
+
+    // After an id is written: the grammar's end, the trigger that starts it, the thinking's end that arms it (at once,
+    // or once the engine's own `after` has been written).
+    static void grammar_note(Job& j, int32_t id) {
+        if (!j.gprogram) return;
+        if (j.gactive) {
+            if (j.gstate->done()) j.gactive = false, j.gdone = true;
+            return;
+        }
+        if (j.gstart == RequestSpec::GrammarSpec::Start::on_trigger && id == j.gtrigger) {
+            j.gstate = j.gprogram->start();
+            j.gactive = true;
+        } else if (j.gwait && id == kThinkEnd) {
+            j.gwait = false;
+            if (j.inject.empty()) j.gactive = true;
+            else j.garm_after_inject = true;
+        }
+    }
+
     void step_decode(std::unique_ptr<Job>& slot_job) {
         Job& j = *slot_job;
         int32_t ids[64];
         TokenInfo infos[64];
         int n = 0;
         FinishReason end = FinishReason::stop;
-        bool over = false;
+        bool over = false, gfail = false;
         const int per_round = std::min(opt.tokens_per_round, 64);
         while (n < per_round) {
             if (j.fail_after >= 0 && j.emitted >= j.fail_after) break;
@@ -583,9 +711,11 @@ struct FakeEngine::Impl {
                 j.inject.pop_front();
                 if (j.top_logprobs >= 0) infos[n] = TokenInfo{};
                 j.written.push_back(ids[n]);
+                if (!j.gactive) grammar_note(j, ids[n]);
                 ++n;
                 ++j.emitted;
                 if (j.inject.empty() && j.name_armed) j.name_armed = false, j.name_state = 0, j.name_text.clear();
+                if (j.inject.empty() && j.garm_after_inject) j.garm_after_inject = false, j.gactive = true;
                 continue;
             }
             int32_t id = j.at(j.pos);
@@ -599,16 +729,26 @@ struct FakeEngine::Impl {
                 j.name_text += tok.token_bytes(id);
                 j.name_state = nx >= 0 ? nx : kNameOff;
             }
-            if (id < 0) {   // a scripted reply without an end token: it was cut by the cap when it was captured
+            if (id < 0 && !j.gactive) {   // a scripted reply without an end token: it was cut by the cap when it was captured
                 over = true;
                 end = FinishReason::length;
                 break;
             }
             const auto k = static_cast<size_t>(j.pos);
-            if (j.in_think && think_step(j, id)) continue;   // the engine took over: the planned id is not written
+            if (id >= 0 && j.in_think && think_step(j, id)) continue;   // the engine took over: the planned id is not written
+            bool planned = true;
+            if (j.gactive) {   // the grammar holds this row
+                const int32_t g = held(j, id);
+                if (g < 0) {
+                    gfail = true;
+                    break;
+                }
+                planned = g == id;
+                id = g;
+            }
             ids[n] = id;
             if (j.top_logprobs >= 0) {
-                if (k < j.head_info.size()) {
+                if (planned && k < j.head_info.size()) {
                     infos[n] = j.head_info[k];
                     infos[n].n_top = std::min(infos[n].n_top, j.top_logprobs);
                 } else {
@@ -619,7 +759,8 @@ struct FakeEngine::Impl {
             ++j.emitted;
             ++j.pos;
             j.written.push_back(id);
-            if (id == kImEnd || id == kEndOfText ||
+            grammar_note(j, id);
+            if (id == kImEnd || id == kEndOfText || (j.one_call && !j.in_think && id == kToolCallEnd) ||
                 std::find(j.stop_ids.begin(), j.stop_ids.end(), id) != j.stop_ids.end()) {
                 over = true;
                 end = FinishReason::stop;
@@ -644,6 +785,10 @@ struct FakeEngine::Impl {
         }
         if (j.fail_after >= 0 && j.emitted >= j.fail_after && !over) {
             finish(slot_job, FinishReason::error, "the fake engine failed on purpose (fake:fail)");
+            return;
+        }
+        if (gfail && !over) {
+            finish(slot_job, FinishReason::error, "the grammar allowed no token (FakeEngine)");
             return;
         }
         if (over) finish(slot_job, end);
@@ -884,6 +1029,7 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
     seen.cache_salt.assign(spec.cache_salt);
     j->cache = spec.cache_prompt;
     seen.cache_prompt = spec.cache_prompt;
+    seen.watched = spec.watched;
     j->prediction.assign(spec.prediction.begin(), spec.prediction.end());
     seen.prediction = j->prediction;
     if (spec.call_names && !spec.call_names->empty()) {
@@ -891,6 +1037,23 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
         j->name_state = spec.call_names_now ? 0 : kNameOff;
         seen.call_names = spec.call_names->names().size();
         seen.call_names_now = spec.call_names_now;
+    }
+    if (spec.grammar.program && impl_->opt.ignore_grammar) {
+        seen.grammar = true;
+        seen.grammar_start = static_cast<int>(spec.grammar.start);
+        seen.grammar_trigger = spec.grammar.trigger;
+    } else if (spec.grammar.program) {   // structured output: the rows are held as the real engine holds them
+        using Start = RequestSpec::GrammarSpec::Start;
+        j->gprogram = spec.grammar.program;
+        j->gstart = spec.grammar.start;
+        j->gtrigger = spec.grammar.trigger;
+        const bool thinking = spec.ids.back() == kThink;
+        if (j->gstart != Start::on_trigger) j->gstate = j->gprogram->start();
+        if (j->gstart == Start::now || (j->gstart == Start::after_think && !thinking)) j->gactive = true;
+        else if (j->gstart == Start::after_think) j->gwait = true;
+        seen.grammar = true;
+        seen.grammar_start = static_cast<int>(j->gstart);
+        seen.grammar_trigger = j->gtrigger;
     }
     if (impl_->opt.think_control) {
         const ThinkControl& t = spec.think;
@@ -901,6 +1064,8 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
         j->close.assign(t.close.begin(), t.close.end());
         j->after.assign(t.after.begin(), t.after.end());
     }
+    seen.one_call = spec.one_call;
+    j->one_call = spec.one_call && !impl_->opt.ignore_one_call && (!spec.think.thinking || impl_->opt.think_control);
     j->t_submit = mono_ms();
     impl_->plan(*j);
     SlotId id;

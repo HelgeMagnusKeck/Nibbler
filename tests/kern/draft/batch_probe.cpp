@@ -1,8 +1,9 @@
 // batch_probe.cpp - several requests at once through engine::Batch (design A18, M6/M8): total tok/s, drafts offered
 // and kept per request, rows and ms per round; and the round-time table T(slots, rows) the batch planner's prior comes
-// from. Coding tasks like the speed test's (thinking off, greedy), one per request, up to 32 at once (jobs 16..31
-// repeat the 16 tasks; identity samples them). Loads the model:
-// run through tools\gpu.ps1.
+// from. Coding tasks like the speed test's (thinking off, greedy), one per request, up to 32 at once (32 distinct
+// tasks; identity samples the first 16). Loads the model: run through tools\gpu.ps1. Anywhere: `serve` opens the
+// core with the server's decode forms (kv8, Key16, wide 128 and so many-row windows of several slots), `wide=N`
+// sets CoreOptions::wide (0 off), `many=0` the drafter's forms at 9..16 slots before lever 20f (kern::g_draft_many).
 //
 //   batch_probe speed [N ..] [tokens=T] [cost=slots|rows] [rows=R] [whole=W]   N requests at once (default 1 2 4 8 16),
 //                       T tokens each (default 256); cost: the planner's round cost per slot count (slots, default)
@@ -10,6 +11,8 @@
 //                       prompts (<= W tokens) read whole between decode rounds (default 256; 0: in chunk parts, M6)
 //   batch_probe identity [N ..] [tokens=T]   N requests at once (default 16, 8, 5; greedy and sampled mixed) give
 //                       each request the tokens it gets alone (design A1, A18); exits 1 otherwise
+//   batch_probe serve specwide   speculative sampling (rs) in one 128-row window of 32 sampled slots, 32 drafted ==
+//                       each slot alone: tokens, choices, next drafts and DraftQ, state fingerprints; exits 1 otherwise
 //   batch_probe same [N ..] [tokens=T] [slots=S]   the speed test's "N at once": N copies of its C# request (T 1,
 //                       top-p 0.95, top-k 20, seed 42, T tokens each, default 1536), at most S slots, the rest queued;
 //                       total tok/s over the wall time
@@ -47,12 +50,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <string>
 #include <vector>
 
 #include "src/engine/batch.h"
 #include "src/engine/core.h"
 #include "src/gpu/probe.h"
+#include "src/kern/draft/draft.h"
 #include "src/text/tokenizer.h"
 #include "tests/forward/common.h"
 
@@ -63,7 +68,10 @@ namespace {
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
-const char* kTasks[16] = {
+// 32 tasks: `speed` gives each of up to 32 requests its own (jobs 16..31 used to repeat 0..15, which at greedy wrote
+// the same text twice and so flattered the expert union of 17..32 at once); identity and the studies keep 0..15.
+constexpr int kTaskCount = 32;
+const char* kTasks[kTaskCount] = {
     "Write a C# 12 class: a thread-safe LRU cache whose entries also expire after a TTL (TimeProvider). Include XML doc comments, then a few xUnit tests.",
     "Write a header-only C++20 class template: a thread-safe LRU cache whose entries also expire after a TTL (std::chrono). Include doc comments, then a few GoogleTest tests.",
     "Write an ES2023 JavaScript module for Node 22: an LRU cache whose entries also expire after a TTL, with getOrLoad(key, loader) that runs the loader only once for concurrent calls. Include JSDoc comments, then a few node:test tests.",
@@ -80,6 +88,22 @@ const char* kTasks[16] = {
     "Write a C# 12 class: a min-heap based timer wheel that schedules callbacks with millisecond resolution, with XML doc comments, then a few NUnit tests.",
     "Write a Go package: a consistent-hash ring with virtual nodes and weighted members, with doc comments, then a few table-driven tests.",
     "Write a TypeScript 5 module: a retrying fetch wrapper with exponential backoff, jitter, timeouts via AbortController and typed errors, with TSDoc, then Vitest tests.",
+    "Write a C++20 class: a fixed-capacity lock-free single-producer single-consumer ring buffer with std::atomic and cache-line padding, with doc comments, then a few Catch2 tests.",
+    "Write a Python 3.12 module: an LRU-cached memoizing decorator with a maximum size, a TTL and cache statistics, with type hints and docstrings, then a few pytest tests.",
+    "Write a Go package: an in-memory key-value store with TTL expiry, a background janitor goroutine and snapshot to io.Writer, with doc comments, then table-driven tests.",
+    "Write a Rust module: a small arena allocator for a tree of nodes addressed by typed indices, with insertion, removal and depth-first iteration, with doc comments, then unit tests.",
+    "Write a Java 21 record-based library: a JSON pointer (RFC 6901) parser and evaluator over a Map/List tree, with Javadoc, then a few JUnit 5 tests.",
+    "Write a C# 12 class: a bounded channel based producer/consumer pipeline with cancellation, back-pressure and error propagation, with XML doc comments, then a few xUnit tests.",
+    "Write a TypeScript 5 module: a dependency-injection container with singleton and transient lifetimes, circular dependency detection and typed tokens, with TSDoc, then Vitest tests.",
+    "Write a Kotlin 2 module: a coroutine-based debounce and throttle for Flow with configurable timeouts, with KDoc, then a few kotlinx-coroutines-test tests.",
+    "Write a C11 library: a hash map with open addressing and Robin Hood probing for string keys, with header comments, then a few tests using assert.",
+    "Write a Swift 6 struct: a matrix type with addition, multiplication, transpose and an LU decomposition, with doc comments, then a few XCTest tests.",
+    "Write an ES2023 JavaScript module for Node 22: a streaming line splitter Transform that handles CRLF and multi-byte UTF-8 across chunks, with JSDoc, then a few node:test tests.",
+    "Write a Python 3.12 module: a directed graph with topological sort, cycle detection and shortest paths by Dijkstra, with type hints and docstrings, then a few pytest tests.",
+    "Write a Go package: an HTTP middleware chain with request IDs, structured logging, panic recovery and a per-client rate limit, with doc comments, then httptest-based tests.",
+    "Write a Rust library: a command-line argument parser for flags, options with values and positional arguments, with helpful errors, with doc comments, then unit tests.",
+    "Write a C++20 header: a small expression evaluator that tokenizes and parses arithmetic with precedence, parentheses and variables, with doc comments, then a few GoogleTest tests.",
+    "Write a Java 21 class: a sliding-window rate limiter and a fixed-window one behind one interface, thread-safe, with Javadoc, then a few JUnit 5 tests.",
 };
 
 std::vector<std::vector<int32_t>> prompts() {
@@ -106,6 +130,12 @@ double g_kv = 1.0;
 int g_ctx = 4096, g_snap = 0;
 int g_stage2 = -1;       // CoreOptions::stage2 (-1: from the environment)
 bool g_report = false;   // "report": print the core's start-up report (placement, memory budget)
+bool g_hooks = false;    // CoreOptions::test_hooks (specwide: save/restore and fingerprints)
+// "serve": the server's decode forms (engine.cpp core_options): the gated stage set with kv8, Key16, wide rounds of
+// 128 rows (also the many-row windows of several slots, src/engine README "Many-row windows of several slots"), the
+// prompt forms; wide=N alone sets CoreOptions::wide (0: off)
+bool g_serve = false;
+int g_wide = -1;
 
 std::unique_ptr<engine::Core> open_core(int slots) {
     engine::CoreOptions o;
@@ -116,6 +146,13 @@ std::unique_ptr<engine::Core> open_core(int slots) {
     o.chunk_parts = slots > 1;
     o.multi_draft = slots > 1;
     o.stage2 = g_stage2;
+    if (g_serve) {
+        o.stage2 = static_cast<int>(engine::serve_stage2() | engine::kStageKv8);
+        o.qsa_key16 = 1, o.wide = 128;
+        o.prompt_r16 = o.prompt_hc2 = o.prompt_gdnc = o.prompt_a16 = 1;
+    }
+    if (g_wide >= 0) o.wide = g_wide;
+    o.test_hooks = g_hooks;
     o.verbose = false;
     std::string err;
     engine::Core::pin_launch_thread();
@@ -143,7 +180,7 @@ int run_speed(const std::vector<std::string>& args) {
     }
     if (ns.empty()) ns = {1, 2, 4, 8, 16};
     const auto ps = prompts();
-    if (ps.size() != 16) return 1;
+    if (ps.size() != static_cast<size_t>(kTaskCount)) return 1;
     const int maxn = std::clamp(*std::max_element(ns.begin(), ns.end()), 1, engine::kMaxWindowSlots);
     auto core = open_core(maxn);
     if (!core) return 1;
@@ -160,10 +197,13 @@ int run_speed(const std::vector<std::string>& args) {
         double first = -1, last = 0;
         long long rows = 0, rounds_with_rows = 0;
         long long judged[8]{}, kept[8]{};   // per draft position j: rounds where draft j was looked at, kept
+        // DFlash drafts a slot-round took (0: another source or none), in windows of up to 32 rows and of more
+        // (lever 20f: how much of the drafter's 7 drafts per slot the many-row windows use)
+        long long used[2][8]{};
         const auto t0 = Clock::now();
         for (int i = 0; i < n; ++i) {
             engine::BatchRequest r;
-            r.prompt = ps[static_cast<size_t>(i % 16)];
+            r.prompt = ps[static_cast<size_t>(i) % ps.size()];   // 32 distinct tasks
             r.cfg.sampling.temperature = 0.0f;
             r.cfg.max_tokens = tokens;
             r.cfg.max_window = max_rows;
@@ -175,6 +215,7 @@ int run_speed(const std::vector<std::string>& args) {
                 rows += rd.rows, ++rounds_with_rows;
                 if (rd.source == engine::kSourceDflash)
                     for (int j = 1; j <= rd.drafts && j <= 7 && rd.accepted >= j - 1; ++j) ++judged[j], kept[j] += rd.accepted >= j;
+                ++used[batch.last_round_rows() > engine::kMaxWindow][rd.source == engine::kSourceDflash ? std::clamp(rd.drafts, 0, 7) : 0];
             };
             r.done = [&, i](const engine::BatchDone& d) {
                 done[static_cast<size_t>(i)] = d;
@@ -203,6 +244,14 @@ int run_speed(const std::vector<std::string>& args) {
         std::printf("   DFlash draft j kept when looked at (j = 1..7):");
         for (int j = 1; j <= 7; ++j) std::printf(" %.2f (%lld)", judged[j] ? double(kept[j]) / judged[j] : 0.0, judged[j]);
         std::printf("\n");
+        for (int w = 0; w < 2; ++w) {
+            long long all = 0;
+            for (long long u : used[w]) all += u;
+            if (!all) continue;
+            std::printf("   DFlash drafts taken per slot-round in windows of %s rows (0..7):", w ? "more than 32" : "up to 32");
+            for (int j = 0; j < 8; ++j) std::printf(" %.1f%%", 100.0 * used[w][j] / all);
+            std::printf(" (%lld slot-rounds)\n", all);
+        }
     }
     std::printf("RESULT PASS\n");
     return 0;
@@ -222,7 +271,7 @@ int run_same(const std::vector<std::string>& args) {
     }
     if (ns.empty()) ns = {1, 2, 4, 8, 16};
     const auto ps = prompts();
-    if (ps.size() != 16) return 1;
+    if (ps.size() != static_cast<size_t>(kTaskCount)) return 1;
     const int maxn = std::min(cap, std::max(1, *std::max_element(ns.begin(), ns.end())));
     auto core = open_core(maxn);
     if (!core) return 1;
@@ -280,7 +329,7 @@ int run_same(const std::vector<std::string>& args) {
 // Design A1/A18: N requests at once give every request the tokens it gets alone. Even requests greedy, odd ones
 // sampled (T 0.7, top-p 0.95, top-k 20, seed 100 + i), T tokens each; alone = a Batch of one slot on slot 0.
 std::vector<std::vector<int32_t>> run_jobs(engine::Core& core, int slots, const std::vector<int>& which, int tokens,
-                                           std::string* err) {
+                                           std::string* err, int* wide_rounds = nullptr) {
     engine::BatchConfig bc;
     bc.slots = slots;
     engine::Batch batch(core, nullptr, bc);
@@ -305,8 +354,11 @@ std::vector<std::vector<int32_t>> run_jobs(engine::Core& core, int slots, const 
         };
         batch.add(std::move(r));
     }
-    while (finished < which.size())
+    while (finished < which.size()) {
+        const uint64_t r0 = batch.rounds();
         if (!batch.step(err)) return {};
+        if (wide_rounds && batch.rounds() > r0 && batch.last_round_rows() > engine::kMaxWindow) ++*wide_rounds;
+    }
     return out;
 }
 
@@ -333,15 +385,148 @@ int run_identity(const std::vector<std::string>& args) {
         n = std::clamp(n, 1, maxn);
         std::vector<int> which(static_cast<size_t>(n));   // n of the requests, backwards from another start per n
         for (int k = 0; k < n; ++k) which[static_cast<size_t>(k)] = maxn - 1 - (k + n) % maxn;
-        auto o = run_jobs(*core, n, which, tokens, &err);
+        int wide = 0;   // rounds of more than 32 rows (many-row windows of several slots, `serve` / `wide=`)
+        auto o = run_jobs(*core, n, which, tokens, &err, &wide);
         if (o.empty() || !err.empty()) return std::printf("ERROR: %s\n", err.c_str()), 1;
         int same = 0;
         for (size_t k = 0; k < which.size(); ++k) same += o[k] == alone[static_cast<size_t>(which[k])];
         const bool ok = same == n;
         failed += !ok;
-        std::printf("CHECK %s %d at once (greedy and sampled mixed, %d tokens each): %d/%d requests equal to running alone\n",
-                    ok ? "ok  " : "FAIL", n, tokens, same, n);
+        std::printf("CHECK %s %d at once (greedy and sampled mixed, %d tokens each): %d/%d requests equal to running alone"
+                    " (%d rounds of more than 32 rows)\n", ok ? "ok  " : "FAIL", n, tokens, same, n, wide);
     }
+    std::printf("RESULT %s\n", failed ? "FAIL" : "PASS");
+    return failed ? 1 : 0;
+}
+
+// Speculative sampling (design A14 "rs") in a many-row window of several slots (src/engine README "Many-row windows of
+// several slots"): a slot's accept (the block rule on its DraftQ) and its next sampled drafts depend on its own rows
+// only, so one 128-row window of 32 sampled slots (rows 0..127, 32 drafted slots: two drafter calls) must give every
+// slot the bits a window of that slot alone gives: kept tokens, every row's choice, the drafts with q and alternatives,
+// the DraftQ the next round reads, and the state fingerprint. Each pass starts from the same saved state and primes the
+// DraftQ the same way (two 16-slot windows of one sampled row each, drafted with kSpecDraw), so every pass reads the
+// same DraftQ. A control pass with the match rule must differ somewhere (the rule is really in use).
+int run_specwide(const std::vector<std::string>& args) {
+    (void)args;
+    constexpr int kN = 32;
+    const auto ps = prompts();
+    if (ps.size() != static_cast<size_t>(kTaskCount)) return 1;
+    g_hooks = true;
+    auto core = open_core(kN);
+    if (!core) return 1;
+    if (core->multi_rows() <= engine::kMaxWindow || core->multi_drafts() < kN)
+        return std::printf("ERROR: no many-row windows of 32 drafted slots (run with serve or wide=128)\n"), 1;
+    std::string err;
+    std::vector<engine::DecodeParams> dp(kN);
+    for (int s = 0; s < kN; ++s) {
+        auto& d = dp[static_cast<size_t>(s)];
+        d.temperature = 0.7f, d.top_p = 0.95f, d.top_k = 20, d.seed = 100 + static_cast<uint64_t>(s);
+    }
+    for (int s = 0; s < kN; ++s) {
+        const auto& p = ps[static_cast<size_t>(s)];
+        if (!core->reset(s, &err) || !core->prompt(s, std::span<const int32_t>(p.data(), p.size() - 1), nullptr, &err) ||
+            !core->save_state(s, &err))
+            return std::printf("ERROR: %s\n", err.c_str()), 1;
+    }
+    struct Res {
+        engine::WindowOut o;
+        int rows = 0;
+        engine::Fingerprint fp;
+        engine::DraftQView q;
+    };
+    // test rows: the anchor and the first 4 drafts for slots 0..15, 2 for 16..31: 80 + 48 = 128 rows
+    auto drafts_of = [](int s) { return s < 16 ? 4 : 2; };
+    std::vector<std::vector<int32_t>> rows(kN);
+    std::vector<engine::WindowOut> prime0;
+    auto pass = [&](const std::vector<std::vector<int>>& groups, int spec, std::vector<Res>& res) -> bool {
+        res.assign(kN, Res{});
+        std::vector<engine::WindowOut> prime(kN);
+        for (int s = 0; s < kN; ++s)
+            if (!core->restore_state(s, &err)) return false;
+        for (int g = 0; g < 2; ++g) {   // prime: each prompt's last token, sampled drafts for all 32 slots
+            std::vector<engine::WindowIn> in;
+            for (int s = 16 * g; s < 16 * g + 16; ++s) {
+                engine::WindowIn wi{s, std::span<const int32_t>(&ps[static_cast<size_t>(s)].back(), 1)};
+                wi.decode = &dp[static_cast<size_t>(s)], wi.draft = true, wi.spec = engine::kSpecDraw;
+                in.push_back(wi);
+            }
+            std::vector<engine::WindowOut> out(in.size());
+            if (!core->window(in, engine::Mode::decode, out, &err)) return false;
+            for (int k = 0; k < 16; ++k) prime[static_cast<size_t>(16 * g + k)] = out[static_cast<size_t>(k)];
+        }
+        if (prime0.empty()) {
+            prime0 = prime;
+            for (int s = 0; s < kN; ++s) {
+                const engine::WindowOut& o = prime[static_cast<size_t>(s)];
+                if (!o.drafted || o.emitted != 1) return err = std::format("slot {}: priming gave no drafts", s), false;
+                auto& r = rows[static_cast<size_t>(s)];
+                r.assign(1, o.token[0]);
+                r.insert(r.end(), o.draft, o.draft + drafts_of(s));
+            }
+        }
+        for (int s = 0; s < kN; ++s) {   // the same DraftQ in every pass
+            const engine::WindowOut &a = prime[static_cast<size_t>(s)], &b = prime0[static_cast<size_t>(s)];
+            if (a.token[0] != b.token[0] || std::memcmp(a.draft, b.draft, sizeof a.draft) != 0 ||
+                std::memcmp(a.draft_q, b.draft_q, sizeof a.draft_q) != 0)
+                return err = std::format("slot {}: priming not repeatable", s), false;
+        }
+        for (const auto& g : groups) {
+            std::vector<engine::WindowIn> in;
+            int n = 0;
+            for (int s : g) {
+                engine::WindowIn wi{s, std::span<const int32_t>(rows[static_cast<size_t>(s)])};
+                wi.decode = &dp[static_cast<size_t>(s)], wi.draft = true, wi.spec = spec;
+                in.push_back(wi);
+                n += static_cast<int>(rows[static_cast<size_t>(s)].size());
+            }
+            std::vector<engine::WindowOut> out(in.size());
+            if (!core->window(in, engine::Mode::decode, out, &err)) return false;
+            for (size_t k = 0; k < g.size(); ++k) res[static_cast<size_t>(g[k])].o = out[k], res[static_cast<size_t>(g[k])].rows = n;
+        }
+        for (int s = 0; s < kN; ++s)
+            if (!core->fingerprint(s, &res[static_cast<size_t>(s)].fp, &err) || !core->draft_q(s, &res[static_cast<size_t>(s)].q, &err))
+                return false;
+        return true;
+    };
+    std::vector<int> all(kN);
+    for (int s = 0; s < kN; ++s) all[static_cast<size_t>(s)] = s;
+    std::vector<std::vector<int>> alone;
+    for (int s = 0; s < kN; ++s) alone.push_back({s});
+    const int both = engine::kSpecAccept | engine::kSpecDraw;
+    std::vector<Res> many, one, match;
+    if (!pass({all}, both, many) || !pass(alone, both, one) || !pass({all}, engine::kSpecDraw, match))
+        return std::printf("ERROR: %s\n", err.c_str()), 1;
+    int same_tok = 0, same_fp = 0, same_draft = 0, same_q = 0, differ_match = 0, kept_rs = 0, kept_match = 0;
+    for (int s = 0; s < kN; ++s) {
+        const Res &a = many[static_cast<size_t>(s)], &b = one[static_cast<size_t>(s)], &c = match[static_cast<size_t>(s)];
+        const int W = static_cast<int>(rows[static_cast<size_t>(s)].size());
+        bool tok = a.o.keep == b.o.keep && a.o.emitted == b.o.emitted && a.o.finish == b.o.finish;
+        for (int j = 0; tok && j < a.o.emitted; ++j) tok = a.o.token[j] == b.o.token[j];
+        for (int j = 0; tok && j < W; ++j) tok = a.o.choice[j] == b.o.choice[j];
+        same_tok += tok;
+        same_fp += a.fp == b.fp;
+        same_draft += a.o.drafted && b.o.drafted && std::memcmp(a.o.draft, b.o.draft, sizeof a.o.draft) == 0 &&
+                      std::memcmp(a.o.draft_q, b.o.draft_q, sizeof a.o.draft_q) == 0 &&
+                      std::memcmp(a.o.alt, b.o.alt, sizeof a.o.alt) == 0 && std::memcmp(a.o.alt_q, b.o.alt_q, sizeof a.o.alt_q) == 0;
+        same_q += a.q.on == 1 && a.q.pos == a.fp.pos && std::memcmp(&a.q, &b.q, sizeof a.q) == 0;
+        bool eq = a.o.emitted == c.o.emitted;
+        for (int j = 0; eq && j < a.o.emitted; ++j) eq = a.o.token[j] == c.o.token[j];
+        differ_match += !eq;
+        kept_rs += a.o.keep - 1, kept_match += c.o.keep - 1;
+    }
+    int failed = 0;
+    auto check = [&](bool ok, const char* what, int got) {
+        failed += !ok;
+        std::printf("CHECK %s %s: %d/%d slots\n", ok ? "ok  " : "FAIL", what, got, kN);
+    };
+    std::printf("windows: many %d rows (32 slots, 32 drafted), alone %d..%d rows; drafts offered %d\n", many[0].rows,
+                one[16].rows, one[0].rows, 16 * 4 + 16 * 2);
+    check(same_tok == kN, "rs accept in the many-row window == alone (keep, tokens, every row's choice)", same_tok);
+    check(same_fp == kN, "state fingerprint after it == alone (GDN, TAIL, KV, PLE ring, DFlash ring)", same_fp);
+    check(same_draft == kN, "next sampled drafts, q and alternatives == alone (slots 16..31: the second call)", same_draft);
+    check(same_q == kN, "DraftQ for the next round == alone, at the slot's new position", same_q);
+    check(differ_match > 0, "the rule in use: tokens differ from the match rule's", differ_match);
+    std::printf("drafts kept: rs %d, match rule %d (of %d)\n", kept_rs, kept_match, 16 * 4 + 16 * 2);
     std::printf("RESULT %s\n", failed ? "FAIL" : "PASS");
     return failed ? 1 : 0;
 }
@@ -380,17 +565,21 @@ int run_rounds(const std::vector<std::string>& args) {
         }
     }
     const auto ps = prompts();
-    if (ps.size() != 16) return 1;
-    // up to 16 slots: the drafter form drafts for every slot, and one window drafts for at most kDraftSlotsPerCall
-    const int maxn = std::min(engine::kDraftSlotsPerCall, *std::max_element(slots.begin(), slots.end()));
+    if (ps.size() != static_cast<size_t>(kTaskCount)) return 1;
+    // up to 32 slots; the drafter form drafts for the first kDraftSlotsPerCall of them (what one window drafts for),
+    // in a window of more than 32 rows for up to Core::multi_drafts()
+    const int maxn = std::min(engine::kMaxWindowSlots, *std::max_element(slots.begin(), slots.end()));
     auto core = open_core(maxn);
     if (!core) return 1;
     std::string err;
-    // each slot reads its prompt minus its last 40 tokens; the rows of a round are the next tokens of the prompt
+    // each slot reads its prompt minus its last 40 tokens (more for wider rows); the rows of a round are the next
+    // tokens of the prompt
+    const int tail = std::max(40, *std::max_element(widths.begin(), widths.end()));
     std::vector<int> base(static_cast<size_t>(maxn));
     for (int s = 0; s < maxn; ++s) {
         const auto& p = ps[static_cast<size_t>(s)];
-        base[static_cast<size_t>(s)] = static_cast<int>(p.size()) - 40;
+        base[static_cast<size_t>(s)] = static_cast<int>(p.size()) - tail;
+        if (base[static_cast<size_t>(s)] < 8) return std::printf("ERROR: task %d has %zu tokens, too few for w=%d\n", s, p.size(), tail), 1;
         if (!core->reset(s, &err) || !core->prompt(s, std::span<const int32_t>(p.data(), static_cast<size_t>(base[static_cast<size_t>(s)])), nullptr, &err))
             return std::printf("ERROR: %s\n", err.c_str()), 1;
     }
@@ -399,6 +588,8 @@ int run_rounds(const std::vector<std::string>& args) {
     struct Leg {
         double ms = 0, host = 0;
     };
+    // rows of one round: 32, or the wide rows when the core takes many-row windows of several slots (wide=, serve)
+    const int row_cap = std::max(engine::kMaxWindow, core->wide_rows());
     bool ok = true;
     auto leg = [&](int n, int w, bool draft) {
         std::vector<double> ms, host;
@@ -415,7 +606,7 @@ int run_rounds(const std::vector<std::string>& args) {
                 }
                 engine::WindowIn wi{s, std::span<const int32_t>(p.data() + at, static_cast<size_t>(w))};
                 wi.force_keep = 1;
-                wi.draft = draft;
+                wi.draft = draft && s < (n * w > engine::kMaxWindow ? core->multi_drafts() : engine::kDraftSlotsPerCall);
                 in.push_back(wi);
             }
             std::vector<engine::WindowOut> out(in.size());
@@ -424,6 +615,7 @@ int run_rounds(const std::vector<std::string>& args) {
             const double m = ms_since(t);
             if (r > 0) ms.push_back(m), host.push_back(m - core->last_wait_us() / 1000);
         }
+        if (ms.empty()) return Leg{};   // a failed window (ok false): the caller prints the error
         std::sort(ms.begin(), ms.end());
         std::sort(host.begin(), host.end());
         return Leg{ms[ms.size() / 2], host[host.size() / 2]};
@@ -434,7 +626,7 @@ int run_rounds(const std::vector<std::string>& args) {
         for (int n : slots) {
             if (n > maxn) continue;
             for (int w : widths) {
-                if (n * w > engine::kMaxWindow) continue;
+                if (n * w > row_cap) continue;
                 (void)leg(n, w, true), (void)leg(n, w, true);   // warm-up: clocks, first launches of this shape
                 if (!both.empty())
                     std::printf("base (both legs): %s\n", both.c_str());
@@ -485,15 +677,17 @@ int run_rounds(const std::vector<std::string>& args) {
         std::printf("RESULT PASS\n");
         return 0;
     }
-    std::printf("%5s %5s %6s %12s %14s\n", "slots", "rows", "R", "ms", "ms + drafter");
+    // experts: distinct routed experts of layer 39 in the last round (the drafter form's), the MoE's byte driver
+    std::printf("%5s %5s %6s %12s %14s %8s\n", "slots", "rows", "R", "ms", "ms + drafter", "experts");
     for (int n : slots) {
         if (n > maxn) continue;
         for (int w : widths) {
-            if (n * w > engine::kMaxWindow) continue;
+            if (n * w > row_cap) continue;
             double med[2];
             for (int form = 0; form < 2; ++form) med[form] = leg(n, w, form == 1).ms;
             if (!ok) return std::printf("ERROR: %s\n", err.c_str()), 1;
-            std::printf("%5d %5d %6d %12.2f %14.2f\n", n, w, n * w, med[0], med[1]);
+            std::printf("%5d %5d %6d %12.2f %14.2f %8d\n", n, w, n * w, med[0], med[1], core->last_experts(&err));
+            std::fflush(stdout);
         }
     }
     std::printf("RESULT PASS\n");
@@ -514,7 +708,7 @@ int run_lattice(const std::vector<std::string>& args) {
     if (tasks.empty())
         for (int t = 0; t < 16; ++t) tasks.push_back(t);
     const auto ps = prompts();
-    if (ps.size() != 16) return 1;
+    if (ps.size() != static_cast<size_t>(kTaskCount)) return 1;
     engine::CoreOptions o;
     o.slots = 1, o.max_context = g_ctx, o.kv_gib = g_kv, o.stage2 = g_stage2, o.verbose = false, o.test_hooks = true;
     std::string err;
@@ -577,7 +771,7 @@ int run_cutdata(const std::vector<std::string>& args) {
     if (tasks.empty())
         for (int t = 0; t < 16; ++t) tasks.push_back(t);
     const auto ps = prompts();
-    if (ps.size() != 16) return 1;
+    if (ps.size() != static_cast<size_t>(kTaskCount)) return 1;
     engine::CoreOptions o;
     o.slots = 1, o.max_context = g_ctx, o.kv_gib = g_kv, o.stage2 = g_stage2, o.verbose = false, o.test_hooks = true;
     std::string err;
@@ -833,16 +1027,20 @@ int main(int argc, char** argv) {
         else if (a.starts_with("ctx=")) g_ctx = std::atoi(a.c_str() + 4);
         else if (a.starts_with("snap=")) g_snap = std::atoi(a.c_str() + 5);
         else if (a == "report") g_report = true;
+        else if (a == "serve") g_serve = true;
+        else if (a.starts_with("wide=")) g_wide = std::atoi(a.c_str() + 5);
+        else if (a.starts_with("many=")) kern::g_draft_many = std::atoi(a.c_str() + 5);
         else args.push_back(a);
     if (!args.empty() && args[0] == "speed") return run_speed(std::vector<std::string>(args.begin() + 1, args.end()));
     if (!args.empty() && args[0] == "rounds") return run_rounds(std::vector<std::string>(args.begin() + 1, args.end()));
     if (!args.empty() && args[0] == "identity") return run_identity(std::vector<std::string>(args.begin() + 1, args.end()));
+    if (!args.empty() && args[0] == "specwide") return run_specwide(std::vector<std::string>(args.begin() + 1, args.end()));
     if (!args.empty() && args[0] == "same") return run_same(std::vector<std::string>(args.begin() + 1, args.end()));
     if (!args.empty() && args[0] == "cutdata") return run_cutdata(std::vector<std::string>(args.begin() + 1, args.end()));
     if (!args.empty() && args[0] == "lattice") return run_lattice(std::vector<std::string>(args.begin() + 1, args.end()));
     if (!args.empty() && args[0] == "long") return run_long(std::vector<std::string>(args.begin() + 1, args.end()));
     std::printf("usage: batch_probe speed [N ..] [tokens=T] [cost=slots|rows] [rows=R] [whole=W] | rounds [reps] "
-                "[slots=a,b,..] | identity [N ..] [tokens=T] | same [N ..] [tokens=T] [slots=S] | long [N ..] [tokens=T] [rows=R] [fixed=a,b,..]; anywhere: kv=GiB "
-                "ctx=N snap=N report\n");
+                "[slots=a,b,..] | identity [N ..] [tokens=T] | specwide | same [N ..] [tokens=T] [slots=S] | long [N ..] [tokens=T] [rows=R] [fixed=a,b,..]; anywhere: kv=GiB "
+                "ctx=N snap=N report serve wide=N many=0\n");
     return 2;
 }

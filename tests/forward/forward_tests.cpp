@@ -484,6 +484,6 @@ int main(int argc, char** argv) {
     std::printf("usage: forward_tests ref | golden [chat|copy|score ...] | greedy | window [short|long|pair] | "
                 "drafted [copy|copy2|chat|sampled|code|m5] [lookup|dflash|windows] | speed [reps] | prompt identity [short|long] | "
                 "prompt speed | prompt small [n ..] | cache [identity|speed] | parallel [identity|speed [N ..] [nodraft] "
-                "[tokens=T]|interleave [tokens=T chunk=C far=F forms=R,..]] | think [batch|cache|engine]\n");
+                "[tokens=T]|interleave [tokens=T chunk=C far=F forms=R,..]|order|slice] | think [batch|cache|engine]\n");
     return 2;
 }

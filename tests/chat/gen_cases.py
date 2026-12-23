@@ -232,7 +232,7 @@ def order_results(msgs):
         i = j
 
 
-def render(req, generation=True, late_system_as_user=False):
+def render(req, generation=True):
     if not isinstance(req, dict):
         raise Bad('request')
     effort, preserve = resolve(req)
@@ -265,13 +265,7 @@ def render(req, generation=True, late_system_as_user=False):
     if not isinstance(messages, list):
         raise Bad('messages')
     msgs = [read_message(m) for m in messages]
-    for n, m in enumerate(msgs):
-        m['source'] = n
     order_results(msgs)
-    if late_system_as_user:
-        for m in msgs:
-            if m['role'] == 'system' and m['source'] > 0:
-                m['role'] = 'user'
     if not preserve:
         last_user = max([n for n, m in enumerate(msgs) if m['role'] == 'user'], default=-1)
         for n in range(last_user):
@@ -642,10 +636,6 @@ def main():
         except Bad as e:
             raise SystemExit(f'random case {n} is invalid ({e}): fix the generator')
         cases.append({'name': f'random {n}', 'request': req, 'generation': generation, 'segments': segs})
-        if n % 6 == 0 and any(m.get('role') in ('system', 'developer') for m in req['messages'][1:]):
-            cases.append({'name': f'random {n}, late system messages as user turns', 'request': req,
-                          'generation': generation, 'late_system_as_user': True,
-                          'segments': render(req, generation, late_system_as_user=True)})
     orders = order_cases()
     for n, (messages, expected) in enumerate(orders):
         for preserve in (True, False):

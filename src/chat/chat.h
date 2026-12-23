@@ -85,9 +85,6 @@ struct Prompt {
 
 struct EncoderOptions {
     Effort default_effort = Effort::high;   // when a request says nothing about thinking
-    // System messages after the first message: false renders them as system turns (the checkpoint's encoder and
-    // template), true as user turns (Basalt 0.7.1's front end).
-    bool late_system_as_user = false;
     size_t cache_bytes = size_t{256} << 20;  // budget of the segment cache: text plus ids
     size_t cache_min_bytes = 256;            // shorter client segments are tokenized every time
 };

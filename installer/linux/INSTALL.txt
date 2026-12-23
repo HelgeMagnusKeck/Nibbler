@@ -12,8 +12,10 @@ What it needs
   - 50 GB of free disk space, and the internet for the 45 GB model download from Hugging Face
   - bash, curl, sha256sum, python3 and ss, which DGX OS has (a minimal container may need "sudo apt install
     iproute2" for ss). Nothing is installed system-wide; no sudo, no Docker
-  - For video: FFmpeg (ffmpeg and ffprobe) on the PATH, for example "sudo apt install ffmpeg". Optional, and not
-    included: Nibbler runs it as a separate program when it finds it.
+  - For video, and pictures other than JPEG, PNG, BMP and GIF (WebP, which browsers and chat apps often send, and
+    others): FFmpeg (ffmpeg and ffprobe) on the PATH, for example "sudo apt install ffmpeg". Optional, and not
+    included: Nibbler runs it as a separate program when it finds it; without it such a picture is refused ("not
+    a JPEG, PNG, BMP or GIF, and ffprobe is not on PATH").
 
 Install
   1. Unpack the archive:   tar -xzf Nibbler-<version>-linux-arm64.tar.gz
@@ -76,20 +78,22 @@ Settings
   keys, each optional (absent means the server's default): kvGib (conversation cache, GiB), modelDir (the
   checkpoint's folder when it is not in the install folder; --model-dir above sets it), w4 (false: without the
   dense W4 side file; --no-w4 / --w4 above set it), w4File, promptK8
-  ("on"/"off"), alias, thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists),
+  ("on"/"off"), alias, thinkingLoop, answerRoom, allowedHosts and trustedOrigins (lists),
   snapshots (resume points of the conversation cache, 74.4 MiB each; absent: automatic), ngramSsd (true: the 19 GB n-gram
   table stays on the SSD behind a page cache of ngramCacheMib MiB, default 1024; writing about 9 % and long reads about
-  15 % slower) and buildInfo; the comment at the top of start-nibbler.sh lists all of them. They apply at the next start.
-  If a new kernel misbehaves on your machine: "k8Tma": false, "qfuse": false, "hc2Level": 2, "sel8": "v1" and
-  "pickParts": false each go back to the kernel before it (the same tokens, reading 1-3 % slower each; the log's
-  "kernel forms:" line says what runs). "sc5": false keeps the experts' scales as loaded instead of 5-bit codes
-  (the same tokens, writing a little slower; the log's "expert scales:" line says what runs).
+  15 % slower); the comment at the top of start-nibbler.sh lists all of them. They apply at the next start.
+  If a new kernel misbehaves on your machine: "k8Tma": false, "qfuse": false and "pickParts": false each go back
+  to the kernel before it (the same tokens, reading 1-3 % slower each; the log's "kernel forms:" line says what
+  runs). "sc5": false keeps the experts' scales as loaded instead of 5-bit codes (the same tokens, writing a little
+  slower; the log's "expert scales:" line says what runs).
   Off by default: "ultra": true (Ultra mode: faster writing, the text changes a little; it also keeps the linear
-  attention state in 16 bits, "gdn16", which "gdn16": false turns off), "blockVerify": true (sampled requests
-  check drafts in blocks; the same text distribution) and "copyCorpusMib": 64 (MiB of RAM, at most 4096, that keep
+  attention state in 16 bits, "gdn16", which "gdn16": false turns off; "ultraAccept" and "ultraAcceptSampled",
+  "K,A" or "0" for off, set its acceptance for greedy and sampled requests, the server's 3,0.1 if absent) and "copyCorpusMib": 64 (MiB of RAM, at most 4096, that keep
   earlier requests' text as drafts for later ones: a retried request or a file written again comes faster, the
   same tokens; a request's speed then shows whether another user's text was alike, so leave it off on a server
-  that others use). docs/linux.md on the GitHub page above says more.
+  that others use). Keys of options the server no longer has (lateSystemAsUser, buildInfo, promptR16, promptHc2,
+  promptGdnc, promptK4x2, promptA16, hc2Level, sel8, blockVerify) are ignored. docs/linux.md on the GitHub page
+  above says more.
 
 Uninstall
   ~/.local/share/nibbler/uninstall.sh. It stops the server, removes the service and the program, and asks whether

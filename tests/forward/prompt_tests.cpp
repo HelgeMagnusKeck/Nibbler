@@ -26,12 +26,8 @@
 //                    separate runs cannot give while other jobs heat the GPU between them. ab=qfuse: the same with
 //                    prompt_qfuse (the scan / attention writing out_proj's / o_proj's int8 rows) off, on, on, off.
 //                    ab2=qfuse: both engines open at once, the reads alternating off on on off (reps rounds, default 4).
-//                    ab=sel8: openings with prompt_sel8 v1 (off) and v3 (on) (qsa::set_sel8_form before each opening,
-//                    so every graph of an opening has its form; kv8 pages only, docs/LEVERS.md 31).
-//                    ab=hc2:A:B: the same with two levels of hc::Read::hc2 (NIBBLER_PROMPT_HC2=A, B, B, A; e.g. 2:3,
-//                    the kernels of one level against another's).
 //   forward_tests prompt switches [n ...]   the server's switches for the kernel forms of 2026-12-21 (--no-k8-tma,
-//                    --no-qfuse, --hc2-level 2, --sel8 v1, --no-pick-parts; docs/LEVERS.md 23, 26, 28, 31, 32): an
+//                    --no-qfuse, --no-pick-parts; docs/LEVERS.md 23, 26, 32): an
 //                    engine in the server's prompt set with every form on, then one per switch with its form off; each
 //                    must have the form in effect as asked and read K8 prompts of 4,096 and 8,192 tokens (default; one
 //                    call and 37 + rest) to the same states, 6 decode steps' logits and states after.
@@ -336,8 +332,8 @@ int run_prompt(std::vector<std::string> args) {
         return ck.failed ? 1 : 0;
     }
     if (what == "switches") {
-        // The server's switches for the kernel forms of 2026-12-21 (--no-k8-tma, --no-qfuse, --hc2-level 2, --sel8 v1,
-        // --no-pick-parts): an engine in the server's prompt set (kv8, r16, hc2, gdnc, a16, k4x2) with every form on,
+        // The server's switches for the kernel forms of 2026-12-21 (--no-k8-tma, --no-qfuse, --no-pick-parts): an
+        // engine in the server's prompt set (kv8, r16, hc2, gdnc, a16, k4x2) with every form on,
         // then one engine per switch with that form off. Each must have its form in effect as asked and read the same
         // K8 prompts to the same bits (states, 6 decode steps, states after).
         std::vector<int> ns;
@@ -350,10 +346,10 @@ int run_prompt(std::vector<std::string> args) {
             for (const std::vector<int>& sp : {std::vector<int>{n}, {37, n - 37}}) calls.push_back(sp);
         struct Switch {
             const char* name;
-            int k8_tma, qfuse, hc2, sel8, pick_parts;
+            int k8_tma, qfuse, pick_parts;
         };
-        const Switch cases[] = {{"all on", 1, 1, 1, 0, 1},        {"--no-k8-tma", 0, 1, 1, 0, 1}, {"--no-qfuse", 1, 0, 1, 0, 1},
-                                {"--hc2-level 2", 1, 1, 2, 0, 1}, {"--sel8 v1", 1, 1, 1, 1, 1},   {"--no-pick-parts", 1, 1, 1, 0, 0}};
+        const Switch cases[] = {
+            {"all on", 1, 1, 1}, {"--no-k8-tma", 0, 1, 1}, {"--no-qfuse", 1, 0, 1}, {"--no-pick-parts", 1, 1, 0}};
         std::string err;
         Checks ck;
         std::vector<Expect> ref;
@@ -365,26 +361,22 @@ int run_prompt(std::vector<std::string> args) {
             o.test_hooks = true;
             o.verbose = false;
             o.stage2 = static_cast<int>(engine::serve_stage2() | engine::kStageKv8);
-            o.prompt_r16 = o.prompt_gdnc = o.prompt_a16 = o.prompt_k4x2 = 1;
-            o.prompt_hc2 = sw.hc2;
+            o.prompt_r16 = o.prompt_hc2 = o.prompt_gdnc = o.prompt_a16 = o.prompt_k4x2 = 1;
             o.prompt_qfuse = sw.qfuse;
             o.k8_tma = sw.k8_tma;
-            o.sel8 = sw.sel8;
             o.pick_parts = sw.pick_parts;
             engine::Core::pin_launch_thread();
             const auto t = Clock::now();
             auto core = engine::Core::open(o, &err);
             if (!core) return std::printf("ERROR: %s\n", err.c_str()), 1;
-            const int hc2_want = sw.hc2 == 1 ? hc::kHc2Level : sw.hc2;
             const bool tma = kern::prod8g_tma_enabled();
-            const int sf = qsa::sel8_form_now(), pp = qsa::pick_parts_now();
-            std::printf("%-16s engine ready in %.2f s: k8 tma %d, qfuse %d, hc2 level %d, sel8 %s, pick parts %d (-1: policy)\n",
-                        sw.name, secs(t), tma, core->prompt_qfuse(), core->prompt_hc2(), sf == 0 ? "v3" : sf == 1 ? "v1" : "old", pp);
+            const int pp = qsa::pick_parts_now();
+            std::printf("%-16s engine ready in %.2f s: k8 tma %d, qfuse %d, hc2 level %d, pick parts %d (-1: policy)\n", sw.name,
+                        secs(t), tma, core->prompt_qfuse(), core->prompt_hc2(), pp);
             ck.expect(core->prompt_k8() && (core->stage2() & engine::kStageKv8), "%s: the K8 prompt chunks on kv8 pages", sw.name);
             ck.expect(tma == (sw.k8_tma != 0), "%s: K8 TMA tiles %s", sw.name, sw.k8_tma ? "on" : "off");
             ck.expect(core->prompt_qfuse() == (sw.qfuse != 0), "%s: prompt_qfuse %s", sw.name, sw.qfuse ? "on" : "off");
-            ck.expect(core->prompt_hc2() == hc2_want, "%s: hc2 level %d", sw.name, hc2_want);
-            ck.expect(sf == sw.sel8, "%s: prompt_sel8 form %d", sw.name, sw.sel8);
+            ck.expect(core->prompt_hc2() == hc::kHc2Level, "%s: hc2 level %d", sw.name, hc::kHc2Level);
             ck.expect(pp == (sw.pick_parts ? -1 : 0), "%s: pick partitions %s", sw.name, sw.pick_parts ? "by policy" : "off");
             for (size_t i = 0; i < calls.size(); ++i) {
                 Expect e;
@@ -412,7 +404,6 @@ int run_prompt(std::vector<std::string> args) {
         }
         // the switches are process-wide: back to the variables' choice for whatever runs next in this process
         kern::prod8g_tma_select(-1);
-        qsa::set_sel8_form(-1);
         qsa::set_pick_parts(-2);
         std::printf("%d checks passed, %d failed\nRESULT %s\n", ck.passed, ck.failed, ck.failed ? "FAIL" : "PASS");
         return ck.failed ? 1 : 0;
@@ -424,13 +415,10 @@ int run_prompt(std::vector<std::string> args) {
         int reps = 3;   // reps=N: reads per length (median)
         int chunk = 0;  // chunk=N: CoreOptions::prompt_chunk
         int ab_rounds = 1;   // abx=N: the off on on off openings N times (N A B B A groups in one process)
-        bool ab_hc2 = false, ab_qfuse = false, ab2_qfuse = false, ab_sel8 = false, reps_given = false;   // ab=hc2 / ab=qfuse: off, on, on, off in one process
-        int lv_a = -1, lv_b = -1;                  // ab=hc2:A:B: NIBBLER_PROMPT_HC2=A, B, B, A
+        bool ab_hc2 = false, ab_qfuse = false, ab2_qfuse = false, reps_given = false;   // ab=hc2 / ab=qfuse: off, on, on, off in one process
         for (size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "ab=hc2") ab_hc2 = true;
-            else if (args[i].starts_with("ab=hc2:") && std::sscanf(args[i].c_str() + 7, "%d:%d", &lv_a, &lv_b) == 2) ab_hc2 = true;
             else if (args[i] == "ab=qfuse") ab_qfuse = true;
-            else if (args[i] == "ab=sel8") ab_sel8 = true;
             else if (args[i] == "ab2=qfuse") ab2_qfuse = true;
             else if (args[i].starts_with("reps=")) reps = std::max(1, std::atoi(args[i].c_str() + 5)), reps_given = true;
             else if (args[i].starts_with("chunk=")) chunk = std::atoi(args[i].c_str() + 6);
@@ -485,29 +473,17 @@ int run_prompt(std::vector<std::string> args) {
             std::printf("RESULT PASS\n");
             return 0;
         }
-        if (ab_hc2 || ab_qfuse || ab_sel8) {
-            const char* what_ab = ab_hc2 ? "prompt_hc2" : ab_qfuse ? "prompt_qfuse" : "sel8 v3";
+        if (ab_hc2 || ab_qfuse) {
+            const char* what_ab = ab_hc2 ? "prompt_hc2" : "prompt_qfuse";
             if (!reps_given) reps = 2;
             std::vector<std::vector<double>> best(2, std::vector<double>(ns.size(), 1e30)), sum(2, std::vector<double>(ns.size(), 0.0));
             std::string err;
-            const bool lv = lv_a >= 0;
             std::vector<int> order;
             for (int g = 0; g < ab_rounds; ++g) order.insert(order.end(), {0, 1, 1, 0});
             for (const int on : order) {
-                if (ab_sel8) fp4::qsa::set_sel8_form(on ? 0 : 1);
-                if (lv) {
-                    const std::string v = std::to_string(on ? lv_b : lv_a);
-#ifdef _WIN32
-                    _putenv_s("NIBBLER_PROMPT_HC2", v.c_str());
-#else
-                    setenv("NIBBLER_PROMPT_HC2", v.c_str(), 1);
-#endif
-                }
-                auto core = ab_hc2    ? open_prompt_core(false, ctx, chunk, lv ? -1 : on)
-                            : ab_qfuse ? open_prompt_core(false, ctx, chunk, -1, on)
-                                       : open_prompt_core(false, ctx, chunk);
+                auto core = ab_hc2 ? open_prompt_core(false, ctx, chunk, on) : open_prompt_core(false, ctx, chunk, -1, on);
                 if (!core) return 1;
-                if (ab_hc2 && (lv ? core->prompt_hc2() != (on ? lv_b : lv_a) : (core->prompt_hc2() != 0) != (on != 0)))
+                if (ab_hc2 && (core->prompt_hc2() != 0) != (on != 0))
                     return std::printf("ERROR: prompt_hc2 %d is not in effect (it needs prompt_r16 and the K8 prompt chunks)\n", on), 1;
                 if (ab_qfuse && core->prompt_qfuse() != (on != 0))
                     return std::printf("ERROR: prompt_qfuse %d is not in effect (it needs dense_a8 with groups)\n", on), 1;
@@ -520,16 +496,15 @@ int run_prompt(std::vector<std::string> args) {
                             return std::printf("ERROR: %s\n", err.c_str()), 1;
                         if (r) t_best = std::min(t_best, secs(t0));
                     }
-                    std::printf("  %s %s  %6d tokens: %8.1f ms  %7.0f tok/s (best of %d)\n", what_ab,
-                                lv ? std::format("={}", on ? lv_b : lv_a).c_str() : on ? "on " : "off", ns[k], t_best * 1000,
-                                ns[k] / t_best, reps);
+                    std::printf("  %s %s  %6d tokens: %8.1f ms  %7.0f tok/s (best of %d)\n", what_ab, on ? "on " : "off",
+                                ns[k], t_best * 1000, ns[k] / t_best, reps);
                     best[on][k] = std::min(best[on][k], t_best), sum[on][k] += t_best;
                 }
             }
             for (size_t k = 0; k < ns.size(); ++k)
                 std::printf("RESULT %s %s  %6d tokens: mean of the openings %.0f / %.0f tok/s (%+.1f %%), %.1f -> %.1f us "
                             "per token; best %.0f / %.0f tok/s (%+.1f %%)\n",
-                            what_ab, lv ? std::format("{} / {}", lv_b, lv_a).c_str() : "on / off", ns[k],
+                            what_ab, "on / off", ns[k],
                             2.0 * ab_rounds * ns[k] / sum[1][k], 2.0 * ab_rounds * ns[k] / sum[0][k],
                             (sum[0][k] / sum[1][k] - 1) * 100, sum[0][k] / (2.0 * ab_rounds) / ns[k] * 1e6,
                             sum[1][k] / (2.0 * ab_rounds) / ns[k] * 1e6, ns[k] / best[1][k], ns[k] / best[0][k],
@@ -561,6 +536,6 @@ int run_prompt(std::vector<std::string> args) {
         std::printf("RESULT PASS\n");
         return 0;
     }
-    std::printf("usage: forward_tests prompt identity [short|long] | prompt qfuse [n ..] | prompt switches [n ..] | prompt speed [n ..] [reps=N] [chunk=N] [ab=hc2|ab=hc2:A:B|ab=qfuse|ab2=qfuse|ab=sel8] [abx=N]\n");
+    std::printf("usage: forward_tests prompt identity [short|long] | prompt qfuse [n ..] | prompt switches [n ..] | prompt speed [n ..] [reps=N] [chunk=N] [ab=hc2|ab=qfuse|ab2=qfuse] [abx=N]\n");
     return 2;
 }

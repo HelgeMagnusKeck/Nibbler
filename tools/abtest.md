@@ -73,7 +73,7 @@ python -I tools\abtest.py simulate --state <aa.json> --stat write1 --gain 0,0.5,
 `run` takes the GPU lock itself, one pair per `tools\gpu.ps1` call, and never starts a pair it cannot finish in the
 budget. The installed server must not run (port 8093 must be free). The servers' output goes to `<state.json>.log`.
 `--levels ""` with `--read N` times reads only. Arm options that start with a dash need the `=` form
-(`--a-args=--no-k8-tma`) or a space first inside the quotes (`--b-args " --no-qfuse --sel8 v1"`). `--b` defaults to
+(`--a-args=--no-k8-tma`) or a space first inside the quotes (`--b-args " --no-qfuse --no-pick-parts"`). `--b` defaults to
 `--a` (one build, two option sets; with neither `--b` nor `--b-args`: an A/A run). A new test records each binary's
 size and time and stops (exit 4) when one changes: test builds that no other task rebuilds. `simulate --state` re-draws an A/A test's pairs with random signs (exact under "no
 difference") and adds a planted gain, so it shows how often and how soon the rule finds a gain of that size with the

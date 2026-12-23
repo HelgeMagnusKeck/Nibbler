@@ -8,3 +8,6 @@
 /docs/research/
 /docs/spec/*.md
 /lab/**/README.md
+/tools/ident.ps1
+/tools/identlx.ps1
+/tools/wsl-models.ps1

@@ -10,13 +10,13 @@ Everything of one of the 10 full-attention layers between its input products (`q
 | --- | --- | --- |
 | `prep` | rows_cap x 736 (23 warps) | q, k RMSNorm (gain 1+w, eps 1e-6) + rotation; K (rotated) and V cells as BF16 at the row's position; index queries (only rows that select); raw index key -> `rwin`; group key (mean of 4 raw keys, norm, rotation at the group's first position, f32) when the row closes a group, members from TAIL or earlier window rows of its slot; zeroes `hist` |
 | `score` | 192 x 128, template R in {1,2,4,8} | per slot, rows in batches: score[g] = sum_h ReLU(iq_h . KG[g]) unscaled for every complete group; counts the top byte of each row's scores into `hist` |
-| `bound` | (tile rows / 64, 96 / that) x 256 (2 CTAs per SM) | prompt tiles: per (row, group) a lower bound lb of the score from one f16 tensor-core product (proof in qsa.cu), f16 in the tile scratch; counts lb's top byte into `hist`; the row's norms (A1, A2) and the tile's largest key norms (M1, M2) into `hist` words 252-255. Since 2026-12-17 `bound2_kernel` (one error term per row and group, section "One error term per pair"); `bound_kernel` (per head) stays for A/B (`set_bound_form(0)`). Bound form 3 (default since 2026-12-17, section "Keys once per chunk"): `kg16` (one launch per chunk, before the tiles) converts the slot's group keys to f16 with their norms into `Layer::kg16`, `bound2_kernel<3, true>` takes them by cp.async into a 3-stage mbarrier ring |
+| `bound` | (tile rows / 64, 96 / that) x 256 (2 CTAs per SM) | prompt tiles: per (row, group) a lower bound lb of the score from one f16 tensor-core product (proof in qsa.cu), f16 in the tile scratch; counts lb's top byte into `hist`; the row's norms (A1, A2) and the tile's largest key norms (M1, M2) into `hist` words 252-255. `bound2_kernel` (2026-12-17: one error term per row and group, section "One error term per pair") takes the keys from `kg16` (one launch per chunk, before the tiles: the slot's group keys converted to f16 with their norms into `Layer::kg16`, which prompt() requires) by cp.async into a 3-stage mbarrier ring (section "Keys once per chunk"). The per-head `bound_kernel` and the bound forms without `kg16` were removed 2026-12-22 |
 | `pick` | selecting rows x 1024 | prompt tiles: L = the budget-th largest lb (2 radix rounds, round 1 from `hist`), candidates = groups whose upper bound U(lb) = next f16 above lb x (1 + 2^-19) + W reaches L (W from A1, A2, M1, M2); those with lb > U(L) are selected whatever their scores (sure), the others' (uncertain) exact scores (8 lanes per group, the bits of `score`) and their ranks among themselves pick the rest: the selection of `select`. Over 4,096 candidates: every group exactly, then `select`'s steps. Rows past 8,192 groups (32K positions) read their bounds once (`gather_wave`, section "Deep rows") |
 | `pick_part` | partitions x rows x 256 | decode launches of up to 4 rows, before `pick`: the one-pass gather's pass over partitions of each row past 256K positions, S's members per partition into the scratch's upper half; pick concatenates them (section "Partitioned pass in decode windows") |
 | `select` | selecting rows x 1024 | exact radix top-k (4 byte rounds, round 1 from `hist`), ties to the lower group, output ascending in `sel`. Round 1's candidates (the scores in the threshold's top-byte bin, at most 8,192) go to shared memory and rounds 2-4 count only them; more candidates: per-warp histograms over all scores as before |
 | `attend` | (rows_cap, 2 kv heads, 33 chunks) x 128, 32 KB | per chunk of 64 cells: scores x 0.0625, chunk maximum, sum, partial output (tensor cores). Dense rows of a slot in groups of 4 share one load of the cells (a warp per row); a lone row or a row that selects uses all 4 warps (split layout). One buffer holds K, then V (2 CTAs per SM) |
 | `merge` | (rows_cap, 16 heads) x 256 | the chunks by the merge recurrence in ascending order, / l, x sigmoid(gate) -> `out` |
-| `prompt` | prep; kg16 (bound form 3); per tile: bound, pick; `prompt_dense` (rows/8, 2) x 256; `prompt_sel` (rows, 2) x 128 (kv8: `prompt_sel8`, same grid, section "kv8") | a prompt chunk (A16) of up to 4,096 rows of one slot: the rows' u, the same bits as one row at a time. Dense rows: 8 rows per CTA share the chunk loads, merge in registers. Selecting rows: one CTA per (row, kv head), chunks in order, merge in registers, 32 KB buffer of two 16 KB halves (K dims 0-127, K dims 128-255, V cells 0-31, V cells 32-63 stream through them) |
+| `prompt` | prep; kg16; per tile: bound, pick; `prompt_dense` (rows/8, 2) x 256; `prompt_sel` (rows, 2) x 128 (kv8: `prompt_sel8`, same grid, section "kv8") | a prompt chunk (A16) of up to 4,096 rows of one slot: the rows' u, the same bits as one row at a time. Dense rows: 8 rows per CTA share the chunk loads, merge in registers. Selecting rows: one CTA per (row, kv head), chunks in order, merge in registers, 32 KB buffer of two 16 KB halves (K dims 0-127, K dims 128-255, V cells 0-31, V cells 32-63 stream through them) |
 | `commit` | (max_slots, 10 layers) x 128 | after accept: TAIL <- raw keys of positions 4 floor(n'/4)..n'-1 from `rwin`; keep = 0 is a no-op |
 | `bound16` | 96 x 256 (2 CTAs per SM) | Key16 only (`Layer::ikey16`, section "Key16"): per selecting window row and group bound2's lower bound lb from the f16 copy of the group keys, f16 at the row's scratch, counted into `hist`; A1, A2, M1, M2 into `hist` words 252-255. Then `pick` (the prompt tiles' kernel) selects |
 
@@ -46,8 +46,8 @@ Chunk 64 instead of A3's 512: measured, gives 33 CTAs per (row, kv head) for par
 Prompt tiles score in two passes (`bound`, `pick`, 2026-12-09). The selection needs the exact score s only of the
 groups that can make the cut: `bound` gives every group a rigorous lower bound lb <= s (q and the group key rounded
 to f16, one mma; the error |D - d| <= a' B1 + a B2 from the norms of q, k and of their f16 rounding errors, PTX's
-accumulation guarantee and the f32 chain's 9 roundings, all evaluated rounded up; the proof is the comment above
-`bound_kernel`), and with the row's width W an upper bound U(lb) >= s. At least budget groups have s >= lb >= L, so
+accumulation guarantee and the f32 chain's 9 roundings, all evaluated rounded up; the proof is the two-pass comment
+above `bound2_kernel`), and with the row's width W an upper bound U(lb) >= s. At least budget groups have s >= lb >= L, so
 every selected group, and every group that ties with the last one, has U >= s >= L: the exact top budget of the
 candidates, ties to the lower group, is the selection of `select` over all scores. Most candidates need no exact
 score: one with lb > H = U(L) is selected whatever the scores (every group that ranks before it has U >= its s >= lb
@@ -92,19 +92,19 @@ c = rint(x 2^-e) (exact scaling, RN even). Codes are stored biased (c + 128). Wh
   magnitudes (norm gain and rotation) and V's outlier channels; 1 byte per 64 values.
 - Decode: f = f32 bits 0x4B000000 | b (= 2^23 + b), x = fma(f, 2^e, -(2^23 + 128) 2^e) (exact), RN to bf16 (exact):
   per 16 values 16 PRMT + 16 FFMA + 8 F2F.
-Kernels (`attend<true>`, `prompt_dense<true>`, `prompt_sel<true>`; selecting prompt rows since 2026-12-16
-`prompt_sel8`, below): the same shared-memory layouts and steps as BF16;
-the cells come through registers (`Stage8`: 16 codes + exponent per item, loaded with ld.global.cg one step before
-the buffer they go to is free, decoded into it then; cp.async cannot convert). prompt_sel streams the same four
-pieces per chunk (K dims 0-127, 128-255, V cells 0-31, 32-63; 8 KB of codes each), one in flight; prompt_dense K and
-V of a chunk (16 KB of codes each). The score, bound and pick kernels read the group keys (f32, unchanged) at
+Kernels (`attend<true>`, `prompt_dense<true>`; selecting prompt rows `prompt_sel8`, below): the same shared-memory
+layouts and steps as BF16; the cells come through registers (`Stage8`: 16 codes + exponent per item, loaded with
+ld.global.cg one step before the buffer they go to is free, decoded into it then; cp.async cannot convert).
+prompt_dense loads K and V of a chunk (16 KB of codes each). (The kv8 `prompt_sel<true>` of 2026-12-09 streamed
+prompt_sel's four pieces per chunk this way, one in flight; prompt_sel8 replaced it 2026-12-16, and it was removed
+2026-12-22.) The score, kg16 and pick kernels read the group keys (f32, unchanged) at
 `layer_kg(kv8)`. Leaves: `leaf_kv` holds kv8 cells at c' = 2 r + j (qsa.h); commit copies codes and exponents.
 
 prompt_sel8 (2026-12-16, built in 09588c7 / readgap5; `kern_qsa_tests prompt` 0 bits off; kernel per layer at 32K
 11.84 ms against 13.76 old kv8 and 14.10 BF16, docs/research/basalt-0.8-plan.md): since then kv8 rows that
-select run `prompt_sel8_kernel` instead of `prompt_sel<true>` (`NIBBLER_SEL8=old` picks the old one, read once:
-A/B and dump comparisons in one binary). Same chunks, same QK and PV chains, same softmax and merge on the same decoded values, so the same bits as
-`prompt_sel<true>` and the decode path. What changed:
+select run `prompt_sel8_kernel` instead of `prompt_sel<true>` (selectable with `NIBBLER_SEL8=old` until it was
+removed 2026-12-22). Same chunks, same QK and PV chains, same softmax and merge on the same decoded values, so the
+same bits as `prompt_sel<true>` gave and as the decode path (`attend`, `merge`) gives. What changed:
 - Warp w reads only its own K tile (cells 16 w .. 16 w + 15) and its own V slice (dims 64 w .. 64 w + 63, which is V
   exponent group w). So each warp copies its own four pieces per chunk (K dims 0-127, 128-255, V cells 0-31, 32-63:
   2 KB of codes plus the cells' exponent words) as stored, by cp.async, through a private ring of 3 slots, two pieces
@@ -127,13 +127,13 @@ SM with 5 barriers per chunk and loads that block on use. To check: ncu instruct
 ### A16: prompt_sel8 at the reference's precision (prompt_a16, 2026-12-16, option off by default)
 
 docs/research/basalt-0.8-attention.md R2, for prompt chunks only. `Layer::a16` (engine: `CoreOptions::prompt_a16`,
-`NIBBLER_PROMPT_A16=1`, server `--prompt-a16`; only in the K8 chunk graphs, as prompt_gdnc, and only with kv8) runs
+`NIBBLER_PROMPT_A16=1`, always on in the server; only in the K8 chunk graphs, as prompt_gdnc, and only with kv8) runs
 `prompt_sel8_kernel<true>`: the same pieces, ring, chunks, tiles and merge order, but
 - q rounded once to bf16 (`load_qfrag16`, 32 registers instead of 64) and P once to bf16: one mma per k-step for QK
   and for PV instead of the hi + lo pair;
 - the softmax in the log2 domain: the score scale is 1/16 x log2(e) (one f32 constant), the chunk exponents and the
   merge factors are `ex2.approx.ftz` (MUFU) instead of the accurate `expf`; l sums the f32 exponentials as before.
-Decode (`attend`, `merge`), the windows, `prompt_dense` (rows that do not select) and `prompt_sel<false>` (BF16 pages)
+Decode (`attend`, `merge`), the windows, `prompt_dense` (rows that do not select) and `prompt_sel` (BF16 pages)
 are unchanged, so with the option on a selecting prompt row is not the bits of the same row decoded; off, nothing
 changes (`kern_qsa_tests prompt` 0 bits off, kv8 and BF16). `prompt_sel()` launches this last kernel alone (timing).
 R4 (folding the 0-3 open-group cells into chunk 31) was not done: a fifth tile needs those cells' K and V beside the
@@ -197,16 +197,17 @@ v3 (`prompt_sel8_kernel`, the same arithmetic, pieces, ring, chunks and merge or
   their offsets (v1: threads 0..63, used at once);
 - a piece's four offsets read before its four copies are issued;
 - the chunk's exponent words copied once per CTA (warp w its 16 cells' K and V words, one 4-byte copy per lane, in
-  K piece A's group) into `Sel8Shared3::ex`, read there by QK (own cells) and PV (after the softmax barrier); the
+  K piece A's group) into `Sel8Shared::ex`, read there by QK (own cells) and PV (after the softmax barrier); the
   ring slots hold codes only.
-Registers 158 (A16) / 168 (exact), no spills, 33.5 KB of shared memory, 3 CTAs per SM as before. v1 stays for A/B:
-`NIBBLER_SEL8=v1`, `qsa::set_sel8_form(1)`.
+Registers 158 (A16) / 168 (exact), no spills, 33.5 KB of shared memory, 3 CTAs per SM as before. v1 stayed for A/B
+(`NIBBLER_SEL8=v1`, `qsa::set_sel8_form(1)`) until it was removed 2026-12-22; v3's helpers then took the plain names
+(`Sel8Shared`, `qk8`, `pv8`, `dec8`, `kSel8Smem`).
 
 Measured:
 - ncu, same launch: 5.69 ms (-18 %), 1.532G instructions (-13.8 %), issue slots 63 % busy, barrier 0.22 and global
   load 0.21 cycles per instruction (both halved). What is left is issue: the decode (PRMT + FFMA) is 46 % of the
   instructions.
-- `kern_qsa_tests tsel` (now v1 and v3 in both forms, launched A B C D D C B A, 8 rounds; NIBBLER_TSEL_FORMS picks
+- `kern_qsa_tests tsel` (then v1 and v3 in both forms, launched A B C D D C B A, 8 rounds; NIBBLER_TSEL_FORMS picked
   the forms), v3 / v1 per round, three runs with other agents' jobs between them: 32K exact 0.837 / 0.837 / 0.859,
   A16 0.852 / 0.853 / 0.872; 128K exact 0.948 / 0.993 / 0.957, A16 1.033 / 1.046 / 1.032. Every selecting row's u
   of all 10 layers bit-equal between v1 and v3 in both forms (40,960 rows per context and form, every run).
@@ -303,7 +304,11 @@ fewer, round_bh 47 us per round at 1 request gone, the merge +~9 us). Same value
 `tdecode`: section "Key16" below. `time <ctx> [n ...]` sizes the pool and the score rows for deep contexts (as
 `tprompt`) and takes window sizes up to 32 rows (2026-12-17; the test's window scratch has 32 rows since then).
 
-`prompt16`: section "A16" above, `tsel`: section "prompt_sel8 v3" above (both kv8 only, NIBBLER_STAGE2=kv8).
+`prompt16`: section "A16" above (kv8 only, NIBBLER_STAGE2=kv8). `tsel [ctx ...]` (default 32,768 and 131,072; BF16
+or kv8): `prompt_sel` alone for one 4,096-row chunk ending at ctx, 10 layers in one graph, the exact form and with
+kv8 the A16 form, launched A B B A; then every selecting row's u of every layer: the exact form against `attend` +
+`merge` over the same qn, sel, gates and pool (windows of 32 chunk rows) bit for bit, A16 against the exact u within
+2^-7 of the row's largest |u|. (Until 2026-12-22 it compared prompt_sel8 v1 with v3, both since removed.)
 
 `rope3`, `tprep`, `dump` / `cmpdump`: section "Three-axis positions" above (`all` with them: 116 checks, 2026-12-11).
 
@@ -327,11 +332,14 @@ iq, sel, out, rwin, cells, group keys: 0 bits differ); the last tile's scratch r
 group, U < L for every group that is not a candidate, every sure candidate's lb > U(L) (and fewer than budget of
 them, all selected), the uncertain candidates' scores bit-equal to single rows', every selected group a candidate;
 TAIL after commit exact. `tprompt <ctx> [tile]`: one 4,096-row chunk ending at ctx (any depth: beyond 131,072 it sizes
-the pool and the score rows for ctx; 1M positions take 12 GB with kv8), tiles of 256 rows by default, pick's two forms
-(section "Deep rows") one graph each, launched A B B A; it also checks the bounds of every 32nd row of the last tile
-(layer 9) against the twin and prints the candidates and exact scores per row (`CAND`), and compares both forms'
-selections and u of every row and layer bit for bit. `NIBBLER_PICK_WAVE_MIN=<groups>` sets pick's form for every mode
-(-1: the form of 2026-12-09 everywhere; 512: the one-pass gather for every row that selects).
+the pool and the score rows for ctx; 1M positions take 12 GB with kv8), tiles of 256 rows by default, two forms of
+pick (section "Deep rows") one graph each, launched A B B A: A every row with the older gathers (the threshold above
+every row's groups), B the threshold of the run (`NIBBLER_AB=parts`: B with partitions, A without); it also checks
+the bounds of every 32nd row of the last tile (layer 9) against the twin and prints the candidates and exact scores
+per row (`CAND`), and compares both forms' selections and u of every row and layer bit for bit.
+`NIBBLER_PICK_WAVE_MIN=<groups>` (>= 0) sets pick's one-pass gather threshold for every mode (512: the one-pass gather
+for every row that selects). The pick of 2026-12-09 (-1) and `NIBBLER_BOUND_FORM` / `NIBBLER_TPROMPT_AB=bound<A>`
+were removed 2026-12-22.
 `tests/forward/long` (`prompt_long_tests [reps=R] n ...`, default 4,096, 32,768, 131,072 tokens of real text): the
 engine's whole prompt speed.
 Timing: graphs of 10 layers; a kernel's time is the difference of the graphs of the first k and k - 1 kernels of
@@ -454,7 +462,7 @@ chunks) gave pick 155 us and bound 63 us of ~360 us per token, pick 75.6 s of ~2
 
 More CTAs per row (a cluster, or partitions plus a merge, Basalt's way) would not help here: a tile has 256 rows for 48
 SMs, so every SM is already busy with rows of its own; what was missing was memory-level parallelism inside the CTA.
-`gather_wave` (rows with more than `kPickWaveMin` = 8,192 groups, `pick_kernel<true>`):
+`gather_wave` (rows with more than `kPickWaveMin` = 8,192 groups, in `pick_kernel`):
 - Round 1 as before, from `hist` (bound counts lb's top byte): L's top byte B and L's rank in bin B. c0 = the first lb
   with U(lb) >= f16(B << 8) (class_bounds' search). Every candidate has lb >= c0 (L >= f16(B << 8), U non-decreasing)
   and every group of bin B and above too (U(lb) >= f16(lb)).
@@ -485,8 +493,9 @@ prompt_sel), median; ratio = now / 12-09 per round):
 | 524,288 | 78,964 | 46,925 | 0.573 (0.558 .. 0.597) |
 | 1,048,576 | 128,008 | 69,921 | 0.536 (0.528 .. 0.592) |
 
-nsys of `tprompt 1048576` (per launch of one 256-row tile): `pick_kernel<false>` 4.28 ms (16.7 us per row and layer),
-`pick_kernel<true>` 0.667 ms (2.6 us; 128 MB of bounds read at ~190 GB/s), `bound` 1.33 ms. With the gather for every
+nsys of `tprompt 1048576` (per launch of one 256-row tile): the pick of 2026-12-09 (`pick_kernel<false>`, removed
+2026-12-22; `tprompt`'s A is now today's pick with the older gathers for every row) 4.28 ms (16.7 us per row and
+layer), today's 0.667 ms (2.6 us; 128 MB of bounds read at ~190 GB/s), `bound` 1.33 ms. With the gather for every
 selecting row (NIBBLER_PICK_WAVE_MIN=512): 8K 1.021, 16K 1.011, 32K 0.998, 64K 0.981, 128K 0.981: hence 8,192 groups.
 Exactness: `tprompt` 256K, 512K, 1M: both forms' selections and u of all 40,960 selecting rows (4,096 rows x 10
 layers) 0 differ; CAND bounds 0 off, exact 0 off, the same candidates per row (575-577, 118-123 exact). `check` 69
@@ -503,7 +512,7 @@ after 5000 ms"; ms, one read per process, in the order run):
   (-25 % time, +33 % tok/s).
 - 32,768 (reps=3, median), B A A B then A B B A: before 4,118 / 4,262 / 4,182 / 4,281, now 4,311 / 4,286 / 4,105 /
   4,301 (means 4,211 and 4,251: the place in the sequence decides, not the build; no row there has more than 8,192
-  groups, so pick runs the old gather in `pick_kernel<true>`).
+  groups, so pick runs the old gather in today's `pick_kernel`).
 - 131,072 (reps=1), same orders: before 17,932 / 19,657 / 18,048 / 18,047, now 18,848 / 19,122 / 17,648 / 17,962
   (means 18,421 and 18,395: equal).
 
@@ -555,31 +564,32 @@ Measured (Surface N1X, NIBBLER_STAGE2=kv8, other agents' GPU jobs in between):
   85,610 / B 89,116 ms. Run to run the reads spread up to +-6 % (other agents' jobs between them), more than the
   1-2 % the chunk saving can give at 128K-512K: no difference visible there.
 
-`set_bound_form(0)` / `NIBBLER_BOUND_FORM=0` (kern_qsa_tests) runs the per-head `bound_kernel`; `NIBBLER_TPROMPT_AB=
-bound` makes `tprompt`'s two graphs bound 12-09 vs now (pick's form from NIBBLER_PICK_WAVE_MIN in both).
+The per-head `bound_kernel` (`set_bound_form(0)` / `NIBBLER_BOUND_FORM=0`, `NIBBLER_TPROMPT_AB=bound`) was removed
+2026-12-22: it selected the same groups bit for bit and was never served after bound2.
 
 ## Keys once per chunk: bound form 3 (2026-12-17)
 
 What and why. ncu of `bound2_kernel` (form 1) at 256K: 38.4M instructions per 256-row tile, tensor pipe 54 % busy,
 stalls per issue math-pipe (tensor) throttle 2.4, short scoreboard 2.4, wait 2.3, long scoreboard 1.8, barrier 1.4.
-Two steps, both exact (the same lb bits, histograms, M1, M2; `set_bound_form` / `NIBBLER_BOUND_FORM=<0..3>` picks
-the form, read once per process, so one binary A/Bs them):
+Two steps, both exact (the same lb bits, histograms, M1, M2; `set_bound_form` / `NIBBLER_BOUND_FORM=<0..3>` picked
+the form, so one binary A/B'd them; forms 0-2 and the selector were removed 2026-12-22, form 3 is the only one):
 - Form 2, `bound2_kernel<3>`: a 3-stage key ring with full / empty mbarriers per stage instead of one __syncthreads
   per 32-group block (warp w converts block b + 2 into the stage of block b - 1 once every warp is done with it;
   warps may drift a block apart). Barrier stalls 1.38 -> 0.06 per issue, but the time did not follow: ncu at locked
   base clock (739 MHz) 556K -> 537K cycles per launch (-3.4 %), at free clock 682K -> 675K (-1 %, 2.24 GHz both,
-  480 launches each, interleaved); `tprompt 262144` whole chunk 1.000. Kept selectable (form 3 runs on its ring).
-- Form 3, `bound2_kernel<3, true>` after `kg16_kernel`: each 64-row CTA used to load 512 B of f32 per group and convert
-  it (per 256-row tile every group 4 times, per 4,096-row chunk 64 times). `kg16_kernel` does convert() once per chunk
+  480 launches each, interleaved); `tprompt 262144` whole chunk 1.000. Form 3 runs on this ring.
+- Form 3, `bound2_kernel` (then `<3, true>`) after `kg16_kernel`: each 64-row CTA used to load 512 B of f32 per group
+  and convert it (per 256-row tile every group 4 times, per 4,096-row chunk 64 times). `kg16_kernel` converts once per chunk
   and layer (the same lanes, sums in the same order, the same 8-lane reduction: the same f16 bits and B1, B2) into
   `Layer::kg16` ([ld_scores][128] f16, then [ld_scores][2] f32: 264 B per group). bound takes 256 B per group by
   cp.async straight into the stage (zero-filled past the slice), the copies arrive on the stage's full barrier
   (`cp.async.mbarrier.arrive.noinc`), no prefetch registers are live across the mma (124 registers, no spills,
   44.7 KB shared, 2 CTAs per SM); M1, M2 from the stage's norms by warp b % 8 (groups past the slice with the norms
-  of a zero key, as convert() gives them). The chunk's slot is the first slot with rows (prompt chunks are one slot,
-  as bound already assumed). Without `kg16` prompt() runs form 2.
+  of a zero key, as the conversion gives them). The chunk's slot is the first slot with rows (prompt chunks are one
+  slot, as bound already assumed). prompt() requires `kg16` (cudaErrorInvalidValue without it; until 2026-12-22 it
+  fell back to form 2).
 - Memory: scratch_kg16(ld_scores) = 66 B per position of max_context in the engine's prompt scratch (34.6 MB at
-  524,288, 69 MB at 1M; only allocated when the form is 3). Output: the same bits (below).
+  524,288, 69 MB at 1M; always allocated). Output: the same bits (below).
 
 Measured (Surface N1X, NIBBLER_STAGE2=kv8, other agents' GPU jobs between the runs):
 - ncu, one tile at 256K: instructions 38.4M (form 1) -> 26.6M (form 3), tensor pipe 54 % -> 74 % of the cycles, long
@@ -603,7 +613,8 @@ Measured (Surface N1X, NIBBLER_STAGE2=kv8, other agents' GPU jobs between the ru
   524,288 B 81,917 / A 83,467 / A 81,638 / B 83,649 ms (means 82.8 / 82.6 s: equal); 1,000,000 B 179,809 / A 173,331 /
   A 172,713 / B 178,410 ms (means 179.1 / 173.0 s, -3.4 %, 5,583 -> 5,780 tok/s; both A reads faster than both B).
 
-`NIBBLER_TPROMPT_AB=bound<A>` makes `tprompt`'s two graphs bound form A (`bound` alone: 0) vs the current form.
+`NIBBLER_TPROMPT_AB=bound<A>` (`tprompt`'s two graphs in bound form A vs the current form) was removed 2026-12-22
+with forms 0-2.
 
 ## Key16: decode selects from an f16 copy of the group keys (2026-12-17, option, off by default)
 
@@ -725,9 +736,9 @@ take the older gather, as before. Policy (`pick_parts`, `part_min`): decode laun
 rows (window buckets 1, 2, 4) get min(64, 96 / rows) partitions per row, for rows of more than 65,536 groups (256K
 positions); prompt tiles and wider windows none. An engine whose context cannot reach that depth (scratch rows of
 at most 65,536 groups: a context of up to 256K positions) launches nothing new; above it every such launch costs ~1 us per layer
-when no row is deep enough (the table's first two lines: ~10 us per round, under 0.1 % of a round). Test hooks: `set_pick_parts`,
-`NIBBLER_PICK_PARTS=<n>` (n partitions per row for every launch, prompt tiles too; 0 none),
-`NIBBLER_PICK_PARTS_MIN=<groups>`; `kern_qsa_tests` with `NIBBLER_AB=parts` makes tprompt's and tdecode's two graphs
+when no row is deep enough (the table's first two lines: ~10 us per round, under 0.1 % of a round). Test hooks: `set_pick_parts`
+(`kern_qsa_tests` takes it from `NIBBLER_PICK_PARTS=<n>`: n partitions per row for every launch, prompt tiles too; 0
+none), `NIBBLER_PICK_PARTS_MIN=<groups>`; `kern_qsa_tests` with `NIBBLER_AB=parts` makes tprompt's and tdecode's two graphs
 "without" and "with" (tdecode both with Key16).
 
 Measured (`kern_qsa_tests tdecode <ctx> <rows ...>`, kv8, `NIBBLER_AB=parts`, a graph of 10 layers, A B B A in one
@@ -871,7 +882,8 @@ tests 9,856 / 4,096). Covered by `kern_qsa_tests prompt` (kv8 rows) and `forward
 
 Checked, not changed: prep's loads and stores are 16 or 32 bytes per lane, contiguous. `prompt_sel` / `prompt_dense`
 store u as 8 adjacent dims per instruction and head (half a sector, the other half by the next instruction: 2
-requests per sector, against ~2 MB of cell loads per row: negligible). `bound_kernel` stores its f16 bounds as
-2-byte values, 8 groups contiguous per row (2 requests per sector; the mma loop dominates). `prompt_sel8`'s cell
+requests per sector, against ~2 MB of cell loads per row: negligible). `bound_kernel` (removed 2026-12-22) stored its
+f16 bounds as 2-byte values, 8 groups contiguous per row (2 requests per sector; the mma loop dominated);
+`bound2_kernel` stores two groups per 4-byte store. `prompt_sel8`'s cell
 pieces are whole 128-byte (K) and 64-byte (V) runs per cell; the K exponent words are loaded for both K halves (64 of
 2,112 bytes per piece). `commit` copies 16-byte pieces.

@@ -18,7 +18,9 @@ namespace fp4::engine {
 // all (measured, README; the drafter block for every slot), times one learnt factor per form (an EWMA of measured /
 // prior over the rounds of any slot count: the machine's state scales every entry alike). With many slots a row costs
 // 2-3x what it costs one slot (more experts in the union, more attention), which the one-slot table with an offset
-// does not see. set_slots(1) (the default) is the one-slot rule above, unchanged.
+// does not see. set_slots(1) (the default) is the one-slot rule above, unchanged. A round of several slots and more
+// than 32 rows (a many-row window, core.h CoreOptions::multi_wide) costs a measured multiple of the table's 32-row
+// round, under the same learnt factor.
 //
 // Wide copy rounds (core.h kMaxWide, one slot): a round of more than 32 rows costs the 32-row round (prior + its form's
 // offset) plus the extra of its bucket (64 or 128 rows: a prior, measured, plus an offset learnt from the wide rounds
@@ -30,7 +32,8 @@ public:
     static double prior(int rows, bool drafter);
     void set_slots(int n) { slots_ = n < 1 ? 1 : n; }
     int slots() const { return slots_; }
-    // T(n, R) of rounds with n >= 2 slots (R >= n rows in all; n = 1: prior(R, drafter)).
+    // T(n, R) of rounds with n >= 2 slots (R >= n rows in all; n = 1: prior(R, drafter)); R > 32: a many-row window
+    // of several slots (core.h CoreOptions::multi_wide).
     static double prior_slots(int n, int rows, bool drafter);
 
 private:

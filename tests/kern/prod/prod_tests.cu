@@ -9,6 +9,8 @@
 //   kern_prod_tests rows [nmax]   many-row (tile) products equal to the decode product, bit for bit
 //   kern_prod_tests tiles [N,N,..] [shape]   many-row speed in TFLOPS
 //   kern_prod_tests occ [N,..] [rounds] [tags]   1..32 rows: launch shapes and CTAs per SM against one CTA per SM
+//   kern_prod_tests mid [N,..] [rounds] [shape]   33..64 rows (prod_rows_mid): every form equal to prod() per 32-row
+//                                                 slice, then us per call of each form; midspeed: the times only
 #include "src/kern/prod/prod.h"
 #include "tests/kern/prod/kt.h"
 
@@ -771,8 +773,143 @@ std::vector<int> parse_list(const char* s) {
 
 }  // namespace
 
+// ---- 33..64 rows of the dense NVFP4 matrices (prod_rows_mid, lever 20e). Bits: every form's rows equal prod() per
+// 32-row slice, bit for bit, at ncap 64 with n_live 33 / 40 / 64 and inside a PDL graph launched twice (the counters
+// of the partial-sum forms return to zero), rows past n untouched. Speed: each form on its own copies of the matrix
+// (>= 512 MB of distinct weights per pass, so the weights come from DRAM as in a round), the 64-row bucket at n_live
+// = each N, the forms interleaved over `rounds` rounds, median of each round's best of 5 graph runs, us per call.
+void mid(const std::vector<int>& Ns, int rounds, const char* only, bool check) {
+    struct Sh {
+        const char* name;
+        int M, K;
+    };
+    const Sh shapes[] = {{"gdn_in", 12352, 2048}, {"q", 8192, 2048}, {"o", 2048, 4096}, {"kv", 512, 2048},
+                         {"ik", 640, 2048}};
+    const char* fname[] = {"", "tiles", "tree", "part4", "chain", "slices"};
+    const int ncap = 64;
+    uint16_t* x;
+    float *y, *yr, *part;
+    int *ctr, *nl, *sn;
+    CK(cudaMalloc(&x, static_cast<size_t>(ncap) * 4096 * 2));
+    CK(cudaMalloc(&y, static_cast<size_t>(ncap) * 12352 * 4));
+    CK(cudaMalloc(&yr, static_cast<size_t>(ncap) * 12352 * 4));
+    CK(cudaMalloc(&ctr, 4096 * 4));
+    CK(cudaMemset(ctr, 0, 4096 * 4));
+    CK(cudaMalloc(&nl, 4));
+    CK(cudaMalloc(&sn, 8));
+    {
+        std::vector<uint16_t> hx(static_cast<size_t>(ncap) * 4096);
+        kt::Rng r{77};
+        for (auto& v : hx) v = kt::f_to_f16(static_cast<float>(r.gauss()));
+        CK(cudaMemcpy(x, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+    }
+    auto set_n = [&](int n) {
+        const int h[3] = {n, std::min(32, n), std::clamp(n - 32, 0, 32)};
+        CK(cudaMemcpy(nl, h, 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(sn, h + 1, 8, cudaMemcpyHostToDevice));
+        CK(cudaDeviceSynchronize());
+    };
+    for (const Sh& sh : shapes) {
+        if (only && *only && !std::strstr(sh.name, only)) continue;
+        Mat m = synth(WFmt::nvfp4, sh.M, sh.K, 91);
+        const Pool p = make_pool(m);
+        const int chains = prod_chains(m.fmt, m.M, m.K);
+        ProdMatrix pm{m.fmt, m.M, m.K, chains, p.w, p.s, m.scale2};
+        CK(cudaMalloc(&part, std::max<size_t>(16, prod_rows_mid_part_bytes(pm, ncap, 4))));
+        std::vector<int> forms;
+        for (int f = 1; f <= 5; ++f) {
+            if (f == 2 && chains != 2 && chains != 4) continue;
+            if (f == 3 && chains != 8) continue;
+            forms.push_back(f);
+        }
+        if (check) {
+            int bad = 0, cases = 0, untouched_bad = 0;
+            for (int n : {33, 40, 64}) {
+                set_n(n);
+                for (int r0 = 0; r0 < n; r0 += 32)
+                    CK(prod(pm, XFmt::x16, x + static_cast<size_t>(r0) * m.K, m.K, yr + static_cast<size_t>(r0) * m.M, m.M,
+                            std::min(32, n - r0), nullptr, nullptr));
+                for (int f : forms) {
+                    CK(cudaMemset(y, 0xFF, static_cast<size_t>(ncap) * m.M * 4));
+                    cudaGraph_t gr;
+                    cudaGraphExec_t ge;
+                    cudaStream_t s;
+                    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+                    CK(cudaDeviceSynchronize());
+                    CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
+                    CK(prod_rows_mid(pm, x, m.K, y, m.M, ncap, nl, sn, part, ctr, s, true, f));
+                    CK(prod_rows_mid(pm, x, m.K, y, m.M, ncap, nl, sn, part, ctr, s, true, f));
+                    CK(cudaStreamEndCapture(s, &gr));
+                    CK(cudaGraphInstantiate(&ge, gr, 0));
+                    CK(cudaGraphLaunch(ge, s));
+                    CK(cudaGraphLaunch(ge, s));
+                    CK(cudaStreamSynchronize(s));
+                    std::vector<uint32_t> a(static_cast<size_t>(ncap) * m.M), b(static_cast<size_t>(n) * m.M);
+                    CK(cudaMemcpy(a.data(), y, a.size() * 4, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(b.data(), yr, b.size() * 4, cudaMemcpyDeviceToHost));
+                    bad += std::memcmp(a.data(), b.data(), b.size() * 4) != 0;
+                    for (size_t i = b.size(); i < a.size(); ++i) untouched_bad += a[i] != 0xFFFFFFFFu;
+                    ++cases;
+                    CK(cudaGraphExecDestroy(ge));
+                    CK(cudaGraphDestroy(gr));
+                    CK(cudaStreamDestroy(s));
+                }
+            }
+            std::vector<int> hc(4096);
+            CK(cudaMemcpy(hc.data(), ctr, 4096 * 4, cudaMemcpyDeviceToHost));
+            int nz = 0;
+            for (int v : hc) nz += v != 0;
+            const bool ok = bad == 0 && untouched_bad == 0 && nz == 0;
+            if (!ok) ++g_fail;
+            std::printf("%s mid %-7s %5dx%-5d C%d: every form == prod() per 32-row slice in %d of %d (form, n_live 33/40/64) "
+                        "cases, PDL graph of 2 launched twice; rows past n untouched: %s; counters back to 0: %s\n",
+                        ok ? "ok  " : "FAIL", sh.name, m.M, m.K, chains, cases - bad, cases, untouched_bad ? "NO" : "yes",
+                        nz ? "no" : "yes");
+            std::fflush(stdout);
+        }
+        for (int n : Ns) {
+            set_n(n);
+            std::vector<std::vector<double>> t(forms.size());
+            for (int r = 0; r < rounds; ++r)
+                for (size_t c = 0; c < forms.size(); ++c) {
+                    const kt::Timing tm = kt::time_graph([&](cudaStream_t s) {
+                        for (int i = 0; i < p.P; ++i) {
+                            pm.w = p.w + p.wb * i;
+                            pm.s = p.s + p.sb * i;
+                            CK(prod_rows_mid(pm, x, m.K, y, m.M, ncap, nl, sn, part, ctr, s, true, forms[c]));
+                        }
+                    }, 5);
+                    t[c].push_back(1000.0 * tm.best_ms / p.P);
+                }
+            std::printf("MID %-7s %5dx%-5d C%d n=%-2d (bucket 64), floor %5.1f us:", sh.name, m.M, m.K, chains, n,
+                        static_cast<double>(p.wb + p.sb) / 272e9 * 1e6);
+            for (size_t c = 0; c < forms.size(); ++c) {
+                std::sort(t[c].begin(), t[c].end());
+                std::printf("  %s %.1f", fname[forms[c]], t[c][t[c].size() / 2]);
+            }
+            std::printf("\n");
+            std::fflush(stdout);
+        }
+        CK(cudaFree(part));
+        CK(cudaFree(p.w));
+        CK(cudaFree(p.s));
+    }
+    CK(cudaFree(x));
+    CK(cudaFree(y));
+    CK(cudaFree(yr));
+    CK(cudaFree(ctr));
+    CK(cudaFree(nl));
+    CK(cudaFree(sn));
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "all";
+    if (mode == "mid" || mode == "midspeed") {   // mid|midspeed [N,N,..] [rounds] [shape name part]
+        mid(argc > 2 ? parse_list(argv[2]) : std::vector<int>{40, 48, 56, 64}, argc > 3 ? std::atoi(argv[3]) : 3,
+            argc > 4 ? argv[4] : nullptr, mode == "mid");
+        std::printf("%s\n", g_fail ? "FAILED" : "all checks ok");
+        return g_fail;
+    }
     if (mode == "sweep" && argc >= 6) {
         if (argc >= 7 && std::string(argv[6]) == "x16") g_xf = XFmt::x16;
         sweep(std::string(argv[2]) == "nvfp4" ? WFmt::nvfp4 : WFmt::bf16, std::atoi(argv[3]), std::atoi(argv[4]),

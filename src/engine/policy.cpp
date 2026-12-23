@@ -81,18 +81,58 @@ double slot_row(const SlotRow& s, int rows, bool drafter) {
     }
     return drafter ? v : v - s.drafter;
 }
+
+// T(n, R) of a many-row window of several slots (R > 32 rows: the 64- or 128-row graph, README "Many-row windows of
+// several slots"), as a multiple of the 32-row round of the same slot count, both measured in one session: `batch_probe
+// serve rounds 5` (2026-12-23, branch pr-l20; one slot per task, the NVIDIA checkpoint, the server's forms with kv8 and
+// Key16; median of 5, 16 and 32 slots the mean of two runs; ms with the drafter block for every slot, two draft_round
+// calls above 16; 12 and 24 slots at 32 rows extrapolated by their last slope, 2 slots at 128 rows taken from 4). The
+// narrow table above is older (this session's rounds took 0.54-0.74 of its times) and keeps its shape: this
+// session's times in place of it made 4 and 8 at once take fewer rows and lose 10-14 % (one run each). Between the points
+// linear in R, before the first point and beyond the last the nearest segment's slope (the step from the 32-row graph
+// lies in that line: 4 slots 30.9 ms at 32 rows, 47.3 at 48); between slot counts linear in n.
+struct ManyRow {
+    int n;
+    double at32;   // ms of the 32-row round (narrow graph, at most 16 drafted)
+    Point at[4];
+    int count;
+    double drafter;
+};
+constexpr ManyRow kMany[] = {
+    {2, 31.7, {{64, 50.9}, {128, 65.3}}, 2, 1.6},
+    {4, 30.9, {{48, 47.3}, {64, 49.4}, {128, 65.3}}, 3, 1.2},
+    {8, 37.7, {{48, 50.7}, {64, 55.7}, {96, 63.0}, {128, 70.2}}, 4, 3.8},
+    {12, 38.3, {{36, 47.4}, {48, 53.7}, {72, 58.5}, {96, 66.0}}, 4, 3.4},
+    {16, 39.6, {{48, 49.9}, {64, 57.3}, {96, 64.6}, {128, 71.8}}, 4, 4.7},
+    {24, 44.4, {{48, 60.6}, {72, 69.3}, {96, 74.6}}, 3, 7.6},
+    {32, 46.5, {{64, 69.3}, {96, 77.5}, {128, 83.9}}, 3, 8.7},
+};
+// the many-row round over the 32-row round with the drafter block
+double many_ratio(const ManyRow& s, int rows, bool drafter) {
+    const Point* p = s.at;
+    int i = 1;
+    while (i < s.count - 1 && rows > p[i].rows) ++i;
+    const double v = p[i - 1].ms + (rows - p[i - 1].rows) * (p[i].ms - p[i - 1].ms) / (p[i].rows - p[i - 1].rows);
+    return (drafter ? v : v - s.drafter) / s.at32;
+}
+template <class Row, size_t K>
+double by_slots(const Row (&t)[K], int n, int rows, bool drafter, double (*row)(const Row&, int, bool)) {
+    constexpr int k = static_cast<int>(K);
+    if (n <= t[0].n) return row(t[0], rows, drafter);
+    if (n >= t[k - 1].n) return row(t[k - 1], rows, drafter);
+    int i = 0;
+    while (t[i + 1].n < n) ++i;
+    const Row &a = t[i], &b = t[i + 1];
+    if (n == a.n) return row(a, rows, drafter);
+    const double f = static_cast<double>(n - a.n) / (b.n - a.n);
+    return row(a, rows, drafter) + f * (row(b, rows, drafter) - row(a, rows, drafter));
+}
 }  // namespace
 
 double RoundCost::prior_slots(int n, int rows, bool drafter) {
     if (n <= 1) return prior(rows, drafter);
-    constexpr int k = static_cast<int>(sizeof kSlots / sizeof kSlots[0]);
-    if (n >= kSlots[k - 1].n) return slot_row(kSlots[k - 1], rows, drafter);
-    int i = 0;
-    while (kSlots[i + 1].n < n) ++i;
-    const SlotRow &a = kSlots[i], &b = kSlots[i + 1];
-    if (n == a.n) return slot_row(a, rows, drafter);
-    const double f = static_cast<double>(n - a.n) / (b.n - a.n);
-    return slot_row(a, rows, drafter) + f * (slot_row(b, rows, drafter) - slot_row(a, rows, drafter));
+    if (rows > 32) return by_slots(kSlots, n, 32, true, slot_row) * by_slots(kMany, n, rows, drafter, many_ratio);
+    return by_slots(kSlots, n, rows, drafter, slot_row);
 }
 
 // One slot: a form not seen yet takes the other form's learnt offset. The drafter block's own cost is in the prior,

@@ -14,6 +14,7 @@
 
 #include "src/chat/call_names.h"
 #include "src/chat/chat.h"
+#include "src/grammar/constraint.h"
 #include "src/gpu/result.h"
 
 namespace fp4 {
@@ -121,6 +122,32 @@ struct RequestSpec {
     // none. Immutable; the engine keeps the pointer until the request is done.
     std::shared_ptr<const chat::CallNames> call_names;
     bool call_names_now = false;
+    // Structured output (src/grammar/README.md, docs/LEVERS.md 45): rows the grammar covers are masked to the ids its
+    // State allows. start: now (the grammar begins right after the prompt), after_think (where the answer begins: once
+    // the thinking's end and think.after have been written, by the model or by ThinkControl), on_trigger (right after
+    // the model writes `trigger`, which itself is written freely; when the State is done() the request writes freely
+    // again until the next trigger: a strict tool's call, trigger <tool_call>, the grammar ending with </tool_call>).
+    // Null program: none. Immutable; the engine keeps the pointer until the request is done.
+    struct GrammarSpec {
+        enum class Start : uint8_t { now, after_think, on_trigger };
+        std::shared_ptr<const grammar::Program> program;
+        Start start = Start::now;
+        int32_t trigger = -1;
+    };
+    GrammarSpec grammar;
+    // One call wanted (parallel_tool_calls false, or a named tool_choice; src/server/README.md "Tool calls"): outside
+    // the thinking the engine ends the request at the model's first </tool_call> (FinishReason::stop; the id is
+    // delivered, like an end token, and not fed), so the conversation cache holds the reply as the next turn's
+    // template writes it and that turn continues in place instead of resuming from a snapshot. Inside the thinking
+    // </tool_call> is text; an engine that does not follow the thinking (no ThinkControl) applies it only to requests
+    // whose prompt does not end inside an open <think>. False: no such stop.
+    bool one_call = false;
+    // Someone watches the tokens arrive (lever 22, src/server/README.md "Watched requests"): the server's rule is a
+    // stream without tools (a chat), or service_tier "priority"; agents (tools offered), answers that come whole
+    // (no stream) and service_tier "flex" are not. While a watched request writes, other requests' prompt reads
+    // never hold its rounds back for longer than one chunk part (Settings::agent_slice_ms acts only while no writer
+    // is watched). Scheduling only: the tokens are the same either way.
+    bool watched = true;
 };
 
 enum class FinishReason : uint8_t {
@@ -296,11 +323,10 @@ struct StatusSnapshot {
 struct Settings {
     std::string model_dir;          // the checkpoint folder
     std::string drafter_dir;        // the DFlash 2 drafter folder
-    std::string w4_file;            // the dense_w4 side file (NIBBLER_W4_FILE overrides it); empty: the engine's default
+    std::string w4_file;            // the dense_w4 side file; empty: the engine's default
     bool w4 = true;                 // false: dense_w4 off on purpose (--no-w4, settings.json "w4": false;
                                     // CoreOptions::w4_off): the side file is not opened or hashed, no warning; the
-                                    // dense matrices stay K8 / BF16 as without the file. Wins over w4_file and
-                                    // NIBBLER_W4_FILE
+                                    // dense matrices stay K8 / BF16 as without the file. Wins over w4_file
     int32_t max_context = 524288;
     int32_t slots = 8;
     double kv_gib = 0;              // the KV pool (the conversation cache) in GiB; 0: auto, from the free GPU share
@@ -310,42 +336,30 @@ struct Settings {
                                     // faster and 1.86x the context fits, writing speed about the same (2026-12-16); the
                                     // server's default since 2026-12-20 (docs/LEVERS.md 40): 1 on, 0 off (16-bit), -1: on
                                     // unless NIBBLER_KV8 is set, which then decides (serve_stage2)
-    // The four prompt options below, Key16, wide copy rounds and snap_stride are the server's defaults since
-    // 2026-12-20 (docs/LEVERS.md 39, 41, 42): -1 means on (128 rows, 8,192 tokens) unless the option's environment
-    // variable is set, which then decides as the core reads it; 0 turns them off, 1 (or a number) on.
-    int32_t prompt_r16 = -1;        // long prompts' chunks keep the hyper-connection streams in BF16 (CoreOptions::
-                                    // prompt_r16, gate-passed): reads long prompts faster, changes the numbers
-                                    // slightly; 1 on, 0 off, -1: on unless NIBBLER_PROMPT_R16 is set
-    int32_t prompt_hc2 = -1;        // with prompt_r16: the faster hyper-connection kernels in long prompts' chunks
-                                    // (CoreOptions::prompt_hc2, gate-passed); 1 on, 0 off, -1: on unless
-                                    // NIBBLER_PROMPT_HC2 is set
-    int32_t prompt_a16 = -1;        // long prompts' attention with q and P at 16 bits (CoreOptions::prompt_a16, gate-
-                                    // passed; it acts only with kv8): the 8-bit prompt chunks only; 1 on, 0 off, -1:
-                                    // on unless NIBBLER_PROMPT_A16 is set
-    int32_t prompt_gdnc = -1;       // prompt chunks run the GDN scan in chunked form on tensor cores (CoreOptions::
-                                    // prompt_gdnc, gate-passed 2026-12-16): the 8-bit prompt chunks only (reads of
-                                    // prompt_k8_min tokens and more); 1 on, 0 off, -1: on unless NIBBLER_PROMPT_GDNC
-                                    // is set
-    int32_t prompt_k4x2 = -1;       // the 8-bit prompt chunks run the routed experts with two 4-bit terms per
-                                    // activation (CoreOptions::prompt_k4x2): reads long prompts faster, closer to
-                                    // 16-bit than 8-bit inputs; 1 on, 0 off, -1: the engine's default (on unless
-                                    // NIBBLER_PROMPT_K4X2=0)
+    // The 8-bit prompt path's gated forms (CoreOptions::prompt_r16, prompt_hc2, prompt_gdnc, prompt_k4x2 and, with
+    // kv8, prompt_a16) are on in the server (docs/LEVERS.md 39; engine.cpp core_options) unless a NIBBLER_PROMPT_*
+    // variable is set, which then decides that form (tests, the quality gate). Key16, wide copy rounds and snap_stride
+    // are the server's defaults since 2026-12-20 (docs/LEVERS.md 41, 42): -1 means on (128 rows, 8,192 tokens), 0 off.
     int32_t copy_wide = -1;         // wide copy rounds (CoreOptions::wide): after a confirmed copy from the prompt a
                                     // one-slot round may verify up to this many rows (0 off, 64, 128): with 128
                                     // rewrites and edits +8-61 %, other writing unchanged; greedy the same tokens,
-                                    // sampled the same distribution (2026-12-17); -1: NIBBLER_COPY_WIDE, else 128
-    double prompt_slice_ms = -1;    // prompt work between two decode rounds while other slots write (BatchConfig::
+                                    // sampled the same distribution (2026-12-17); -1: 128 (0 with tables_gpu)
+    double prompt_slice_ms = 0;     // prompt work between two decode rounds while other slots write (BatchConfig::
                                     // prompt_slice_ms, 2026-12-20): the reading slot goes on with further chunk parts
                                     // until this many ms have passed; 0: one chunk part (4 layers) per decode round,
                                     // the default. Larger: long prompts queued behind writers get their first token
-                                    // sooner, the writers write less meanwhile. -1: NIBBLER_PROMPT_SLICE_MS, else 0
-    int32_t snap_stride = -1;       // snapshots along long reads (BatchConfig::snap_stride, 2026-12-17): a snapshot
+                                    // sooner, the writers write less meanwhile
+    double agent_slice_ms = -1;     // the automatic slice (BatchConfig::agent_slice_ms, lever 22): the same, but only
+                                    // while no writing request is watched (RequestSpec::watched), so chats never
+                                    // stutter beside a read and agents get their first token sooner; 0 off, -1: the
+                                    // server's default (off; 600 recommended for coding agents)
+    int32_t snap_stride = -1;      // snapshots along long reads (BatchConfig::snap_stride, 2026-12-17): a snapshot
                                     // every this many tokens of a read and where a prompt leaves the cached prefix, so
                                     // a new question about the same long document resumes near its end (0 off);
                                     // -1: NIBBLER_SNAP_STRIDE, else 8,192
-    double host_cache_gib = -1;     // the conversation cache's host tier (CoreOptions::host_cache_gib): GiB of pinned
+    double host_cache_gib = 0;      // the conversation cache's host tier (CoreOptions::host_cache_gib): GiB of pinned
                                     // Windows RAM for conversations evicted from the GPU pool, copied back instead of
-                                    // read again, same tokens (2026-12-17); 0 off; -1: NIBBLER_HOST_CACHE_GIB, else off
+                                    // read again, same tokens (2026-12-17); 0 off, the default
     int32_t qsa_key16 = -1;         // Key16 (CoreOptions::qsa_key16): an f16 copy of the attention index keys (660 B
                                     // per token inside the KV pool) from which decode selects the same keys with fewer
                                     // bytes: faster writing at long context, same tokens (2026-12-17); 1 on, 0 off,
@@ -359,25 +373,20 @@ struct Settings {
                                     // kSnapAuto*), or NIBBLER_SNAPSHOTS when set. The option wins over the variable
     bool tables_gpu = false;        // the gather tables (embedding, n-gram table, drafter codebooks, ~20.3 GiB) in the
                                     // GPU share instead of pinned Windows RAM (CoreOptions::tables_gpu): experimental, for 64 GB
-                                    // machines, whose GPU maps too little of Windows' RAM; same tokens. false: the
-                                    // engine's default (off unless NIBBLER_TABLES_GPU=1)
+                                    // machines, whose GPU maps too little of Windows' RAM; same tokens; off by default
     bool ngram_ssd = false;         // the PLE n-gram table stays on the SSD (engine::CoreOptions::ngram_ssd)
     int32_t ngram_cache_mib = 1024; // its page cache
     int32_t gdn16 = -1;             // 16-bit GDN state (engine::CoreOptions::gdn16; Ultra mode, lossy): 1 bf16, 2 f16,
                                     // 0 off, -1: NIBBLER_GDN16, else off
-    // The kernel forms of 2026-12-21 (docs/LEVERS.md 23, 26, 28, 31, 32): on by default and bit-identical to the forms
-    // before them; these turn them off on a machine where one misbehaves (the option wins over the variable)
-    int32_t k8_tma = -1;            // the K8 prompt tiles on TMA (CoreOptions::k8_tma): 1 on, 0 off, -1: on unless
-                                    // NIBBLER_K8_TMA=0
+    // The kernel forms of 2026-12-21 (docs/LEVERS.md 23, 26, 32): on by default and bit-identical to the forms
+    // before them; these turn them off on a machine where one misbehaves (the option wins over a variable)
+    int32_t k8_tma = -1;            // the K8 prompt tiles on TMA (CoreOptions::k8_tma): 1 on, 0 off, -1: on
     int32_t prompt_qfuse = -1;      // the GDN scan / attention write the int8 rows themselves (CoreOptions::
                                     // prompt_qfuse): 1 on, 0 off, -1: on unless NIBBLER_QFUSE=0
-    int32_t hc2_level = -1;         // with prompt_hc2: its kernels' level (2: before lever 28, 3: now); -1: the
-                                    // engine's (3, or NIBBLER_PROMPT_HC2=<level>)
-    int32_t sel8 = -1;              // prompt_sel8's form (CoreOptions::sel8): 0 v3, 1 v1; -1: NIBBLER_SEL8, else v3
     int32_t pick_parts = -1;        // pick's partitioned pass in deep decode windows (CoreOptions::pick_parts): 1 on,
-                                    // 0 off, -1: NIBBLER_PICK_PARTS, else on
+                                    // 0 off, -1: on
     int32_t expert_sc5 = -1;        // the routed experts' block scales as 5-bit codes (CoreOptions::expert_sc5, docs/
-                                    // LEVERS.md 66; the same bits): 1 on, 0 off, -1: on unless NIBBLER_SC5=0
+                                    // LEVERS.md 66; the same bits): 1 on, 0 off, -1: on
     // Ultra mode (src/engine/README.md "Ultra mode", docs/LEVERS.md U1, U10): lossy speed levers behind one master
     // switch, off by default (it also turns on gdn16 above). The tuning below acts only with ultra on (-1: Ultra's defaults, 0: that lever off).
     bool ultra = false;             // --ultra / settings.json "ultra"
@@ -385,8 +394,6 @@ struct Settings {
     double ultra_accept_alpha = -1; // ... and the probability ratio to the best, default 0.1
     int32_t ultra_accept_sampled_k = -1;    // lossy acceptance of sampled requests (CoreOptions::ultra_accept_sampled_k,
     double ultra_accept_sampled_alpha = -1; // U2): top k and probability ratio, default 3, 0.1
-    // Block verification of sampled drafts (CoreOptions::block_verify, docs/LEVERS.md 67): exact, default off
-    bool block_verify = false;      // --block-verify / settings.json "blockVerify"
     // The cross-request copy corpus (engine::BatchConfig::copy_corpus_mib, docs/LEVERS.md 12): MiB of a ring of what
     // earlier requests read new and wrote, as lookup drafts for later ones (the same tokens; a timing side channel
     // between users, so off by default; requests with a cache_salt stay out); 0 off

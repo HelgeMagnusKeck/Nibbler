@@ -23,7 +23,8 @@ The page follows the seven sections of the Nibbler App's benchmark (its *Benchma
   and four prompts of 1K to 15K tokens sent at once.
 - **Agent turns:** a coding agent's session with tools, five requests in a row in one conversation: the task (with
   an 11.5K-token system prompt and tool list), a file read, the edit made, a build error, the tests pass.
-- **Several requests at once:** the C# new-code request sent 1, 2, 4 and 8 times at the same moment.
+- **Several requests at once:** the C# new-code request sent 1, 2, 4 and 8 times at the same moment (16 and 32 times
+  too on a server with 32 slots).
 
 Every request is sampled at the server's default temperature (1.0), with seed 42; requests sent at the same moment
 have seeds of their own (42, 43, 44, ...), so they write different replies, as an agent's helpers do. The prompt cache
@@ -42,10 +43,34 @@ Server 0.4.12, installed from its release package, 1M context, 8 slots, in one s
 - **Ultra:** `--ultra --block-verify`, everything on. Ultra mode keeps a drafted token the exact test refused when it
   is among the model's 3 most likely with at least a tenth of the best one's probability, for greedy and sampled
   requests, and keeps the linear attention state in 16 bits; the text changes a little. Block verification (exact)
-  checks a sampled draft as a block instead of token by token.
+  checks a sampled draft as a block instead of token by token; since 2026-12-22 it is always on and the option is
+  gone, so `--ultra` alone runs what was measured here.
 - **Runs:** two of each. The default runs by `tools/appbench.py`; the Ultra runs once by `tools/appbench.py` and once
   against the Nibbler App 0.3.10's own server (64K context, 8 slots, so its reads stop at 64K). Each chart shows each
   test's higher figure of its two runs; each mean is one run's own, the better run's.
+
+## Nibbler 0.4.13: the release package
+
+Server 0.4.13, installed from its release package, the server defaults, by `tools/appbench.py`, one run, in another
+session than 0.4.12's: 1M context and 8 slots for every test, then once more with 32 slots for the requests at once.
+Every speed change of 0.4.13 is exact: 0.4.12 and 0.4.13 give the same greedy replies, bit for bit. The charts below
+keep 0.4.12's runs; where 0.4.13 set a best figure (the C++ rewrite 1,379, the JavaScript new code 258, prose 186),
+the comparison with Basalt and llama.cpp uses it.
+
+| Tokens per second | 0.4.12 | 0.4.13 |
+|---|---:|---:|
+| Writing, mean of the 15 tests | 436 | 433 |
+| Rewriting a file | 577-1,358 | 591-1,379 |
+| Prose, mean of the 6 tests | 185 | 186 |
+| Edits of files shown with `cat -n` line numbers | 538 | 631 |
+| Reading a prompt, mean of 4K to 1M tokens | 8,395 | 8,173 |
+| 1 / 2 / 4 / 8 requests at once, 8 slots | 267 / 343 / 485 / 641 | 256 / 359 / 484 / 630 |
+| 1 / 2 / 4 / 8 / 16 / 32 requests at once, 32 slots | | 222 / 351 / 438 / 612 / 787 / 1,037 |
+| First token of a short prompt | 74 ms | 76 ms |
+
+With 16 to 32 requests at once, 0.4.13 verifies the requests' drafts together in rounds of up to 128 rows (before,
+each request verified its own 32 rows); with 32 slots each request has less memory for its own buffers, so 1 to 8 at
+once write a little less than with 8 slots. The reads are 2.6 % below 0.4.12's, within what a session changes.
 
 ## Writing code
 
@@ -222,6 +247,8 @@ The same request sent N times at once, all tokens together     (█ = 10 tok/s; 
 
 - **All requests together:** default 267 / 343 / 484 / 636 with 1 / 2 / 4 / 8, Ultra 263 / 384 / 539 / 697 (+12 % /
   +11 % / +10 % at 2 / 4 / 8). Each of 8 writes 86 tok/s by default and 95 with Ultra; one request alone about 270.
+- **16 and 32 at once** (0.4.13, a server with 32 slots, the defaults): 787 and 1,037 tok/s in total, each request
+  49 and 32 tok/s; 1 / 2 / 4 / 8 at once 222 / 351 / 438 / 612 on that server.
 - **Earlier figures with one seed for all:** until the App 0.3.10 every request sent at the same moment carried seed
   42. Identical requests then wrote identical replies in lockstep, which made 2 and 4 at once look faster: 0.4.11
   measured 253 / 458 / 501 / 620 that way. The comparison below keeps those runs, since Basalt and llama.cpp were
@@ -231,7 +258,7 @@ The same request sent N times at once, all tokens together     (█ = 10 tok/s; 
 
 "Nibbler RTX Spark" is Nibbler on the Surface Laptop Ultra under Windows, the machine of every number here, with the
 server defaults (no Ultra mode); each figure is the higher of the runs of 0.4.11 (the release package by
-`tools/appbench.py`, and one by the Nibbler App 0.3.8) and 0.4.12 above. "Nibbler DGX Spark" is the Linux version on a DGX Spark design, an ASUS Ascent GX10 (GB10, 128 GB): server 0.4.8 built with `build.sh`, DGX OS 7.6.0, driver 580.178.04 / CUDA 13.0, NVIDIA's checkpoint, server defaults with 1M context and 8 slots, the same `tools/appbench.py` tests, one run of each, from three sessions (more machines welcome: [test page](docs/linux-spark-tests.md)); the DGX Spark ran 0.4.8's defaults, without the speed options.
+`tools/appbench.py`, and one by the Nibbler App 0.3.8), 0.4.12 above and the 0.4.13 release package (below). "Nibbler DGX Spark" is the Linux version on a DGX Spark design, an ASUS Ascent GX10 (GB10, 128 GB): server 0.4.8 built with `build.sh`, DGX OS 7.6.0, driver 580.178.04 / CUDA 13.0, NVIDIA's checkpoint, server defaults with 1M context and 8 slots, the same `tools/appbench.py` tests, one run of each, from three sessions (more machines welcome: [test page](docs/linux-spark-tests.md)); the DGX Spark ran 0.4.8's defaults, without the speed options.
 
 Basalt and llama.cpp ran the app's tests sent by a script ([`tools/appbench.py`](tools/appbench.py): the same prompts, request body and figures as
 the app), one test after another, each engine alone on the GPU.
@@ -254,13 +281,13 @@ Writing, mean of the 15 tests             (█ = 10 tok/s)
 Write new code                            (█ = 10 tok/s, ▒ = spread over C++ / C# / JS)
   llama.cpp          ██████ 57 / 58 / 58
   Basalt             ███████████████▒▒ 149 / 151 / 166
-  Nibbler RTX Spark  ████████████████████████▒▒▒ 238 / 268 / 254
+  Nibbler RTX Spark  ████████████████████████▒▒▒ 238 / 268 / 258
   Nibbler DGX Spark  ████████████████████▒▒▒ 198 / 228 / 215
 
 Rewrite a whole file                      (█ = 20 tok/s, ▒ = spread over C++ / C# / JS)
   llama.cpp          ████ 81 / 74 / 77
   Basalt             ███████████████▒▒▒ 358 / 291 / 304
-  Nibbler RTX Spark  ██████████████████████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 1,358 / 596 / 739
+  Nibbler RTX Spark  ██████████████████████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 1,379 / 596 / 739
   Nibbler DGX Spark  ██████████████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 754 / 440 / 494
 
 Edit a file as an agent does              (█ = 10 tok/s, ▒ = spread over C++ / C# / JS)
@@ -288,13 +315,14 @@ All tokens over their writing time: Nibbler 286, Basalt 152, llama.cpp 57. With 
 
 Writing text that is not code: Basalt and llama.cpp with [`tools/prosebench.py`](tools/prosebench.py) (the same tests
 and request body), in one session, two runs each, the mean of their two. Nibbler's number for each test is its best
-single run, of 0.4.2's two, 0.4.11's three and 0.4.12's two; its mean of the 6 is the best run's own (184.5, 0.4.12).
+single run, of 0.4.2's two, 0.4.11's three, 0.4.12's two and 0.4.13's one; its mean of the 6 is the best run's own
+(185.7, 0.4.13).
 
 ```
 Prose, mean of the 6 tests                (█ = 5 tok/s)
   llama.cpp          ██████████ 48
   Basalt             █████████████████████ 103
-  Nibbler RTX Spark  █████████████████████████████████████ 185
+  Nibbler RTX Spark  █████████████████████████████████████ 186
   Nibbler DGX Spark  ██████████████████████████████ 152
 
 Prose, each test                          (█ = 5 tok/s)
@@ -306,17 +334,17 @@ Prose, each test                          (█ = 5 tok/s)
   Essay, ~800 words
     llama.cpp          █████████ 43
     Basalt             █████████████████ 86
-    Nibbler RTX Spark  ██████████████████████████████ 148
+    Nibbler RTX Spark  ██████████████████████████████ 150
     Nibbler DGX Spark  ███████████████████████ 117
   Explain a fridge to a 14-year-old
     llama.cpp          ████████ 42
     Basalt             ██████████████████ 91
-    Nibbler RTX Spark  ███████████████████████████████ 157
+    Nibbler RTX Spark  ████████████████████████████████ 158
     Nibbler DGX Spark  ███████████████████████████ 133
   Letter to a landlord
     llama.cpp          ██████████ 48
     Basalt             ██████████████████ 91
-    Nibbler RTX Spark  ██████████████████████████████████ 169
+    Nibbler RTX Spark  ██████████████████████████████████ 171
     Nibbler DGX Spark  ███████████████████████████ 135
   Rewrite a passage in the present tense
     llama.cpp          ███████████████ 76
@@ -427,15 +455,16 @@ with Ultra mode.
 
 ## In short
 
-- **Writing:** Nibbler is faster than both in every test, 1.5 to 3.8 times as fast as Basalt and 3.8 to 17 times as
+- **Writing:** Nibbler is faster than both in every test, 1.5 to 3.9 times as fast as Basalt and 3.8 to 17 times as
   fast as llama.cpp. Ultra mode adds 4 % on average, up to 20 % on new code and 18 % on think-then-code.
-- **Prose:** Nibbler 185 tok/s on average over the 6 tests (199 with Ultra), Basalt 103, llama.cpp 48: 1.7 to 1.9
+- **Prose:** Nibbler 186 tok/s on average over the 6 tests (199 with Ultra), Basalt 103, llama.cpp 48: 1.7 to 1.9
   times Basalt's speed and 3.4 to 4.6 times llama.cpp's in every test.
 - **Prefill:** Nibbler reads faster than Basalt at all ten lengths: by 8 to 17 % at 4K, 8K and 64K, by 21 to 27 % at
   16K, 32K and from 128K to 256K, by 34 % at 512K and by 53 % at 1M (6,214 against 4,051 tokens a second). They were
   measured in different sessions, and a few percent is what a session changes. Both read about three times as fast
   as llama.cpp or more; llama.cpp cannot hold a 1M-token prompt here.
 - **Requests at once:** Nibbler writes the most at every count, 620 tok/s with 8 against Basalt's 481 and llama.cpp's
-  134 (one seed for all); with a seed for each request 636, and 697 with Ultra mode.
+  134 (one seed for all); with a seed for each request 636, and 697 with Ultra mode. With 32 slots, 1,037 tok/s with
+  32 requests at once (0.4.13).
 - **First token and agents:** 74 ms for a short prompt, 76 ms for the next turn of a cached conversation, about
   200 ms for each later step of an agent's session.

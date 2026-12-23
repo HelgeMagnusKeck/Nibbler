@@ -24,6 +24,7 @@ struct DialectError {
 struct ResponsesTool {
     std::string flat, ns, name;
     bool custom = false;   // a custom (free-form text) tool: its one parameter "input" is the call's input
+    std::string param;     // where it sits in the request: "tools[2]", "tools[2].tools[0]" (errors name its fields)
 };
 
 struct ResponsesInfo {

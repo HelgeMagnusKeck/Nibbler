@@ -26,6 +26,15 @@ inline constexpr int kHead2CodeMax = 32639;  // |256 h + l| <= this, so h fits [
 // masks[j * kHead2MaskLd]: the count in word 0, then up to kHead2MaxCand ids. The forced tool call's name constraint.
 inline constexpr int kHead2Masked = 2;
 inline constexpr int kHead2MaskLd = kHead2MaxCand + 4;
+// A bitmask row (README "Bitmask rows"; structured output, src/grammar, when more ids are allowed than a list holds):
+// full_rows[j] == kHead2Bits or kHead2BitsFull and `bits` given; bit (v & 31) of bits[j * kHead2BitsLd + (v >> 5)] set =
+// id v allowed. Its results are those of the distribution restricted to the allowed ids. kHead2Bits: screened within
+// the mask (exact head: every allowed id whose upper bound reaches the K-th best lower bound among the allowed ids;
+// approximate head: the C best screened allowed ids), rescored exactly; more than kHead2MaxCand candidates run the full
+// pass with every other id at -inf. kHead2BitsFull: the full pass with every other id at -inf (exact lse and
+// log-probabilities over the allowed ids: rows that want logprobs).
+inline constexpr int kHead2Bits = 3, kHead2BitsFull = 4;
+inline constexpr int kHead2BitsLd = (kHeadVocab + 31) / 32;   // 7,760 words
 
 // The converted head: planes (the former BF16 buffer) and the per-id table {s_v, e2_v} (f32 pairs): s_v the row
 // scale (amax / 32639), e2_v = sqrt(sum_i l_i^2) rounded up (the Cauchy-Schwarz bound of the low plane).
@@ -81,19 +90,30 @@ size_t head2_scratch_bytes();
 // pass, 2 of head_select_rows); the full pass and its selection exit at once when no row needs them.
 // screened (approximate head only, m.approx > 0): out.logits already holds the screen's y of these rows, written by
 // head2_screen_rows; the screen product is skipped, every result has the same bits.
+// pmax (with screened only): these rows' maxima per 128 ids, written by head2_screen_rows (its pmax, + the slice's
+// first row x kHead2Pieces): the chunk maxima come from them instead of a pass over y (lever 20h); the same bits.
 // masks: optional device int[ncap][kHead2MaskLd], read only for the masked rows (prep copies the list). Rows that are
 // not masked keep every bit they have without it.
+// bits: optional device (or mapped) uint32[ncap][kHead2BitsLd], read only for the bitmask rows (prep copies a row's
+// words into the scratch). A bitmask row's lse and top_logprob are NaN when screened (as a screened row's), exact over
+// the allowed ids when it ran the full pass. Rows that are not bitmask rows keep every bit they have without it.
 cudaError_t head2(const Head2& m, XFmt xf, const void* h, int ldh, int ncap, const int* n_live, int k,
                   const int* k_row, const int* full_rows, const HeadOut& out, int* full_out, void* scratch, cudaStream_t stream,
-                  bool pdl = true, bool screened = false, const int* masks = nullptr);
+                  bool pdl = true, bool screened = false, const int* masks = nullptr, const uint32_t* bits = nullptr,
+                  const float* pmax = nullptr);
 
 // The approximate head's screen for any number of rows (wide copy rounds, src/engine README): y[j][v] for j < n (n as
-// in prod_rows), the bits head2's own screen product gives row j (f16 rows rounded as head2's prep does, then
-// prod_rows, which equals prod per row, A1). One read of the 286 MB screen for all rows, where head2 in 32-row slices
+// in prod_rows), the bits head2's own screen product gives row j (f16 rows rounded as head2's prep does, then at 33..64
+// rows the staged rows kernel, else prod_rows: both equal prod per row, A1). One read of the 286 MB screen for all rows, where head2 in 32-row slices
 // reads it once per slice; then head2(..., screened = true) per slice. f32 rows only; x16: scratch of ncap x 2048
 // uint16_t (16-byte aligned). Needs m.approx > 0.
+// pmax (lever 20h; 33..kHead2PmaxRows rows, a one-chain screen): device float [ncap][kHead2Pieces] (16-byte aligned),
+// also written: pmax[j][p] = the maximum (fmaxf) of y[j][128 p .. 128 p + 127], for head2's pmax. Then at 33..64 rows
+// the staged rows kernel with the maxima in its epilogue, above src/kern/prod/tile_core.cuh's 128 x 128 tiles with them
+// in theirs; y has the same bits either way.
+inline constexpr int kHead2Pieces = kHeadVocab / 128, kHead2PmaxRows = 128;
 cudaError_t head2_screen_rows(const Head2& m, const float* h, int ldh, int ncap, const int* n_live, float* y, int ldy,
-                              uint16_t* x16, cudaStream_t stream, bool pdl = true);
+                              uint16_t* x16, cudaStream_t stream, bool pdl = true, float* pmax = nullptr);
 
 // Pass 1 only: scores[j][v] = a_v (stride lds >= kHeadVocab, % 4 == 0) for j < n. With head_select(..., k = 16, ...)
 // on these scores: the drafter's candidates from the high plane (top-k by a_v; approximate values).

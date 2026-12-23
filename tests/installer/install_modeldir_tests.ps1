@@ -145,18 +145,20 @@ Expect ($s.Code -eq 0 -and (Has $s.Text '--prompt-slice-ms 150') -and -not (Has 
 # the options on by default since 2026-12-20: absent says nothing (the server's default), false / 0 turn them off
 [IO.File]::WriteAllText($sf, $before)
 $s = Start-Arguments $A
-Expect ($s.Code -eq 0 -and -not (Has $s.Text '-r16') -and -not (Has $s.Text '-hc2') -and -not (Has $s.Text '-gdnc') -and
-        -not (Has $s.Text '-a16') -and -not (Has $s.Text 'key16') -and -not (Has $s.Text '--copy-wide') -and
+Expect ($s.Code -eq 0 -and -not (Has $s.Text 'key16') -and -not (Has $s.Text '--copy-wide') -and
         -not (Has $s.Text '--snap-stride')) "the default options are left to the server: $($s.Text)"
 $j = $before | ConvertFrom-Json
-foreach ($k in 'promptR16', 'promptHc2', 'promptGdnc', 'promptA16', 'qsaKey16') { $j | Add-Member -NotePropertyName $k -NotePropertyValue $false -Force }
+$j | Add-Member -NotePropertyName qsaKey16 -NotePropertyValue $false -Force
 $j | Add-Member -NotePropertyName copyWide -NotePropertyValue 0 -Force
 $j | Add-Member -NotePropertyName snapStride -NotePropertyValue 0 -Force
+# the keys of the prompt path's former switches (removed 2026-12-22, the forms always on) are ignored
+foreach ($k in 'promptR16', 'promptHc2', 'promptGdnc', 'promptK4x2', 'promptA16') { $j | Add-Member -NotePropertyName $k -NotePropertyValue $false -Force }
 [IO.File]::WriteAllText($sf, ($j | ConvertTo-Json -Depth 5))
 $s = Start-Arguments $A
-Expect ($s.Code -eq 0 -and (Has $s.Text '--no-prompt-r16 --no-prompt-hc2 --no-prompt-gdnc --no-prompt-a16 --copy-wide 0 --snap-stride 0 --no-qsa-key16')) "false and 0 in settings.json turn them off: $($s.Text)"
-$s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-PromptR16', '-CopyWide', '128')
-Expect ($s.Code -eq 0 -and (Has $s.Text '--prompt-r16 --no-prompt-hc2') -and (Has $s.Text '--copy-wide 128') -and -not (Has $s.Text '--no-prompt-r16')) "the command line wins over settings.json: $($s.Text)"
+Expect ($s.Code -eq 0 -and (Has $s.Text '--copy-wide 0 --snap-stride 0 --no-qsa-key16')) "false and 0 in settings.json turn them off: $($s.Text)"
+Expect ($s.Code -eq 0 -and -not ($s.Text -match '--(no-)?prompt-(r16|hc2|gdnc|k4x2|a16)')) "promptR16 .. promptA16 false pass nothing: $($s.Text)"
+$s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-QsaKey16', '-CopyWide', '128')
+Expect ($s.Code -eq 0 -and (Has $s.Text '--qsa-key16') -and (Has $s.Text '--copy-wide 128') -and -not (Has $s.Text '--no-qsa-key16')) "the command line wins over settings.json: $($s.Text)"
 [IO.File]::WriteAllText($sf, $before)
 
 # ---- B: a rerun keeps it ---------------------------------------------------------------------------------------------

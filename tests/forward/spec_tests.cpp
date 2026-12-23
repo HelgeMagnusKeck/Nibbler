@@ -6,12 +6,12 @@
 //                       and with penalties + min-p; the first draft's keep rate against sum min(p, q); rows whose
 //                       DraftQ does not match and greedy slots give the sample-and-match tokens; a control: the
 //                       drafts themselves against p_0 must fail the same test.
-//   spec_tests block    block verification (lever 67, AcceptArgs::block_verify) on synthetic rows whose target depends
+//   spec_tests block    block verification (lever 67, the rule of kSpecRs slots) on synthetic rows whose target depends
 //                       on the prefix (no model, seconds): the emitted tokens completed from the target must follow
 //                       it exactly (per position and the joint of the first tokens, chi-square), for 1..7 drafts,
-//                       top-k 3 / 20, flat and skewed rows, penalties, leaves, a stopping rule; at least as many tokens
-//                       emitted as token verification on the same trials; greedy slots and stale DraftQ rows unchanged;
-//                       a control (U2 on top, lossy) must fail.
+//                       top-k 3 / 20, flat and skewed rows, penalties, leaves, a stopping rule; at least as many drafts
+//                       kept as the token-by-token rule's expectation on the same trials; greedy slots and stale
+//                       DraftQ rows as with the match rule; a control (U2 on top, lossy) must fail.
 //   spec_tests draw     the drafter (model loaded): 1,000 drafter blocks for one anchor with different seeds; d_1
 //                       against q_1 and d_2 against q_2(. | d_1) (chi-square); q rows repeatable; the drafts and shares
 //                       the round returns equal the DraftQ's.
@@ -474,12 +474,13 @@ int run_stat() {
 }
 
 // ------------------------------------------------------------------------------------------------ block (lever 67)
-// Block verification (AcceptArgs::block_verify) on synthetic rows whose target depends on the prefix: row k's 20
+// Block verification (kernels.h) on synthetic rows whose target depends on the prefix: row k's 20
 // candidates and logits are keyed by (k, the token before), so p_k = p(. | S_{k-1}) (plus penalties over the whole
 // history in one case). Each trial's emitted tokens are completed to the window's length W with draws from the
 // target on the host; the completed sequence must follow the target exactly (the paper's Lemma 2): per position k
 // S_k against p(. | S_{<k}) summed over the trials, and the joint of S_0..S_{m-1} against its exact probabilities.
-// The same trials (drafts, seeds) under token verification give the mean emitted per trial to compare.
+// The token-by-token rule's expected drafts kept, sum_k prod_{i<k} min(1, p_i(d_{i+1}) / q_i(d_{i+1})), computed on the
+// host for the same trials, is what the block rule must reach at least.
 
 struct BlockCase {
     const char* name;
@@ -538,7 +539,7 @@ struct RowModel {
 
 int launch(int n, const std::vector<engine::AcceptSlot>& slots, const std::vector<int32_t>& ids,
            const std::vector<int32_t>& am, const std::vector<int32_t>& tidn, const std::vector<float>& tzn,
-           const std::vector<int32_t>& hist, const std::vector<engine::DraftQView>& qt, int block, bool u2,
+           const std::vector<int32_t>& hist, const std::vector<engine::DraftQView>& qt, bool u2,
            std::vector<engine::AcceptOut>& out) {
     std::vector<int32_t> keep(static_cast<size_t>(n), 0);
     engine::AcceptArgs a;
@@ -548,7 +549,6 @@ int launch(int n, const std::vector<engine::AcceptSlot>& slots, const std::vecto
     out.assign(static_cast<size_t>(n), engine::AcceptOut{});
     a.out = dev(out);
     a.qtab = dev(qt);
-    a.block_verify = block;
     if (u2) a.relax_s_k = 3, a.relax_s_alpha = 0.1f;
     if (!a.slots || !a.ids || !a.history || !a.out || !a.qtab) return std::printf("ERROR: cudaMalloc\n"), 1;
     CK(engine::accept(a, nullptr));
@@ -589,7 +589,7 @@ int run_block() {
         m.ci = ci, m.slope = bc.slope, m.s = bc.s, m.history = bc.history;
         std::vector<std::vector<double>> obs(static_cast<size_t>(W), std::vector<double>(60)), ex = obs;
         std::map<int, double> jobs;
-        double sum_b = 0, sum_t = 0, sum_d = 0, sum_d2 = 0, kept_b = 0, kept_t = 0;
+        double kept_b = 0, kept_t = 0, sum_d = 0, sum_d2 = 0;
         long long trials = 0, stale_n = 0, stale_eq = 0, greedy_n = 0, greedy_eq = 0, taken = 0, take_bad = 0;
         std::vector<int32_t> h0(kLd, 0);
         for (int q = 0; q < kPos0; ++q) h0[static_cast<size_t>(q)] = bc.history ? 1000 + static_cast<int32_t>((q * 7) % 60) : 5;
@@ -673,20 +673,18 @@ int run_block() {
                     std::copy(c.second.begin(), c.second.end(), tzn.begin() + static_cast<ptrdiff_t>(row) * kCand);
                 }
             }
-            std::vector<engine::AcceptOut> ob, ot, om;
-            if (launch(kN, slots, ids, am, tidn, tzn, hist, qt, 1, bc.u2, ob)) return 1;
-            if (launch(kN, slots, ids, am, tidn, tzn, hist, qt, 0, bc.u2, ot)) return 1;
-            {
-                std::vector<engine::AcceptSlot> sm = slots;
-                for (auto& x : sm) x.spec = 0;
-                if (launch(kN, sm, ids, am, tidn, tzn, hist, qt, 1, bc.u2, om)) return 1;
-            }
-            if (L == 0) {   // greedy slots: the flag changes no bit
-                std::vector<engine::AcceptSlot> sg = slots;
+            std::vector<engine::AcceptOut> ob, om;
+            if (launch(kN, slots, ids, am, tidn, tzn, hist, qt, bc.u2, ob)) return 1;
+            std::vector<engine::AcceptSlot> sm = slots;   // the match rule
+            for (auto& x : sm) x.spec = 0;
+            if (launch(kN, sm, ids, am, tidn, tzn, hist, qt, bc.u2, om)) return 1;
+            if (L == 0) {   // greedy slots: the block rule changes no bit
+                std::vector<engine::AcceptSlot> sg = slots, sg0 = sm;
                 for (auto& x : sg) x.temperature = 0.0f;
+                for (auto& x : sg0) x.temperature = 0.0f;
                 std::vector<engine::AcceptOut> g1, g0;
-                if (launch(kN, sg, ids, am, tidn, tzn, hist, qt, 1, false, g1)) return 1;
-                if (launch(kN, sg, ids, am, tidn, tzn, hist, qt, 0, false, g0)) return 1;
+                if (launch(kN, sg, ids, am, tidn, tzn, hist, qt, false, g1)) return 1;
+                if (launch(kN, sg0, ids, am, tidn, tzn, hist, qt, false, g0)) return 1;
                 for (int i = 0; i < kN; ++i) {
                     const auto& x = g1[static_cast<size_t>(i)];
                     const auto& y = g0[static_cast<size_t>(i)];
@@ -706,10 +704,24 @@ int run_block() {
                 ++trials;
                 const std::vector<int32_t>& d = drafts[static_cast<size_t>(i)];
                 const int nc = nchain[static_cast<size_t>(i)], nl = nc >= 2 ? bc.leaves : 0;
-                // the mean emitted, block against token rule on the same trial
-                const double eb = o.emitted, et = ot[static_cast<size_t>(i)].emitted;
-                sum_b += eb, sum_t += et, sum_d += eb - et, sum_d2 += (eb - et) * (eb - et);
-                kept_b += o.take ? 0 : o.emitted - 1, kept_t += ot[static_cast<size_t>(i)].take ? 0 : et - 1;
+                // drafts kept: the block rule's tau against the token rule's expectation on the same drafts
+                {
+                    const int32_t* h = hist.data() + static_cast<size_t>(i) * kLd;
+                    const engine::DraftQView& Q = qt[static_cast<size_t>(i)];
+                    double et = 0, pass = 1;
+                    for (int k = 0; k + 1 < nc; ++k) {
+                        const auto& p = m.p(k, d[static_cast<size_t>(k)], h, kPos0 + k);
+                        const auto it = p.find(d[static_cast<size_t>(k) + 1]);
+                        const double pk = it == p.end() ? 0.0 : it->second;
+                        double qk = 0;
+                        for (int c = 0; c < 16; ++c)
+                            if (Q.id[k][c] == d[static_cast<size_t>(k) + 1]) qk = Q.q[k][c];
+                        pass *= qk > 0 ? std::min(1.0, pk / qk) : 0.0;
+                        et += pass;
+                    }
+                    const double kb = o.take ? 0 : o.emitted - 1;
+                    kept_b += kb, kept_t += et, sum_d += kb - et, sum_d2 += (kb - et) * (kb - et);
+                }
                 if (nl) {   // a leaf only when nothing of the block was kept and the residual drew its id
                     int want = 0;
                     const bool refused = o.token[0] != d[1] || o.take;
@@ -768,9 +780,9 @@ int run_block() {
         }
         const double nt = static_cast<double>(trials);
         const double md = sum_d / nt, sd = std::sqrt(std::max(0.0, sum_d2 / nt - md * md) / nt);
-        std::printf("%s: %lld trials, W %d; emitted per trial block %.4f, token %.4f (%+.2f %%, diff %.4f +- %.4f); drafts kept "
-                    "%.4f / %.4f%s\n", bc.name, trials, W, sum_b / nt, sum_t / nt, 100.0 * (sum_b - sum_t) / sum_t, md, sd,
-                    kept_b / nt, kept_t / nt, bc.leaves ? std::format("; leaf taken {}", taken).c_str() : "");
+        std::printf("%s: %lld trials, W %d; drafts kept per trial %.4f, the token rule's expectation %.4f (%+.2f %%, diff "
+                    "%.4f +- %.4f)%s\n", bc.name, trials, W, kept_b / nt, kept_t / nt, 100.0 * (kept_b - kept_t) / kept_t, md,
+                    sd, bc.leaves ? std::format("; leaf taken {}", taken).c_str() : "");
         double zmax = 0;
         for (int k = 0; k < W; ++k) {
             std::map<int, double> o2, e2;
@@ -792,12 +804,12 @@ int run_block() {
             continue;
         }
         ck.expect(cj.z < 4.5, "%s: the joint differs from the target (z %.2f)", bc.name, cj.z);
-        ck.expect(md > -4 * sd, "%s: block verification emits fewer tokens than the token rule (%.4f +- %.4f)", bc.name, md, sd);
+        ck.expect(md > -4 * sd, "%s: block verification keeps fewer drafts than the token rule (%.4f +- %.4f)", bc.name, md, sd);
         if (bc.leaves) ck.expect(take_bad == 0 && taken > 100, "%s: leaves taken %lld, wrongly %lld", bc.name, taken, take_bad);
-        std::printf("  stale DraftQ: %lld of %lld equal to match; greedy slots with the flag: %lld of %lld equal\n", stale_eq,
+        std::printf("  stale DraftQ: %lld of %lld equal to match; greedy slots: %lld of %lld equal to match\n", stale_eq,
                     stale_n, greedy_eq, greedy_n);
         ck.expect(stale_eq == stale_n, "%s: stale DraftQ rows differ from the match rule", bc.name);
-        ck.expect(greedy_eq == greedy_n, "%s: greedy slots differ with the block flag", bc.name);
+        ck.expect(greedy_eq == greedy_n, "%s: greedy slots differ from the match rule", bc.name);
     }
     std::printf("block: %.1f s\n%d checks passed, %d failed\nRESULT %s\n", ms_since(t0) / 1000, ck.passed, ck.failed,
                 ck.failed ? "FAIL" : "PASS");

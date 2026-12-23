@@ -90,12 +90,12 @@ struct Read {
     // rounded where it is read, the bits a BF16 store of y would give), kEmbed stores the embedding values (exact in
     // BF16); every stored stream value is rounded once (RN) and xg, the norms, inject and the mix use the rounded R'.
     uint16_t* R16 = nullptr;
-    // read_chunk with R16 only (prompt_hc2, 2026-12-18; README "hc2"): the faster chunk kernels. Level 1: prep folds
-    // and stores R' (up only reads it) and the gates take the hardware's approximate exp2 and reciprocal; level 2
-    // also prep2, one thread per 8 d of all four streams. R' keeps the R16 path's bits; mixed and w differ from it in
-    // the last bits (other summation orders, the gates). Level 3 (kHc2Level, what the engine's option runs; lever 28):
-    // level 2's bits from faster kernels (up's lo rows by tensor copies, down's operands too for E4M3 modules,
-    // prep2's loads not held up by a shuffle). 0: the R16 path as it was.
+    // read_chunk with R16 only (prompt_hc2, 2026-12-18; README "hc2"): the faster chunk kernels. 0: the R16 path as
+    // it was. Level 1: prep folds and stores R' (up only reads it) and the gates take the hardware's approximate exp2
+    // and reciprocal. Level 3 (kHc2Level, what the engine's option runs; lever 28): also prep2, one thread per 8 d of
+    // all four streams, and tensor copies (up's lo rows; down's operands too for E4M3 modules). R' keeps the R16
+    // path's bits; mixed and w differ from it in the last bits (other summation orders, the gates). Level 2 (prep2
+    // without the tensor copies, level 3's bits) was removed 2026-12-22: read_chunk refuses any value but 0, 1, 3.
     int32_t hc2 = 0;
 };
 inline constexpr int kHc2Level = 3;   // Read::hc2 of the engine's prompt_hc2 option

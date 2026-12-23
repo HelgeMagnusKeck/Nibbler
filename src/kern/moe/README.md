@@ -1,12 +1,13 @@
 # moe - the mixture-of-experts block (spec 04, design A4, A8)
 
-`out[i] = sum_r w_ir y_ir + sigmoid(z_i) s_i` for 1..32 rows: router and top-8, the routed NVFP4 experts gathered
-by index (W4A16: f16 activations, design A8), the shared expert with its sigmoid gate, and the rank-order combine.
-Rows that chose the same expert are computed together, but no row's order of summation changes: every row's bits
-are those of the row alone (A4), whatever n and whatever the other rows.
+`out[i] = sum_r w_ir y_ir + sigmoid(z_i) s_i` for 1..64 rows (33..64 since lever 20g, "33-64 rows" below): router and
+top-8, the routed NVFP4 experts gathered by index (W4A16: f16 activations, design A8), the shared expert with its
+sigmoid gate, and the rank-order combine. Rows that chose the same expert are computed together, but no row's order of
+summation changes: every row's bits are those of the row alone (A4), whatever n and whatever the other rows.
 
-Interface: `moe.h` - `moe(layer, x, ldx, out, ldo, ncap, n_live, scratch, stream, pdl)`, `moe_scratch_bytes()`,
-`moe_scratch(base)`, `moe_plans()`, `moe_interleave_gate_up()`; for prompt chunks `moe_prompt(...)` (below; f32 or x16 rows). Built on `src/kern/prod` (`prod_core.cuh`).
+Interface: `moe.h` - `moe(layer, x, ldx, out, ldo, ncap, n_live, scratch, stream, pdl)`, `moe_scratch_bytes(rows)`,
+`moe_scratch(base, rows)` (rows 32 by default, or `kMoeMidRows` = 64), `moe_plans()`, `moe_interleave_gate_up()`; for
+prompt chunks `moe_prompt(...)` (below; f32 or x16 rows). Built on `src/kern/prod` (`prod_core.cuh`).
 
 ## Kernels (six PDL launches per call, all graph-capturable, no allocation)
 
@@ -25,7 +26,8 @@ loops over `njobs * tiles` items, so the graph serves every routing.
 
 - The top-k kernel groups the (row, rank) pairs by expert with `__match_any_sync` per warp of 32 pairs, a count
   table per warp and a scan over the experts (no loop over all pairs per expert); a job holds up to `kMoeJobRows`
-  (32) pairs, so every expert is one job. It also writes `nexp`, the distinct experts (`Core::last_experts`).
+  (32) pairs, so at 32 rows every expert is one job (at 33-64 rows an expert with more pairs takes two). It also
+  writes `nexp`, the distinct experts (`Core::last_experts`).
 - Kernel 3 writes x rounded once to f16 (`xh`, RN as the mma input rounds f32 rows, so the bits do not change) after
   its PDL wait; kernel 4 reads those rows: half the bytes and fewer dependent loads per pass than the f32 rows.
 - Kernels 4, 5 and 6 (routed gate+up, routed down, shared down) run with constant barrier ids (`prod_core.cuh`
@@ -64,8 +66,9 @@ Built with `--fmad=false`; the fma steps are explicit `__fmaf_rn`.
 
 ## Scratch
 
-`moe_scratch_bytes()` (2.58 MB) for 32 rows: logits, idx, w, jobs, njobs, nexp, h (f16), y (f32 per (row, rank)),
-hs, xh (f16 x).
+`moe_scratch_bytes(rows)` (2.65 MB for 32 rows, 5.27 MB for 64): logits, idx, w, jobs, njobs, nexp, h (f16), y (f32
+per (row, rank)), hs, xh (f16 x), xq (8-bit x of moe_a8), the start kernel's counter. `moe()` takes ncap up to the
+scratch's `rows`.
 Calls on one stream may share it (the PDL waits order them); concurrent calls need their own. `idx`, `w` and the
 router logits stay readable after the call (for tests and for the drafter, which may want the routing).
 
@@ -86,7 +89,7 @@ the 40 layers its own column of one [rows][40][8] buffer, so after a round the h
 a copy node (src/engine/README.md "Model view"). One byte store per (row, rank) that no thread waits on; nothing else
 changes (the arithmetic and every other output keep their bits).
 
-## Tests (`tests/kern/moe`, `kern_moe_tests [all|check|speed|real|prompt|prompt16|sc5|sc5all ...]`)
+## Tests (`tests/kern/moe`, `kern_moe_tests [all|check|speed|real|prompt|prompt16|sc5|sc5all|mid|midcheck|midspeed ...]`)
 
 `gen_moe.py` (numpy, float64, `python -I`) first reproduces the spec 04 4.7 check values of layers 0 and 20, then
 writes 32 rows per layer in the engine's form (`data/moe_L0.bin`, `moe_L20.bin`, 0.86 MB each; identical and
@@ -98,6 +101,7 @@ near-identical rows included, so experts are shared by several rows).
 - Rows identical to the row alone: n = 1..32, permuted, n_live 7 of 32, one row 16 times (one expert group of 16
   columns): out, w, idx, logits of 137 rows, 0 differences.
 - Two calls sharing the scratch in a graph with PDL, without PDL and on a stream: equal to plain launches.
+- `midcheck` / `midspeed` (`mid` runs both): moe() of 33-64 rows, below "33-64 rows".
 
 ## Speed (layer 0, graph of 40 calls with distinct dense weights and distinct rows)
 
@@ -168,7 +172,8 @@ stage's launch shape, chains and tree (`prodcore::run` / `k8core::run` take the 
 atomicInc back to 0, zeroed once by `moe_scratch`) routes every row with the top-k kernel's body (`topk_body`, 256
 threads, logits read from L2). Same bits: `kern_moe_tests check` (rows equal the row alone, PDL graph = plain
 launches, moe_prompt = moe() per row) and `prompta8q` pass; the identity tests of the engine pass unchanged. With the
-dense_a8 shared expert (`NIBBLER_A8_SHARED=1`) the three kernels stay as they were.
+dense_a8 shared expert (`NIBBLER_A8_SHARED=1`) the three kernels stayed as they were; that path and the separate
+top-k kernel it used were removed on 2026-12-22.
 
 nsys (`batch_probe same N`, serving set, us per call, exclusive time): 1 at once router 7.4-11 + top-k 5.2 + shared
 gate+up 9-12 = 22-24 -> start 15-17; 4 at once 12-15 + 5.7 + 21 = 38-41 -> 26-31. Per 1-request round -0.33 ms
@@ -256,6 +261,54 @@ layer by -0.9 to +1.3 %. So 1-8 rows keep `dec_kernel`. In the engine (rows per 
 bound"), 1 at once runs about 5.5 rows (unchanged), 2 at once 10 (NI 2, about -1 % of the MoE layer), 4 at once 17
 (NI 3) and 8 at once 27 (NI 4). The 27-row kernel numbers give -8 to -13 us per layer, about -0.3 to -0.5 ms per round
 at 8 at once. The lever's estimate was -0.7 ms.
+
+### 33-64 rows (lever 20g, 2026-12-23, branch pr-l20g)
+
+With 8 or more requests at once the engine's decode rounds hold 33-64 rows (8 slots x 5 rows = 40), and so do wide
+copy rounds of one slot. Those rounds ran the 64-row graphs, whose MoE was `moe_prompt`: 32-row column tiles per
+expert that held 5-8 rows each. Its routed stage read 238 GB/s at 40 rows (ktrace, layer 0, 562 us), the decode
+kernels at 32 rows 268 GB/s. moe() now takes up to `kMoeMidRows` = 64 rows on a scratch sized for them
+(`moe_scratch(base, 64)`):
+
+- **Dense stages per 32-row slice.** The products take 32 rows (4 n8 tiles, prod_core's limit). `Rows::sl` gives a
+  stage 32-row slices: item i is tile `i % T` of slice `i / T`, the same CTAs as at 32 rows, so the CTA that streamed a
+  tile for slice 0 reads it again for slice 1 from L2. Router (+ gate vector), shared gate+up, shared down and the
+  combine (BF16, K8 and NVFP4 shared experts alike) run this way. The x rows, h, y, xq and hs keep their row-major
+  layout; only the row index of an item's column changes.
+- **Top-k for 512 pairs.** `topk_body<R>`: two pairs per thread at 64 rows, the per-warp count table as bytes
+  (16 warps x 256 experts), the same grouping and scan. The start kernel's last router CTA runs it as before; the host
+  launches the 64-row variant only when ncap > 32, so the 32-row path is unchanged.
+- **Jobs stay at 32 pairs.** An expert with 33-64 pairs takes two consecutive jobs; the routed grids are job-major,
+  so the second job's weights come mostly from L2. At 40 rows that happens to 1-3 experts in 40 calls, at 64 rows
+  to about one expert per call.
+
+Same bits: every column of every product keeps its row and its K order (A1). `kern_moe_tests midcheck` (layers 0 and
+20; A16 y f32 BF16 shared, and the served H4 y f16 sc5 with a K8 and with an NVFP4 shared expert) compares a 64-row
+scratch's calls with each row alone: n = 33 / 40 / 57 / 64, 17 rows on the 64-row scratch, one row 64 times,
+permuted rows, n_live 40 of 64, a PDL graph of two calls, and moe_prompt with n_live 40. 0 of 382 rows differ in each
+form. The 32-row checks (`check`, `prompt` with the shared expert on a graph branch, `sc5`, `prompta8q`) pass
+unchanged.
+
+Speed (`kern_moe_tests midspeed`, RadixArk layers 0 / 20 / 39, the served form, rows like 8 slots: a slot's rows share
+a vector; 40 calls with their own dense copies; moe_prompt with n_live and the shared expert on its branch, as the
+engine ran it; old and new interleaved in one process, A B B A):
+
+| rows | moe_prompt us/layer | moe() us/layer | per round of 40 layers |
+|---|---|---|---|
+| 8 x 5 = 40 | 611.2 / 663.7 / 588.9 | 531.1 / 579.6 / 513.2 | -3.20 / -3.37 / -3.03 ms |
+| 8 x 8 = 64 | 702.1 / 760.7 / 672.2 | 625.6 / 680.1 / 601.4 | -3.06 / -3.22 / -2.83 ms |
+| one slot of 64 (wide copy round) | 470.4 / 488.3 / 441.1 | 411.6 / 427.5 / 385.6 | -2.35 / -2.43 / -2.22 ms |
+
+For reference, moe() at 32 rows (8 x 4) took 470-546 us per layer. Two moe() calls of 32 rows instead (the other way
+to reuse the decode kernels) took 694 / 750 / 675 us at 40 rows, slower than moe_prompt. Per kernel at 40 rows
+(ktrace, layer 0): gate+up 332 us, down 168, start 26.6 (19.5 at 32 rows), shared down 9.0. The routed stage again
+reads 268 GB/s.
+
+Not done: the 128-row graphs. There `moe_prompt`'s routed stage is close to the memory bound: 888 us per layer in the
+engine's 16 x 8 rounds (ktrace), which at 1.77 MB per expert and 268 GB/s is about 135 distinct experts (layer 39 used
+144). So the decode kernels can gain little more than the small kernels (route, plan, scatter, xq: about 3 ms per round
+against a start kernel that would grow again). They would need a top-k for 1,024 pairs and up to four jobs per expert.
+The estimate is at most about 1 ms per 128-row round, so it was not built.
 
 ## Prompt chunks: `moe_prompt` (design A16)
 
@@ -517,16 +570,17 @@ elsewhere, not here). `MoeLayer::a8` (engine: stage-2 group `moe_a8`, `NIBBLER_S
 of 1..32 rows gives every row the bits of `moe_prompt()` (A1). Code: `moe_a8.cuh` (arithmetic, x quantiser, decode
 kernels), `moe_a8_prompt.cuh` (prompt kernel).
 
-Three forms (`MoeLayer::a8form`, engine `NIBBLER_MOE_A8` next to the stage-2 group). The routed gate+up is W4A8
-(MXFP8 x, transcoded weights) in all three; they differ in h and the down product:
+One form today, H4. Two more, E2 and E1 (`MoeLayer::a8form`, engine `NIBBLER_MOE_A8=gu` / `=full`), were removed
+on 2026-12-22 with their kernels (`ExpertDnGatedT`, the f16-h and MXFP8-h epilogues); the sections below keep their
+record. The routed gate+up is W4A8 (MXFP8 x, transcoded weights) in all three; they differ in h and the down product:
 - H4, the default since the later 2026-12-09 section below: h as int8 with a power of two per 32 values, the down
   weights as int8 with a power of two per 32 values (transcoded in registers), s8 x s8 mma with the block scales
   applied in f32. Inside the budget (emulation, branch pr-q8emu ed30a80, tests/gate/README.md "h forms for the down
   product": forced output dNLL +0.0001; with the dense W8A8 (D2) and E2 it passes the cumulative gate).
-- E2 (`NIBBLER_MOE_A8=gu`): h is stored as f16, as in A16, and down runs on the A16 kernels (NVFP4 weights x f16 h).
+- E2 (`NIBBLER_MOE_A8=gu`, removed): h is stored as f16, as in A16, and down runs on the A16 kernels (NVFP4 x f16 h).
   Inside the quality budget on every measure (pr-q8emu, tests/gate/README.md "W8A8 / W4A8 emulation": forced output
   dNLL -0.0024, free -0.0055).
-- E1 (`NIBBLER_MOE_A8=full`; for comparison): down W4A8 as well, h as MXFP8. Over the budget in free generation
+- E1 (`NIBBLER_MOE_A8=full`, removed; for comparison): down W4A8 as well, h as MXFP8. Over the budget in free generation
   (output dNLL +0.0124, KLD 0.0138), mostly from h in MXFP8.
 
 Arithmetic (`moe_a8.cuh` header; the form of the leading engine Flux, MXFP8 activations and transcoded weights):
@@ -549,18 +603,19 @@ Kernels:
   the plan kernel, `p_plan_kernel(bn)`), a 4-stage cp.async ring (2 steps per barrier), the A scales in a ring per 4
   steps and the x/h scales per 8. Warp tile 32 rows x 64 columns (4 warps x 2 m16 tiles, 208 registers, 2 CTAs per
   SM; `a8 = 2`, the engine's). The gate+up epilogue reduces the block maxima of h over the 4 m16 tiles of a block
-  through shared memory and writes the 8-bit h rows directly. In E2 (template `FULL = false`) the list holds only
-  the gate+up jobs (tile-major, the same rotation), the epilogue stores f16 h by slot, and the down product follows
-  as `ExpertDnGatedT`: `ExpertFusedT`'s down jobs (`dn_only`, each 64-column plan tile as 2 jobs of 32 columns) in a
-  kernel without PDL wait. Its CTAs take the SMs as the gate+up kernel's CTAs leave; its plan reads wait for a go
-  word that the gate+up kernel sets after its PDL wait (`tilecore::Gate`, the last two words of `qdone`, zeroed by
-  the plan kernel), its down jobs wait per tile for `qdone` as before, and its last CTA waits for the gate+up kernel
-  (`Gate::exit`) so the PDL chain stays transitive. No deadlock: the gate+up CTAs are all resident and wait for
-  nothing.
-- Decode: `a8::dec_kernel<NI, DOWN, FULL>`, items of 4 m16 tiles of a job (one 32-unit h block), each warp its 16 rows
-  over the whole K; the weights in double-buffered groups of 4 steps (`ld.global.nc`), the 8-bit x/h from L2. E2:
-  the gate+up kernel stores f16 h by pair and the A16 down stage (`ExpertDnP`) follows, as in A16. The H4 down at
-  9..32 rows launches the same body as `dec_dn3_kernel`, at least 3 CTAs per SM ("Routed grids at decode sizes").
+  through shared memory and writes the 8-bit h rows directly. In E2 (template `FULL = false`, removed 2026-12-22) the
+  list holds only the gate+up jobs (tile-major, the same rotation), the epilogue stores f16 h by slot, and the down
+  product follows as `ExpertDnGatedT`: `ExpertFusedT`'s down jobs (`dn_only`, each 64-column plan tile as 2 jobs of
+  32 columns) in a kernel without PDL wait. Its CTAs take the SMs as the gate+up kernel's CTAs leave; its plan reads
+  wait for a go word that the gate+up kernel sets after its PDL wait (`tilecore::Gate`, the last two words of
+  `qdone`, zeroed by the plan kernel), its down jobs wait per tile for `qdone` as before, and its last CTA waits for
+  the gate+up kernel (`Gate::exit`) so the PDL chain stays transitive. No deadlock: the gate+up CTAs are all resident
+  and wait for nothing.
+- Decode: `a8::dec_kernel<NI, DOWN, SC5>`, items of 4 m16 tiles of a job (one 32-unit h block), each warp its 16 rows
+  over the whole K; the weights in double-buffered groups of 4 steps (`ld.global.nc`), the 8-bit x/h from L2. E2
+  (removed): the gate+up kernel stores f16 h by pair and the A16 down stage (`ExpertDnP`) follows, as in A16. The H4
+  down at 9..32 rows launches the same body as `dec_dn3_kernel`, at least 3 CTAs per SM ("Routed grids at decode
+  sizes").
 
 Tests (`kern_moe_tests prompta8q`, `prompta8`, `reala8`; first written for E1, the E2 numbers below): y of the 128 pairs of 16 rows against a host emulation
 (float64 sums of the emulated operands): rel. rms 2.1e-4 (layers 0 and 20; the f16 y and h flips); `moe()` in 61
@@ -642,7 +697,7 @@ run on 8 bits if h is int8, not E4M3. H4 (`a8::kH4`, the moe_a8.cuh header):
   positive nibbles, the code of negative ones) and -q per byte = (0x80 - q) ^ 0x80.
 - Product: s8 x s8 m16n8k32 per 32-value block with C = 0x4B400000, so the s32 sum reads as the f32 1.5 2^23 + sum
   (|sum| < 2^22); acc = fma(fma(that, 2^e, -1.5 2^23 2^e), 2^k, acc): the first fma is exact, one rounding per block,
-  blocks ascending. Decode (`dec_kernel<NI, true, kH4>`) the same per element (A1). The prompt kernel issues the
+  blocks ascending. Decode (`dec_kernel<NI, true, SC5>`) the same per element (A1). The prompt kernel issues the
   mma of an n8 tile first, then their scaling (1-2 % faster than mma and scaling interleaved).
 
 Rate first (lab/mma `mma_rate fp8`, now with s8): s8 k32 issues 0.249-0.250 mma/clk/SM like every 8-bit spelling
@@ -747,8 +802,8 @@ stage = x quantiser + kernel):
 two reads each): `expert_kernel` 29.7 -> 20.2 us per token, the x quantiser 1.0 in both; the other stages also ran
 5-7 % faster in the k4x2 profile (GPU clock), so about -8 us per token from k4x2.
 
-Engine (`CoreOptions::prompt_k4x2` 1 / 0 / -1 = `NIBBLER_PROMPT_K4X2=1`; server `--prompt-k4x2`, Settings::prompt_k4x2;
-not yet in start-nibbler.ps1 or the app): the K8 chunk graphs (`pk8` in `record_chunk`, reads of `prompt_k8_min`
+Engine (`CoreOptions::prompt_k4x2` 1 / 0 / -1 = `NIBBLER_PROMPT_K4X2=1`; always on in the server, whose switches
+for it were removed 2026-12-22): the K8 chunk graphs (`pk8` in `record_chunk`, reads of `prompt_k8_min`
 tokens and more; score graphs with `NIBBLER_SCORE_FORM=prompt`) pass `moe_prompt` a copy of the layer with `a4` set;
 `describe_layers` fills `sx`, `sh` from the experts' input_scale (the start fails with the option on if a layer's
 experts do not share them). Rows are quantised one by one, so a K8 read does not depend on where its chunks are cut:
@@ -906,11 +961,11 @@ with the NVIDIA checkpoint: `expert scales: sc5 codes in 40 of 40 layers, 2013.3
 gate+up tiles and 0.30 % of the down tiles kept as E4M3 beside them; the same bits, 3.73 % fewer routed expert bytes
 per read; 677 MB of the scale region unused)`. The start's re-layout step (the expert permutation and the codes) took 0.37 s. The 677 MB stay in the region:
 the loader plans it before the codes exist. Handing them back to the share would need the plan to know the coded
-size first. Server `--no-sc5` (`NIBBLER_SC5=0`, `CoreOptions::expert_sc5`) keeps the scales as loaded.
+size first. Server `--no-sc5` (`CoreOptions::expert_sc5`) keeps the scales as loaded.
 
 Every form reads the codes, and each has a test that equals its K3 form bit for bit (`kern_moe_tests sc5`, RadixArk
 layers 0 and 20; layer 0 is the worst case, 9.07 % of its gate+up tiles escape):
-- `moe()`: A16, A16 y16, H4, E2, E1 at n = 1..32.
+- `moe()`: A16, A16 y16, H4 at n = 1..32 (E2 and E1 too until they were removed, 2026-12-22).
 - `moe_prompt`: the same and k4x2 at 1,000 and 300 rows, and at 4,096 rows in `sc5prompt`.
 - The encoder: GPU bytes equal `sc5::encode_host`'s, and every tile decodes on the host.
 

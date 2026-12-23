@@ -389,8 +389,9 @@ def measure(url, out, n_sample, only=None, sample_ids=None):
 
 # ---- configurations ------------------------------------------------------------------------------------------------
 SERVE = ["gdn", "hc", "head", "attn_q", "attn_k", "attn_o", "shared", "moe_y", "dense_a8", "moe_a8", "dense_w4"]
-USER_FLAGS = ["--kv8", "--prompt-r16", "--prompt-hc2", "--prompt-gdnc", "--prompt-a16", "--prompt-k8-min", "0",
-              "--qsa-key16", "--copy-wide", "128", "--prompt-chunk", "16384", "--snap-stride", "8192"]
+# (the prompt path's gated forms are always on in the server: their switches are gone since 2026-12-22)
+USER_FLAGS = ["--kv8", "--prompt-k8-min", "0", "--qsa-key16", "--copy-wide", "128", "--prompt-chunk", "16384",
+              "--snap-stride", "8192"]
 
 def config(name):
     """-> (env, extra flags). Names: default, user, stage1, kv8 (#14's all-off), no-<group>, only-<group>, k8all,

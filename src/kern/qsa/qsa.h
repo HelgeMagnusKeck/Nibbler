@@ -71,7 +71,7 @@ __host__ __device__ inline constexpr size_t layer_kg(bool kv8) { return kv8 ? kL
 // written wherever the f32 key is written (prep, commit), so it always mirrors KG. Per layer of a page:
 //   K16 [64 groups][4 t][8 kk][4] f16   group g's values for lane t of an m16n8k16 A fragment at k-step kk: dims
 //                                       16 kk + 2 t, + 1, 16 kk + 2 t + 8, + 9; f16 rounded to nearest, f16
-//                                       subnormals as +0 (exactly bound2's conversion)
+//                                       subnormals as +0 (exactly prompt()'s conversion into Layer::kg16)
 //   N16 [64 groups][2] f32              B1 = |k|, B2 = |dk| + 2^-14 (|k| + |dk|) with dk = k - f16(k), rounded up
 // 660 bytes per token over the 10 layers (+5.6 % on a kv8 page, +3.0 % on a BF16 page). Block ikey16_leaf (one past the
 // pool's pages) holds the leaves' group keys: window row r at group r.
@@ -188,9 +188,9 @@ struct Layer {
     // t = h = w = p gives exactly the bits of the one-axis position p (spec 16 3.8).
     const int32_t* pos3 = nullptr;
     const int32_t* pos3_on = nullptr;
-    // prompt() only, bound form 3 (set_bound_form): scratch_kg16(ld_scores) bytes, 16-byte aligned: the f16 group keys
-    // [ld_scores][128] then their norms B1, B2 [ld_scores][2] f32 of the chunk's slot, rewritten by every prompt();
-    // nullptr: bound converts the keys itself (form 2).
+    // prompt() only, required there (cudaErrorInvalidValue without it): scratch_kg16(ld_scores) bytes, 16-byte aligned:
+    // the f16 group keys [ld_scores][128] then their norms B1, B2 [ld_scores][2] f32 of the chunk's slot, rewritten by
+    // every prompt() (kg16_kernel, read by bound2_kernel).
     uint8_t* kg16 = nullptr;
     // Key16 (above; nullptr = off, nothing changes): prep also writes each group key's f16 copy and norms there, and
     // forward() selects with bound16 + pick (a lower bound per group from the copy, exact scores only for the uncertain
@@ -231,7 +231,8 @@ struct Commit {
 //         come from L.slots as for a window). Writes the chunk's K, V cells and group keys, then every row's u with
 //         the same bits the rows get one at a time. Scores and selection run in tiles of tile_rows rows: L.scores
 //         and L.hist hold tile_rows rows (not rows_cap); sel, qn, iq, rwin and out hold rows_cap rows; part_o and
-//         part_ml are not used. Commit the TAIL afterwards with commit() as for a window (keep = nrows).
+//         part_ml are not used; L.kg16 is required. Commit the TAIL afterwards with commit() as for a window
+//         (keep = nrows).
 cudaError_t prep(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
 cudaError_t score(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
 cudaError_t select(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
@@ -250,39 +251,24 @@ cudaError_t prompt_sel(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = 
 //          candidates from the f32 keys), the selection of select.
 cudaError_t bound16(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
 cudaError_t pick(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
-// Test hook (kern_qsa_tests): pick's form for the prompt() launches that follow (graphs keep the form they were
-// captured with). groups >= 0: rows with more groups than that gather their candidates in one pass (the default is
-// kPickWaveMin); groups < 0: the pick of 2026-12-09 for every row. Both select the same groups, bit for bit.
-// kPickWaveMin: 8,192 groups (32K positions); at 8K-32K the one-pass gather is 0-2 % slower (tprompt, 2026-12-16).
+// Test hook (kern_qsa_tests): pick's one-pass gather threshold for the launches that follow (graphs keep the threshold
+// they were captured with): rows with more than `groups` groups (>= 0) gather their candidates in one pass
+// (gather_wave), the others with the older gathers. The same selection bits either way. kPickWaveMin: 8,192 groups
+// (32K positions); at 8K-32K the one-pass gather is 0-2 % slower (tprompt, 2026-12-16). The pick of 2026-12-09 (no
+// one-pass gather; groups < 0) was removed 2026-12-22: a threshold above every row's groups computes the same.
 void set_pick_wave_min(int groups);
 inline constexpr int kPickWaveMin = 8192;
 // pick's one-pass gather over partitions of the row (lever 32): before pick, a decode launch (forward, pick) of up to
 // 4 rows runs pick_part_kernel with min(64, kPickPartsCtas / rows) partitions per row of more than kPickPartsMin groups
-// (256K positions), each of at least 2,048 groups; prompt tiles and wider windows none. The same selection bits. Test hook /
-// NIBBLER_PICK_PARTS=<n> (read once): n partitions per row for every launch that follows (prompt tiles too), 0 or 1
-// none; -1 the default policy again. NIBBLER_PICK_PARTS_MIN=<groups> (read once) instead of kPickPartsMin.
+// (256K positions), each of at least 2,048 groups; prompt tiles and wider windows none. The same selection bits. Test hook
+// (and CoreOptions::pick_parts): n partitions per row for every launch that follows (prompt tiles too), 0 or 1 none; -1
+// the default policy again. NIBBLER_PICK_PARTS_MIN=<groups> (read once) instead of kPickPartsMin.
 void set_pick_parts(int parts);
 inline constexpr int kPickPartsCtas = 96;
 inline constexpr int kPickPartsMin = 65536;
-// bound's form for the prompt() launches that follow (test hook; the engine takes the default or NIBBLER_BOUND_FORM).
-// All forms select the same groups bit for bit (pick's proof needs only lb <= s <= U(lb)); 1-3 give the same bounds.
-//   3 (default, 2026-12-17): kg16_kernel converts the slot's group keys to f16 with their norms once per chunk into
-//     Layer::kg16, bound2_kernel<3, true> copies them by cp.async into a 3-stage mbarrier ring (without kg16: form 2);
-//   2: bound2_kernel<3>, the same ring, each CTA fetching and converting the f32 keys itself (2026-12-17);
-//   1: bound2_kernel<2>, one __syncthreads per key block (2026-12-17, one error term per (row, group));
-//   0: bound_kernel, the per-head error terms of 2026-12-09.
-// Without a call, NIBBLER_BOUND_FORM=<0..3> decides (read once), else kBoundFormDefault.
-void set_bound_form(int form);
-// prompt_sel8's form for the prompt() / prompt_sel() launches that follow (test hook; graphs keep the form they were
-// captured with): 0 v3 (default, 2026-12-21), 1 v1 (2026-12-16), 2 the kv8 prompt_sel of 2026-12-09 (exact form
-// only; A16 rows then run v3). All give the same bits. Without a call NIBBLER_SEL8=v1|old decides (read once).
-void set_sel8_form(int form);
-// The forms the next launches take (the engine's start report): sel8_form_now 0 v3, 1 v1, 2 old; pick_parts_now -1
-// the default policy, 0 off, n > 1 partitions per row for every launch. Each reads its variable first if no call set it.
-int sel8_form_now();
+// The partitions the next launches take (the engine's start report): -1 the default policy, 0 off, n > 1 partitions
+// per row for every launch.
 int pick_parts_now();
-int bound_form();   // the form prompt() launches now (the engine allocates Layer::kg16 only for form 3)
-inline constexpr int kBoundFormDefault = 3;
 
 // Scratch sizes in elements for rows_cap rows (max_groups = groups of the longest context, T / 4).
 inline constexpr size_t scratch_qn(int rows) { return (size_t)rows * kHeads * kDim; }

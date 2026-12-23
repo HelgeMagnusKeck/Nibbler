@@ -4,11 +4,22 @@
 // sequences in one window, bit for bit equal to token-by-token decode, with a ring full of NaN before each run (no
 // zeroing needed); windows of 32 rows and prompt chunks (sub-chunks over the ring, no grid barrier) equal it too.
 // Speed for 1, 8 and 32 rows. Exit 1 on any mismatch. Run through tools\gpu.ps1.
+// Linux: NIBBLER_PIN_MODE=register pins the table as the server's arena does there (mmap, pages faulted in by 16
+// threads, cudaHostRegister; NIBBLER_PIN_HUGE=1 asks for huge pages), so the gather can be timed in both modes
+// (docs/LEVERS.md 77); default cudaHostAlloc, as on Windows.
 #include <chrono>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <random>
+#ifndef _WIN32
+#include <sys/mman.h>
+
+#include <string_view>
+#include <thread>
+#include <vector>
+#endif
 
 #include "src/kern/ple/ple.h"
 #include "src/kern/prod/prod.h"
@@ -149,10 +160,33 @@ int main(int argc, char** argv) {
     // The table: full size in mapped host memory, only the fixture's rows written.
     const size_t table_bytes = ple::kTableRows * ple::kRowBytes;
     uint8_t* host_table = nullptr;
+    bool registered = false;
     {
         cudaEvent_t t0;
         auto a = std::chrono::steady_clock::now();
-        CK(cudaHostAlloc(&host_table, table_bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+#ifndef _WIN32
+        const char* pm = std::getenv("NIBBLER_PIN_MODE");
+        registered = pm && std::string_view(pm) == "register";
+        if (registered) {
+            const char* hg = std::getenv("NIBBLER_PIN_HUGE");
+            const bool huge = hg && std::string_view(hg) == "1";
+            void* m = mmap(nullptr, table_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (m == MAP_FAILED) return std::printf("mmap of the table failed\n"), 1;
+            if (huge) (void)madvise(m, table_bytes, MADV_HUGEPAGE);
+            host_table = static_cast<uint8_t*>(m);
+            std::vector<std::thread> th;
+            const size_t per = (table_bytes / 16 + 4095) & ~size_t(4095);
+            for (size_t i = 0; i < 16; ++i)
+                th.emplace_back([=] {
+                    for (size_t o = std::min(table_bytes, per * i); o < std::min(table_bytes, per * (i + 1)); o += 4096)
+                        reinterpret_cast<volatile uint8_t*>(host_table)[o] = 0;
+                });
+            for (auto& t : th) t.join();
+            CK(cudaHostRegister(host_table, table_bytes, cudaHostRegisterMapped | cudaHostRegisterPortable));
+            std::printf("table: registered mmap (NIBBLER_PIN_MODE=register%s)\n", huge ? ", huge pages" : "");
+        }
+#endif
+        if (!registered) CK(cudaHostAlloc(&host_table, table_bytes, cudaHostAllocMapped | cudaHostAllocPortable));
         auto b = std::chrono::steady_clock::now();
         std::printf("table: %zu bytes of mapped host memory in %.2f s\n", table_bytes, std::chrono::duration<double>(b - a).count());
         (void)t0;
@@ -356,7 +390,13 @@ int main(int argc, char** argv) {
         CK(cudaFree(drows));
         CK(cudaFree(dn));
     }
-    CK(cudaFreeHost(host_table));
+#ifndef _WIN32
+    if (registered) {
+        CK(cudaHostUnregister(host_table));
+        munmap(host_table, table_bytes);
+    }
+#endif
+    if (!registered) CK(cudaFreeHost(host_table));
     std::printf("%d checks, %d failed\n", ck.run, ck.failed);
     return ck.failed ? 1 : 0;
 }

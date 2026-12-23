@@ -82,13 +82,13 @@ snapshot stride on by default, **34.53 GiB in the share** (the KV pool 8.00 of i
 | `--ngram-ssd` (`ngramSsd`; `--ngram-cache-mib N`, `ngramCacheMib`) | the 19.07 GiB n-gram table stays in the checkpoint files, read through a page cache; writing about 9 %, long reads about 15 % slower | -19.07 GiB with `--tables-gpu`, else 0 | -19.07 GiB pinned without `--tables-gpu`; +N MiB of plain RAM (1,024 by default) |
 | `--snap-stride N` (`snapStride`; Fast follow-up questions on long documents); 8192 by default since 2026-12-20, 0 off | more snapshots along long reads | 0 | 0 with a set `--snapshots`; the auto pool takes half as many entries again, 96 instead of 64, when the room allows: +2.4 GiB |
 | `--prompt-slice-ms N` (`promptSliceMs`) | how long a prompt read goes on between two rounds of the writers | 0 | 0 |
-| `--prompt-r16`, `--prompt-hc2`, `--prompt-gdnc`, `--prompt-a16` (on by default since 2026-12-20; `--no-` each turns it off), `--no-prompt-k4x2`, `--prompt-k8-min N`, `NIBBLER_PROMPT_K8` | how prompts are read | 0 | 0 |
+| `--agent-slice-ms N` (`agentSliceMs`); off by default, 600 recommended for coding agents | the same while no writer is watched (agents, answers sent whole) | 0 | 0 |
+| `--prompt-k8-min N`, `NIBBLER_PROMPT_K8` (the 8-bit prompt path's gated forms are always on) | how prompts are read | 0 | 0 |
 | `--no-w4` (`w4: false`; the setup's dense W4 side file switch, `install.ps1 -NoW4`) | dense_w4 off: the side file is not read, the dense matrices stay K8 / BF16 (slower writing) | -0.5 MiB (a row buffer); `deviceGraphs` -0.07 GiB (fewer chunk graphs; 192K, 8 slots: 0.27 instead of 0.34 GiB); the weights the same (the K8 copy lives inside the BF16 tensors either way) | 0 |
 
 The environment variables with an option of the same meaning cost what the option costs: `NIBBLER_SNAPSHOTS`
-(`--snapshots` wins when both are given), `NIBBLER_QSA_KEY16`, `NIBBLER_COPY_WIDE`, `NIBBLER_HOST_CACHE_GIB`,
-`NIBBLER_TABLES_GPU`, `NIBBLER_KV8`. No memory cost: `--host`, `--port`, `--alias`, `--api-key`, `--build-info`,
-`--late-system-as-user`, `--answer-room`, `--thinking-loop`, `--allowed-host`, `--trusted-origin`,
+(`--snapshots` wins when both are given), `NIBBLER_QSA_KEY16`, `NIBBLER_KV8`. No memory cost: `--host`, `--port`,
+`--alias`, `--api-key`, `--answer-room`, `--thinking-loop`, `--allowed-host`, `--trusted-origin`,
 `--no-image-fetch`, `--models`, `--model-dir`, `--drafter-dir`, `--w4-file`. A missing side file costs what `--no-w4`
 costs (dense_w4 is off then too).
 

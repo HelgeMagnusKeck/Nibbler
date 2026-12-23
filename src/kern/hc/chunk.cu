@@ -1,13 +1,14 @@
 // chunk.cu - the hyper-connection read for prompt chunks (design A16): any number of rows, in sub-chunks of kSub rows
 // (their R, xg and lo stay in L2), four kernels per sub-chunk: prep (one CTA per row: the fold in registers, xg, the
-// scales, the injection weights; R is only read), down (tensor-core tiles over W_down, one K segment and chain parity
-// each: the z partials), lo (z and lo per value), up (W_up held in registers, tensor-core tiles over the rows: mixed; it folds
+// scales, the injection weights; R is only read), down (tensor-core tiles over W_down, one K segment and chain parity,
+// or quarter up to 64 rows, each: the z partials), lo (z and lo per value), up (W_up held in registers, tensor-core tiles over the rows: mixed; it folds
 // R' = R + w y again for its d range and stores it). Down and up prefetch the next sub-chunk's R and y rows into L2,
 // so prep's DRAM reads overlap their tensor work. Each row gets the bits of the M1 and window kernels: the same
 // per-value functions (common.cuh) and the same reduction trees, walked in the order in which those kernels add.
 // Read::R16 (prompt_r16) is the exception: BF16 streams in prep and up (template flag R16), other bits by design.
 #include "src/kern/hc/common.cuh"
 
+#include <cstdlib>
 #include <cuda.h>   // CUtensorMap (the type only; the encoder comes through the runtime's driver entry points)
 
 namespace fp4::hc::detail {
@@ -207,17 +208,133 @@ __global__ void __launch_bounds__(kPrepThreads) prep_kernel(const Read a, const 
     CT_END(0, a.work);
 }
 
-// ---- prep2 (Read::hc2 >= 2, BF16 streams): one thread per 8 d of all four streams (y is read once, not once per
-// stream), CTA b takes rows b, b + G, ..: its threads keep the gains and the injection weights of their d in registers
-// and load the next row while they compute this one. It folds, stores R' (up only reads it), xg and the scales, and
-// gives the injection weights: prep's values in other summation orders (per thread 8 d, the warp's xor tree, the 8
-// warps in order).
-// V (lever 28): 0 as built for hc2 level 2: lane 0 loads w_in and hands it to its lanes by shuffles, which wait for
-// that load and with it for the whole row's loads issued before it, so the next row's loads did not overlap this
-// row's arithmetic; 1 (level 3): every lane loads w_in (one request per warp), no shuffle, the same values.
+// ---- prep_s: prep for a sub-chunk of at most 64 rows (lever 20h: the engine's many-row decode windows), f32 streams.
+// There the row's R comes from DRAM (the block between two reads streams its weights through L2) and prep's warps
+// waited for it slice after slice, six times per row. Here R is prefetched into L2 before the PDL wait (it was
+// written by the read before, kernels earlier; nrows is read early too: both are hints, the loads after the wait are
+// what counts), the slices' norm gains and injection codes are loaded before the wait as well, and each of 16 warps
+// issues its 3 slices' loads before it computes. Every slice is computed by the same operations (octet_pre is
+// octet), its partials land in the same psq / upart slots, and the tail is prep's: the same bits.
+constexpr int kPrepSThreads = 512, kPrepSPer = kCtas / (kPrepSThreads / 32);   // 3 slices per warp
+static_assert(kPrepSPer * (kPrepSThreads / 32) == kCtas, "every slice once");
+
+template <bool E4>
+__global__ void __launch_bounds__(kPrepSThreads) prep_s_kernel(const Read a, const int base, const int ncap) {
+    __shared__ float psq[kCtas], upart[kCtas][4], scale[4];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, tid = threadIdx.x;
+    const int j = base + blockIdx.x, jl = blockIdx.x;
+    uint8_t* ws = static_cast<uint8_t*>(a.work);
+    pdl_trigger();
+    CT_DECL;
+    const bool inj = a.m.inject != nullptr;
+    if (a.src != Source::kEmbed && warp < 2) {   // 32 KB per row, 1 KB per lane
+        // CTA b also takes row b + 48: at more than 48 rows (116 registers, 512 threads: one CTA per SM) those rows'
+        // CTAs start only when one of the first ends
+        const int jp = j + (warp ? kCtas : 0);
+        if (jp < base + ncap && jp < live_rows(a, ncap) && (warp == 0 || blockIdx.x < kCtas))
+            prefetch_l2(reinterpret_cast<const uint8_t*>(a.R + (size_t)jp * kWidth) + 1024 * lane, 1024);
+    }
+    int fi[kPrepSPer];
+    bool on[kPrepSPer];
+    uint4 gv[kPrepSPer], ir[kPrepSPer][4];
+#pragma unroll
+    for (int i = 0; i < kPrepSPer; ++i) {
+        const int b = warp + (kPrepSThreads / 32) * i, o0 = slice_begin(b);
+        fi[i] = 8 * (o0 + lane), on[i] = lane < slice_begin(b + 1) - o0;
+        gv[i] = make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) ir[i][c] = make_uint4(0, 0, 0, 0);
+        if (on[i]) {
+            gv[i] = __ldg(reinterpret_cast<const uint4*>(a.m.norm + fi[i]));
+            if (inj) inject_load<E4>(a.m.inject, fi[i], ir[i]);
+        }
+    }
+    pdl_wait();   // every CTA, also those without a row: the next kernel's wait must cover the kernels before this
+    if (j >= live_rows(a, ncap)) return;
+    CT(0);
+    // The values of source8<false>: every load first, then the folds.
+    float x[kPrepSPer][8];
+    if (a.src == Source::kEmbed) {
+#pragma unroll
+        for (int i = 0; i < kPrepSPer; ++i)
+            if (on[i]) source8<false>(a, j, fi[i], x[i]);
+    } else {
+        const bool fold = a.src == Source::kFold;
+        float y[kPrepSPer][8], w[kPrepSPer];
+#pragma unroll
+        for (int i = 0; i < kPrepSPer; ++i)
+            if (on[i]) {
+                ldcg8(a.R + (size_t)j * kWidth + fi[i], x[i]);
+                if (fold) {
+                    w[i] = ldcg(a.w_in + j * 4 + fi[i] / kHidden);
+                    ldcg8(a.y + (size_t)j * kHidden + fi[i] % kHidden, y[i]);
+                }
+            }
+        if (fold)
+#pragma unroll
+            for (int i = 0; i < kPrepSPer; ++i)
+                if (on[i])
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) x[i][k] = __fmaf_rn(w[i], y[i][k], x[i][k]);
+    }
+    CT(1);
+    uint16_t* xg = reinterpret_cast<uint16_t*>(ws + kCwXg) + (size_t)jl * kWidth;
+#pragma unroll
+    for (int i = 0; i < kPrepSPer; ++i) {
+        const int b = warp + (kPrepSThreads / 32) * i;
+        float ss = 0.f, u[4] = {0.f, 0.f, 0.f, 0.f};
+        if (on[i]) {
+            if (a.src == Source::kEmbed) {   // each value is read and written by this lane only
+                float4* rp = reinterpret_cast<float4*>(a.R + (size_t)j * kWidth + fi[i]);
+                rp[0] = make_float4(x[i][0], x[i][1], x[i][2], x[i][3]), rp[1] = make_float4(x[i][4], x[i][5], x[i][6], x[i][7]);
+            }
+            const Octet o = octet_pre<E4>(x[i], gv[i], ir[i], inj);
+            *reinterpret_cast<uint4*>(xg + fi[i]) = make_uint4(o.xg[0], o.xg[1], o.xg[2], o.xg[3]);
+            ss = o.ss;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) u[c] = o.u[c];
+        }
+        ss = warp_sum(ss);
+        if (lane == 0) psq[b] = ss;
+        if (inj)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float v = warp_sum(u[c]);
+                if (lane == 0) upart[b][c] = v;
+            }
+    }
+    CT(2);
+    __syncthreads();   // also: every lane has read w_in before w_out (which may alias it) is written below
+    if (tid < 4) {
+        float p[kStreamCtas];
+#pragma unroll
+        for (int i = 0; i < kStreamCtas; ++i) p[i] = psq[kStreamCtas * tid + i];
+        scale[tid] = stream_scale(p);
+        reinterpret_cast<float*>(ws + kCwScale)[jl * 4 + tid] = scale[tid];
+        if (a.src == Source::kFold) reinterpret_cast<float*>(ws + kCwW)[jl * 4 + tid] = ldcg(a.w_in + j * 4 + tid);
+    }
+    __syncthreads();
+    if (inj && tid < 4) {
+        float part[4][kStreamCtas];
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+#pragma unroll
+            for (int i = 0; i < kStreamCtas; ++i) part[c][i] = upart[kStreamCtas * c + i][tid];
+        a.w_out[j * 4 + tid] = inject_weight(part, scale);
+    }
+    CT(4);
+    CT_END(0, a.work);
+}
+
+// ---- prep2 (Read::hc2 = kHc2Level, BF16 streams): one thread per 8 d of all four streams (y is read once, not once
+// per stream), CTA b takes rows b, b + G, ..: its threads keep the gains and the injection weights of their d in
+// registers and load the next row while they compute this one. It folds, stores R' (up only reads it), xg and the
+// scales, and gives the injection weights: prep's values in other summation orders (per thread 8 d, the warp's xor
+// tree, the 8 warps in order). Every lane loads its row's w_in (one request per warp): lever 28 measured lane 0's
+// load handed out by shuffles (level 2, removed 2026-12-22) holding the next row's loads behind this row's.
 constexpr int kP2Threads = 256, kP2Ctas = 48;
 
-template <bool E4, int V>
+template <bool E4>
 __global__ void __launch_bounds__(kP2Threads, 1) prep2_kernel(const Read a, const int base, const int ncap) {
     __shared__ float psq[kP2Threads / 32][4], pu[kP2Threads / 32][4], sc[4];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, d0 = 8 * tid;
@@ -273,21 +390,13 @@ __global__ void __launch_bounds__(kP2Threads, 1) prep2_kernel(const Read a, cons
             for (int c = 0; c < 4; ++c) in.r[c] = e;
             return;
         }
-        if (V == 1 && a.src == Source::kFold) {
+        if (a.src == Source::kFold) {
             const float4 w4 = ldcg4(a.w_in + jr * 4);
             in.w[0] = w4.x, in.w[1] = w4.y, in.w[2] = w4.z, in.w[3] = w4.w;
         }
 #pragma unroll
         for (int c = 0; c < 4; ++c) in.r[c] = ldcg16(a.R16 + (size_t)jr * kWidth + c * kHidden + d0);
-        if (a.src == Source::kFold) {
-            ldcg8(a.y + (size_t)jr * kHidden + d0, in.y);
-            if constexpr (V == 0) {
-                float4 w4 = make_float4(0.f, 0.f, 0.f, 0.f);
-                if (lane == 0) w4 = ldcg4(a.w_in + jr * 4);   // one load per warp, handed to its lanes
-                in.w[0] = __shfl_sync(0xffffffffu, w4.x, 0), in.w[1] = __shfl_sync(0xffffffffu, w4.y, 0);
-                in.w[2] = __shfl_sync(0xffffffffu, w4.z, 0), in.w[3] = __shfl_sync(0xffffffffu, w4.w, 0);
-            }
-        }
+        if (a.src == Source::kFold) ldcg8(a.y + (size_t)jr * kHidden + d0, in.y);
     };
     In cur{}, nxt{};
     load(j, cur);
@@ -382,6 +491,10 @@ __global__ void __launch_bounds__(kP2Threads, 1) prep2_kernel(const Read a, cons
 // h (walk step i takes chain h + 2 bitrev3(i), a binary counter merges each finished subtree into its left neighbour)
 // and the lo kernel adds the two halves, the last add of the tree. A chain accumulates its chunks in m order with
 // mma_chunk, as a warp of the window kernel does (an empty chain is +0, as there). 2 x 6 x 4 = 48 CTAs for 256 rows.
+// Chain quarters (QC; lever 20e, for sub-chunks of at most 64 rows, which gave 12 CTAs): each half is itself
+// ((cH + cH+8) + (cH+4 + cH+12)) + (the same for H + 2), so CTA (s, H) builds quarter H (walk step i takes chain
+// H + 4 bitrev2(i)) over QC columns, and lo adds (Q0 + Q2) + (Q1 + Q3), the tree's last two levels in its order.
+// QC 64: 2 x 12 x 1 = 24 CTAs for up to 64 rows; the z partials take 24 slots of 128 rows (the 12 slots' room).
 constexpr int kDnRows = 128, kDnCols = 64, kDnWarps = 8, kDnThreads = kDnWarps * 32;
 constexpr int kDnBStride = 144;   // bytes per staged xg row of 64 values (+16: no bank conflicts)
 template <bool E4>
@@ -436,15 +549,30 @@ __device__ __forceinline__ void tma2d_hint(void* smem, const CUtensorMap* map, i
 }
 
 __host__ __device__ constexpr int bitrev3(int i) { return ((i & 1) << 2) | (i & 2) | ((i & 4) >> 2); }
+__host__ __device__ constexpr int bitrev2(int i) { return ((i & 1) << 1) | ((i & 2) >> 1); }
+// QC: 0 = chain parities over 64 columns, 32 / 64 = chain quarters over that many columns (64 is used; 32 measured).
+template <int QC>
+struct DnQ {
+    static constexpr bool kQ = QC != 0;
+    static constexpr int kCols = kQ ? QC : kDnCols;   // sub-chunk rows per CTA
+    static constexpr int kNN = kCols / 16;            // n8 tiles per warp (2 column warps)
+    static constexpr int kCh = kQ ? 4 : 2;            // chain groups: CTA (s, h) takes chains h, h + kCh, ..
+    static constexpr int kLv = kQ ? 2 : 3;            // tree levels inside the CTA
+    static constexpr size_t kSlot = (size_t)(kSub * 2 / kCh) * kRank;   // floats per z slot (s, p, h)
+    __host__ __device__ static constexpr int chain(int h, int i) { return h + kCh * (kQ ? bitrev2(i) : bitrev3(i)); }
+};
 __device__ __forceinline__ bool in_piece(int c, int c0, int p) { return ((c >> 5) == (c0 >> 5)) == (p == 0); }
 
 // T (lever 28, hc2 level 3, E4M3 only): the operands by tensor copies (kDnT* above), 4 stages, no CTA barrier in the
 // loop: each warp counts itself done with a stage (shared atomic), and the warp that completes the count refills the
 // stage with chunk k + 4 at once. Same fragments, same mma order, same bits as the cp.async form.
-template <bool E4, bool T = false>
+template <bool E4, bool T = false, int QC = 0>
 __global__ void __launch_bounds__(kDnThreads, 1)
     down_kernel(const __grid_constant__ DnMaps tm, const Read a, const int base, const int ncap) {
     static_assert(!T || E4, "tensor copies: E4M3 only");
+    static_assert(!T || QC == 0, "chain quarters: the cp.async form");
+    using G = DnQ<QC>;
+    constexpr int NN = G::kNN;
     using D = Dn<E4>;
     constexpr int S = T ? kDnTStages : D::kStages;
     constexpr int kStg = T ? kDnTStage : D::kStage, kBOff = T ? kDnTB : D::kA;
@@ -455,7 +583,7 @@ __global__ void __launch_bounds__(kDnThreads, 1)
     __shared__ uint8_t order[kHalfChunks];
     __shared__ __align__(16) uint8_t dexp[E4 ? kDnRows : 1][kDnXStride];   // E4: the segment's exponent bytes per W_down row
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
-    const int r0 = blockIdx.x * kDnRows, s = blockIdx.y >> 1, h = blockIdx.y & 1, jl0 = blockIdx.z * kDnCols;
+    const int r0 = blockIdx.x * kDnRows, s = blockIdx.y / G::kCh, h = blockIdx.y % G::kCh, jl0 = blockIdx.z * G::kCols;
     const int c0 = seg_begin(s), c1 = seg_begin(s + 1);
     uint8_t* ws = static_cast<uint8_t*>(a.work);
     const uint8_t* down8 = reinterpret_cast<const uint8_t*>(a.m.down);
@@ -476,7 +604,7 @@ __global__ void __launch_bounds__(kDnThreads, 1)
         for (int p = 0; p < 2; ++p)
             for (int i = 0; i < 8; ++i)
                 for (int m = 0; m < 3; ++m) {
-                    const int c = c0 + h + 2 * bitrev3(i) + 16 * m;
+                    const int c = c0 + G::chain(h, i) + 16 * m;
                     if (c < c1 && in_piece(c, c0, p)) order[k++] = (uint8_t)c;
                 }
         const uint64_t el = l2_evict_last();
@@ -505,18 +633,18 @@ __global__ void __launch_bounds__(kDnThreads, 1)
         }
         return;
     }
-    if (!T && tid == 0) {   // the chunks of parity h in the order the walk below consumes them
+    if (!T && tid == 0) {   // the chunks of chain group h in the order the walk below consumes them
         int k = 0;
         for (int p = 0; p < 2; ++p)
-            for (int i = 0; i < 8; ++i)
+            for (int i = 0; i < (1 << G::kLv); ++i)
                 for (int m = 0; m < 3; ++m) {
-                    const int c = c0 + h + 2 * bitrev3(i) + 16 * m;
+                    const int c = c0 + G::chain(h, i) + 16 * m;
                     if (c < c1 && in_piece(c, c0, p)) order[k++] = (uint8_t)c;
                 }
     }
     if constexpr (T) cp_async_wait_all();   // the exponent bytes (the cp.async form waits for them with its first stages)
     __syncthreads();
-    const int nk = (c1 - c0 + 1 - h) / 2;
+    const int nk = (c1 - c0 + G::kCh - 1 - h) / G::kCh;
     const uint64_t el = l2_evict_last();
     const uint16_t* xg = reinterpret_cast<const uint16_t*>(ws + kCwXg);
     // Stage k: chunk order[k] of 128 W_down rows (A) and 64 xg rows (B), 16 bytes per cp.async.
@@ -544,7 +672,7 @@ __global__ void __launch_bounds__(kDnThreads, 1)
             }
         }
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {   // 64 rows x 8 pieces
+        for (int i = 0; i < G::kCols * 8 / kDnThreads; ++i) {   // kCols rows x 8 pieces
             const int e = tid + kDnThreads * i, row = e >> 3, seg = e & 7;
             const int jl = min(jl0 + row, live - 1);   // columns past the live rows: any row, their outputs are dropped
             cp_async16(sa + D::kA + row * kDnBStride + 16 * seg, xg + (size_t)jl * kWidth + 64 * c + 8 * seg);
@@ -554,23 +682,23 @@ __global__ void __launch_bounds__(kDnThreads, 1)
         for (int k = 0; k < (S == 4 ? 2 : S - 1); ++k) load(k), cp_async_commit();
     CT(1);
 
-    const int wm = warp & 3, wn = warp >> 2;   // warp tile: W_down rows 32 wm .., columns 32 wn ..
+    const int wm = warp & 3, wn = warp >> 2;   // warp tile: W_down rows 32 wm .., columns 8 NN wn ..
     float* zp = reinterpret_cast<float*>(ws + kCwZ);
     int k = 0;
     for (int p = 0; p < 2; ++p) {
-        float pend[3][2][4][4];
-        float node[2][4][4];
+        float pend[G::kLv][2][NN][4];
+        float node[2][NN][4];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float leaf[2][4][4];
+        for (int i = 0; i < (1 << G::kLv); ++i) {
+            float leaf[2][NN][4];
 #pragma unroll
             for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
-                for (int n = 0; n < 4; ++n)
+                for (int n = 0; n < NN; ++n)
 #pragma unroll
                     for (int v = 0; v < 4; ++v) leaf[mt][n][v] = 0.f;
             for (int m = 0; m < 3; ++m) {
-                const int c = c0 + h + 2 * bitrev3(i) + 16 * m;
+                const int c = c0 + G::chain(h, i) + 16 * m;
                 if (c < c1 && in_piece(c, c0, p)) {
                     if constexpr (T) {
                         mbar_wait(&full[k % S], (uint32_t)(k / S) & 1u);
@@ -610,16 +738,16 @@ __global__ void __launch_bounds__(kDnThreads, 1)
                             b1[mt] = *reinterpret_cast<const uint4*>(ar + 8 * D::kAStride + 16);
                         }
                     }
-                    uint32_t xw[4][8];
+                    uint32_t xw[NN][8];
 #pragma unroll
-                    for (int n = 0; n < 4; ++n) {
+                    for (int n = 0; n < NN; ++n) {
                         uint4 x0, x1;
                         if constexpr (T) {   // row 32 wn + 8 n + g: (row & 7) = g
                             const uint8_t* br = sa + kBOff + (32 * wn + 8 * n + g) * 128;
                             x0 = *reinterpret_cast<const uint4*>(br + 16 * ((2 * t) ^ g));
                             x1 = *reinterpret_cast<const uint4*>(br + 16 * ((2 * t + 1) ^ g));
                         } else {
-                            const uint8_t* br = sa + D::kA + (32 * wn + 8 * n + g) * kDnBStride + 32 * t;
+                            const uint8_t* br = sa + D::kA + (8 * NN * wn + 8 * n + g) * kDnBStride + 32 * t;
                             x0 = *reinterpret_cast<const uint4*>(br), x1 = *reinterpret_cast<const uint4*>(br + 16);
                         }
                         xw[n][0] = x0.x, xw[n][1] = x0.y, xw[n][2] = x0.z, xw[n][3] = x0.w;
@@ -635,7 +763,7 @@ __global__ void __launch_bounds__(kDnThreads, 1)
                             const uint32_t wb[8] = {b0[mt].x, b0[mt].y, b0[mt].z, b0[mt].w, b1[mt].x, b1[mt].y, b1[mt].z, b1[mt].w};
                             const uint32_t A[4] = {wa[2 * i], wb[2 * i], wa[2 * i + 1], wb[2 * i + 1]};
 #pragma unroll
-                            for (int n = 0; n < 4; ++n) {
+                            for (int n = 0; n < NN; ++n) {
                                 const uint32_t B[2] = {xw[n][2 * i], xw[n][2 * i + 1]};
                                 mma_x<E4>(leaf[mt][n], A, B);
                             }
@@ -648,28 +776,28 @@ __global__ void __launch_bounds__(kDnThreads, 1)
                     ++k;
                 }
             }
-            // Merge: subtrees of 1, 2, 4 chains wait in pend[0..2]; a set bit lv of i means pend[lv] is this node's
-            // left neighbour.
+            // Merge: subtrees of 1, 2, 4 chains wait in pend[0..kLv-1]; a set bit lv of i means pend[lv] is this
+            // node's left neighbour.
 #pragma unroll
             for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
-                for (int n = 0; n < 4; ++n)
+                for (int n = 0; n < NN; ++n)
 #pragma unroll
                     for (int v = 0; v < 4; ++v) node[mt][n][v] = leaf[mt][n][v];
 #pragma unroll
-            for (int lv = 0; lv < 3; ++lv) {
+            for (int lv = 0; lv < G::kLv; ++lv) {
                 if (i & (1 << lv)) {
 #pragma unroll
                     for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
-                        for (int n = 0; n < 4; ++n)
+                        for (int n = 0; n < NN; ++n)
 #pragma unroll
                             for (int v = 0; v < 4; ++v) node[mt][n][v] = __fadd_rn(pend[lv][mt][n][v], node[mt][n][v]);
                 } else {
 #pragma unroll
                     for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
-                        for (int n = 0; n < 4; ++n)
+                        for (int n = 0; n < NN; ++n)
 #pragma unroll
                             for (int v = 0; v < 4; ++v) pend[lv][mt][n][v] = node[mt][n][v];
                     break;
@@ -677,16 +805,16 @@ __global__ void __launch_bounds__(kDnThreads, 1)
             }
             CT(6);
         }
-        // node: the half (parity h) of the z partial of (s, p). Lane value v: W_down row g (v = 0, 1) or g + 8
-        // (v = 2, 3) of its m16 tile, column 2 t + (v & 1) of its n8 tile.
-        float* zq = zp + (size_t)(2 * (2 * s + p) + h) * kSub * kRank;
+        // node: the half (parity h) or quarter (QC: chain group h) of the z partial of (s, p). Lane value v: W_down
+        // row g (v = 0, 1) or g + 8 (v = 2, 3) of its m16 tile, column 2 t + (v & 1) of its n8 tile.
+        float* zq = zp + (size_t)(G::kCh * (2 * s + p) + h) * G::kSlot;
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
-            for (int n = 0; n < 4; ++n)
+            for (int n = 0; n < NN; ++n)
 #pragma unroll
                 for (int v = 0; v < 4; ++v) {
-                    const int jl = jl0 + 32 * wn + 8 * n + 2 * t + (v & 1), r = r0 + 32 * wm + 16 * mt + g + 8 * (v >> 1);
+                    const int jl = jl0 + 8 * NN * wn + 8 * n + 2 * t + (v & 1), r = r0 + 32 * wm + 16 * mt + g + 8 * (v >> 1);
                     if (jl < live) zq[(size_t)jl * kRank + r] = node[mt][n][v];
                 }
         CT(7);
@@ -696,9 +824,11 @@ __global__ void __launch_bounds__(kDnThreads, 1)
 }
 
 // ---- lo: one thread per (row, k): z from the six partials in order (each the sum of its even and odd half, the last
-// add of the window kernel's warp tree), lo = bf16(silu(z / 4)) (lo_value).
-template <bool E4>
+// add of the window kernel's warp tree; Q: of its four quarters, (Q0 + Q2) + (Q1 + Q3)), lo = bf16(silu(z / 4))
+// (lo_value).
+template <bool E4, bool Q = false>
 __global__ void __launch_bounds__(256) lo_kernel(const Read a, const int base, const int ncap) {
+    using G = DnQ<Q ? 64 : 0>;
     const int e = blockIdx.x * 256 + threadIdx.x, jl = e / kRank;
     uint8_t* ws = static_cast<uint8_t*>(a.work);
     pdl_trigger();
@@ -712,12 +842,19 @@ __global__ void __launch_bounds__(256) lo_kernel(const Read a, const int base, c
     const float* zp = reinterpret_cast<const float*>(ws + kCwZ);
     float zq[6];
 #pragma unroll
-    for (int q = 0; q < 6; ++q) zq[q] = __fadd_rn(zp[(size_t)(2 * q) * kSub * kRank + e], zp[(size_t)(2 * q + 1) * kSub * kRank + e]);
+    for (int q = 0; q < 6; ++q) {
+        if constexpr (Q) {
+            const float* z = zp + (size_t)(4 * q) * G::kSlot + e;
+            zq[q] = __fadd_rn(__fadd_rn(z[0], z[2 * G::kSlot]), __fadd_rn(z[G::kSlot], z[3 * G::kSlot]));
+        } else {
+            zq[q] = __fadd_rn(zp[(size_t)(2 * q) * kSub * kRank + e], zp[(size_t)(2 * q + 1) * kSub * kRank + e]);
+        }
+    }
     reinterpret_cast<uint16_t*>(ws + kCwLo)[e] = lo_value<E4>(zq, reinterpret_cast<const float*>(ws + kCwScale) + jl * 4);
-    // The row's z partials are consumed too: drop their 12 x 8 lines (room for the rows up prefetches).
+    // The row's z partials are consumed too: drop their 12 (Q: 24) x 8 lines (room for the rows up prefetches).
     __syncthreads();
-    if (threadIdx.x < 96)
-        discard_l2(ws + kCwZ + ((size_t)(threadIdx.x >> 3) * kSub * kRank + (size_t)jl * kRank) * 4 + 128 * (threadIdx.x & 7));
+    if (threadIdx.x < 6 * G::kCh * 8)
+        discard_l2(ws + kCwZ + ((size_t)(threadIdx.x >> 3) * G::kSlot + (size_t)jl * kRank) * 4 + 128 * (threadIdx.x & 7));
     CT(1);
     CT_END(2, a.work);
 }
@@ -778,9 +915,13 @@ __device__ __forceinline__ void cp_async8_hint(void* smem, const void* gmem, uin
 #endif
 }
 
-template <bool E4, bool R16, int F = 0, bool TU = false>
+// S (lever 20h, a sub-chunk of at most 64 rows: two tiles at most): a tile stages, folds, multiplies and mixes only
+// its n8 tiles that hold live rows (the second tile at 40 rows: one of four). The skipped columns were dropped anyway;
+// the others take the same operations: the same bits. (Both tiles' loads issued at once measured no gain.)
+template <bool E4, bool R16, int F = 0, bool TU = false, bool S = false>
 __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const __grid_constant__ UpMap um, const Read a, const int base, const int ncap) {
     static_assert(!TU || (R16 && F), "tensor copies: the hc2 path only");
+    static_assert(!S || (!R16 && !TU), "the decode-size form: f32 streams");
     extern __shared__ __align__(16) uint8_t su_raw[];
     uint8_t* const su = TU ? su_raw + ((1024u - (smem_addr(su_raw) & 1023u)) & 1023u) : su_raw;
     constexpr int kStg = TU ? kUpTStage : kUpStage;
@@ -852,9 +993,12 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const __grid_constant
     // Fold: prep left R as it was; this CTA folds its d range (R' = fma(w_in, y, R), the bits of source4) in shared
     // memory and stores R'. y may alias mixed: a tile's y is staged before any of its mixed values are written.
     const bool fold = !F && a.src == Source::kFold;   // hc2 (F): prep stored R'
+    // S: rows of a tile to stage, its live rows rounded up to whole n8 tiles (the others are never read)
+    auto nstage = [&](int tile) { return S ? min(kUpCols, (live - kUpCols * tile + 7) & ~7) : kUpCols; };
     auto load = [&](int tile) {
         if (tile < ntile) {
             uint8_t* sb = su + (tile & 1) * kStg;
+            const int nr = nstage(tile);
             if constexpr (TU) {   // rows past the live ones: any values, their outputs are dropped
                 if (tid == 0) {
                     uint64_t* bar = &ufull[tile & 1];
@@ -864,12 +1008,12 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const __grid_constant
                     tma_load(sb + kUpS, scale + 4 * kUpCols * tile, kUpCols * 16, bar);
                 }
             } else {
-                for (int e = tid; e < kUpCols * 32; e += kUpThreads) {
+                for (int e = tid; e < nr * 32; e += kUpThreads) {
                     const int row = e >> 5, seg = e & 31;
                     cp_async16(sb + row * kUpLoStride + 16 * seg, lo + (size_t)min(kUpCols * tile + row, live - 1) * kRank + 8 * seg);
                 }
             }
-            for (int e = tid; e < kUpCols * 4 * rch; e += kUpThreads) {
+            for (int e = tid; e < nr * 4 * rch; e += kUpThreads) {
                 const int rc = e / rch, ch = e - rc * rch, row = rc >> 2, c = rc & 3;
                 const int j = base + min(kUpCols * tile + row, live - 1);
                 if constexpr (R16)   // 4 d of BF16 per piece: 8 bytes
@@ -879,14 +1023,14 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const __grid_constant
                     cp_async16_hint(sb + kUpLo + (row * kUpRStride + c * kUpD) * 4 + 16 * ch,
                                     a.R + (size_t)j * kWidth + c * kHidden + d0 + 4 * ch, ef);
             }
-            if (!TU && tid < kUpCols) cp_async16(sb + kUpS + 16 * tid, scale + 4 * min(kUpCols * tile + tid, live - 1));
+            if (!TU && tid < nr) cp_async16(sb + kUpS + 16 * tid, scale + 4 * min(kUpCols * tile + tid, live - 1));
             if (fold) {
-                for (int e = tid; e < kUpCols * rch; e += kUpThreads) {
+                for (int e = tid; e < nr * rch; e += kUpThreads) {
                     const int row = e / rch, ch = e - row * rch;
                     const int j = base + min(kUpCols * tile + row, live - 1);
                     cp_async16_hint(sb + kUpY + (row * kUpD + 4 * ch) * 4, a.y + (size_t)j * kHidden + d0 + 4 * ch, ef);
                 }
-                if (tid < kUpCols)
+                if (tid < nr)
                     cp_async16(sb + kUpW + 16 * tid, reinterpret_cast<const float*>(ws + kCwW) + 4 * min(kUpCols * tile + tid, live - 1));
             }
         }
@@ -903,11 +1047,12 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const __grid_constant
         load(tile + 1);
         prefetch_next(tile);
         CT(4);
+        const int tl = S ? min(kUpCols, live - kUpCols * tile) : kUpCols;   // S: live rows of the tile (n8 tiles 8 n < tl)
         const uint8_t* sb = su + (tile & 1) * kStg;
         const float* ss = reinterpret_cast<const float*>(sb + kUpS);
         if (fold) {
             uint8_t* sbw = su + (tile & 1) * kStg;
-            for (int e = tid; e < kUpCols * 4 * rch; e += kUpThreads) {
+            for (int e = tid; e < tl * 4 * rch; e += kUpThreads) {
                 const int rc = e / rch, ch = e - rc * rch, row = rc >> 2, c = rc & 3, jl = kUpCols * tile + row;
                 const float4 y = *reinterpret_cast<const float4*>(sbw + kUpY + (row * kUpD + 4 * ch) * 4);
                 const float w = reinterpret_cast<const float*>(sbw + kUpW)[4 * row + c];
@@ -938,6 +1083,7 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const __grid_constant
             uint4 x0[4], x1[4];
 #pragma unroll
             for (int n = 0; n < 4; ++n) {
+                if (S && 8 * n >= tl) break;
                 if constexpr (TU) {   // row 8 n + g: (row & 7) = g
                     const uint8_t* br = sb + 4096 * s + (8 * n + g) * 128;
                     x0[n] = *reinterpret_cast<const uint4*>(br + 16 * ((2 * t) ^ g));
@@ -951,6 +1097,7 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const __grid_constant
             for (int i = 0; i < 4; ++i)
 #pragma unroll
                 for (int n = 0; n < 4; ++n) {
+                    if (S && 8 * n >= tl) break;
                     const uint32_t xw[8] = {x0[n].x, x0[n].y, x0[n].z, x0[n].w, x1[n].x, x1[n].y, x1[n].z, x1[n].w};
                     const uint32_t B[2] = {xw[2 * i], xw[2 * i + 1]};
                     mma_x<E4>(d4[n], af[s][i], B);
@@ -964,6 +1111,7 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const __grid_constant
         for (int n = 0; n < 4; ++n)
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
+                if (S && 8 * n >= tl) break;   // (warp-uniform: the shuffles below stay full-warp)
                 const int r = 8 * n + 2 * t + h;
                 float rlo, rhi;   // R' of streams mc and mc + 2 at this lane's d
                 if constexpr (R16) {
@@ -1005,7 +1153,8 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const __grid_constant
 #pragma unroll
         for (int n = 0; n < 4; ++n)
 #pragma unroll
-            for (int h = 0; h < 2; ++h) sw[(8 * n + 2 * t + h) * kSw + ew] = ev[n][h];
+            for (int h = 0; h < 2; ++h)
+                if (!S || 8 * n < tl) sw[(8 * n + 2 * t + h) * kSw + ew] = ev[n][h];
         __syncthreads();   // every warp's words are in; the stage is refilled only after the next tile's barrier
         CT(9);
         static_assert(kUpThreads == kUpCols * kUpWarps, "one (row, quad) per thread");
@@ -1090,20 +1239,42 @@ cudaError_t tensor_maps(const Read& r, CUtensorMap* ta, CUtensorMap* tb) {
     return cudaSuccess;
 }
 
+// NIBBLER_HC_DNQ=0 (tests only): down's parity tiles at every row count, for lever 20e's A/B.
+static bool dn_quarters() {
+    static const bool on = [] {
+        const char* e = std::getenv("NIBBLER_HC_DNQ");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    return on;
+}
+
+// NIBBLER_HC_SMALL=0 (tests only): prep and up as before lever 20h at up to 64 rows, for its A/B.
+static bool small_forms() {
+    static const bool on = [] {
+        const char* e = std::getenv("NIBBLER_HC_SMALL");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    return on;
+}
+
 cudaError_t setup_chunk() {
     cudaError_t e;
     using UpK = void (*)(UpMap, Read, int, int);
-    const UpK ups[] = {up_kernel<false, false>, up_kernel<true, false>,   up_kernel<false, true>,
-                       up_kernel<true, true>,   up_kernel<false, true, 1>, up_kernel<true, true, 1>};
+    const UpK ups[] = {up_kernel<false, false>,   up_kernel<true, false>,   up_kernel<false, true>,
+                       up_kernel<true, true>,     up_kernel<false, true, 1>, up_kernel<true, true, 1>,
+                       up_kernel<false, false, 0, false, true>, up_kernel<true, false, 0, false, true>};
     for (UpK k : ups)
         if ((e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, kUpSmem)) != cudaSuccess) return e;
     for (UpK k : {up_kernel<false, true, 1, true>, up_kernel<true, true, 1, true>})
         if ((e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, kUpTSmem)) != cudaSuccess) return e;
     if ((e = cudaFuncSetAttribute(down_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kDnTSmem)) != cudaSuccess)
         return e;
-    if ((e = cudaFuncSetAttribute(down_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, Dn<false>::kSmem)) != cudaSuccess)
-        return e;
-    return cudaFuncSetAttribute(down_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, Dn<true>::kSmem);
+    using DnK = void (*)(DnMaps, Read, int, int);
+    for (DnK k : {down_kernel<false>, down_kernel<false, false, 64>})
+        if ((e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, Dn<false>::kSmem)) != cudaSuccess) return e;
+    for (DnK k : {down_kernel<true>, down_kernel<true, false, 64>})
+        if ((e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, Dn<true>::kSmem)) != cudaSuccess) return e;
+    return cudaSuccess;
 }
 
 }  // namespace fp4::hc::detail
@@ -1118,17 +1289,22 @@ size_t chunk_timer_offset() { return kCwBytes > kCwTimer ? kCwTimer : 0; }
 cudaError_t read_chunk(const Read& r, int ncap, cudaStream_t stream, bool pdl) {
     using namespace detail;
     if (ncap < 1) return cudaErrorInvalidValue;
+    if (r.hc2 != 0 && r.hc2 != 1 && r.hc2 != kHc2Level) return cudaErrorInvalidValue;   // hc.h Read::hc2 (no level 2)
     // prompt_r16 (Read::R16): BF16 streams in prep and up; down and lo never touch R (their prefetch takes R16's bytes)
     const bool e4 = r.m.fmt == WFmt::kE4m3;
     auto prep = r.R16 ? (e4 ? prep_kernel<true, true> : prep_kernel<false, true>)
                       : (e4 ? prep_kernel<true, false> : prep_kernel<false, false>);
     auto up = r.R16 ? (e4 ? up_kernel<true, true> : up_kernel<false, true>) : (e4 ? up_kernel<true, false> : up_kernel<false, false>);
-    const int lv = r.R16 ? r.hc2 : 0;   // Read::hc2: 1 the fold in prep and the fast gates, 2 also prep2, 3 tensor copies in down and up
+    const int lv = r.R16 ? r.hc2 : 0;   // Read::hc2: 1 the fold in prep and the fast gates; 3 prep2, tensor copies in down and up
     if (lv >= 1) up = e4 ? up_kernel<true, true, 1> : up_kernel<false, true, 1>;
     if (lv >= 3) up = e4 ? up_kernel<true, true, 1, true> : up_kernel<false, true, 1, true>;
+    // A read of at most 64 rows (the many-row decode windows) with f32 streams: prep_s, and up on the live n8 tiles (lever
+    // 20h; README "prep and up at up to 64 rows"). NIBBLER_HC_SMALL=0, for tests, keeps prep and up.
+    const bool small = !r.R16 && ncap <= 64 && small_forms();
+    if (small) up = e4 ? up_kernel<true, false, 0, false, true> : up_kernel<false, false, 0, false, true>;
     cudaError_t e;
-    // hc2 level 3 (lever 28): down by tensor copies (E4M3 modules; BF16 ones keep the cp.async form), up's lo rows by
-    // tensor copies, prep2 V 1
+    // hc2 level 3 (lever 28): prep2, down by tensor copies (E4M3 modules; BF16 ones keep the cp.async form), up's lo
+    // rows by tensor copies
     const bool tdown = e4 && lv >= 3;
     DnMaps tm{};
     UpMap um{};
@@ -1136,16 +1312,29 @@ cudaError_t read_chunk(const Read& r, int ncap, cudaStream_t stream, bool pdl) {
     if (lv >= 3 && (e = lo_map(r, &um.lo)) != cudaSuccess) return e;
     for (int base = 0; base < ncap; base += kSub) {
         const int n = ncap - base < kSub ? ncap - base : kSub;
-        if (lv >= 2) {   // hc2: rows b, b + G, .. per CTA
-            auto p2 = lv >= 3 ? (e4 ? prep2_kernel<true, 1> : prep2_kernel<false, 1>) : (e4 ? prep2_kernel<true, 0> : prep2_kernel<false, 0>);
+        if (lv >= 3) {   // prep2: rows b, b + G, .. per CTA
+            auto p2 = e4 ? prep2_kernel<true> : prep2_kernel<false>;
             if ((e = launch(p2, dim3(n < kP2Ctas ? n : kP2Ctas), kP2Threads, 0, stream, pdl, r, base, ncap)) != cudaSuccess) return e;
+        } else if (small) {
+            if ((e = launch(e4 ? prep_s_kernel<true> : prep_s_kernel<false>, dim3(n), kPrepSThreads, 0, stream, pdl, r, base, ncap)) !=
+                cudaSuccess)
+                return e;
         } else if ((e = launch(prep, dim3(n), kPrepThreads, 0, stream, pdl, r, base, ncap)) != cudaSuccess)
             return e;
         const int dsmem = tdown ? kDnTSmem : r.m.fmt == WFmt::kE4m3 ? Dn<true>::kSmem : Dn<false>::kSmem;
-        if ((e = launch(tdown ? down_kernel<true, true> : HC_FMT(r, down_kernel), dim3(kRank / kDnRows, 2 * kSegs, (n + kDnCols - 1) / kDnCols),
-                        kDnThreads, dsmem, stream, pdl, tm, r, base, ncap)) != cudaSuccess)
+        // Up to 64 rows the parity tiles give 12 CTAs: chain quarters over 64 columns give 24 (lever 20e; README
+        // "Chain quarters at up to 64 rows": 40 rows 48.8 -> 43.1 us per read alone; 32 columns, 48 CTAs, were faster
+        // alone, 42.0, but slower in the round, where they keep up's CTAs off the SMs until down ends; at 128 rows
+        // neither gained). NIBBLER_HC_DNQ=0, for tests, keeps the parity tiles.
+        const int qc = tdown || n > 64 || !dn_quarters() ? 0 : 64;
+        auto down = tdown ? down_kernel<true, true> : qc ? (e4 ? down_kernel<true, false, 64> : down_kernel<false, false, 64>)
+                          : HC_FMT(r, down_kernel);
+        const int cols = qc ? qc : kDnCols;
+        if ((e = launch(down, dim3(kRank / kDnRows, (qc ? 4 : 2) * kSegs, (n + cols - 1) / cols), kDnThreads, dsmem, stream, pdl,
+                        tm, r, base, ncap)) != cudaSuccess)
             return e;
-        if ((e = launch(HC_FMT(r, lo_kernel), dim3(n), 256, 0, stream, pdl, r, base, ncap)) != cudaSuccess) return e;
+        auto lo = qc ? (e4 ? lo_kernel<true, true> : lo_kernel<false, true>) : HC_FMT(r, lo_kernel);
+        if ((e = launch(lo, dim3(n), 256, 0, stream, pdl, r, base, ncap)) != cudaSuccess) return e;
         if ((e = launch(up, dim3(kUpCtas), kUpThreads, lv >= 3 ? kUpTSmem : kUpSmem, stream, pdl, um, r, base, ncap)) != cudaSuccess)
             return e;
     }

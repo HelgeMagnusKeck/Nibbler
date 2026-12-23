@@ -9,8 +9,10 @@ What it needs
     80 GB; the installer says how much fits this PC)
   - NVIDIA graphics driver 616.41 or newer
   - 50 GB of free disk space, and the internet for the 45 GB model download from Hugging Face
-  - For video, and pictures other than JPEG, PNG, BMP and GIF: FFmpeg (ffmpeg.exe and ffprobe.exe) on the PATH.
-    Optional, and not included: Nibbler runs it as a separate program when it finds it.
+  - For video, and pictures other than JPEG, PNG, BMP and GIF (WebP, which browsers and chat apps often send, and
+    others): FFmpeg (ffmpeg.exe and ffprobe.exe) on the PATH. Optional, and not included: Nibbler runs it as a
+    separate program when it finds it; without it such a picture is refused ("not a JPEG, PNG, BMP or GIF, and
+    ffprobe is not on PATH").
 
 Install
   1. Unpack this zip to a folder.
@@ -62,22 +64,26 @@ Settings
   means the server's default): kvGib (conversation cache, GiB), modelDir (the checkpoint's folder when it is not
   in the install folder; -ModelDir above sets it), w4 (false: without the dense W4 side file; -NoW4 / -W4
   above set it), w4File, promptK8 ("on"/"off"), alias, images
-  (false turns images off), imageMaxPixels, imageCacheMib, imageFetch (false: picture links are not downloaded),
-  thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists) and buildInfo. They apply at
+  (false turns images off), imageMaxPixels, imageCacheMib, imageFetch (false: picture links are not downloaded;
+  else from public addresses only; through a proxy, https links rest on the proxy refusing private addresses),
+  imageFetchPrivate (true: picture links may also lead to this machine and the local network, for trusted clients
+  only), unknownCallsAsText (true: a call to a function the request did not list stays text), thinkingLoop, answerRoom, allowedHosts and trustedOrigins (lists). They apply at
   the next start. snapshots (resume points of the conversation cache, 74.4 MiB of RAM each; absent: automatic) and
   tablesGpu (true: experimental, for 64 GB machines: the model's tables in the GPU memory share; set the share to
   48 GB). ngramSsd (true: the 19 GB n-gram table stays on the SSD behind a page cache of ngramCacheMib MiB, default
   1024; for 64 GB machines, writing about 9 % and long reads about 15 % slower). What each setting costs in memory: docs/memory.md in the source repository.
-  If a new kernel misbehaves on your machine: "k8Tma": false, "qfuse": false, "hc2Level": 2, "sel8": "v1" and
-  "pickParts": false each go back to the kernel before it (the same tokens, reading 1-3 % slower each; the log's
-  "kernel forms:" line says what runs). "sc5": false keeps the experts' scales as loaded instead of 5-bit codes
-  (the same tokens, writing a little slower; the log's "expert scales:" line says what runs).
+  If a new kernel misbehaves on your machine: "k8Tma": false, "qfuse": false and "pickParts": false each go back
+  to the kernel before it (the same tokens, reading 1-3 % slower each; the log's "kernel forms:" line says what
+  runs). "sc5": false keeps the experts' scales as loaded instead of 5-bit codes (the same tokens, writing a little
+  slower; the log's "expert scales:" line says what runs).
   Off by default: "ultra": true (Ultra mode: faster writing, the text changes a little; it also keeps the linear
-  attention state in 16 bits, "gdn16", which "gdn16": false turns off), "blockVerify": true (sampled requests
-  check drafts in blocks; the same text distribution) and "copyCorpusMib": 64 (MiB of RAM, at most 4096, that keep
+  attention state in 16 bits, "gdn16", which "gdn16": false turns off; "ultraAccept" and "ultraAcceptSampled",
+  "K,A" or "0" for off, set its acceptance for greedy and sampled requests, the server's 3,0.1 if absent) and "copyCorpusMib": 64 (MiB of RAM, at most 4096, that keep
   earlier requests' text as drafts for later ones: a retried request or a file written again comes faster, the
   same tokens; a request's speed then shows whether another user's text was alike, so leave it off on a server
-  that others use). The comment at the top of start-nibbler.ps1 lists every key.
+  that others use). The comment at the top of start-nibbler.ps1 lists every key. Keys of options the server no
+  longer has (lateSystemAsUser, buildInfo, promptR16, promptHc2, promptGdnc, promptK4x2, promptA16, hc2Level, sel8,
+  blockVerify) are ignored.
 
 Uninstall
   Start Menu > Nibbler > Uninstall Nibbler. It asks whether to keep the model files (kept by default). A model
