@@ -90,8 +90,9 @@ bool Generator::begin(std::span<const int32_t> prompt, const GenConfig& cfg, std
     lookup_.push(prompt);
     // the prediction right after the prompt (README "Prediction field"), and before it the line-numbered views
     // without their numbers (README "Line-numbered views"); their copies in cfg_ are not needed again
-    if (!cfg_.prediction.empty() || !cfg_.unnumbered.empty()) {
-        lookup_.set_side(cfg_.prediction, cfg_.unnumbered);
+    if (!cfg_.prediction.empty() || !cfg_.unnumbered.empty() || !cfg_.views.empty()) {
+        lookup_.set_side(cfg_.prediction, cfg_.unnumbered, cfg_.views);   // views: levers 85, 86
+        std::vector<int32_t>().swap(cfg_.views);
         std::vector<int32_t>().swap(cfg_.prediction);
         std::vector<int32_t>().swap(cfg_.unnumbered);
     }

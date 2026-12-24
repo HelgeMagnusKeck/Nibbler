@@ -188,10 +188,13 @@ struct Layer {
     // t = h = w = p gives exactly the bits of the one-axis position p (spec 16 3.8).
     const int32_t* pos3 = nullptr;
     const int32_t* pos3_on = nullptr;
-    // prompt() only, required there (cudaErrorInvalidValue without it): scratch_kg16(ld_scores) bytes, 16-byte aligned:
-    // the f16 group keys [ld_scores][128] then their norms B1, B2 [ld_scores][2] f32 of the chunk's slot, rewritten by
-    // every prompt() (kg16_kernel, read by bound2_kernel).
+    // prompt() only, required there (cudaErrorInvalidValue without it): scratch_kg16(G) bytes, 16-byte aligned, with
+    // G = kg16_groups (0: ld_scores): the f16 group keys [G][128] then their norms B1, B2 [G][2] f32 of the chunk's
+    // selecting slots (each at the sum of the groups of those before it in L.slots, each rounded up to even),
+    // rewritten by every prompt() (kg16_kernel, read by bound2_kernel). A joint chunk's slots may need more than one
+    // row's ld_scores together.
     uint8_t* kg16 = nullptr;
+    int kg16_groups = 0;
     // Key16 (above; nullptr = off, nothing changes): prep also writes each group key's f16 copy and norms there, and
     // forward() selects with bound16 + pick (a lower bound per group from the copy, exact scores only for the uncertain
     // candidates: the same groups as score + select, bit for bit) instead of score + select. ikey16_leaf: the block of
@@ -227,12 +230,14 @@ struct Commit {
 // commit: per slot and layer: TAIL update from rwin. keep = 0 is a no-op.
 // forward = prep, score, select, attend, merge.
 //
-// prompt: one prompt chunk (A16) of rows_cap rows of ONE slot (row r of every buffer = chunk row r; the slot's rows
-//         come from L.slots as for a window). Writes the chunk's K, V cells and group keys, then every row's u with
-//         the same bits the rows get one at a time. Scores and selection run in tiles of tile_rows rows: L.scores
-//         and L.hist hold tile_rows rows (not rows_cap); sel, qn, iq, rwin and out hold rows_cap rows; part_o and
-//         part_ml are not used; L.kg16 is required. Commit the TAIL afterwards with commit() as for a window
-//         (keep = nrows).
+// prompt: one prompt chunk (A16) of rows_cap rows (row r of every buffer = chunk row r; the slots' rows come from
+//         L.slots as for a window). Writes the chunk's K, V cells and group keys, then every row's u with the same
+//         bits the rows get one at a time. Scores and selection run in tiles of tile_rows rows: L.scores and L.hist
+//         hold tile_rows rows (not rows_cap); sel, qn, iq, rwin and out hold rows_cap rows; part_o and part_ml are not
+//         used; L.kg16 is required. Commit the TAIL afterwards with commit() as for a window (keep = nrows).
+//         Several slots (a joint chunk, the engine's lever 21): each slot's rows consecutive, and the groups of the
+//         slots whose last row selects ((pos0 + nrows) / 4 > budget), each rounded up to even, at most kg16_groups
+//         (0: ld_scores) together (their f16 keys share L.kg16). One slot: any position.
 cudaError_t prep(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
 cudaError_t score(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
 cudaError_t select(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
@@ -261,7 +266,7 @@ inline constexpr int kPickWaveMin = 8192;
 // pick's one-pass gather over partitions of the row (lever 32): before pick, a decode launch (forward, pick) of up to
 // 4 rows runs pick_part_kernel with min(64, kPickPartsCtas / rows) partitions per row of more than kPickPartsMin groups
 // (256K positions), each of at least 2,048 groups; prompt tiles and wider windows none. The same selection bits. Test hook
-// (and CoreOptions::pick_parts): n partitions per row for every launch that follows (prompt tiles too), 0 or 1 none; -1
+// (the engine keeps the policy): n partitions per row for every launch that follows (prompt tiles too), 0 or 1 none; -1
 // the default policy again. NIBBLER_PICK_PARTS_MIN=<groups> (read once) instead of kPickPartsMin.
 void set_pick_parts(int parts);
 inline constexpr int kPickPartsCtas = 96;

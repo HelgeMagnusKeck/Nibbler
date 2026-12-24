@@ -62,7 +62,7 @@ check that it holds well enough here.
 ```
 set NIBBLER_MODELS=%LOCALAPPDATA%\Nibbler\models
 python -I tools\abtest.py run <state.json> --a build\x\bin\nibbler.exe [--a-args "..."] [--b build\y\bin\nibbler.exe]
-       [--b-args=--no-k8-tma] --server-args "--model-dir D:\Models\nvidia-Qwen4-35B-NVFP4"
+       [--b-args=--no-qsa-key16] --server-args "--model-dir D:\Models\nvidia-Qwen4-35B-NVFP4"
        [--levels 1,4,8] [--tokens 256] [--repeats 2] [--read 8192] [--stat all] [--minutes 30] [--max-pairs 80]
 python -I tools\abtest.py run <state.json> --minutes 30      continue the same test (new pairs, same arms)
 python -I tools\abtest.py report <state.json> [--plant 0.5] the result; --plant: B's speeds x (1 + p/100)
@@ -73,7 +73,7 @@ python -I tools\abtest.py simulate --state <aa.json> --stat write1 --gain 0,0.5,
 `run` takes the GPU lock itself, one pair per `tools\gpu.ps1` call, and never starts a pair it cannot finish in the
 budget. The installed server must not run (port 8093 must be free). The servers' output goes to `<state.json>.log`.
 `--levels ""` with `--read N` times reads only. Arm options that start with a dash need the `=` form
-(`--a-args=--no-k8-tma`) or a space first inside the quotes (`--b-args " --no-qfuse --no-pick-parts"`). `--b` defaults to
+(`--a-args=--no-qsa-key16`) or a space first inside the quotes (`--b-args " --copy-wide 0 --snap-stride 0"`). `--b` defaults to
 `--a` (one build, two option sets; with neither `--b` nor `--b-args`: an A/A run). A new test records each binary's
 size and time and stops (exit 4) when one changes: test builds that no other task rebuilds. `simulate --state` re-draws an A/A test's pairs with random signs (exact under "no
 difference") and adds a planted gain, so it shows how often and how soon the rule finds a gain of that size with the
@@ -125,13 +125,14 @@ at +3 % (after 10). Re-drawn 2,000 times (`simulate --state`, signs flipped at r
 False claims stay under Ville's 5 % per side everywhere. A fixed-n 95 % interval clear of 0 in 80 % of runs would
 need 12 / 7 pairs (all, afternoon, +2 / +3 %), 5 / 4 (write1), 12 / 7 (16K read-only).
 
-**A real planted loss** (exact switches, so the replies must match): A `--no-k8-tma --no-qfuse --hc2-level 2 --sel8
-v1`, B the defaults, read-only legs (`--levels "" --read 16384 --repeats 4 --gap 2 --stat read`): B FASTER after 6
+**A real planted loss** (exact switches, so the replies must match; all four were removed since, on 2026-12-22 and
+2026-12-23, with the kernels or fallbacks they selected): A `--no-k8-tma --no-qfuse --hc2-level 2 --sel8 v1`, B the
+defaults, read-only legs (`--levels "" --read 16384 --repeats 4 --gap 2 --stat read`): B FASTER after 6
 pairs (the minimum), +9.18 % [+6.51, +11.92] %, 7,649 -> 8,349 tok/s, sd 2.36 % per pair, 24 of 24 replies identical.
 That run predates `--during-cpu` and the median: under both, one pair (a leg at 28 % CPU) is left out: 5 pairs,
 +9.18 % [+5.40, +13.08], evidence 18:1, one pair short of the stop.
 
-**A small real loss**: A `--no-k8-tma` (src/server/README.md: "reads +1 %"), B the defaults, the same read-only
+**A small real loss**: A `--no-k8-tma` (then src/server/README.md: "reads +1 %"; removed 2026-12-23), B the defaults, the same read-only
 legs: B FASTER after 12 good pairs as the run computed it (mean of the 4 reads per leg: +1.65 % [+0.35, +2.96] %,
 8,209 -> 8,345 tok/s, sd 2.01 %), after 11 with the median of the 4 (+1.91 % [+0.50, +3.35] %, sd 2.20 %), 48 of 48
 replies identical. 15 pairs ran; 3 were left out because a build ran during one leg (CPU 56-83 % during the bursts;

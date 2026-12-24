@@ -236,20 +236,10 @@ struct CoreOptions {
                                     // instead of moe_a8's W4A8 H4. 1 on, 0 off, -1: off with NIBBLER_PROMPT_K4X2=0, else
                                     // on (the default since 2026-12-17). Decode, windows and the NVFP4 chunks unchanged; score mode follows it only
                                     // with NIBBLER_SCORE_FORM=prompt (gate)
-    int prompt_qfuse = -1;          // dense_a8 groups in prompt chunks: the GDN scan and the attention write out_proj's /
-                                    // o_proj's int8 group codes and scales themselves instead of bf16 rows that a
-                                    // quantization pass reads back (docs/LEVERS.md 26; same bytes, so same bits).
-                                    // 1 on, 0 off, -1: on unless NIBBLER_QFUSE=0
-    // Kernel forms of 2026-12-21 that give the bits of the forms before them (docs/LEVERS.md 23, 32), on by default;
-    // the server's switches turn them off on a machine where one misbehaves. Process-wide (the kernels' own setters,
-    // applied at open before any graph is captured); -1 leaves them as the process has them (on unless set before).
-    int k8_tma = -1;                // the K8 prompt tiles on TMA (k8.h prod8g_tma_select): 1 on, 0 off (the tiles
-                                    // before lever 23), -1: as the process has it (on)
-    int pick_parts = -1;            // pick's partitioned pass in deep decode windows (qsa::set_pick_parts): 1 the
-                                    // default policy, 0 off (before lever 32), -1: as the process has it (the policy)
-    int expert_sc5 = -1;            // the routed experts' block scales as 5-bit codes (docs/LEVERS.md 66; src/kern/moe
-                                    // README "Scale codes"): the same bits, ~4 % fewer expert bytes per read; 1 on,
-                                    // 0 off (the E4M3 scales as loaded), -1: on
+    // Always on since 2026-12-23 (their switches are gone; the same bits as the forms before them): the K8 prompt tiles
+    // on TMA (docs/LEVERS.md 23), the GDN scan and the attention writing out_proj's / o_proj's int8 rows in dense_a8
+    // prompt chunks (prompt_qfuse, 26; NIBBLER_QFUSE=0 / gdn / attn only for forward_tests prompt qfuse), pick's
+    // partitioned pass in deep decode windows (32) and the routed experts' scales as sc5 codes (66).
     // Ultra mode (README "Ultra mode", the server's --ultra): lossy speed levers, all 0 = off (the bits of master).
     int ultra_accept_k = 0;         // lossy acceptance (kernels.h AcceptArgs::relax_k): greedy rows keep a refused draft
     double ultra_accept_alpha = 0;  // among their top k whose probability is >= alpha times the best's (0 < alpha <= 1)
@@ -272,6 +262,12 @@ struct CoreOptions {
                                     // fewer kv8 tokens), from which decode windows select (a lower bound per group, exact
                                     // scores only where it cannot decide): the same selection and output bits, fewer
                                     // bytes per round at long context. 1 on, 0 off, -1: NIBBLER_QSA_KEY16=1, else off
+    // On-demand KV memory (src/engine/README "On-demand KV memory", docs/LEVERS.md 50): the pool's addresses reserved
+    // at start, GPU memory mapped under its pages only as conversations need them (and given back when idle), not
+    // its whole size from the start. The same bits. A program that fills the GPU after the start can leave the pool
+    // smaller than planned (idle conversations then make room; a request that finds none ends as with a full pool),
+    // so off by default. NIBBLER_KV_VMM (1 on, 0 off) wins over it (the tests)
+    bool kv_on_demand = false;
     bool tables_gpu = false;        // the gather tables (embedding, n-gram table, drafter codebooks: ~20.3 GiB) in the
                                     // device block instead of mapped pinned Windows RAM (README "Tables in the GPU
                                     // share"): for a machine whose GPU can map too little of Windows' RAM (64 GB: about
@@ -344,6 +340,12 @@ struct RowMask {
     std::span<const int32_t> ids;
     const uint32_t* bits = nullptr;
     bool empty() const { return ids.empty() && !bits; }
+};
+
+// One slot's piece of a joint prompt chunk (Core::prompt_joint): its tokens at its next positions.
+struct JointSeq {
+    int slot = 0;
+    std::span<const int32_t> tokens;
 };
 
 // One slot's part of a window. Rows of a slot sit at its next positions: tokens[0] at position(slot), ...
@@ -524,7 +526,7 @@ public:
     int prompt_k8_min() const;  // with prompt_k8: reads shorter than this run NVFP4 chunks (0: none)
     bool prompt_r16() const;    // CoreOptions::prompt_r16 in effect: the K8 prompt chunks keep the streams in BF16
     int prompt_hc2() const;     // CoreOptions::prompt_hc2 in effect: the hc::Read::hc2 level of the K8 chunks (0: off)
-    bool prompt_qfuse() const;  // CoreOptions::prompt_qfuse in effect (dense_a8 groups only)
+    bool prompt_qfuse() const;  // prompt_qfuse in effect (dense_a8 groups only; off with NIBBLER_QFUSE=0)
     // --ngram-ssd: true when the table stays on the SSD, and the page-cache counters since open (0 without it).
     bool ngram_on() const;
     void ngram_totals(uint64_t* requested, uint64_t* hit, uint64_t* reads, uint64_t* wait_us) const;
@@ -569,15 +571,45 @@ public:
     bool prompt_run(int parts, int* read, bool* finished, std::string* error);
     void prompt_abort();
     int prompt_slot() const;    // -1: no read in progress
+    bool prompt_parts() const;  // prompt_run(n > 0) runs parts of a chunk (CoreOptions::chunk_parts, the chunk path)
     bool prompt_mid_chunk() const;
     // Measurement only (forward_tests parallel interleave, docs/LEVERS.md 29): chunks read in parts take this many rows
     // (a bucket up to the part chunk, whose part graphs exist; the far guard off), 0: the layout's own choice. The same
     // bits either way (a part is a cut of the same node sequence, the chunk size changes no bit).
     void set_part_chunk(int rows);
+    // Joint prompt chunks (docs/LEVERS.md 21, README "Joint prompt chunks"): the pieces of several slots' reads in one
+    // prompt chunk, the NVFP4 form (the windows' bits and those of each piece read alone with w4 = 1), whole, then
+    // each slot's DFlash ring commit; every slot then holds what prompt() of its piece would have left. Text only, no
+    // read in progress (prompt_slot() == -1), distinct slots, 1 .. joint_slots() of them, each piece 1 .. 2047 tokens,
+    // joint_rows() rows in all, and joint_keys(position + piece) summed over the slots at most joint_key_cap().
+    // Runs synchronously. joint_rows() 0: the core was opened without them (one slot, no chunk path, score mode, or
+    // NIBBLER_JOINT_READ=0).
+    bool prompt_joint(std::span<const JointSeq> seqs, std::string* error);
+    int joint_rows() const;
+    int joint_slots() const;
+    int joint_keys(int end) const;   // the f16 group keys a piece ending at `end` takes in the attention's scratch
+    int joint_key_cap() const;
+    static int joint_keys_of(int end);
 
     // KV pages (design A17): pages of the shared pool are reference counted; a slot holds one reference on each page
     // of its page table, and the conversation cache holds references on the pages of idle conversations.
+    // On-demand memory (README "On-demand KV memory"; NIBBLER_KV_VMM=0: the fixed pool in the block): the pool's
+    // addresses are reserved at start and memory is mapped only under the pages that need it. kv_free_pages() counts
+    // the free pages with memory under them; kv_room(need) maps more until `need` have it (a batch more) and returns
+    // kv_free_pages(): short when the pool's pages are all taken or the GPU has no memory left, and the conversation
+    // cache then makes room as with a full fixed pool. Ask it before a read or a round takes pages, so neither runs
+    // out halfway. kv_trim() gives back free pages' memory above 1 GiB (down to 256 MiB); the engine calls it when
+    // idle. kv_mapped_gib(): the pool's memory now (the fixed pool: all of it). With the fixed pool kv_room is
+    // kv_free_pages and kv_trim does nothing.
     int kv_free_pages() const;
+    bool kv_on_demand() const;     // the pool's memory is mapped on demand (CoreOptions::kv_on_demand)
+    int kv_unused_pages() const;   // every free page, with memory or without (tests: "a full pool", "one eviction")
+    int kv_room(int need);
+    void kv_trim();
+    double kv_mapped_gib() const;
+    // Test only (tests/engine/kvvmm_tests): the on-demand pool maps at most `gib` (0: no cap), as if the GPU had no
+    // more memory; a map beyond fails as out of memory.
+    void set_kv_map_cap(double gib);
     std::span<const int> slot_pages(int slot) const;   // page ids for positions 0, 256, ..
     void retain_pages(std::span<const int> pages);
     void release_pages(std::span<const int> pages);
@@ -603,6 +635,20 @@ public:
     bool host_fence(uint64_t* fence, std::string* error);
     bool host_done(uint64_t fence);         // also true after a copy error (host_wait reports it)
     bool host_wait(uint64_t fence, std::string* error);
+    // true: the caller waits for the copies right after queueing them, so a copy may hold the host until it is done
+    // (host-to-host copies, the snapshot entries, then run plain: twice the batch call's rate); false: copies never
+    // hold the host for long
+    void set_host_wait(bool on);
+    // The disk store (README "Disk store", cache_disk.cpp) reads and writes blocks in place: block b's page bytes
+    // (host_block_bytes(), 4 KiB aligned) and its Key16 copy (host_k16_bytes(); null and 0 without Key16). Only for
+    // blocks no queued copy reads or writes (the caller waits for the fences first).
+    uint8_t* host_block(int block) const;
+    uint8_t* host_block_k16(int block) const;
+    size_t host_k16_bytes() const;
+    // What a stored KV page and snapshot entry depend on besides the weights: the stage-2 groups (kv8 among them),
+    // Key16, the prompt forms and chunk, 16-bit GDN state, the side file's SHA-256 and the byte layout of a page and of
+    // a snapshot entry. A conversation stored under one text is resumed only by an engine with the same text.
+    std::string cache_fingerprint() const;
 
     // Snapshots (design A17) in the pinned host pool of CoreOptions::snapshots entries.
     int snapshot_count() const;
@@ -612,6 +658,19 @@ public:
     // Saves the state at the snap position of the slot's last read (prompt_start) into `entry`; only right after that
     // read finished (before the slot moves, is reset or resumed, or another read starts), else false with *error.
     bool snapshot_save_staged(int slot, int entry, std::string* error);
+    // Exact repeats (docs/LEVERS.md 84, README "Exact repeats"): the state a read ended with (the slot at P - 1, the
+    // prompt's last token not yet read) into `entry`, in two steps around the slot's first decode window, so its first
+    // token waits for none of the copy. end_save_begin right after the read (nothing pending): TAIL, which that window
+    // changes. end_save_finish right after that window: the GDN states (it stages its rows and stores none: the lazy
+    // commit), the PLE ring (one window never reaches the 9 rows below the point) and the DFlash ring (only kept rows
+    // land; a window of more rows than the ring's spare cells has it copied before it runs). The copies are queued on
+    // the stream, nothing waits; the entry is valid once end_save_finish says *saved. *saved false (no error): that
+    // window ran the slot in place (no GDN log), or it was not the slot's first; the entry stays empty. A reset,
+    // resume or read of the slot drops a pending save, as does end_save_drop. *begun false (no error): the slot is not
+    // at the end of a read (a chunk job or uncommitted rows), nothing is saved.
+    bool end_save_begin(int slot, int entry, bool* begun, std::string* error);
+    bool end_save_finish(int slot, bool* saved, std::string* error);
+    void end_save_drop(int slot);
     SnapshotInfo snapshot_info(int entry) const;
     // Resumes a conversation in `slot` (any earlier content is dropped): the state of snapshot `entry` at position
     // p = its pos; `history` = the conversation's token ids (at least p; positions < p go into the token history the
@@ -627,7 +686,9 @@ public:
     bool step(int slot, int token, bool logits, StepResult* out, std::string* error);
 
     // One round (design A10): the rows of up to kMaxWindowSlots slots, at most kMaxWindow rows in all, in one graph
-    // launch. Every slot advances by its out[i].keep. `out` has one entry per `in` entry.
+    // launch. Every slot advances by its out[i].keep. `out` has one entry per `in` entry. With `wide`, a decode window
+    // without leaves or masks and any prompt window may hold up to wide_rows() rows of one slot / multi_rows() of
+    // several (Mode::prompt: joint prompt reads, src/engine README "Joint prompt windows").
     bool window(std::span<const WindowIn> in, Mode mode, std::span<WindowOut> out, std::string* error);
     // Head results of row `row` of the last window that computed logits (rows in window order).
     bool row_result(int row, StepResult* out, std::string* error) const;

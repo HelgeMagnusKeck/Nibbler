@@ -273,6 +273,8 @@ function Get-PlanArguments($Settings, [string]$Models) {
     if ([double]$Settings['kvGib'] -gt 0) { $a += ' --kv-gib ' + ([double]$Settings['kvGib']).ToString($inv) }
     if ($Settings['w4'] -eq $false) { $a += ' --no-w4' }   # without the dense W4 side file (-NoW4, the app's setup)
     if ("$($Settings['hostCacheGib'])".Trim() -ne '' -and [double]$Settings['hostCacheGib'] -gt 0) { $a += ' --host-cache-gib ' + ([double]$Settings['hostCacheGib']).ToString($inv) }
+    # the disk store reads through the host tier: without hostCacheGib the server takes 2 GiB of pinned RAM for it
+    if ("$($Settings['kvDiskDir'])".Trim() -ne '') { $a += ' --kv-disk-dir "{0}"' -f "$($Settings['kvDiskDir'])".Trim().TrimEnd('\') }
     if ([int]$Settings['promptChunk'] -gt 0) { $a += ' --prompt-chunk ' + [int]$Settings['promptChunk'] }
     # kv8, Key16, wide copy rounds and the snapshot stride are the server's defaults since 2026-12-20: false / 0 turn
     # them off

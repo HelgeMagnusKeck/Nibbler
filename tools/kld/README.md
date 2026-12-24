@@ -36,12 +36,30 @@ Nibbler's shortcuts against Nibbler's own unshortened engine instead.
 4. **The numbers:**
 
    ```
-   python -I tools/kld/kld.py stats <bf16-text.kld> <out dir>\<text>.bin <other.kld> ... [--json <file>]
+   python -I tools/kld/kld.py stats <bf16-text.kld> <out dir>\<text>.bin <other.kld> ... [--json <file>] [--worst N]
    ```
 
    A llama.cpp candidate is compared on the full vocabulary, as llama.cpp does: only the reference's tokens with log p
    above -16 count. A gate_run candidate is compared on the partition {the reference's 256 most likely ids, the rest}.
-   For llama.cpp candidates the script prints that estimate too, to show how little it misses.
+   For llama.cpp candidates the script prints that estimate too, to show how little it misses. All candidates are
+   scored in one pass over the base file (about 8 minutes for four candidates of one text).
+
+   Per candidate: the mean KLD with two standard errors, and the tail. The first error treats every position as
+   independent; the second comes from the means of blocks of 256 consecutive positions. Hard passages make several
+   positions in a row worse, so the block error is the honest one: on the code text it is about twice the first. The
+   tail is the 90 / 95 / 99 / 99.9 % points, the maximum, and the share of positions above 0.1 and above 1. Then the
+   same top token, perplexity, and delta p with its own tails. `--worst N` lists each candidate's N worst positions:
+   chunk, position in the chunk, the true next id, the reference's top id and its probability, and the candidate's top
+   id.
+
+   Every candidate after the first is also compared with the first on the same positions (paired): the change of the
+   mean with its paired errors, the share of positions more than 0.01 worse or better, the change of every tail number,
+   and how often the two pick the same top token. Comparing two formats (kv8 against BF16 pages, say) takes this
+   paired difference, not two means with their separate errors: each position's own difficulty cancels in it. A mean
+   can fall while the maximum rises (project-maya PR #1938: a KV format with mean KLD -33 % and max 3.1 -> 5.6), so a
+   format is judged by both. Formats that keep the newest tokens in full precision must be compared with and without
+   that window, since it lowers the mean by itself. Nibbler's kv8 has no such window: prep writes every cell in the
+   8-bit form, the newest too.
 
 ## Texts
 

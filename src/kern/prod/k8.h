@@ -132,8 +132,8 @@ cudaError_t prod8g_rows(const K8Matrix& m, const int8_t* q, int ldq, const float
 // above. prod8g_rows takes it by default from 1,024 rows without a gate (prod8g_default_shape -> 6) unless
 // prod8g_tma_select(0). Needs q, xs and the codes 16-byte aligned (prod8g_tma_ok); y rows col < n are written.
 bool prod8g_tma_enabled();
-// The engine (CoreOptions::k8_tma), tests and lab: 1 / 0 the TMA tiles on / off for calls made or captured after it,
-// -1 the default (on) again.
+// Lab (lab/k8tma): 1 / 0 the TMA tiles on / off for calls made or captured after it, -1 the default (on) again. The
+// engine leaves it on (its switch was removed 2026-12-23).
 void prod8g_tma_select(int on);
 bool prod8g_tma_ok(const K8Matrix& m, int ncap, const int8_t* q, int ldq, const float* xs);
 cudaError_t prod8g_tma_rows(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,

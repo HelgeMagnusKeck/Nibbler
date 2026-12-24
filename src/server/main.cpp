@@ -2,7 +2,8 @@
 // --fake the FakeEngine, which serves every route with deterministic replies at a chosen speed. Images and video: the
 // GPU tower (src/vision, when built) before the engine, or the CPU fake tower with --fake; --no-vision leaves it out.
 // On Linux the program is `nibbler`; SIGINT (Ctrl+C), SIGTERM (systemd, kill) and SIGHUP (the terminal went away) stop
-// it as Ctrl+C and a closed console do on Windows.
+// it as Ctrl+C and a closed console do on Windows. Windows has no SIGTERM: a program without the server's console (the
+// App, the stop script) asks for the clean stop by setting the named event Local\nibbler-stop-<pid>.
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -23,6 +24,8 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "src/json/writer.h"
 #include "src/model/paths.h"
@@ -45,6 +48,14 @@ HANDLE g_quit = nullptr;
 BOOL WINAPI on_ctrl(DWORD) {
     SetEvent(g_quit);
     return TRUE;
+}
+
+// The clean stop asked for from outside (Windows' stand-in for SIGTERM): the requests end, the engine closes, and
+// with --kv-disk-dir the cached conversations are written first. A session-local name, so only programs of this
+// logon session can set it; null when it cannot be made (then only Ctrl+C and killing the process stop it).
+HANDLE make_stop_event() {
+    const std::wstring name = L"Local\\nibbler-stop-" + std::to_wstring(GetCurrentProcessId());
+    return CreateEventW(nullptr, TRUE, FALSE, name.c_str());
 }
 
 // The folder of nibbler.exe: an installed server finds its models in <exe dir>\..\models.
@@ -130,6 +141,19 @@ std::filesystem::path exe_dir() { return fp4::sys::exe_path().parent_path(); }
     return out;
 }
 
+// The last component of a folder's path (/v1/status "checkpoint": the name only, the path stays on this machine); a
+// trailing separator is not a component.
+[[maybe_unused]] std::string folder_name(std::string_view dir) {   // unused without the engine
+#ifdef _WIN32
+    constexpr std::string_view seps = "/\\";
+#else
+    constexpr std::string_view seps = "/";
+#endif
+    while (dir.size() > 1 && seps.find(dir.back()) != std::string_view::npos) dir.remove_suffix(1);
+    const size_t cut = dir.find_last_of(seps);
+    return std::string(cut == std::string_view::npos ? dir : dir.substr(cut + 1));
+}
+
 void usage() {
     std::printf("nibbler %s - the Nibbler server\n", fp4::server::kVersion);
     std::printf(
@@ -182,6 +206,13 @@ void usage() {
         "                         whole and service_tier \"flex\" are not. 0 off, the default; 600 for machines\n"
         "                         that serve coding agents: they get their first token sooner, a chat beside a\n"
         "                         long read never stutters (an agent's stream pauses up to N ms); the same tokens\n"
+        "  --kv-disk-dir DIR      keep the cached conversations across a restart: a clean stop (Ctrl+C, SIGTERM, the\n"
+        "                         stop event) writes them to DIR, a later start reads one back when a request\n"
+        "                         continues it, instead of reading the whole prompt again; the same tokens. It\n"
+        "                         stores what users wrote: off by default; DIR is made readable by you alone (a\n"
+        "                         folder in your own profile). Reads through the host tier (2 GiB without\n"
+        "                         --host-cache-gib); a file of another model, side file or setting is deleted\n"
+        "  --kv-disk-gib G        the most DIR holds, newest conversations first (default 8)\n"
         "  --host-cache-gib N     keep conversations the GPU cache evicts in N GiB of " FP4_HOST_RAM " (pinned, taken at\n"
         "                         start; 0 off, the default): a later turn copies them back instead of reading the\n"
         "                         whole prompt again (47K tokens: 72 ms to the first token instead of 6.3 s, 120K:\n"
@@ -201,6 +232,11 @@ void usage() {
         "                         in ~60 ms instead of reading the whole conversation again (47K tokens: 6.3 s). auto\n"
         "                         (default): 32, or 64 when the GPU share and the RAM have room, fewer when short; 0:\n"
         "                         none, every turn reads its whole prompt again. Wins over NIBBLER_SNAPSHOTS\n"
+        "  --kv-on-demand         the conversation cache takes GPU memory as conversations need it (8 MiB at a time,\n"
+        "                         given back while idle) instead of its whole size at start: 16 GiB less at start\n"
+        "                         with the automatic 16 GiB cache, the same tokens. A program that fills the GPU\n"
+        "                         later can leave the cache short (idle conversations make room, as when it is\n"
+        "                         full). Default off, --no-kv-on-demand\n"
         "  --ngram-ssd            keep the 19 GiB n-gram table on the SSD instead of pinned " FP4_HOST_RAM " or, with\n"
         "                         --tables-gpu, the GPU share: a page cache holds the rows in use (the same tokens;\n"
         "                         default off)\n"
@@ -208,18 +244,6 @@ void usage() {
         "  --gdn16                keep the linear attention layers' state in 16 bits (bf16): 31.5 MB less per slot\n"
         "                         and per snapshot, the text changes slightly (default off; on with --ultra,\n"
         "                         --no-gdn16 keeps it off there)\n"
-        "  Kernel forms of 2026-12-21, on by default and giving the same tokens as the forms before them; the switches\n"
-        "  below go back to those, for a machine where a new kernel misbehaves (the start log's \"kernel forms\" line\n"
-        "  says what runs):\n"
-        "  --no-k8-tma            long prompts' 8-bit dense products on the tiles before the TMA-fed ones (reads\n"
-        "                         ~1 %% slower; --k8-tma on)\n"
-        "  --no-sc5               the routed experts' block scales as loaded (8-bit) instead of 5-bit codes: the same\n"
-        "                         tokens, ~4 %% more expert bytes per round (--sc5 on, the default)\n"
-        "  --no-qfuse             long prompts' GDN scan and attention write 16-bit rows that a quantization pass\n"
-        "                         reads back, instead of the 8-bit rows themselves (reads ~2 %% slower; --qfuse\n"
-        "                         on)\n"
-        "  --no-pick-parts        writing beyond 256K tokens of context picks the attended groups in one block per\n"
-        "                         row instead of several (~3-7 %% slower attention there; --pick-parts on)\n"
         "  --copy-corpus N        keep N MiB (1..4096; 0 off, the default; --no-copy-corpus) of what earlier requests\n"
         "                         read new and wrote, and let later requests draft from it: a retried request or a\n"
         "                         file written again in another conversation copies the earlier reply (the same\n"
@@ -296,12 +320,11 @@ int main(int argc, char** argv) {
     double agent_slice_ms = -1;    // --agent-slice-ms: -1 = the server's default (off; lever 22)
     bool ngram_ssd = false;
     int ngram_cache_mib = 1024;
+    bool kv_on_demand = false;  // --kv-on-demand, --no-kv-on-demand
     int gdn16 = -1;             // --gdn16: 1 (bf16); -1 = NIBBLER_GDN16, else off
-    // The kernel forms of 2026-12-21 (on by default, the same tokens): 1 the flag, 0 its --no- form, -1 the default
-    int k8_tma = -1;            // --k8-tma, --no-k8-tma
-    int expert_sc5 = -1;        // --sc5, --no-sc5 (lever 66)
-    int qfuse = -1;             // --qfuse, --no-qfuse
-    int pick_parts = -1;        // --pick-parts, --no-pick-parts
+    // The switches of the kernel forms of 2026-12-21 and the expert scale codes, removed 2026-12-23 (those forms always
+    // run): an older Nibbler app still passes them, so they are taken and ignored, each with a line in the start log
+    std::vector<std::string> gone_switches;
     // Ultra mode (src/engine/README.md "Ultra mode"): the master switch; the tunings act only with it (-1: defaults)
     bool ultra = false;
     int ultra_k = -1;
@@ -309,6 +332,8 @@ int main(int argc, char** argv) {
     int ultra_sk = -1;
     double ultra_salpha = -1;
     int copy_corpus_mib = 0;     // --copy-corpus N, --no-copy-corpus (lever 12; the same tokens, default off)
+    std::string kv_disk_dir;     // --kv-disk-dir (lever 70; off by default)
+    double kv_disk_gib = 8;      // --kv-disk-gib
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const bool has = i + 1 < argc;
@@ -332,6 +357,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-kv8") kv8 = 0;
         else if (a == "--copy-wide" && has) copy_wide = std::max(0, std::atoi(next().c_str()));
         else if (a == "--host-cache-gib" && has) host_cache_gib = std::max(0.0, std::atof(next().c_str()));
+        else if (a == "--kv-disk-dir" && has) kv_disk_dir = next();
+        else if (a == "--kv-disk-gib" && has) kv_disk_gib = std::clamp(std::atof(next().c_str()), 0.0, 65536.0);
         else if (a == "--qsa-key16") qsa_key16 = 1;
         else if (a == "--no-qsa-key16") qsa_key16 = 0;
         else if (a == "--tables-gpu") tables_gpu = true;
@@ -344,17 +371,14 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-slice-ms" && has) prompt_slice_ms = std::clamp(std::atof(next().c_str()), 0.0, 60000.0);
         else if (a == "--agent-slice-ms" && has) agent_slice_ms = std::clamp(std::atof(next().c_str()), 0.0, 60000.0);
         else if (a == "--ngram-ssd") ngram_ssd = true;
+        else if (a == "--kv-on-demand") kv_on_demand = true;
+        else if (a == "--no-kv-on-demand") kv_on_demand = false;
         else if (a == "--gdn16") gdn16 = 1;
         else if (a == "--no-gdn16") gdn16 = 0;
         else if (a == "--ngram-cache-mib" && has) ngram_cache_mib = std::atoi(next().c_str());
-        else if (a == "--k8-tma") k8_tma = 1;
-        else if (a == "--no-k8-tma") k8_tma = 0;
-        else if (a == "--sc5") expert_sc5 = 1;
-        else if (a == "--no-sc5") expert_sc5 = 0;
-        else if (a == "--qfuse") qfuse = 1;
-        else if (a == "--no-qfuse") qfuse = 0;
-        else if (a == "--pick-parts") pick_parts = 1;
-        else if (a == "--no-pick-parts") pick_parts = 0;
+        else if (a == "--k8-tma" || a == "--no-k8-tma" || a == "--sc5" || a == "--no-sc5" || a == "--qfuse" ||
+                 a == "--no-qfuse" || a == "--pick-parts" || a == "--no-pick-parts")
+            gone_switches.push_back(a);
         else if (a == "--copy-corpus" && has) {
             const std::string v = next();
             const bool digits = !v.empty() && v.size() <= 4 && v.find_first_not_of("0123456789") == std::string::npos;
@@ -417,10 +441,13 @@ int main(int argc, char** argv) {
     // The engine's options are read above and have no user in this build (GCC warns about each otherwise).
     (void)kv_gib, (void)prompt_chunk, (void)kv8, (void)copy_wide, (void)host_cache_gib, (void)qsa_key16;
     (void)prompt_k8_min, (void)snap_stride;
-    (void)tables_gpu, (void)snapshots, (void)prompt_slice_ms, (void)agent_slice_ms, (void)k8_tma, (void)qfuse;
-    (void)pick_parts, (void)ultra, (void)ultra_k, (void)ultra_alpha, (void)ultra_sk, (void)ultra_salpha;
-    (void)ngram_ssd, (void)gdn16, (void)copy_corpus_mib, (void)expert_sc5;
+    (void)tables_gpu, (void)snapshots, (void)prompt_slice_ms, (void)agent_slice_ms;
+    (void)ultra, (void)ultra_k, (void)ultra_alpha, (void)ultra_sk, (void)ultra_salpha;
+    (void)ngram_ssd, (void)gdn16, (void)copy_corpus_mib, (void)kv_disk_gib, (void)kv_on_demand;
 #endif
+    for (const std::string& g : gone_switches)
+        std::fprintf(stderr, "nibbler: ignored %s: %s\n", g.c_str(),
+                     g.starts_with("--no-") ? "the fallback kernels are gone" : "that form always runs");
     if (!ultra && ultra_k >= 0)
         std::fprintf(stderr, "nibbler: --ultra-accept acts only with --ultra (ignored)\n");
     if (!ultra && ultra_sk >= 0)
@@ -466,18 +493,18 @@ int main(int argc, char** argv) {
         es.tables_gpu = tables_gpu;
         es.snapshots = snapshots;
         es.ngram_ssd = ngram_ssd;
+        es.kv_on_demand = kv_on_demand;
         es.ngram_cache_mib = ngram_cache_mib;
         es.gdn16 = gdn16;
-        es.k8_tma = k8_tma;
-        es.expert_sc5 = expert_sc5;
-        es.prompt_qfuse = qfuse;
-        es.pick_parts = pick_parts;
         es.ultra = ultra;
         es.ultra_accept_k = ultra_k;
         es.ultra_accept_alpha = ultra_alpha;
         es.ultra_accept_sampled_k = ultra_sk;
         es.ultra_accept_sampled_alpha = ultra_salpha;
         es.copy_corpus_mib = copy_corpus_mib;
+        es.kv_disk_dir = kv_disk_dir;
+        es.kv_disk_gib = kv_disk_gib;
+        es.version = fp4::server::kVersion;
         return es;
     };
 #endif
@@ -569,6 +596,7 @@ int main(int argc, char** argv) {
         }
         engine = std::move(*e);
         cfg.model_path = model_dir;
+        cfg.checkpoint = folder_name(model_dir);
         cfg.held_memory = [] { return fp4::gpu::held(); };
 #endif
     }
@@ -592,7 +620,12 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     g_quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     SetConsoleCtrlHandler(on_ctrl, TRUE);
-    WaitForSingleObject(g_quit, INFINITE);
+    if (HANDLE stop = make_stop_event()) {
+        const HANDLE both[2] = {g_quit, stop};
+        WaitForMultipleObjects(2, both, FALSE, INFINITE);
+    } else {
+        WaitForSingleObject(g_quit, INFINITE);
+    }
 #else
     if (!wait_for_stop_signal()) {
         std::fprintf(stderr, "nibbler: the wait for a stop signal could not be set up (%s)\n", std::strerror(errno));

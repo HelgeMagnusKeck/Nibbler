@@ -2,7 +2,9 @@
 // evicted conversations kept in pinned Windows RAM and copied back; and (evict) what a full snapshot pool gives up first.
 //   engine_hostcache_tests copy         copy rates between device memory and pinned Windows RAM (no model): the copy
 //                                       engine in one-page pieces (one call each, and one cudaMemcpyBatchAsync) and
-//                                       whole, device <-> host and host -> host
+//                                       whole, device <-> host and host -> host; merged pieces as one batch and as
+//                                       plain copies; host -> host behind queued work (does the call wait?), batches
+//                                       split over two streams
 //   engine_hostcache_tests identity     multi-turn conversations (agent/01, agent/07, chat/03 with its reply cut):
 //                    turns 2 and 3 resumed from the host tier (every conversation evicted there before the turn) give
 //                    the same tokens, the same state after the prompt read (fingerprints) and the same cached count
@@ -15,12 +17,13 @@
 //                    conversation alone; only older versions of conversations (branched) are evicted whole.
 //   engine_hostcache_tests key16        Key16 on (CoreOptions::qsa_key16): a conversation of ~8K tokens, so that the
 //                    decode selection picks 512 of ~2,000 groups, comes back from the host tier into other page ids
-//                    (the free list hands them back in reverse); turn 2's tokens and state must equal those resumed
+//                    (turn 1's pages are held meanwhile; checked); turn 2's tokens and state must equal those resumed
 //                    from the GPU pool (src/engine/README "Host writes and stream order (audit)": the Key16 copy of
 //                    the index keys sits beside the pool, by page id, and must travel with its page).
-//   engine_hostcache_tests speed N      a conversation of ~N prompt tokens, resumed after eviction: time to the first
+//   engine_hostcache_tests speed N [H]  a conversation of ~N prompt tokens, resumed after eviction: time to the first
 //                    token from a cold read (= a re-read) and from the host tier alone; beside a writer from the GPU
-//                    pool, from the host tier and read again; the writer's speed and longest gap meanwhile.
+//                    pool, from the host tier and read again; the writer's speed and longest gap meanwhile. H > 0:
+//                    H turns from the host tier beside the writer and no re-read.
 // The model runs with the environment's settings (NIBBLER_STAGE2, NIBBLER_PROMPT_*): run through tools\gpu.ps1.
 #include <cuda_runtime.h>
 #ifdef _WIN32
@@ -140,6 +143,140 @@ int run_copy() {
                         bytes / 1e6, bytes / 1e6 / best, call_ms, flags ? ", overlap hint" : ", batch");
         }
     }
+    // neighbouring pages merged into fewer, larger pieces (what the host tier sends when pages and blocks lie in runs):
+    // one batch call with the overlap hint, and the same pieces as plain copies
+    auto direction = [](const Kind& k) {
+        static std::string d;
+        d.assign(k.name, std::strchr(k.name, ','));
+        return d.c_str();
+    };
+    for (const Kind& k : kinds) {
+        if (!k.pieces) continue;
+        for (size_t np : {size_t{1}, size_t{4}, size_t{16}}) {
+            const size_t len = bytes / np;
+            std::vector<void*> d(np);
+            std::vector<const void*> sr(np);
+            std::vector<size_t> sz(np, len);
+            for (size_t i = 0; i < np; ++i)
+                d[i] = static_cast<char*>(k.dst) + i * len, sr[i] = static_cast<const char*>(k.src) + i * len;
+            cudaMemcpyAttributes at{};
+            at.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+            at.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+            size_t idx = 0;
+            for (int plain = 0; plain < 2; ++plain) {
+                double best = 1e9;
+                for (int rep = 0; rep < 5; ++rep) {
+                    CK(cudaEventRecord(a, s));
+                    if (plain)
+                        for (size_t i = 0; i < np; ++i) CK(cudaMemcpyAsync(d[i], sr[i], len, cudaMemcpyDefault, s));
+                    else
+                        CK(cudaMemcpyBatchAsync(d.data(), sr.data(), sz.data(), np, &at, &idx, 1, s));
+                    CK(cudaEventRecord(b, s));
+                    CK(cudaEventSynchronize(b));
+                    float ms = 0;
+                    CK(cudaEventElapsedTime(&ms, a, b));
+                    best = std::min<double>(best, ms);
+                }
+                std::printf("  %-30s %7.2f ms for %.0f MB = %6.1f GB/s: %zu merged pieces, %s\n", direction(k), best,
+                            np * len / 1e6, np * len / 1e6 / best, np, plain ? "plain copies" : "one batch, overlap hint");
+            }
+        }
+    }
+    // host -> host (the snapshot entries) without holding the host: a plain copy behind queued work (does the call
+    // wait for it?), the same copy through the mapped device pointers, a batch split over two streams
+    {
+        void *dh = nullptr, *dh2 = nullptr;
+        CK(cudaHostGetDevicePointer(&dh, host, 0));
+        CK(cudaHostGetDevicePointer(&dh2, host2, 0));
+        cudaStream_t s2;
+        CK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking));
+        cudaEvent_t f, g;
+        CK(cudaEventCreateWithFlags(&f, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&g, cudaEventDisableTiming));
+        const size_t snap = 78u << 20;
+        for (int form = 0; form < 4; ++form) {
+            double best = 1e9, call_ms = 0;
+            for (int rep = 0; rep < 5; ++rep) {
+                CK(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyDefault, s));   // 4.5 ms of queued work first
+                CK(cudaEventRecord(a, s));
+                const auto t0 = Clock::now();
+                if (form == 0) {
+                    CK(cudaMemcpyAsync(host2, host, snap, cudaMemcpyDefault, s));
+                } else if (form == 1) {
+                    CK(cudaMemcpyAsync(dh2, dh, snap, cudaMemcpyDeviceToDevice, s));
+                } else {
+                    const size_t parts = form == 2 ? 2 : 4, len = snap / parts;
+                    CK(cudaEventRecord(f, s));
+                    CK(cudaStreamWaitEvent(s2, f, 0));
+                    cudaMemcpyAttributes at{};
+                    at.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+                    at.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+                    for (size_t h = 0; h < 2; ++h) {
+                        std::vector<void*> d;
+                        std::vector<const void*> sr;
+                        std::vector<size_t> sz;
+                        for (size_t i = h; i < parts; i += 2) {
+                            d.push_back(static_cast<char*>(host2) + i * len);
+                            sr.push_back(static_cast<const char*>(host) + i * len);
+                            sz.push_back(len);
+                        }
+                        size_t idx = 0;
+                        CK(cudaMemcpyBatchAsync(d.data(), sr.data(), sz.data(), d.size(), &at, &idx, 1, h ? s2 : s));
+                    }
+                    CK(cudaEventRecord(g, s2));
+                    CK(cudaStreamWaitEvent(s, g, 0));
+                }
+                const double c = ms_since(t0);
+                CK(cudaEventRecord(b, s));
+                CK(cudaEventSynchronize(b));
+                float ms = 0;
+                CK(cudaEventElapsedTime(&ms, a, b));
+                if (ms < best) best = ms, call_ms = c;
+            }
+            const char* names[] = {"plain, host pointers", "plain, mapped device pointers", "batch on 2 streams, 2 pieces",
+                                   "batch on 2 streams, 4 pieces"};
+            std::printf("  host -> host, 78 MB, %-30s %6.2f ms = %6.1f GB/s (the call took %.2f ms on the host behind 4.5 ms "
+                        "of queued copies)\n",
+                        names[form], best, snap / 1e6 / best, call_ms);
+        }
+        // device <-> host as two batches on two streams: is the batch call's rate a cap per call?
+        for (const Kind& k : kinds) {
+            if (!k.pieces || k.dst == host2) continue;
+            double best = 1e9;
+            for (int rep = 0; rep < 5; ++rep) {
+                CK(cudaEventRecord(a, s));
+                CK(cudaEventRecord(f, s));
+                CK(cudaStreamWaitEvent(s2, f, 0));
+                cudaMemcpyAttributes at{};
+                at.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+                at.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+                for (size_t h = 0; h < 2; ++h) {
+                    std::vector<void*> d;
+                    std::vector<const void*> sr;
+                    std::vector<size_t> sz;
+                    for (size_t i = h; i < n; i += 2) {
+                        d.push_back(static_cast<char*>(k.dst) + i * piece);
+                        sr.push_back(static_cast<const char*>(k.src) + i * piece);
+                        sz.push_back(piece);
+                    }
+                    size_t idx = 0;
+                    CK(cudaMemcpyBatchAsync(d.data(), sr.data(), sz.data(), d.size(), &at, &idx, 1, h ? s2 : s));
+                }
+                CK(cudaEventRecord(g, s2));
+                CK(cudaStreamWaitEvent(s, g, 0));
+                CK(cudaEventRecord(b, s));
+                CK(cudaEventSynchronize(b));
+                float ms = 0;
+                CK(cudaEventElapsedTime(&ms, a, b));
+                best = std::min<double>(best, ms);
+            }
+            std::printf("  %-30s %7.2f ms for %.0f MB = %6.1f GB/s: 3 MB pieces as two batches on two streams\n", direction(k),
+                        best, bytes / 1e6, bytes / 1e6 / best);
+        }
+        cudaEventDestroy(f);
+        cudaEventDestroy(g);
+        cudaStreamDestroy(s2);
+    }
     cudaStreamDestroy(s);
     cudaFree(dev);
     cudaFreeHost(host);
@@ -199,6 +336,7 @@ struct Outcome {
     bool have_fp = false;
     std::vector<std::pair<double, int>> at;   // (ms since the run started, tokens so far) per round with tokens
     double first_ms = -1;                     // ms since the run started: the first tokens
+    std::vector<int> pages;                   // the slot's KV page ids after the prompt read (with fingerprints)
 };
 
 struct Job {
@@ -208,10 +346,16 @@ struct Job {
     double linger_ms = -1;       // >= 0: cancelled this long after every other job is done
 };
 
+// BatchConfig::repeat of run_batch (exact repeats, docs/LEVERS.md 84). The end entry stays out of the host tier, so
+// where a resume from the host tier is compared with one from the GPU pool it is off: with it, a reply sent back cut
+// resumes at the prompt's end from the GPU pool and at the turn header from the host tier (same tokens, other counts).
+int g_repeat = -1;
+
 // Runs the jobs through one Batch until all are done.
 bool run_batch(engine::Core& core, engine::ConvCache* cache, const std::vector<Job>& jobs, std::vector<Outcome>& out,
                bool fingerprints, std::vector<double>* added_ms = nullptr) {
     engine::BatchConfig bc;
+    bc.repeat = g_repeat;
     engine::Batch batch(core, cache, bc);
     out.assign(jobs.size(), Outcome{});
     std::vector<bool> added(jobs.size(), false), finished(jobs.size(), false);
@@ -238,6 +382,8 @@ bool run_batch(engine::Core& core, engine::ConvCache* cache, const std::vector<J
                 std::string e;
                 out[i].have_fp = core.fingerprint(slot, &out[i].fp, &e);
                 if (!out[i].have_fp) std::printf("ERROR: fingerprint: %s\n", e.c_str());
+                const std::span<const int> sp = core.slot_pages(slot);
+                out[i].pages.assign(sp.begin(), sp.end());
             };
         if (jobs[i].linger_ms >= 0)
             r.cancelled = [&, i] {
@@ -349,6 +495,7 @@ int run_identity() {
     };
     const std::vector<Conv> convs = {{"agent/01 (tool call)", p_a1, true}, {"agent/07 (thinking)", p_a7, true},
                                      {"chat/03 (reply cut)", c3.prompt, false}};
+    g_repeat = 0;   // the GPU pool's references without end entries (g_repeat)
     for (const Conv& cv : convs) {
         std::printf("%s:\n", cv.name);
         Outcome g[3], h[3];
@@ -386,6 +533,7 @@ int run_identity() {
         same("turn 3 from the host tier", g[2], h[2]);
         ck.expect(h[1].done.cached > 0 && h[2].done.cached > 0, "%s: turns 2 and 3 took nothing from the cache", cv.name);
     }
+    g_repeat = -1;
     // fork: two branches of one system prompt; the first branch's conversation waits in the host tier
     {
         std::printf("fork from one system prompt:\n");
@@ -444,7 +592,7 @@ int run_identity() {
             }
             if (!ok) return 1;
             const engine::ConvCache::Stats s0 = cache->stats();
-            cache->make_room(core->kv_free_pages() + 1);   // one eviction
+            cache->make_room(core->kv_unused_pages() + 1);   // one eviction (the on-demand pool maps the rest first)
             const engine::ConvCache::Stats s1 = cache->stats();
             ck.expect(s0.forks == 1 && s1.evictions - s0.evictions == 1 && s1.evictions_branched - s0.evictions_branched == 1,
                       "eviction order: %lld forks; the first eviction was %s (%lld evictions)", static_cast<long long>(s0.forks),
@@ -668,7 +816,7 @@ double gap(const Outcome& o, double a, double b) {
     return g;
 }
 
-int run_speed(int n) {
+int run_speed(int n, int host_turns) {
     text::Tokenizer tok;
     std::string err;
     if (!tok.load(::fp4::model::dev_model_dir(), &err)) return std::printf("ERROR: tokenizer: %s\n", err.c_str()), 1;
@@ -726,11 +874,15 @@ int run_speed(int n) {
         return true;
     };
     if (!beside("turn 3 from the GPU pool", 1)) return 1;
-    if (!cache.evict_all_to_host(&err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
-    if (!beside("turn 4 from the host tier", 2)) return 1;
-    cache.set_host(false);   // turn 5: the conversation evicted without the tier, read again
-    cache.make_room(1 << 30);
-    if (!beside("turn 5 read again", 0)) return 1;
+    for (int k = 0; k < std::max(1, host_turns); ++k) {
+        if (!cache.evict_all_to_host(&err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
+        if (!beside(std::format("turn {} from the host tier", 4 + k).c_str(), 2 + k)) return 1;
+    }
+    if (host_turns <= 0) {   // the conversation evicted without the tier, read again
+        cache.set_host(false);
+        cache.make_room(1 << 30);
+        if (!beside("turn 5 read again", 0)) return 1;
+    }
     print_stats(cache);
     std::printf("%d checks passed, %d failed\nRESULT %s\n", ck.passed, ck.failed, ck.failed ? "FAIL" : "PASS");
     return ck.failed ? 1 : 0;
@@ -771,7 +923,14 @@ int run_key16() {
         o[0] = run_one(*core, &cache, prompt, 48, &ok);
         const std::vector<int32_t> p2 = next_turn(tok, prompt, o[0].tokens, kUserTurns[1]);
         if (host && !cache.evict_all_to_host(&err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
+        // The restore must land on other page ids than turn 1's, or a Key16 copy left behind would not show (the
+        // cache matches pages to blocks by rank, so pages handed back in any order land where they were). The pages
+        // a restore would be handed first are held while turn 2 reads: the fixed pool's stack gives back the pages
+        // freed last, the on-demand pool its lowest free ones, turn 1's in both (and one more for its reply's page).
+        std::vector<int> held;
+        if (host) held = core->take_pages(static_cast<int>(o[0].pages.size()) + 1);
         o[1] = run_one(*core, &cache, p2, 192, &ok);
+        core->release_pages(held);
         if (host) print_stats(cache);
         if (host) {
             const engine::ConvCache::Stats st = cache.stats();
@@ -793,6 +952,14 @@ int run_key16() {
                   g[t].done.cached);
     }
     ck.expect(h[1].done.cached > 0, "turn 2 took nothing from the cache");
+    // the test's premise: turn 2's restored pages lie at other ids than turn 1's, so a Key16 copy left behind would
+    // show (the last, partly filled page is copied into a fresh one anyway)
+    const size_t n = std::max<size_t>(std::min(h[0].pages.size(), h[1].pages.size()), 1) - 1;
+    size_t same = 0;
+    for (size_t i = 0; i < n; ++i) same += h[0].pages[i] == h[1].pages[i];
+    std::printf("  turn 2 from the host tier: %zu of its first %zu pages at turn 1's ids\n", same, n);
+    ck.expect(n > 0 && same == 0,
+              "the restore put %zu of %zu pages back at turn 1's ids: a Key16 copy left behind would not show", same, n);
     std::printf("%d checks passed, %d failed\nRESULT %s\n", ck.passed, ck.failed, ck.failed ? "FAIL" : "PASS");
     return ck.failed ? 1 : 0;
 }
@@ -803,7 +970,7 @@ int main(int argc, char** argv) {
     if (mode == "identity") return run_identity();
     if (mode == "evict") return run_evict();
     if (mode == "key16") return run_key16();
-    if (mode == "speed" && argc > 2) return run_speed(std::atoi(argv[2]));
-    std::printf("usage: engine_hostcache_tests copy | identity | evict | key16 | speed <prompt tokens>\n");
+    if (mode == "speed" && argc > 2) return run_speed(std::atoi(argv[2]), argc > 3 ? std::atoi(argv[3]) : 0);
+    std::printf("usage: engine_hostcache_tests copy | identity | evict | key16 | speed <prompt tokens> [host turns]\n");
     return 1;
 }

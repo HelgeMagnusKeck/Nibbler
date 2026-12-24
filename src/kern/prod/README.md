@@ -654,7 +654,8 @@ the row kernel calls per step (same bits); prompt chunks (more rows) keep a warp
 ### W8A8 groups on TMA tiles (2026-12-21, lever 23, branch pr-lv23)
 
 `k8tma.cu`, shape 6 of `prod8g_rows`, the default for ungated 2-chain matrices (in_proj, in_proj_qkv, QSA q and
-o_proj) from 1,024 rows; `prod8g_tma_select(0)` (the server's `--no-k8-tma`) goes back to shape 4. The arithmetic is D2's above in the same order, so
+o_proj) from 1,024 rows; `prod8g_tma_select(0)` (lab only; the server's `--no-k8-tma` was removed 2026-12-23) goes back to
+shape 4, as does a driver without the tensor-map encoder. The arithmetic is D2's above in the same order, so
 every value keeps its bits. Lab and the variants that did not pay: `lab/k8tma/README.md`.
 
 - One persistent CTA of 8 warps per SM, 128 x 128 jobs in raster groups. Thread 0 issues every copy by TMA: the
@@ -751,7 +752,8 @@ functions, now also used by `quant_g32_step`, same bits):
 - `qsa::Layer::q8 / ld_q8 / qs8`: the attention writes u the same way in all three prompt writers: `store_sel8_u`
   (prompt_sel8, a16 too; a group is lanes g 0-3 or 4-7 of one t, one 8-byte store), `store_rows_u` (dense rows) and
   `store_sel_u` (prompt_sel; a group is 8 lanes x 4 values 8 apart, single-byte stores).
-- Engine (`CoreOptions::prompt_qfuse`, on; `NIBBLER_QFUSE=0` off, `=gdn` / `=attn` one producer only): with dense_a8
+- Engine (always on since 2026-12-23, when `--no-qfuse` and `CoreOptions::prompt_qfuse` were removed; `NIBBLER_QFUSE=0`
+  off, `=gdn` / `=attn` one producer only, for `forward_tests prompt qfuse`): with dense_a8
   groups, not while `NIBBLER_W4_HESS` or the gate emulation read the bf16 rows. Decode, windows, the NVFP4 chunks and
   the hc read (below) are unchanged.
 

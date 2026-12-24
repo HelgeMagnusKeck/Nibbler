@@ -66,6 +66,8 @@ struct GenConfig {
                                         // set_side), right after the prompt; empty: none
     std::vector<int32_t> unnumbered;    // RequestSpec::unnumbered: the lookup's copies (lookup.h set_side), pieces
                                         // separated by PromptLookup::kPieceEnd; empty: none
+    std::vector<int32_t> views;         // RequestSpec::views: the lookup's views (levers 85, 86; lookup.h set_side),
+                                        // pieces as the copies'; empty: none
     int edit_copy = -1;                 // edit copy (edit_copy.h, docs/LEVERS.md 44): replacements the model made while
                                         // copying are carried into later lookup drafts. 1 on, 0 off, -1: off when
                                         // NIBBLER_EDIT_COPY=0, else on (drafts only: the same tokens either way)

@@ -688,7 +688,8 @@ void test_cache_salt(const text::Tokenizer& tok) {
                    c["conversations"].as_int64() >= 1 && c["conversations"].as_int64() <= 16 && c["evictions"].as_int64() == 0 &&
                    c.find("snapshots_used") && c.find("snapshots") && c.find("host_restores") && c.find("forks") &&
                    c.find("takeovers") && c.find("evictions_snapshots") && c.find("evictions_pages") &&
-                   c.find("evictions_branched") && c.find("snapshots_thinned") && c.find("snapshots_dropped"),
+                   c.find("evictions_branched") && c.find("snapshots_thinned") && c.find("snapshots_dropped") &&
+                   c.find("ahead_reads") && c.find("ahead_hits") && c.find("ahead_cancelled") && c.find("ahead_part_max_ms"),
                "cache stats in /metrics: %s (reused %lld)", dump(c).c_str(), static_cast<long long>(reused));
     }
     // Anthropic and Responses carry it to the engine as well
@@ -1075,8 +1076,38 @@ void test_prediction(const text::Tokenizer& tok) {
     expect(m_ok && r.status == 200 && rig.engine->seen().back().prediction.empty() &&
                r.body.find("prediction_tokens") == std::string::npos,
            "messages and responses ignore it (%d)", r.status);
+    // Levers 85 and 86 (src/engine/README.md "Diff and JSON views"): the views handed to the engine (RequestSpec::
+    // views) hold the prompt's lines after '+', '-' and ' ' when the prompt names a diff, and its text JSON-escaped
+    // when the answer is JSON; neither for a plain prompt. The pieces decoded, '|' between.
+    auto copies = [&] {
+        const std::vector<int32_t> c = rig.engine->seen().back().views;   // seen() is a copy
+        std::string s;
+        for (size_t i = 0; i < c.size();) {
+            size_t j = i;
+            while (j < c.size() && c[j] >= 0) ++j;
+            tok.decode(std::span<const int32_t>(c).subspan(i, j - i), s);
+            if (j < c.size()) s += '|';
+            i = j + 1;
+        }
+        return s;
+    };
+    r = chat({});
+    expect(r.status == 200 && rig.engine->seen().back().views.empty(), "a plain prompt: no views (%d)", r.status);
+    const std::string file = "\n    int a = 1;\n    return \"a\";\n";
+    r = rig.post("/v1/chat/completions", chat_body("fake:nocall fake:tokens=12 Reply with a unified diff of:" + file,
+                                                   R"("reasoning_effort": "off", "cache_prompt": false)"));
+    std::string cs = copies();
+    expect(r.status == 200 && cs.find("\n+    int a = 1;\n+    return") != std::string::npos &&
+               cs.find("\n-    int a = 1;\n-    return") != std::string::npos &&
+               cs.find("\n     int a = 1;\n     return") != std::string::npos && cs.find("\\n") == std::string::npos,
+           "a prompt that asks for a diff: its lines after '+', '-' and ' ' (%d, %zu bytes of views)", r.status, cs.size());
+    r = rig.post("/v1/chat/completions", chat_body("fake:nocall fake:tokens=12 Give the file back as JSON:" + file,
+                                                   R"("reasoning_effort": "off", "cache_prompt": false, "response_format": {"type": "json_object"})"));
+    cs = copies();
+    expect(cs.find("JSON:\\n    int a = 1;\\n    return \\\"a\\\";") != std::string::npos && cs.find("\n-    int") == std::string::npos,
+           "a JSON answer: the text JSON-escaped, no diff views (%d, %zu bytes of views)", r.status, cs.size());
     clock.report("string and text-part forms tokenized as plain text, usage details, streamed, odd shapes ignored, "
-                 "completions, not in messages/responses");
+                 "completions, not in messages/responses; diff and JSON views");
 }
 
 // The ends of the thinking (S14 2.8), by the server's passes and by the engine's ThinkControl.

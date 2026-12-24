@@ -961,7 +961,8 @@ with the NVIDIA checkpoint: `expert scales: sc5 codes in 40 of 40 layers, 2013.3
 gate+up tiles and 0.30 % of the down tiles kept as E4M3 beside them; the same bits, 3.73 % fewer routed expert bytes
 per read; 677 MB of the scale region unused)`. The start's re-layout step (the expert permutation and the codes) took 0.37 s. The 677 MB stay in the region:
 the loader plans it before the codes exist. Handing them back to the share would need the plan to know the coded
-size first. Server `--no-sc5` (`CoreOptions::expert_sc5`) keeps the scales as loaded.
+size first. Always on: the server's `--no-sc5` (`CoreOptions::expert_sc5`) was removed 2026-12-23; the E4M3 path
+stays for a layer that does not decode exactly, a KV pool too small for the encoder's scratch, and the tests.
 
 Every form reads the codes, and each has a test that equals its K3 form bit for bit (`kern_moe_tests sc5`, RadixArk
 layers 0 and 20; layer 0 is the worst case, 9.07 % of its gate+up tiles escape):

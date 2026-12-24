@@ -108,9 +108,10 @@ struct ServerProcess {
 std::optional<ServerProcess> server_on_port(int port);
 
 // What this process holds of the memory the GPU uses, as its own allocations count it (held.h): the arena's device
-// block and mapped allocations (arena.cpp), and what other components note for theirs (the vision tower). Not
-// counted: what CUDA keeps for itself (the context, the modules, graphs), which a process-wide counter (Windows)
-// sees. GET /health reports it, for a --plan beside the server on Linux (server_on_port). Thread-safe.
+// block and mapped allocations (arena.cpp), the chunks mapped in reserved ranges (vmm.cpp: the on-demand KV pool),
+// and what other components note for theirs (the vision tower). Not counted: what CUDA keeps for itself (the
+// context, the modules, graphs), which a process-wide counter (Windows) sees. GET /health reports it, for a --plan
+// beside the server on Linux (server_on_port). Thread-safe.
 void note_held(int64_t device_bytes, int64_t pinned_bytes);   // negative when freed
 Held held();
 

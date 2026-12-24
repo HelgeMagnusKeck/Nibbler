@@ -21,6 +21,7 @@
 #include "src/server/job.h"
 #include "src/server/util.h"
 #include "src/server/writers.h"
+#include "src/text/copy_views.h"
 #include "src/text/line_numbers.h"
 #include "src/text/utf8.h"
 
@@ -58,6 +59,21 @@ bool cache_trace_on() {
         const char* e = std::getenv("NIBBLER_CACHE_TRACE");
         return e && *e && e[0] != '0';
     }();
+    return on;
+}
+
+// Levers 85 and 86 (src/engine/README.md "Diff and JSON views"): drafts only, so on; NIBBLER_DIFF_VIEW=0 and
+// NIBBLER_JSON_VIEW=0 turn them off (tests, replays).
+bool view_on(const char* name) {
+    const char* e = std::getenv(name);
+    return !(e && e[0] == '0');
+}
+bool diff_view_on() {
+    static const bool on = view_on("NIBBLER_DIFF_VIEW");
+    return on;
+}
+bool json_view_on() {
+    static const bool on = view_on("NIBBLER_JSON_VIEW");
     return on;
 }
 
@@ -483,6 +499,7 @@ struct PassBase {
     bool watched = true;                       // RequestSpec::watched, for every pass (README "Watched requests")
     std::vector<int32_t> prediction;           // Params::prediction tokenized, for every pass (empty: none)
     std::vector<int32_t> unnumbered;           // RequestSpec::unnumbered, for every pass (empty: none)
+    std::vector<int32_t> views;                // RequestSpec::views, for every pass (empty: none)
     std::shared_ptr<const chat::CallNames> call_names;   // RequestSpec::call_names, for every pass (null: none)
     RequestSpec::GrammarSpec grammar;          // structured output: the first pass's; later passes start it at once
     std::vector<int32_t> opening;              // the forced call's opening: a pass whose ids end with it starts the name
@@ -599,6 +616,7 @@ public:
         spec.watched = base_.watched;
         spec.prediction = base_.prediction;
         spec.unnumbered = base_.unnumbered;
+        spec.views = base_.views;
         names(spec);
         grammar(spec, false);
         if (engine_ctl_ && think_.thinking) {
@@ -714,6 +732,7 @@ public:
             spec.watched = base_.watched;
             spec.prediction = base_.prediction;
             spec.unnumbered = base_.unnumbered;
+            spec.views = base_.views;
             names(spec);
             grammar(spec, true);
             if (think_live_ && !think_.after.empty()) spec.stop_ids = stop_think_;
@@ -1732,19 +1751,33 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     } else {
         const json::Value& pr = (*root)["prompt"];
         std::string_view text;
-        if (pr.is_string()) {
+        // Token ids (OpenAI's list of integers, or a list of one such list): taken as they are, as vLLM does, so a client
+        // can read an exact number of tokens (RigMark's prefill lane builds its prompts from /tokenize this way).
+        const json::Value* id_list = pr.is_array() && pr.size() > 0 && pr[0].is_int64()                       ? &pr
+                                     : pr.is_array() && pr.size() == 1 && pr[0].is_array() && pr[0].size() > 0 ? &pr[0]
+                                                                                                               : nullptr;
+        if (id_list) {
+            for (const json::Value& v : id_list->items()) {
+                if (!v.is_int64() || v.as_int64() < 0 || v.as_int64() >= tok.vocab_size()) {
+                    refuse(400, "invalid_request_error", "prompt: token ids from 0 to " + std::to_string(tok.vocab_size() - 1));
+                    return;
+                }
+                ids.push_back(static_cast<int32_t>(v.as_int64()));
+            }
+        } else if (pr.is_string()) {
             text = pr.as_string();
         } else if (pr.is_array() && pr.size() == 1 && pr[0].is_string()) {
             text = pr[0].as_string();
         } else {
-            refuse(400, "invalid_request_error", "prompt: a string or a list of strings (one completion; a list of one is taken)");
+            refuse(400, "invalid_request_error",
+                   "prompt: a string, a list of strings or a list of token ids (one completion; a list of one is taken)");
             return;
         }
-        if (text.empty()) {
+        if (!id_list && text.empty()) {
             refuse(400, "invalid_request_error", "prompt: send a text that is not empty");
             return;
         }
-        tok.encode_with_special(text, ids);
+        if (!id_list) tok.encode_with_special(text, ids);
         // A pad stands for one row of the tower (spec 16 4.1); a raw prompt brings no picture for it.
         if (std::find_if(ids.begin(), ids.end(), [](int32_t id) { return id == kImagePad || id == kVideoPad; }) != ids.end()) {
             refuse(400, "invalid_request_error",
@@ -1899,6 +1932,16 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
             if (!base.unnumbered.empty()) base.unnumbered.push_back(-1);
             tok.encode(run, base.unnumbered);
         }
+        // levers 85 and 86 (src/engine/README.md "Diff and JSON views"): the prompt's lines as a diff writes them
+        // when the prompt may lead to a diff, and its text JSON-escaped when the answer is JSON
+        auto add = [&](const std::vector<std::string>& views) {
+            for (const std::string& v : views) {
+                if (!base.views.empty()) base.views.push_back(-1);
+                tok.encode(v, base.views);
+            }
+        };
+        if (diff_view_on() && fp4::text::shows_diffs(shown)) add(fp4::text::diff_views(shown));
+        if (json_view_on() && p.format.json()) add(fp4::text::json_views(shown));
     }
     const int64_t prompt_n = static_cast<int64_t>(base.ids.size());
     std::unique_ptr<Writer> writer;

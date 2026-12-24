@@ -13,19 +13,26 @@ void PromptLookup::clear() {
     side_.clear();
     side_prev_.clear();
     side_ends_.clear();
-    copies_end_ = 0;
+    views_begin_ = copies_end_ = 0;
     behind_side_.clear();
     last_.clear();
     built_.clear();
 }
 
-void PromptLookup::set_side(std::span<const int32_t> side, std::span<const int32_t> copies) {
-    // one array: the copies' pieces, then the prediction (newest, so it wins ties as before), kPieceEnd between
+void PromptLookup::set_side(std::span<const int32_t> side, std::span<const int32_t> copies,
+                            std::span<const int32_t> views) {
+    // one array: the copies' pieces, the views' (levers 85, 86), then the prediction (newest, so it wins ties as
+    // before), kPieceEnd between
     side_.clear();
     side_ends_.clear();
     behind_side_.clear();
     if (!copies.empty()) {
         side_.assign(copies.begin(), copies.end());
+        side_.push_back(kPieceEnd);
+    }
+    views_begin_ = static_cast<int32_t>(side_.size());
+    if (!views.empty()) {
+        side_.insert(side_.end(), views.begin(), views.end());
         side_.push_back(kPieceEnd);
     }
     copies_end_ = static_cast<int32_t>(side_.size());
@@ -58,6 +65,7 @@ void PromptLookup::push(std::span<const int32_t> tokens) {
 
 PromptLookup::Match PromptLookup::find() const {
     Match best;
+    Match view;   // the longest match in the views: taken only when longer than best (lookup.h set_side)
     const int n = static_cast<int>(seq_.size());
     if (n < 1) return best;
     const int32_t* s = seq_.data();
@@ -84,17 +92,19 @@ PromptLookup::Match PromptLookup::find() const {
             ++side_tries;
             const int k = -2 - p;
             while (len < kMaxMatch && k - len >= 0 && n - 1 - len >= 0 && side[k - len] == s[n - 1 - len]) ++len;
-            if (len > best.length) {
+            const bool in_view = k >= views_begin_ && k < copies_end_;
+            Match& to = in_view ? view : best;
+            if (len > to.length) {
                 const int end = *std::upper_bound(side_ends_.begin(), side_ends_.end(), k);
                 if (k + 1 < end) {
-                    best = {len, k + 1, end - 1 - k, true, k < copies_end_};
-                    if (len == kMaxMatch) break;
+                    to = {len, k + 1, end - 1 - k, true, k < copies_end_};
+                    if (len == kMaxMatch && !in_view) break;   // a full view match still loses a tie: walk on
                 }
             }
             p = side_prev_[static_cast<size_t>(k)];
         }
     }
-    return best;
+    return view.length > best.length ? view : best;
 }
 
 // ------------------------------------------------------------------------------------------------ window rule

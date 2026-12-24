@@ -10,6 +10,8 @@
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
 #else
+#include <fcntl.h>
+
 #include "src/engine/sha256_linux.h"
 #endif
 
@@ -34,6 +36,7 @@
 #include "src/gpu/gpu.h"
 #include "src/gpu/kernels.h"
 #include "src/gpu/stream.h"
+#include "src/gpu/vmm.h"
 #include "src/kern/draft/draft.h"
 #include "src/kern/gdn/gdn.h"
 #include "src/kern/hc/hc.h"
@@ -80,6 +83,22 @@ constexpr int kRingTapRows = 2048 + 32;
 constexpr int kRingCalls = kRingTapRows / kern::kDraftMaxCommit;   // ring commit calls of 32 rows
 constexpr int kRingGraphs = 8;                                 // 1, 2, 4, .. 64 calls, then kRingCalls
 constexpr int ring_calls(int j) { return std::min(1 << j, kRingCalls); }
+// Lever 68b: ring graphs from this many calls run one pass (kern_draft_tests commitspeed: 64 rows 173 us as 32-row
+// calls, 199-229 as one pass; 128 rows 324 against 239)
+constexpr int kRingPassMin = 4;
+// Joint chunks (lever 21, README "Joint prompt chunks"): the pieces of up to kJointSlots reads in one prompt chunk of
+// at most kJointRows rows (the ring commit after it takes the taps of every row: kRingTapRows), in the NVFP4 form.
+constexpr int kJointSlots = 16;
+constexpr int kJointRows = 2048;
+static_assert(kJointRows <= kRingTapRows && kJointSlots <= kQsaSlots);
+// qsa::prompt's f16 group keys with joint chunks: at least this many groups (4.3 MB), so that several sequences whose
+// rows select share the scratch even when max_context is short (ld_scores = max_context / 4 holds one sequence's)
+constexpr int kJointKeys = 16384;
+// The GDN row gate's words per layer (cgate): the scan's progress, 32 per slot of the chunk (gdn::Layer::done), then
+// out_proj's exits, the gated quantization's progress (16) and its exits (prod.h RowGate).
+constexpr int kGateWords = 32 * kJointSlots + 32;
+constexpr int kGateExit = 32 * kJointSlots, kGateQuant = kGateExit + 8, kGateQuantExit = kGateQuant + 16;
+static_assert(kGateQuantExit < kGateWords);
 // Chunk-path layouts of the QSA products inside the GDN projection buffer (row stride kGdnProj).
 constexpr int kCq = 0, kCk = qsa::kQg, kCv = kCk + qsa::kKv, kCik = kCv + qsa::kKv;
 static_assert(kAcceptRows == kRows && kAcceptCand == kTopK && kAcceptStops == kMaxStopIds);
@@ -96,6 +115,62 @@ static_assert(kern::kDraftAlt == kDraftAlt);
 
 using Clock = std::chrono::steady_clock;
 double seconds_since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
+
+// KV pages as a bitmap: the lowest and highest page and the count without an allocation (README "On-demand KV
+// memory").
+struct PageSet {
+    std::vector<uint64_t> w;
+    int n = 0;
+    void reset(int pages) { w.assign((static_cast<size_t>(pages) + 63) / 64, 0), n = 0; }
+    bool has(int p) const { return (w[static_cast<size_t>(p) >> 6] >> (p & 63)) & 1; }
+    void add(int p) {
+        if (!has(p)) w[static_cast<size_t>(p) >> 6] |= 1ull << (p & 63), ++n;
+    }
+    void del(int p) {
+        if (has(p)) w[static_cast<size_t>(p) >> 6] &= ~(1ull << (p & 63)), --n;
+    }
+    int lowest() const {
+        for (size_t i = 0; i < w.size(); ++i)
+            if (w[i]) return static_cast<int>(i * 64) + std::countr_zero(w[i]);
+        return -1;
+    }
+    int highest() const {
+        for (size_t i = w.size(); i-- > 0;)
+            if (w[i]) return static_cast<int>(i * 64) + 63 - std::countl_zero(w[i]);
+        return -1;
+    }
+    int size() const { return n; }
+};
+// The pool's free pages that have memory under them. The fixed pool hands out the page freed last (a stack, as since
+// A17); the on-demand pool its lowest one, so the pages in use stay low and the memory of the free top can go back
+// (kv_trim: pages straddle the 8 MiB chunks, a chunk goes only when no page on it has memory).
+struct FreeList {
+    bool lowest_first = false;
+    std::vector<int> stack;   // the fixed pool (reserved for every page: a release allocates nothing)
+    PageSet set;              // the on-demand pool
+    int size() const { return lowest_first ? set.size() : static_cast<int>(stack.size()); }
+    void push(int p) {
+        if (lowest_first) set.add(p);
+        else stack.push_back(p);
+    }
+    int pop() {
+        if (lowest_first) {
+            const int p = set.lowest();
+            set.del(p);
+            return p;
+        }
+        const int p = stack.back();
+        stack.pop_back();
+        return p;
+    }
+};
+// On-demand KV memory (docs/LEVERS.md 50, README "On-demand KV memory"): the chunk the pool maps at a time (lab/vmm:
+// a map costs ~30 us + ~2 us per MiB on the host and a fresh chunk's zeroing ~65 us + ~22.5 us per MiB on the GPU, so
+// 8 MiB rather than the driver's 2 MiB: 6.8 against 18 us of host time per MiB), the memory a grow maps beyond the
+// need (maps come in batches), and the free memory an idle engine keeps (kv_trim gives back what lies above
+// kKvTrimHigh, down to kKvKeep).
+constexpr size_t kKvChunk = 8ull << 20;
+constexpr double kKvGrowStep = 256.0 * 1048576.0, kKvKeep = 256.0 * 1048576.0, kKvTrimHigh = 1024.0 * 1048576.0;
 
 std::string lname(int l, std::string_view rest) { return std::format("model.language_model.layers.{}.{}", l, rest); }
 
@@ -150,8 +225,10 @@ struct ChunkControl {
     int32_t pos3_on;                // 1: the rows' positions are pos3's (a media span touches the chunk)
     int32_t snap;                   // k > 0: the job's snapshot point follows row k - 1 (= gslot[0].snap; snapshot_tail)
     int32_t pad[12];
-    gdn::Slot gslot[1];
-    qsa::Slot qslot[1];
+    // the chunk's sequences: entry 0 for a read's chunk; up to kJointSlots for a joint chunk (the joint graphs look at
+    // all of them, an entry with nrows 0 is no sequence)
+    gdn::Slot gslot[kJointSlots];
+    qsa::Slot qslot[kJointSlots];
     int32_t ids[kMaxChunk];
     ple::Row prow[kMaxChunk];
     int32_t pos3[kMaxChunk][kPos3Words];
@@ -166,8 +243,10 @@ struct FlushControl {
     gdn::Slot gslot[kFlushSlots];
 };
 
-// The ring commit after a chunked prompt: rows of call c are drow[32 c ..], cnt[c] of them live.
+// The ring commit after a chunked prompt: rows of call c are drow[32 c ..], cnt[c] of them live; n = all live rows
+// (the one-pass commit, lever 68b).
 struct RingControl {
+    int32_t n;
     int32_t cnt[kRingCalls];
     kern::DraftCommitRow drow[kRingTapRows];
 };
@@ -327,8 +406,9 @@ struct Core::Impl {
     unsigned stage2g = 0;                     // stage-2 groups in effect (kStage*)
     int moe_yfmt = kern::kMoeYf32;            // the y format the MoE prompt scratch is sized for (moe_y: f16)
     double k8_freed = 0;                      // BF16 bytes the int8 forms no longer use (left in place)
-    // CoreOptions::expert_sc5 (docs/LEVERS.md 66, src/kern/moe README "Scale codes"): relayout() re-codes each layer's
-    // routed expert scales as sc5 codes in place (MoeLayer::sc5); the counts for the report
+    // The expert scale codes (docs/LEVERS.md 66, src/kern/moe README "Scale codes"): relayout() re-codes each layer's
+    // routed expert scales as sc5 codes in place (MoeLayer::sc5); off only when the KV pool is too small a scratch
+    // (sc5_layer); the counts for the report
     bool sc5 = true;
     int sc5_layers = 0;
     size_t sc5_raw = 0, sc5_coded = 0, sc5_esc_gu = 0, sc5_esc_dn = 0;
@@ -457,9 +537,10 @@ struct Core::Impl {
     // QS) and prompt chunks (cq8 [chunk_cap][4096], cqs), out_proj / o_proj too. A power-of-two scale per 32
     // values (k8.h prod8g: QS / cqs [rows][128]).
     bool a8 = false;
-    // prompt_qfuse (CoreOptions::prompt_qfuse, docs/LEVERS.md 26): with a8, gdn::chunk / chunk_wy and qsa::prompt write
-    // out_proj's / o_proj's input as cq8 / cqs themselves (gdn::Layer::q8, qsa::Layer::q8), no quantization pass
-    bool qfuse = true, qfuse_gdn = true, qfuse_attn = true;   // NIBBLER_QFUSE=gdn / attn: only that producer (tests)
+    // prompt_qfuse (docs/LEVERS.md 26; always on since 2026-12-23): with a8, gdn::chunk / chunk_wy and qsa::prompt write
+    // out_proj's / o_proj's input as cq8 / cqs themselves (gdn::Layer::q8, qsa::Layer::q8), no quantization pass.
+    // NIBBLER_QFUSE=0 (the passes) / gdn / attn (only that producer): forward_tests prompt qfuse compares the forms
+    bool qfuse = true, qfuse_gdn = true, qfuse_attn = true;
     int8_t *Q8 = nullptr, *cq8 = nullptr;
     float *QS = nullptr, *cqs = nullptr;
     float *ple_K = nullptr, *ple_V = nullptr, *ring = nullptr;
@@ -482,7 +563,21 @@ struct Core::Impl {
     // from it (bound16 + pick, the same groups as score + select). Its bytes count in kv_gib (kv_page_cost)
     bool key16 = false;
     uint8_t* ikey16 = nullptr;
-    bool kv_auto = false;                     // CoreOptions::kv_gib 0: the pool sized from the free share (kKvAuto*)
+    // On-demand KV memory (docs/LEVERS.md 50, README "On-demand KV memory"; CoreOptions::kv_on_demand, off: the fixed
+    // pool in the block): the pool's and the Key16 copy's addresses reserved at start (kv_vm, the copy at
+    // kv_k16_off), memory mapped only under the pages that have it ("backed"): every page in use, the free pages of
+    // free_pages. chunk_ref: the backed pages (and the leaves' Key16 block) on each chunk. kv_grow_failed: when a map
+    // last failed (no new try for a second; the cache makes room meanwhile).
+    std::unique_ptr<gpu::VirtualRange> kv_vm;
+    size_t kv_k16_off = 0;
+    std::vector<int> chunk_ref;
+    PageSet free_unbacked;
+    bool kv_vmm = false;
+    Clock::time_point kv_grow_failed{};
+    bool kv_grow_fail_said = false;
+    std::string kv_map_error;
+    size_t kv_map_cap = 0;                    // test only (Core::set_kv_map_cap): maps beyond fail as out of memory
+    bool kv_auto = false;                    // CoreOptions::kv_gib 0: the pool sized from the free share (kKvAuto*)
     // The memory plan (memplan.h, configure()): the machine's numbers it was made from, its choice, and the block's
     // bytes besides the weights (with the pool). plan_only: Core::plan, no CUDA; device_before: the bytes the server
     // takes before the engine that the counters do not show yet (Core::plan: the vision tower).
@@ -510,6 +605,7 @@ struct Core::Impl {
     int32_t* force_dev = nullptr;             // device view of the forced routing (debug graph)
     Taps taps{};
     int ld_scores = 0, ld_pages = 0;
+    int kg16_groups = 0;                      // the groups ckg16 holds: ld_scores, kJointKeys at least with joint chunks
     // test hooks
     float *snap_gdn = nullptr, *snap_tail = nullptr;   // [slots][..]
     uint8_t* snap_ring = nullptr;             // [slots][ring kv + tags] (drafter)
@@ -538,6 +634,12 @@ struct Core::Impl {
     int cut_tap = -1;
     float* cut_taps = nullptr;
     float* taps_ring = nullptr;               // [kRingTapRows][kTapLd] taps of a chunked prompt's last positions (same)
+    // The read's ring commit as one pass over all rows (lever 68b, src/kern/draft README "Many-row commit"; the same
+    // cells): its work (draft_commit_rows_bytes) in taps_ring's upper half, which the f16 taps leave free. The 128-row
+    // windows' commit takes the same pass and work (lever 68d). NIBBLER_RING_PASS=0 (read once at open): 32-row calls
+    // as before, in both.
+    bool ring_pass = true;
+    void* ring_work = nullptr;
     int32_t* ring_end = nullptr;              // device [slots]: written by accept
     int32_t* dslot = nullptr;                 // device [kWS][4]: DraftSlot of the next block, written by accept
     kern::DraftQ* qtab = nullptr;             // device [slots]: the sampled drafts' q rows (speculative sampling)
@@ -559,7 +661,7 @@ struct Core::Impl {
     uint32_t* chist = nullptr;
     uint8_t* ckg16 = nullptr;                 // qsa::prompt's f16 group keys and norms (scratch_kg16, required)
     uint16_t* cx16 = nullptr;                 // [chunk_cap][4096] 16-bit product inputs
-    unsigned* cgate = nullptr;                // [30][64] GDN row-gate words: scan progress [32], out_proj exits [1]; dense_a8: quantization progress [40..55], exits [56]
+    unsigned* cgate = nullptr;                // [30][kGateWords] GDN row-gate words: scan progress [32 per slot], out_proj exits; dense_a8: quantization progress [16], exits
     unsigned* gdn_ready = nullptr;            // wide: [30][rows_max][gdn::kReadyFlags] GDN row handoff (gdn.h Layer::ready)
     // Windows of 33..64 rows: the dense NVFP4 products by prod_rows_mid's forms (README "Dense products and hc reads at
     // 33-64 rows", docs/LEVERS.md 20e); its partial sums and counters (sized for o_proj, 2048 x 4096, the one shape that
@@ -640,6 +742,10 @@ struct Core::Impl {
     gpu::Graph g_chunk[kChunkBucketCount], g_ring[kRingGraphs];
     gpu::Graph g_part[kChunkBucketCount][kLayers];   // part p of bucket b: layers [p part_l[b], ...), part_n[b] of them
     gpu::Graph g_chunk4[kChunkBucketCount], g_part4[kChunkBucketCount][kLayers];   // prompt_k8_min: NVFP4 chunks
+    // joint chunks (lever 21): the NVFP4 chunk of every bucket up to the one that holds kJointRows rows, whole, over up
+    // to joint_slots sequences; joint_b1: one past the last built (0: none)
+    gpu::Graph g_joint[kChunkBucketCount];
+    int joint_b1 = 0, joint_slots = 0;
     // chunk parts (core.h kPartRowLayers): layers per part and parts per bucket (0: no part graphs), the rows of a
     // chunk read in parts, the position beyond which single-layer parts fall back to the next smaller bucket
     int part_l[kChunkBucketCount]{}, part_n[kChunkBucketCount]{};
@@ -685,7 +791,7 @@ struct Core::Impl {
         int delta = 0, media_end = 0;
     };
     std::vector<SlotState> slot;
-    std::vector<int> free_pages;
+    FreeList free_pages;            // free pages with memory under them (the fixed pool: every free page)
     std::vector<int> page_ref;      // [kv_pages]
 
     // snapshots (design A17): pinned mapped host pool
@@ -710,8 +816,9 @@ struct Core::Impl {
     std::vector<void*> host_dst;              // the pieces of one batch (host_batch)
     std::vector<const void*> host_src;
     std::vector<size_t> host_len;
+    bool host_sync = false;                   // Core::set_host_wait: copies may hold the host (host to host plain)
     Result<void> host_order();
-    Result<void> host_batch();
+    Result<void> host_batch(bool h2h);
     Result<void> host_pages(std::span<const int> pages, std::span<const int> blocks, bool put);
     Result<void> host_snap(int e, std::span<const int> blocks, bool put);
     void host_poll();
@@ -737,6 +844,16 @@ struct Core::Impl {
         int slot = -1, end = 0;   // the read's slot and end (the slot's position when it may be saved)
         int pos = 0, prev1 = 0, prev2 = 0, delta = 0, media_end = 0;
     } staged, staging;            // staging: the values of the read in progress
+    // Exact repeats (lever 84, end_save_begin / end_save_finish): per slot, the entry being written around its first
+    // decode window after a read
+    struct EndSave {
+        int entry = -1;           // -1: none pending
+        int windows = 0;          // windows of the slot since end_save_begin
+        bool ok = true;           // false: a window stored the slot's GDN state, or it was not the first
+        bool ring = false;        // the DFlash ring is in the entry already (copied before a window of many rows)
+        SnapshotInfo info;        // the slot at the read's end
+    };
+    std::vector<EndSave> end_save;   // [slots]
     bool have_logits = false;
     int logit_rows = 0, last_bucket = 0;
     double launch_us = 0, wait_us = 0;
@@ -765,7 +882,9 @@ struct Core::Impl {
                           std::span<const uint8_t> force, ScoreRows* out, const MediaPlan* media = nullptr);
     Result<void> describe_layers();
     Result<void> record(int rows, bool full, bool debug, unsigned families, int draft_slots = 0);
-    Result<void> record_chunk(int rows, int l0 = 0, int l1 = kLayers, bool score = false, bool nv4 = false);
+    // joint (lever 21): the chunk's rows may be the pieces of several sequences (ChunkControl's slot tables, up to
+    // joint_slots), read whole; see README "Joint prompt chunks"
+    Result<void> record_chunk(int rows, int l0 = 0, int l1 = kLayers, bool score = false, bool nv4 = false, bool joint = false);
     Result<void> record_ring(int calls);
     Result<void> record_flush();
     // Lazy GDN commit: replays the pending rows of slot s (-1: of every slot) into its GDN state, so the state holds
@@ -774,9 +893,21 @@ struct Core::Impl {
     Result<void> map_pages(int s, int upto);
     int alloc_page();
     void release_page(int p);
+    // on-demand KV memory (kv_vm)
+    Result<void> kv_reserve();
+    void kv_init_pages();
+    template <class F> void page_chunks(int p, F&& fn) const;
+    bool back_page(int p);
+    void unback_page(int p);
+    int kv_room(int need);
+    void kv_trim_to(int keep);
+    bool scratch_fits(double bytes);
+    size_t pool_block_bytes() const;
+    std::string kv_why() const { return kv_map_error.empty() ? std::string() : ": " + kv_map_error; }
     Result<void> do_prompt(int s, std::span<const int32_t> tokens, const std::function<bool(int)>& progress, int nv4 = -1);
     Result<void> job_start(int s, std::span<const int32_t> tokens, int nv4 = -1, const MediaPlan* media = nullptr,
                            int snap = -1);
+    Result<void> do_prompt_joint(std::span<const JointSeq> seqs);
     void extra_add(int s, std::span<const int32_t> tokens);
     Result<void> job_fill_chunk(int cap);
     int job_part_cap() const;
@@ -786,6 +917,9 @@ struct Core::Impl {
     Result<void> do_snapshot_save(int s, int e);
     Result<void> do_snapshot_save_staged(int s, int e);
     Result<void> snap_copy(int s, int e, const float* gdn_src, const float* tail_src);
+    Result<bool> do_end_save_begin(int s, int e);
+    Result<bool> do_end_save_finish(int s);
+    Result<void> end_save_ring(int s);
     Result<void> do_resume(int s, int e, std::span<const int32_t> history, std::span<const int> pages, bool adopt);
     // Waits up to `timeout_ms` for the graph's done word: a round takes milliseconds, so 5 s means a hang; a prompt
     // chunk deep in a long read takes seconds (its selection scans every group before it; the app's 1M read of
@@ -846,6 +980,13 @@ Result<load::LoadPlan> Core::Impl::configure() {
     if (opt.prompt_chunk > 0 && chunk_cap != opt.prompt_chunk)
         return fail("prompt_chunk must be 0 or one of 64, 256, 1024, 4096, 8192, 16384, not {}", opt.prompt_chunk);
     ctile = std::min(256, std::max(chunk_cap, 1));
+    // joint chunks (lever 21): several slots, the chunk path; NIBBLER_JOINT_READ=0 (Batch's switch for joint reads)
+    // builds none. Not in score mode (its chunks are one sequence's by design).
+    joint_slots = 0;
+    if (chunk_cap > 0 && opt.slots > 1 && !opt.score) {
+        const char* e = std::getenv("NIBBLER_JOINT_READ");
+        if (!(e && e[0] == '0')) joint_slots = std::min(kJointSlots, opt.slots);
+    }
     ws = std::min(opt.slots, kWS);   // a window holds distinct slots < opt.slots: kernels never look further
     leaf_cap = std::min(2 * ws, kLeafCap);
     have_multi = drafter && opt.multi_draft;
@@ -960,26 +1101,25 @@ Result<load::LoadPlan> Core::Impl::configure() {
     hc2 = prompt_r16 ? hc2_asked : 0;
     // the NVFP4 chunks (k8_min > 0) and score mode's decode form read f32 streams
     cr16_only = prompt_r16 && k8_min == 0 && (!opt.score || score_k8);
+    // joint chunks (lever 21) join only reads that run NVFP4 chunks (shorter than k8_min): with every read K8 none ever
+    // joins, and with prompt_r16 the streams' buffer is BF16-sized only, so none is built (2026-12-24: --prompt-k8-min 0
+    // with the default prompt_r16 failed the start capturing the 64-row joint chunk)
+    if (prompt_k8 && k8_min == 0) joint_slots = 0;
     if (const char* e = std::getenv("NIBBLER_SCRATCH_SHARE"); e && std::string_view(e) == "0") {
         scratch_share = false;
         share_note = "NIBBLER_SCRATCH_SHARE=0";
     }
+    if (const char* e = std::getenv("NIBBLER_RING_PASS"); e && std::string_view(e) == "0") ring_pass = false;   // lever 68b
     if (const char* e = std::getenv("NIBBLER_W4_HESS"); e && *e && scratch_share) {   // hacc reads xb and hs: kept apart
         scratch_share = false;
         share_note = "NIBBLER_W4_HESS";
     }
-    if (const char* e = std::getenv("NIBBLER_QFUSE"); e && *e) {   // (gdn / attn also apply with CoreOptions::prompt_qfuse)
+    if (const char* e = std::getenv("NIBBLER_QFUSE"); e && *e) {   // a test's: the forms compared
         const std::string_view qv(e);
         if (qv != "0" && qv != "1" && qv != "gdn" && qv != "attn") return fail("NIBBLER_QFUSE: {} (0, 1, gdn, attn)", e);
         qfuse = qv != "0", qfuse_gdn = qv != "attn", qfuse_attn = qv != "gdn";
     }
-    if (opt.prompt_qfuse >= 0) qfuse = opt.prompt_qfuse > 0;
     qfuse = qfuse && a8;
-    // The kernel forms of lever 23 and 32 (CoreOptions::k8_tma, pick_parts): process-wide, set before any graph is
-    // captured; -1 leaves each as the process has it (on, unless set before)
-    if (opt.k8_tma >= 0) kern::prod8g_tma_select(opt.k8_tma);
-    if (opt.expert_sc5 >= 0) sc5 = opt.expert_sc5 > 0;
-    if (opt.pick_parts >= 0) qsa::set_pick_parts(opt.pick_parts ? -1 : 0);
     // y as f16 halves the routed y of the MoE prompt scratch (256 MiB at 8,192 rows). The gate's stage-1 runs
     // (NIBBLER_GATE_NULL / NIBBLER_GATE_FAKEQ, convert_stage2) drop moe_y after the layout: f32 size for them.
     {
@@ -1023,6 +1163,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
     if (!plan) return fail_with("plan", plan.error());
     ld_pages = opt.max_context / 256;
     ld_scores = (opt.max_context / 4 + 3) & ~3;
+    kg16_groups = joint_slots > 1 ? std::max(ld_scores, kJointKeys) : ld_scores;
     if (const char* fq = std::getenv("NIBBLER_GATE_FAKEQ"); std::getenv("NIBBLER_GATE_NULL") || (fq && *fq))
         stage2g &= ~kStageKv8;   // the gate's stage-1 runs (they drop stage 2 after the layout): BF16 pages
     kv8 = (stage2g & kStageKv8) != 0;
@@ -1047,6 +1188,13 @@ Result<load::LoadPlan> Core::Impl::configure() {
     else if (const char* e = std::getenv("NIBBLER_QSA_KEY16"); e && *e) {
         if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_QSA_KEY16: {} (0, 1)", e);
         key16 = std::string_view(e) == "1";
+    }
+    // on-demand KV memory (docs/LEVERS.md 50, README "On-demand KV memory"): CoreOptions::kv_on_demand (off by
+    // default), NIBBLER_KV_VMM=1 / 0 over it
+    kv_vmm = opt.kv_on_demand;
+    if (const char* e = std::getenv("NIBBLER_KV_VMM"); e && *e) {
+        if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_KV_VMM: {} (0, 1)", e);
+        kv_vmm = std::string_view(e) == "1";
     }
     // bytes of the pool per page: the KV page, and with Key16 its copy's block (kept inside kv_gib)
     const double kv_page_cost = static_cast<double>(page_b) + (key16 ? static_cast<double>(qsa::kK16Page) : 0.0);
@@ -1127,6 +1275,9 @@ double Core::Impl::graph_estimate() const {
         if (opt.score) add(chunk_nodes(kChunkBuckets[b]));
     }
     for (int b = 0; prompt_k8 && k8_min > 0 && b < chunk_graphs && (b == 0 || kChunkBuckets[b - 1] < k8_min); ++b) add_chunk(b);
+    // joint chunks: the slot ring's PLE sub-chunks add ~2 nodes per 128 rows
+    for (int b = 0; joint_slots > 1 && b < chunk_graphs && (b == 0 || kChunkBuckets[b - 1] < kJointRows); ++b)
+        add(chunk_nodes(kChunkBuckets[b]) + kChunkBuckets[b] / 32.0);
     if (drafter && chunk_graphs) add(1100, kRingGraphs);
     add(550);   // the GDN flush
     if (opt.debug) add(kRound);
@@ -1163,7 +1314,7 @@ Result<void> Core::Impl::init() {
     if (!pool.ok) return std::unexpected(Error{pool.error});   // a sentence for people: no prefix
     step("plan");
     const size_t weights = plan->device_bytes();
-    const size_t mine = block_mine;
+    const size_t mine = block_mine - (kv_vmm ? pool_block_bytes() : 0);   // on demand: the pool lies apart (kv_reserve)
     if (test_open_oom("arena")) return fail("out of memory (NIBBLER_TEST_OPEN_OOM=arena, a test)");
     // The block's first write (1.08 s for 44 GiB, lab/startup) runs on the GPU while the host pins the snapshot pool
     // and the loader's tables; the loader waits for it before its first conversion (lever 38)
@@ -1187,7 +1338,9 @@ Result<void> Core::Impl::init() {
     step("load");
     FP4_TRY(w4_check());   // the side file's hash ran beside the plan, the pinning and the load
     step("side file");
+    if (kv_vmm) FP4_TRY(kv_reserve());
     FP4_TRY(layout(false, nullptr));
+    kv_init_pages();
     auto dw = gpu::DoneWord::create(*arena);
     if (!dw) return std::unexpected(dw.error());
     done = *dw;
@@ -1198,14 +1351,14 @@ Result<void> Core::Impl::init() {
     FP4_TRY(convert_stage2());
     if (drafter) FP4_CUDA(kern::draft_rings_clear(rings, -1, stream.get()));
     step("stage 2");
+    kv_trim_to(0);   // the start-up scratch's memory goes back before the check: no pool memory until a request
     auto pl = arena->verify();
     if (!pl) return std::unexpected(pl.error());
     if (!pl->ok) return fail("placement check failed:\n{}", pl->report);
 
     slot.resize(static_cast<size_t>(opt.slots));
+    end_save.resize(static_cast<size_t>(opt.slots));
     saved.resize(static_cast<size_t>(opt.slots));
-    page_ref.assign(static_cast<size_t>(kv_pages), 0);
-    for (int i = kv_pages - 1; i >= 0; --i) free_pages.push_back(i);
     for (int s = 0; s < opt.slots; ++s) FP4_TRY(do_reset(s));
     FP4_TRY(hess_init());   // before the chunk graphs, which record its accumulations
     if (const char* e = std::getenv("NIBBLER_DUMP_QSA"); e && *e && chunk_cap) {   // before the chunk graphs too
@@ -1363,6 +1516,17 @@ Result<void> Core::Impl::init() {
         }
         chunk4_graphs = b + 1;
     }
+    // joint chunks (lever 21, README "Joint prompt chunks"): the whole NVFP4 chunk over up to joint_slots sequences, every
+    // bucket up to the one that holds kJointRows rows; no parts (a joint chunk is read whole, as the reads it joins
+    // would be)
+    joint_b1 = 0;
+    for (int b = 0; joint_slots > 1 && b < chunk_graphs && (b == 0 || kChunkBuckets[b - 1] < kJointRows); ++b) {
+        auto g = gpu::Graph::capture(stream.get(), [&] { return record_chunk(kChunkBuckets[b], 0, kLayers, false, true, true); });
+        if (!g) return graph_fail(std::format("capturing the {}-row joint prompt chunk", kChunkBuckets[b]), g.error());
+        g_joint[b] = std::move(*g);
+        nodes_chunk += g_joint[b].nodes();
+        joint_b1 = b + 1;
+    }
     if (drafter && chunk_graphs)
         for (int j = 0; j < kRingGraphs; ++j) {
             if (ring_calls(j) * kern::kDraftMaxCommit > kDraftReach + 1 && !stage_snap) break;   // only a snapshot read
@@ -1472,8 +1636,8 @@ Result<void> Core::Impl::init() {
                                           "windows and shorter reads keep the layers' form\n",
                                           k8_min, score_k8 ? "too (NIBBLER_SCORE_FORM=prompt)" : "keeps the layers' form")
                             : std::string("prompt_k4x2: off, it runs in the K8 prompt chunks only and prompt_k8 is off\n");
-    // The kernel forms of 2026-12-21 that the server's switches turn off (the same bits either way, docs/LEVERS.md 23,
-    // 26, 32): what this start runs, so a log says which forms a misbehaving machine had
+    // The kernel forms of 2026-12-21 (docs/LEVERS.md 23, 26, 32; no switches since 2026-12-23): what this start runs.
+    // The TMA tiles are off when the driver gives no tensor-map encoder (k8tma.cu), prompt_qfuse without dense_a8.
     {
         const int pp = qsa::pick_parts_now();
         report += std::format("kernel forms: K8 prompt tiles on TMA {}, prompt_qfuse {}, pick partitions {}\n",
@@ -1491,7 +1655,10 @@ Result<void> Core::Impl::init() {
     report += std::format("slots {}, context {} per slot, KV pool {} pages = {} tokens ({:.2f} GiB{}, {} {} B per token{}), "
                           "snapshot pool {} x {:.1f} MiB = {:.2f} GiB pinned{}{}\n",
                           opt.slots, opt.max_context, kv_pages, kv_pages * 256, kv_pages * double(page_b) / kGiB,
-                          kv_auto ? " auto" : "",
+                          std::string(kv_auto ? " auto" : "") +
+                              (kv_vm ? std::format(", memory mapped on demand in {} MiB chunks (--kv-on-demand)",
+                                                   kKvChunk >> 20)
+                                     : std::string()),
                           kv8 ? "int8" : "BF16", page_b / 256,
                           kvq ? std::format(", values rounded to kv8 with groups of {} (NIBBLER_KV8_EMU)", kvq)
                           : key16 ? std::format(", + key16 copy {:.2f} GiB ({} B per token; decode selects from it)",
@@ -1748,6 +1915,8 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         dslot = static_cast<int32_t*>(take(kWS * 16, "drafter: block slots"));
         qtab = static_cast<kern::DraftQ*>(take(static_cast<size_t>(S) * sizeof(kern::DraftQ), "drafter: sampled drafts"));
         if (chunk_cap) taps_ring = f(static_cast<size_t>(kRingTapRows) * kTapLd, "drafter: prompt taps");
+        static_assert(kern::draft_commit_rows_bytes(kRingTapRows) + 256 <= static_cast<size_t>(kRingTapRows) * kTapLd * 2);
+        ring_work = taps_ring ? reinterpret_cast<uint8_t*>(taps_ring) + static_cast<size_t>(kRingTapRows) * kTapLd * 2 : nullptr;
     }
     if (chunk_cap) {   // prompt chunks (A16)
         const size_t C = static_cast<size_t>(chunk_cap);
@@ -1771,7 +1940,7 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
             cq8 = static_cast<int8_t*>(take(C * std::max(gdn::kValue, qsa::kOut), "prompt: products"));
             cqs = f(C * std::max(gdn::kValue, qsa::kOut) / 32, "prompt: products");
         }
-        cgate = static_cast<unsigned*>(take(30 * 64 * 4, "prompt: control copy"));
+        cgate = static_cast<unsigned*>(take(30 * kGateWords * 4, "prompt: control copy"));
         if (!share) {
             cqn = f(qsa::scratch_qn(chunk_cap), "prompt: attention");
             ciq = f(qsa::scratch_iq(chunk_cap), "prompt: attention");
@@ -1780,7 +1949,7 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         crwin = f(qsa::kLayers * qsa::scratch_rwin(chunk_cap), "prompt: attention");
         cscores = f(static_cast<size_t>(ctile) * ld_scores, "prompt: attention");
         chist = static_cast<uint32_t*>(take(qsa::scratch_hist(ctile) * 4, "prompt: attention"));
-        ckg16 = static_cast<uint8_t*>(take(qsa::scratch_kg16(ld_scores), "prompt: attention"));
+        ckg16 = static_cast<uint8_t*>(take(qsa::scratch_kg16(kg16_groups), "prompt: attention"));
         cple_e = static_cast<uint16_t*>(take(C * kH * 2, "prompt: PLE"));
         if (!share) cple_V = f(C * kH, "prompt: PLE");
         // the PLE prompt ring: one sub-chunk for chunks up to 1,024 rows (a smaller cap needs only cap + 9 rows)
@@ -1814,8 +1983,13 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
     tail = f(static_cast<size_t>(S) * qsa::kTailFloats, "slots: TAIL");
     gdn_state = f(static_cast<size_t>(S) * 30 * gfl, "slots: GDN states");
     if (gdn_log) gdn_logs = f(static_cast<size_t>(S) * 30 * gdn_log * gdn::kLogFloats, "slots: GDN logs");
-    kv_pool = static_cast<uint8_t*>(take(static_cast<size_t>(kv_pages) * page_b, "KV pool"));
-    if (key16) ikey16 = static_cast<uint8_t*>(take(static_cast<size_t>(kv_pages + 1) * qsa::kK16Page, "KV pool: key16 copy"));
+    if (kv_vm && !dry) {   // on demand (kv_reserve): the reserved range, nothing of the block (the dry layout counts it)
+        kv_pool = kv_vm->base();
+        ikey16 = key16 ? kv_vm->base() + kv_k16_off : nullptr;
+    } else {
+        kv_pool = static_cast<uint8_t*>(take(static_cast<size_t>(kv_pages) * page_b, "KV pool"));
+        if (key16) ikey16 = static_cast<uint8_t*>(take(static_cast<size_t>(kv_pages + 1) * qsa::kK16Page, "KV pool: key16 copy"));
+    }
     if (opt.test_hooks) {
         snap_gdn = f(static_cast<size_t>(S) * 30 * gfl, "test: saved states");
         snap_tail = f(static_cast<size_t>(S) * qsa::kTailFloats, "test: saved states");
@@ -1849,7 +2023,7 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
     }
     FP4_CUDA(cudaMemsetAsync(ple_work, 0, ple::workspace_bytes(), stream.get()));
     FP4_CUDA(cudaMemsetAsync(hc_work, 0, hc::workspace_bytes(), stream.get()));
-    if (cgate) FP4_CUDA(cudaMemsetAsync(cgate, 0, 30 * 64 * 4, stream.get()));   // the row gate's words start at zero (prod.h RowGate)
+    if (cgate) FP4_CUDA(cudaMemsetAsync(cgate, 0, 30 * kGateWords * 4, stream.get()));   // the row gate's words start at zero (prod.h RowGate)
     if (gdn_ready)   // the wide windows' row flags start at zero; each window leaves them so (gdn.h Layer::ready)
         FP4_CUDA(cudaMemsetAsync(gdn_ready, 0, static_cast<size_t>(30) * rows_max * gdn::kReadyFlags * 4, stream.get()));
     if (mid_ctr)   // prod_rows_mid's counters start at zero; each call leaves them so (prod.h)
@@ -2308,6 +2482,8 @@ Result<void> Core::Impl::describe_layers() {
 Result<void> Core::Impl::relayout() {
     const auto t = Clock::now();
     const int E = kern::kMoeExperts;
+    if (kv_vm && !scratch_fits(433.0 * 1024 * 1024))   // on demand: memory under the scratch's pages
+        return fail("the expert re-layout's 433 MiB of the KV pool{}", kv_why());
     std::vector<float> s2(3ull * E);
     for (int l = 0; l < kLayers; ++l) {
         const load::ExpertLayer ex = w->experts(l);
@@ -2344,9 +2520,9 @@ Result<void> Core::Impl::sc5_layer(int l, const load::ExpertLayer& ex) {
     constexpr int gu_tiles = 64 * static_cast<int>(E), dn_tiles = 128 * static_cast<int>(E);
     // scratch: the K3 bytes, the codes, the escape tables at their largest (every tile), the encoder's work words
     const size_t need = raw + coded + raw + (static_cast<size_t>(dn_tiles) + 4) * 4;
-    if (static_cast<size_t>(kv_pages) * page_b < need) {
-        sc5_note = std::format("off: the KV pool ({:.0f} MB) is smaller than the {:.0f} MB the encoder needs as scratch",
-                               static_cast<double>(kv_pages) * page_b / 1e6, need / 1e6);
+    if (!scratch_fits(static_cast<double>(need))) {
+        sc5_note = std::format("off: the KV pool ({:.0f} MB) is smaller than the {:.0f} MB the encoder needs as scratch{}",
+                               static_cast<double>(kv_pages) * page_b / 1e6, need / 1e6, kv_why());
         sc5 = false;
         return {};
     }
@@ -2741,7 +2917,7 @@ Result<void> Core::Impl::convert_w4(const kern::ProdMatrix& m, kern::ProdMatrix*
         }
     }
     const size_t need = static_cast<size_t>(m.M) * m.K / 16 * 9 + 256;
-    if (static_cast<double>(kv_pages) * page_b < static_cast<double>(need)) return fail("KV pool too small for the conversion");
+    if (!scratch_fits(static_cast<double>(need))) return fail("KV pool too small for the conversion{}", kv_why());
     static const bool search = [] {
         const char* e = std::getenv("NIBBLER_W4_SEARCH");
         return e && std::string_view(e) == "1";
@@ -2761,7 +2937,7 @@ Result<void> Core::Impl::convert_stage2() {
     cudaStream_t cs = stream.get();
     auto convert = [&](const kern::ProdMatrix& m, kern::K8Matrix* out) -> Result<void> {
         const size_t b8 = kern::k8_bytes(m.M, m.K);
-        if (static_cast<double>(kv_pages) * page_b < static_cast<double>(b8)) return fail("KV pool too small for the conversion");
+        if (!scratch_fits(static_cast<double>(b8))) return fail("KV pool too small for the conversion{}", kv_why());
         uint8_t* dst = static_cast<uint8_t*>(const_cast<void*>(m.w));
         FP4_CUDA(kern::prod8_quantize(static_cast<const uint16_t*>(m.w), m.M, m.K, kv_pool,
                                       reinterpret_cast<float*>(kv_pool + static_cast<size_t>(m.M) * m.K), cs));
@@ -2788,7 +2964,7 @@ Result<void> Core::Impl::convert_stage2() {
         const size_t mk = static_cast<size_t>(M) * K, b8 = kern::k8_bytes(M, K);
         const size_t at = (mk / 16 * 9 + 255) / 256 * 256, so = (mk / 16 * 9 + 256 + 255) / 256 * 256;
         if (at + b8 > mk * 2) return fail("prompt_k8: {}x{}: NVFP4 + K8 do not fit in the BF16 bytes", M, K);
-        if (static_cast<double>(kv_pages) * page_b < static_cast<double>(so + b8)) return fail("KV pool too small for the conversion");
+        if (!scratch_fits(static_cast<double>(so + b8))) return fail("KV pool too small for the conversion{}", kv_why());
         uint8_t* dst = static_cast<uint8_t*>(const_cast<void*>(m.w));
         FP4_CUDA(kern::prod8_quantize(static_cast<const uint16_t*>(m.w), M, K, kv_pool + so,
                                       reinterpret_cast<float*>(kv_pool + so + mk), cs));
@@ -3061,8 +3237,8 @@ Result<void> Core::Impl::convert_stage2() {
             hc_e4_bytes += static_cast<double>(hc::read_bytes(m));
             return {};
         };
-        if (static_cast<double>(kv_pages) * page_b < static_cast<double>(hc::e4m3_scratch_bytes()))
-            return fail("KV pool too small for the conversion");
+        if (!scratch_fits(static_cast<double>(hc::e4m3_scratch_bytes())))
+            return fail("KV pool too small for the conversion{}", kv_why());
         for (int l = 0; l < kLayers; ++l) {
             FP4_TRY(conv(hc_attn[l]));
             FP4_TRY(conv(hc_mlp[l]));
@@ -3091,6 +3267,11 @@ Result<void> Core::Impl::convert_stage2() {
         }
     }
     FP4_TRY(stream.sync());
+#ifndef _WIN32
+    // The side file went through the page cache twice (the hash, then the matrices above) and nothing reads it again:
+    // out of the cache with it, 0.76 GB that on a DGX Spark the GPU's own allocations would first have to win back.
+    if (w4_fp) ::posix_fadvise(::fileno(w4_fp), 0, 0, POSIX_FADV_DONTNEED);
+#endif
     if (w4_fp) std::fclose(w4_fp), w4_fp = nullptr;
     w4_index.reset();
     if (w4_count || w4_kept)   // also without verbose (gate_run): the variant and its bytes belong in every log
@@ -3417,15 +3598,24 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
     if (with_drafter) {
         // DFlash 2 ring commit of the window's rows (A11): in a round only rows below ring_end (the kept ones) land;
         // the prompt form keeps every row.
-        // A wide round commits in 32-row slices (kDraftMaxCommit; rows are independent and gated by ring_end).
-        for (int c = 0; c * kern::kDraftMaxCommit < rows; ++c) {
-            const int r0 = c * kern::kDraftMaxCommit, nc = std::min(rows - r0, kern::kDraftMaxCommit);
-            const int* cnt = many ? &ctl_gpu->dcn[c] : &ctl_gpu->dc_n;
-            // f16 taps: the fc product reads them once per CTA (src/kern/draft "Many-row products")
-            FP4_CUDA(kern::draft_commit(dmodel, rings, reinterpret_cast<const uint16_t*>(dtaps) + static_cast<size_t>(r0) * kTapLd,
-                                        kTapLd, ctl_gpu->drow + r0, nc, cnt, full ? ring_end : nullptr, draft_scratch, s));
+        // A wide round commits in 32-row slices (kDraftMaxCommit; rows are independent and gated by ring_end), a
+        // 128-row one as one pass (lever 68d, the ring commit's kRingPassMin: fc and k|v read once, not per slice;
+        // every row's cells as the slices'), all live rows from dc_n; its work in ring_work, which only the read's
+        // ring graph uses besides, on the same stream.
+        if (many && ring_pass && rows >= kRingPassMin * kern::kDraftMaxCommit) {
+            FP4_CUDA(kern::draft_commit_rows(dmodel, rings, reinterpret_cast<const uint16_t*>(dtaps), kTapLd, ctl_gpu->drow, rows,
+                                             &ctl_gpu->dc_n, full ? ring_end : nullptr, ring_work, draft_scratch, s));
+            count(6, 8);
+        } else {
+            for (int c = 0; c * kern::kDraftMaxCommit < rows; ++c) {
+                const int r0 = c * kern::kDraftMaxCommit, nc = std::min(rows - r0, kern::kDraftMaxCommit);
+                const int* cnt = many ? &ctl_gpu->dcn[c] : &ctl_gpu->dc_n;
+                // f16 taps: the fc product reads them once per CTA (src/kern/draft "Many-row products")
+                FP4_CUDA(kern::draft_commit(dmodel, rings, reinterpret_cast<const uint16_t*>(dtaps) + static_cast<size_t>(r0) * kTapLd,
+                                            kTapLd, ctl_gpu->drow + r0, nc, cnt, full ? ring_end : nullptr, draft_scratch, s));
+            }
+            count(6, 13);
         }
-        count(6, 13);
         // The block for the first draft_slots slots' new anchors -> drafts and shares (mapped): one draft_round call
         // for all of them (src/kern/draft: above 4 slots its products run as tiles, each weight read once), the live
         // count from ds_n.
@@ -3457,7 +3647,7 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
 // kDraftReach positions go to taps_ring (ChunkControl::tap_off); record_ring() commits them.
 // Layers l0 .. l1 - 1 only: one part of a chunk read in sub-graphs (D8); the streams and the other chunk buffers carry
 // the rows from one part to the next, and the TAIL commit runs with the last part.
-Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool nv4) {
+Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool nv4, bool joint) {
     // prompt_k8: a matrix with both forms runs its K8 form here (score mode: NVFP4, the windows' form, unless
     // NIBBLER_SCORE_FORM=prompt; nv4: the NVFP4 chunks of short reads, prompt_k8_min); nvfp4(m, m8): this chunk runs m
     // as NVFP4
@@ -3468,6 +3658,9 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
     // a chunk's border (the next chunk starts from the embedding), only the part graphs of one chunk carry them.
     const bool r16 = prompt_r16 && pk8;
     if (!r16 && cr16_only) return fail("record_chunk: f32 streams in a BF16-sized buffer (prompt_r16)");
+    if (joint && (pk8 || score || l0 != 0 || l1 != kLayers)) return fail("record_chunk: a joint chunk is a whole NVFP4 chunk");
+    // the slot tables the kernels scan: a joint chunk's sequences (README "Joint prompt chunks"), else the one
+    const int ms = joint ? joint_slots : 1;
     cudaStream_t s = stream.get();
     const int* nlive = &cctl_gpu->nrows;
     static_assert(sizeof(ChunkControl) % 4 == 0);
@@ -3621,9 +3814,9 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             // out_proj behind the scan (row gate, README "GDN out_proj behind the scan"): the scan publishes its
             // finished rows, the product's first tiles run on the 16 SMs the scan leaves free. The tile paths only
             // (the K8 32-row slices of small chunks wait for the whole scan).
-            unsigned* gw = cgate + static_cast<size_t>(gdn_index[l]) * 64;
+            unsigned* gw = cgate + static_cast<size_t>(gdn_index[l]) * kGateWords;
             // W8A8 out_proj: behind the scan too, through a gated quantization (prod8g_quantize_gated publishes its
-            // progress in words 40..55 of the layer's gate block, its product's exits in word 56)
+            // progress in words kGateQuant.. of the layer's gate block, its product's exits in word kGateQuantExit)
             const bool o4 = nvfp4(g.out, g.out8);   // prompt_k8: out8 (K8) instead of the NVFP4 out
             const kern::K8Matrix& go8 = o4 ? no8 : g.out8;
             const bool out8 = go8.w && a8;
@@ -3631,6 +3824,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             // (dense_w4: the NVFP4 tiles behind the gate, prod_rows_gated, on the f16 rows the scan writes)
             const bool gated = !dfake8 && rows > (go8.w ? std::max(opt.k8_loop_rows, 32) : 32);
             gdn::Layer Lc = g.Lc;
+            Lc.max_slots = ms;
             if (gated) Lc.done = gw;
             Lc.out16_h = Lc.out16_h && o4;   // the K8 out reads bf16 rows
             if (gq8) Lc.q8 = cq8, Lc.ld_q8 = g.out8.K, Lc.qs8 = cqs;
@@ -3640,7 +3834,9 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             // and the drafter kept 4.5 % fewer tokens per round on the speed test's prompts (prompt_k8_min, README)
             if (gdnc && pk8) FP4_CUDA(gdn::chunk_wy(Lc, s));
             else FP4_CUDA(gdn::chunk(Lc, s));   // r as bf16 rows into cx16 (out16)
-            const kern::RowGate rg{gw, gdn::kHeads, gw + gdn::kHeads};
+            // the scan's words: one per (slot, value head); a joint chunk's finished slots hold kRowsDone, so the
+            // smallest word is how far every slot whose rows a tile holds has come
+            const kern::RowGate rg{gw, gdn::kHeads * ms, gw + kGateExit};
             if (o4 && !gated) {
                 FP4_TRY(prod4o(g.out, cY, kH));
             } else if (gq8) {   // behind the scan's own row gate when gated: its rows are the codes
@@ -3649,7 +3845,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
                                                      kern::Prod8RowsLaunch{opt.k8_loop_rows}, gated ? &rg : nullptr),
                                    "prod8g_rows (out_proj, q8)"));
             } else if (out8 && gated) {
-                const kern::RowGate qg{gw + 40, 16, gw + 56};
+                const kern::RowGate qg{gw + kGateQuant, 16, gw + kGateQuantExit};
                 FP4_TRY(gpu::check(kern::prod8g_quantize_gated(cx16, g.out8.K, g.out8.K, cq8, g.out8.K, cqs, rows, nlive, rg,
                                                                qg, s, true),
                                    "prod8g_quantize_gated"));
@@ -3681,6 +3877,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
                 FP4_TRY(pq(a.v8, a.v, cproj + kCv, kGdnProj));
                 FP4_TRY(prod16(a.ik, cproj + kCik, kGdnProj));
                 qsa::Layer Lk = a.Lc;
+                Lk.max_slots = ms;
                 // KV only: no queries, no index queries; no histogram (it holds ctile rows, qsa::prep zeroes rows_cap)
                 Lk.qn = nullptr, Lk.iq = nullptr, Lk.hist = nullptr;
                 FP4_CUDA(qsa::prep(Lk, rows, s));
@@ -3692,13 +3889,15 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             FP4_TRY(prod16(a.ik, cproj + kCik, kGdnProj));
             const bool o4 = nvfp4(a.o, a.o8);   // prompt_k8: o8 (K8) instead of the NVFP4 o_proj
             qsa::Layer Lc = a.Lc;
+            Lc.max_slots = ms;
+            if (joint) Lc.kg16_groups = kg16_groups;   // the selecting sequences' keys side by side (ckg16 holds them)
             Lc.out16_h = Lc.out16_h && o4;     // the K8 o_proj reads bf16 rows
             Lc.a16 = a16 && pk8;               // prompt_a16: only the K8 chunks (as prompt_gdnc), kv8 pages only
             const bool aq8 = qf && qfuse_attn && !o4 && a.o8.w;   // the attention writes cq8 / cqs (qsa::Layer::q8)
             if (aq8) Lc.q8 = cq8, Lc.ld_q8 = a.o8.K, Lc.qs8 = cqs;
             FP4_CUDA(qsa::prompt(Lc, rows, std::min(ctile, rows), s));   // u as bf16 rows into cx16 (out16)
             for (int qi = 0; qi < kQdumpLayers; ++qi)
-                if (qdump[qi] && !score && qsa_index[l] == kQdumpLayer[qi])
+                if (qdump[qi] && !score && !joint && qsa_index[l] == kQdumpLayer[qi])
                     FP4_CUDA(dump_iq(Lc.iq, nlive, rows, &cctl_gpu->qslot[0].pos0, qdump[qi], qdump_rows, s));
             if (o4) FP4_TRY(prod4o(a.o, cY, kH));
             else if (aq8) {
@@ -3740,17 +3939,19 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             m.rows = cctl_gpu->prow, m.nrows = nlive;
             m.R = r16 ? nullptr : cR, m.y = cY, m.w_in = cWv, m.K = cple_K, m.V = cple_V;
             m.R16 = r16 ? cR16 : nullptr;   // prompt_r16: the hc reads' BF16 streams
-            m.pring = cple_ring, m.pring_rows = cple_ring_rows;   // a chunk is one sequence, consecutive positions
+            // a chunk is one sequence, consecutive positions: the prompt ring; a joint chunk's sequences go through
+            // their slots' rings (sub-chunks of ring_rows - 9 rows, the same bits)
+            if (!joint) m.pring = cple_ring, m.pring_rows = cple_ring_rows;
             FP4_CUDA(ple::mix_rows(m, rows, s));
         }
     }
     if (l1 == kLayers) {
         // a snapshot point inside this chunk (ChunkControl::snap > 0): its TAIL, from the slot's TAIL before the
         // commit below changes it (the GDN states were stored by gdn::chunk)
-        if (stage_snap && !score)
+        if (stage_snap && !score && !joint)
             FP4_CUDA(snapshot_tail(&cctl_gpu->snap, &cctl_gpu->qslot[0].pos0, &cctl_gpu->qslot[0].state, tail, crwin,
                                qsa::scratch_rwin(chunk_cap), stage_snap + static_cast<size_t>(30) * gfl, s));
-        qsa::Commit cm{cctl_gpu->qslot, 1, tail, crwin, qsa::scratch_rwin(chunk_cap)};
+        qsa::Commit cm{cctl_gpu->qslot, ms, tail, crwin, qsa::scratch_rwin(chunk_cap)};
         cm.kv8 = kv8;
         FP4_CUDA(qsa::commit(cm, s));
     }
@@ -3804,9 +4005,14 @@ Result<void> Core::Impl::record_ring(int calls) {
     FP4_CUDA(copy_words(reinterpret_cast<const int32_t*>(rctl_dev), reinterpret_cast<int32_t*>(rctl_gpu),
                         static_cast<int>(sizeof(RingControl) / 4), s));
     constexpr int kc = kern::kDraftMaxCommit;
-    for (int c = 0; c < calls; ++c) {
-        FP4_CUDA(kern::draft_commit(dmodel, rings, reinterpret_cast<const uint16_t*>(taps_ring) + static_cast<size_t>(c) * kc * kTapLd,
-                                    kTapLd, rctl_gpu->drow + c * kc, kc, &rctl_gpu->cnt[c], nullptr, draft_scratch, s));
+    if (ring_pass && calls >= kRingPassMin) {   // lever 68b: one pass, fc and k|v read once instead of `calls` times
+        FP4_CUDA(kern::draft_commit_rows(dmodel, rings, reinterpret_cast<const uint16_t*>(taps_ring), kTapLd, rctl_gpu->drow,
+                                         calls * kc, &rctl_gpu->n, nullptr, ring_work, draft_scratch, s));
+    } else {
+        for (int c = 0; c < calls; ++c) {
+            FP4_CUDA(kern::draft_commit(dmodel, rings, reinterpret_cast<const uint16_t*>(taps_ring) + static_cast<size_t>(c) * kc * kTapLd,
+                                        kTapLd, rctl_gpu->drow + c * kc, kc, &rctl_gpu->cnt[c], nullptr, draft_scratch, s));
+        }
     }
     FP4_CUDA(gpu::enqueue_done(s, done.device_ptr(), 1, true));
     return {};
@@ -3829,6 +4035,7 @@ Result<void> Core::Impl::flush(int s) {
     for (int i = 0; i < opt.slots; ++i) {
         SlotState& st = slot[static_cast<size_t>(i)];
         if ((s >= 0 && i != s) || (st.pkeep <= 0 && st.nlog <= 0)) continue;
+        end_save[static_cast<size_t>(i)].ok = false;   // lever 84: S moves past the read's end
         gdn::Slot& g = fctl->gslot[n++];
         g = gdn::Slot{0, 0, i, 0, 0, 0, 0, stage_buf ^ 1, st.pkeep, st.prow0, st.palt, {}};
         g.nlog = st.nlog;   // the GDN log is replayed first and S stored (lput 0): S then holds every committed row
@@ -3861,8 +4068,11 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
     // a many-row decode window (CoreOptions::wide) may hold up to rows_max rows: one slot without leaves or speculative
     // acceptance (a wide copy round), or several slots with multi_wide whose rows have no leaves and no masks (README
     // "Many-row windows of several slots": the many-row graphs have no leaf rings and pass no masks to the head);
-    // every other window at most kMaxWindow
-    bool wide_ok = wide > 0 && mode == Mode::decode && (in.size() == 1 ? !(in[0].spec & kSpecAccept) : multi_wide);
+    // every other window at most kMaxWindow. A prompt window may be as wide (lever 21, README "Joint prompt windows":
+    // short reads of several slots in one window): the many-row graph's head and accept run on its rows too, the
+    // accept keeps every row (kAcceptAll) and nobody reads those logits; the rows have the narrow windows' bits (A1)
+    bool wide_ok = wide > 0 && (mode == Mode::decode || mode == Mode::prompt) &&
+                   (in.size() == 1 ? !(in[0].spec & kSpecAccept) : multi_wide);
     for (const WindowIn& wi : in) wide_ok = wide_ok && wi.leaves.empty() && (in.size() == 1 || wi.allow.empty());
     const int cap = wide_ok ? rows_max : kMaxWindow;
     for (int i = 0; i < kWS; ++i) c.gslot[i] = gdn::Slot{}, c.acc[i] = AcceptSlot{}, c.dsamp[i] = kern::DraftSample{};
@@ -3958,6 +4168,12 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
         // A decode slot with one row commits in place unless it keeps nothing (cancel, A12); more rows: replay (A2).
         // With the GDN log every decode row is replayed (its store is what the log saves; README "GDN log").
         const bool inplace = !decode || (W == 1 && wi.force_keep != 0 && !gdn_log);
+        // lever 84: the slot's first window after end_save_begin. In place it stores S past the read's end; more rows
+        // than the DFlash ring's spare cells may land on cells within the point's reach: the ring goes first.
+        if (EndSave& es = end_save[static_cast<size_t>(s)]; es.entry >= 0 && es.windows == 0) {
+            if (inplace) es.ok = false;
+            else if (!es.ring && W > kern::kDraftRingCells - kDraftReach) FP4_TRY(end_save_ring(s));
+        }
         // lazy commit: the window stages its rows in buffer stage_buf ^ 1 and first replays the slot's pending rows
         c.gslot[i] = gdn::Slot{n, W + NL, s, inplace ? gdn::kInPlace : 0, decode ? 0 : W, NL, 0, stage_buf ^ 1,
                                st.pkeep, st.prow0, st.palt, {}};
@@ -3999,6 +4215,7 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
             bool inside = false;
             for (const WindowIn& wi : in) inside |= wi.slot == s;
             if (inside) continue;
+            end_save[static_cast<size_t>(s)].ok = false;   // lever 84: its replay stores S
             if (e < ws) {   // with its GDN log, and S stored (a log row only replayed here would be replayed again)
                 c.gslot[e] = gdn::Slot{0, 0, s, 0, 0, 0, 0, stage_buf ^ 1, st.pkeep, st.prow0, st.palt, {}};
                 c.gslot[e++].nlog = st.nlog;
@@ -4059,6 +4276,7 @@ void Core::Impl::collect(std::span<const WindowIn> in, Mode mode, std::span<Wind
             std::copy(dout_altq_host + i * kDraftAlt, dout_altq_host + (i + 1) * kDraftAlt, o.alt_q);
         }
         SlotState& st = slot[wi.slot];
+        if (EndSave& es = end_save[static_cast<size_t>(wi.slot)]; es.entry >= 0 && ++es.windows > 1) es.ok = false;   // lever 84
         for (int j = 0; j < o.keep; ++j) {
             const int32_t t = j == 1 && o.taken ? wi.leaves[static_cast<size_t>(o.taken) - 1] : wi.tokens[static_cast<size_t>(j)];
             st.prev2 = st.prev1, st.prev1 = t;
@@ -4092,7 +4310,8 @@ Result<void> Core::Impl::run_window(std::span<const WindowIn> in, Mode mode, std
         FP4_TRY(launch(*g));
         collect(in, mode, out);
         last_bucket = kWideBuckets[wb];
-        have_logits = true, logit_rows = *n;
+        // a prompt window's head wrote over the last round's logits without being asked for them
+        have_logits = mode != Mode::prompt, logit_rows = *n;
         return {};
     }
     const int b = bucket_index(*n);
@@ -4113,18 +4332,164 @@ Result<void> Core::Impl::run_window(std::span<const WindowIn> in, Mode mode, std
     return {};
 }
 
-// A free page of the pool with one reference, or -1.
+// A free page of the pool with one reference, or -1. The on-demand pool maps memory under more pages when
+// none is left (the batch and the cache have asked kv_room for what a read or a round needs before, so this one only
+// serves direct callers: tests, nibbler-run).
 int Core::Impl::alloc_page() {
-    if (free_pages.empty()) return -1;
-    const int p = free_pages.back();
-    free_pages.pop_back();
+    if (free_pages.size() == 0 && kv_room(1) == 0) return -1;
+    const int p = free_pages.pop();
     page_ref[static_cast<size_t>(p)] = 1;
     return p;
 }
 
 void Core::Impl::release_page(int p) {
     if (p < 0 || p >= kv_pages || page_ref[static_cast<size_t>(p)] <= 0) return;
-    if (--page_ref[static_cast<size_t>(p)] == 0) free_pages.push_back(p);
+    if (--page_ref[static_cast<size_t>(p)] == 0) free_pages.push(p);   // its memory stays until kv_trim
+}
+
+// ---- on-demand KV memory (docs/LEVERS.md 50, README "On-demand KV memory") ------------------------------------------
+// The pool's bytes in the block when it lies there (layout's two takes, rounded as take() rounds).
+size_t Core::Impl::pool_block_bytes() const {
+    auto up = [](size_t b) { return (b + 255) & ~size_t{255}; };
+    return up(static_cast<size_t>(kv_pages) * page_b) + (key16 ? up(static_cast<size_t>(kv_pages + 1) * qsa::kK16Page) : 0);
+}
+
+// The addresses of the pool and its Key16 copy (one past the pool's pages: the leaves' block, mapped for good), at
+// init before layout() hands them out. Kernels and graphs see a plain pointer, as with the pool in the block.
+Result<void> Core::Impl::kv_reserve() {
+    const size_t kv_bytes = (static_cast<size_t>(kv_pages) * page_b + kKvChunk - 1) / kKvChunk * kKvChunk;
+    kv_k16_off = kv_bytes;
+    const size_t total = kv_bytes + (key16 ? static_cast<size_t>(kv_pages + 1) * qsa::kK16Page : 0);
+    auto vr = gpu::VirtualRange::reserve(total, kKvChunk);
+    if (!vr)
+        return fail_with("the KV pool's address range (without --kv-on-demand the pool lies in the block)", vr.error());
+    kv_vm = std::move(*vr);
+    chunk_ref.assign(kv_vm->chunks(), 0);
+    if (key16 && !back_page(kv_pages)) return fail("the KV pool's leaf block: {}", kv_map_error);
+    return {};
+}
+
+// Every page free; with kv_vm none has memory yet. At init, before the start-up scratch (scratch_fits) needs pages.
+void Core::Impl::kv_init_pages() {
+    page_ref.assign(static_cast<size_t>(kv_pages), 0);
+    free_pages = FreeList{};
+    free_pages.lowest_first = kv_vm != nullptr;
+    free_pages.set.reset(kv_pages);
+    free_pages.stack.reserve(kv_vm ? 0 : static_cast<size_t>(kv_pages));
+    free_unbacked.reset(kv_pages);
+    for (int p = kv_pages - 1; p >= 0; --p)   // the fixed pool's stack: page 0 on top
+        if (kv_vm) free_unbacked.add(p);
+        else free_pages.push(p);
+}
+
+// fn(chunk) for the chunks of kv_vm under page p: its KV bytes and its Key16 block (p == kv_pages: the leaves' block
+// alone). The two regions start on chunk borders, so no chunk is visited twice.
+template <class F>
+void Core::Impl::page_chunks(int p, F&& fn) const {
+    auto range = [&](size_t a, size_t bytes) {
+        for (size_t c = a / kKvChunk; c <= (a + bytes - 1) / kKvChunk; ++c) fn(c);
+    };
+    if (p < kv_pages) range(static_cast<size_t>(p) * page_b, page_b);
+    if (key16) range(kv_k16_off + static_cast<size_t>(p) * qsa::kK16Page, qsa::kK16Page);
+}
+
+// Maps the chunks under page p that no backed page holds yet, zeroed on the engine's stream (a fresh chunk reads as
+// the block's pool did after Arena::create). False when a map fails (kv_map_error says why); then nothing changed.
+bool Core::Impl::back_page(int p) {
+    static_assert(qsa::kPageBytes / kKvChunk + 2 + qsa::kK16Page / kKvChunk + 2 <= 8, "page_chunks: at most 8 chunks a page");
+    size_t fresh[8];
+    int nf = 0;
+    bool ok = true;
+    page_chunks(p, [&](size_t c) {
+        if (!ok || chunk_ref[c] > 0) return;
+        if (kv_map_cap && kv_vm->mapped_bytes() + kKvChunk > kv_map_cap) {
+            ok = false;
+            kv_map_error = "out of memory (Core::set_kv_map_cap, a test)";
+            return;
+        }
+        if (auto m = kv_vm->map(c); !m) {
+            ok = false;
+            kv_map_error = m.error().message;
+            return;
+        }
+        fresh[nf++] = c;
+    });
+    for (int i = 0; ok && i < nf; ++i)
+        if (cudaError_t e = cudaMemsetAsync(kv_vm->base() + fresh[i] * kKvChunk, 0, kKvChunk, stream.get()); e != cudaSuccess) {
+            ok = false;
+            kv_map_error = std::format("zeroing a fresh chunk: {}", cudaGetErrorString(e));
+        }
+    if (!ok) {
+        for (int i = 0; i < nf; ++i) (void)kv_vm->unmap(fresh[i]);
+        return false;
+    }
+    page_chunks(p, [&](size_t c) { ++chunk_ref[c]; });
+    return true;
+}
+
+// Gives back the chunks under page p that no other backed page holds. Nothing queued may still touch the page.
+void Core::Impl::unback_page(int p) {
+    page_chunks(p, [&](size_t c) {
+        if (--chunk_ref[c] == 0)
+            if (auto u = kv_vm->unmap(c); !u) std::fprintf(stderr, "engine: KV pool: %s\n", u.error().message.c_str());
+    });
+}
+
+// Maps memory under the lowest free pages that have none until `need` free pages have it, and kKvGrowStep more (maps
+// come in batches; the step may fall short). The free pages with memory, as kv_free_pages(). Short when every page
+// has memory or the GPU has no memory left (a failed map: no new try for a second): the caller lets the conversation
+// cache make room, as with the fixed pool when it is full. A read or a round asks before it starts, so it never runs
+// out halfway (Batch::admit, Batch's rounds, ConvCache).
+int Core::Impl::kv_room(int need) {
+    const int have = free_pages.size();
+    if (!kv_vm || have >= need || free_unbacked.size() == 0) return have;
+    if (kv_grow_failed != Clock::time_point{} && seconds_since(kv_grow_failed) < 1.0) return have;
+    const double cost = static_cast<double>(page_b) + (key16 ? static_cast<double>(qsa::kK16Page) : 0.0);
+    const int want = std::min(have + free_unbacked.size(), need + static_cast<int>(kKvGrowStep / cost)) - have;
+    int got = 0;
+    for (; got < want; ++got) {
+        const int p = free_unbacked.lowest();
+        if (!back_page(p)) {
+            kv_grow_failed = Clock::now();
+            if (have + got < need && !kv_grow_fail_said) {
+                kv_grow_fail_said = true;
+                std::fprintf(stderr, "engine: the KV pool cannot grow beyond %.2f GiB of its %.2f GiB (%s): idle conversations "
+                             "make room instead\n", kv_vm->mapped_bytes() / kGiB,
+                             static_cast<double>(kv_vm->chunks()) * kKvChunk / kGiB, kv_map_error.c_str());
+            }
+            break;
+        }
+        free_unbacked.del(p);
+        free_pages.push(p);
+    }
+    return free_pages.size();
+}
+
+// Gives back the memory of the highest free pages until `keep` free pages have memory (the pages in use sit low, so
+// whole chunks above them go). The engine's stream finishes first, so no round still touches a page that goes (free
+// pages are no slot's and no conversation's).
+void Core::Impl::kv_trim_to(int keep) {
+    if (!kv_vm || free_pages.size() <= keep) return;
+    if (stream.get()) (void)cudaStreamSynchronize(stream.get());
+    while (free_pages.size() > keep) {
+        const int p = free_pages.set.highest();
+        free_pages.set.del(p);
+        unback_page(p);
+        free_unbacked.add(p);
+    }
+}
+
+// Start-up scratch in the pool (expert re-layout, conversions; no request has come yet, so every page is free): true
+// when the pool's first `bytes` can be used. The on-demand pool maps the pages under them first; init gives them back
+// before the placement check (kv_trim_to(0)).
+bool Core::Impl::scratch_fits(double bytes) {
+    if (static_cast<double>(kv_pages) * page_b < bytes) return false;
+    for (int p = 0; kv_vm && p < static_cast<int>(std::ceil(bytes / page_b)); ++p)
+        if (free_unbacked.has(p)) {
+            if (!back_page(p)) return false;
+            free_unbacked.del(p), free_pages.push(p);
+        }
+    return true;
 }
 
 // KV pages for every position < upto of slot s (design A17: a page per 256 positions from the shared pool).
@@ -4171,6 +4536,7 @@ Result<void> Core::Impl::job_start(int s, std::span<const int32_t> tokens, int n
         return fail("a snapshot at {} cannot be taken inside the read of {} .. {} (reach {})", snap, st.pos, st.pos + n,
                     stage_snap ? kSnapReach : 0);
     staged.valid = false;   // its rings are about to change
+    end_save[static_cast<size_t>(s)] = EndSave{};   // lever 84: so is the state a pending save copies
     for (int32_t t : tokens)
         if (t < 0 || t >= kVocab) return fail("token id {} out of range", t);
     job.spans.clear(), job.rows.clear();
@@ -4311,6 +4677,7 @@ Result<void> Core::Impl::job_ring() {
     int j = 0;
     while (ring_calls(j) * kern::kDraftMaxCommit < nk) ++j;
     RingControl& rc = *rctl;
+    rc.n = nk;
     for (int c = 0; c < kRingCalls; ++c) rc.cnt[c] = std::clamp(nk - c * kern::kDraftMaxCommit, 0, kern::kDraftMaxCommit);
     for (int i = 0; i < nk; ++i) rc.drow[i] = kern::DraftCommitRow{s, job.ring_base + i};
     return launch(g_ring[j]);
@@ -4355,6 +4722,95 @@ Result<void> Core::Impl::job_run(int parts, int* read, bool* finished) {
         if (job.snap >= 0) staged = staging, staged.valid = true;   // stage_snap and the rings now hold the point's state
         job.slot = -1;
         *finished = true;
+    }
+    return {};
+}
+
+// Joint chunk (lever 21, README "Joint prompt chunks"): the pieces of several slots' reads in one whole NVFP4 chunk,
+// each slot's rows consecutive (the joint graphs' slot tables), then one ring commit of every row. Per slot the same
+// steps as job_start, job_fill_chunk, job_end_chunk and job_ring for a read of that piece alone.
+Result<void> Core::Impl::do_prompt_joint(std::span<const JointSeq> seqs) {
+    if (joint_b1 == 0) return fail("the core was opened without joint prompt chunks");
+    if (job.slot >= 0) return fail("a prompt read (slot {}) is still in progress", job.slot);
+    const int ns = static_cast<int>(seqs.size());
+    if (ns < 1 || ns > joint_slots) return fail("a joint chunk of {} sequences (1 .. {})", ns, joint_slots);
+    const int cap = std::min(kJointRows, kChunkBuckets[joint_b1 - 1]);
+    int total = 0, keys = 0;
+    for (int i = 0; i < ns; ++i) {
+        const int s = seqs[i].slot, n = static_cast<int>(seqs[i].tokens.size());
+        if (s < 0 || s >= opt.slots) return fail("slot {} out of range", s);
+        for (int j = 0; j < i; ++j)
+            if (seqs[j].slot == s) return fail("slot {} twice in a joint chunk", s);
+        const SlotState& st = slot[s];
+        if (n < 1 || n > kDraftReach) return fail("a joint piece of {} tokens (1 .. {})", n, kDraftReach);
+        if (st.pos + n > opt.max_context) return fail("slot {} is full ({} + {} tokens)", s, st.pos, n);
+        if ((st.pos & ~3) < st.media_end)
+            return fail("slot {}: a joint piece from {} is within 4 cells of an image ending at {}", s, st.pos, st.media_end);
+        for (int32_t t : seqs[i].tokens)
+            if (t < 0 || t >= kVocab) return fail("token id {} out of range", t);
+        total += n;
+        keys += Core::joint_keys_of(st.pos + n);
+    }
+    if (total > cap) return fail("a joint chunk of {} rows (at most {})", total, cap);
+    if (keys > kg16_groups) return fail("a joint chunk whose selecting pieces take {} group keys (at most {})", keys, kg16_groups);
+    staged.valid = false;   // the rings are about to change
+    for (const JointSeq& sq : seqs) {
+        const SlotState& st = slot[sq.slot];
+        FP4_TRY(map_pages(sq.slot, st.pos + static_cast<int>(sq.tokens.size())));
+        FP4_TRY(flush(sq.slot));   // the chunk kernel reads S and hist directly
+        end_save[static_cast<size_t>(sq.slot)] = EndSave{};   // lever 84: the state a pending save copies changes
+        extra_add(sq.slot, sq.tokens);
+    }
+    ChunkControl& cc = *cctl;
+    cc.nrows = total;
+    cc.tap_off = 0;   // chunk row r = ring tap row r: every row's taps go to the ring commit
+    cc.pos3_on = 0, cc.snap = 0;
+    for (int i = 0; i < kJointSlots; ++i) cc.gslot[i] = gdn::Slot{}, cc.qslot[i] = qsa::Slot{};
+    int row0 = 0;
+    for (int i = 0; i < ns; ++i) {
+        const int s = seqs[i].slot, n = static_cast<int>(seqs[i].tokens.size());
+        const SlotState& st = slot[s];
+        cc.gslot[i] = gdn::Slot{row0, n, s, gdn::kInPlace, n, {}};
+        cc.qslot[i] = qsa::Slot{row0, n, st.pos, n, s, {}};
+        cc.qslot[i].delta = st.delta;
+        int32_t* hist_row = history_host + static_cast<size_t>(s) * opt.max_context;
+        const int32_t* tok = seqs[i].tokens.data();
+        for (int j = 0; j < n; ++j) {
+            const int32_t t = tok[j];
+            hist_row[st.pos + j] = t;
+            cc.ids[row0 + j] = t;
+            const int32_t p1 = j >= 1 ? tok[j - 1] : st.prev1;
+            const int32_t p2 = j >= 2 ? tok[j - 2] : j == 1 ? st.prev1 : st.prev2;
+            cc.prow[row0 + j] = ple::Row{t, p1, p2, st.pos + j, s};
+        }
+        row0 += n;
+    }
+    if (ngram) {   // --ngram-ssd: the chunk's table rows, staged before its graph runs layer 0
+        if (!stage_c || total > chunk_cap) return fail("ngram-ssd: a {}-row chunk without its staging", total);
+        FP4_TRY(ngram->prepare(cc.prow, total, stage_c));
+    }
+    int b = 0;
+    while (kChunkBuckets[b] < total) ++b;
+    FP4_TRY(launch(g_joint[b], kChunkTimeoutMs));
+    last_bucket = kChunkBuckets[b];
+    RingControl& rc = *rctl;
+    if (drafter) {
+        rc.n = total;
+        for (int c = 0; c < kRingCalls; ++c) rc.cnt[c] = std::clamp(total - c * kern::kDraftMaxCommit, 0, kern::kDraftMaxCommit);
+    }
+    for (int i = 0, row = 0; i < ns; ++i) {
+        SlotState& st = slot[seqs[i].slot];
+        const int n = static_cast<int>(seqs[i].tokens.size());
+        if (drafter)
+            for (int j = 0; j < n; ++j) rc.drow[row + j] = kern::DraftCommitRow{seqs[i].slot, st.pos + j};
+        row += n;
+        for (int j = std::max(0, n - 2); j < n; ++j) st.prev2 = st.prev1, st.prev1 = seqs[i].tokens[static_cast<size_t>(j)];
+        st.pos += n;
+    }
+    if (drafter) {
+        int j = 0;
+        while (ring_calls(j) * kern::kDraftMaxCommit < total) ++j;
+        FP4_TRY(launch(g_ring[j]));
     }
     return {};
 }
@@ -4450,6 +4906,59 @@ Result<void> Core::Impl::do_snapshot_save_staged(int s, int e) {
     return {};
 }
 
+// Exact repeats (lever 84, README "Exact repeats"): the read's end into entry e, around the slot's first decode window.
+// Only TAIL goes now (that window's commit changes it); queued, nothing waits: the first token is not held up.
+Result<bool> Core::Impl::do_end_save_begin(int s, int e) {
+    if (s < 0 || s >= opt.slots) return fail("slot {} out of range", s);
+    if (e < 0 || e >= opt.snapshots) return fail("snapshot entry {} out of range", e);
+    const SlotState& st = slot[s];
+    end_save[static_cast<size_t>(s)] = EndSave{};
+    if (job.slot == s || st.pkeep > 0 || st.nlog > 0) return false;   // not at the end of a read: no save
+    snap_info[static_cast<size_t>(e)] = SnapshotInfo{};   // empty until end_save_finish
+    end_save[static_cast<size_t>(s)] = EndSave{e, 0, true, false, SnapshotInfo{true, st.pos, st.prev1, st.prev2, st.delta, st.media_end}};
+    FP4_CUDA(cudaMemcpyAsync(snap_pool + static_cast<size_t>(e) * snap_bytes + snap_off_tail,
+                             tail + static_cast<size_t>(s) * qsa::kTailFloats, qsa::kTailFloats * 4, cudaMemcpyDefault,
+                             stream.get()));
+    return true;
+}
+
+// The DFlash ring before a first window whose kept rows could reach cells within the point's reach.
+Result<void> Core::Impl::end_save_ring(int s) {
+    EndSave& es = end_save[static_cast<size_t>(s)];
+    uint8_t* dst = snap_pool + static_cast<size_t>(es.entry) * snap_bytes;
+    cudaStream_t cs = stream.get();
+    FP4_CUDA(cudaMemcpyAsync(dst + snap_off_dkv, reinterpret_cast<uint8_t*>(rings.kv) + static_cast<size_t>(s) * kern::kDraftRingKvBytes,
+                             kern::kDraftRingKvBytes, cudaMemcpyDefault, cs));
+    FP4_CUDA(cudaMemcpyAsync(dst + snap_off_dtag, reinterpret_cast<uint8_t*>(rings.tag) + static_cast<size_t>(s) * kern::kDraftRingTagBytes,
+                             kern::kDraftRingTagBytes, cudaMemcpyDefault, cs));
+    es.ring = true;
+    return {};
+}
+
+// After the slot's first decode window: S and the conv history are still the read's (the window staged its rows and
+// stored none), the PLE ring's 9 rows below the point untouched (ring_rows >= 9 + rows_max), and the DFlash ring's
+// cells within reach too (only its kept rows landed, at most kDraftRingCells - kDraftReach of them, or the ring went
+// first). Queued behind the window; the next round waits for the copy, the first token did not.
+Result<bool> Core::Impl::do_end_save_finish(int s) {
+    if (s < 0 || s >= opt.slots) return fail("slot {} out of range", s);
+    EndSave& es = end_save[static_cast<size_t>(s)];
+    const EndSave got = es;
+    es = EndSave{};
+    if (got.entry < 0 || got.windows != 1 || !got.ok) return false;
+    uint8_t* dst = snap_pool + static_cast<size_t>(got.entry) * snap_bytes;
+    cudaStream_t cs = stream.get();
+    FP4_CUDA(cudaMemcpyAsync(dst, gdn_state + static_cast<size_t>(s) * 30 * gfl, 30 * (gfl * 4), cudaMemcpyDefault, cs));
+    FP4_CUDA(cudaMemcpyAsync(dst + snap_off_ple, ring + static_cast<size_t>(s) * ring_rows * kW,
+                             static_cast<size_t>(ring_rows) * kW * 4, cudaMemcpyDefault, cs));
+    if (drafter && !got.ring) {
+        es.entry = got.entry;   // end_save_ring's target
+        FP4_TRY(end_save_ring(s));
+        es = EndSave{};
+    }
+    snap_info[static_cast<size_t>(got.entry)] = got.info;
+    return true;
+}
+
 // One pool entry: the given GDN states and TAIL, the slot's PLE ring and DFlash ring (cells and tags); waits for the copy.
 Result<void> Core::Impl::snap_copy(int s, int e, const float* gdn_src, const float* tail_src) {
     cudaStream_t cs = stream.get();
@@ -4540,7 +5049,8 @@ Result<void> Core::Impl::host_order() {
     return {};
 }
 
-// KV pages to blocks (put) or back; neighbouring pages that go to neighbouring blocks are one copy.
+// KV pages to blocks (put) or back; a run of pages that steps as its blocks do (both up or both down by one) is one
+// copy (the conversation cache matches pages and blocks by rank, so a conversation is usually a few runs).
 Result<void> Core::Impl::host_pages(std::span<const int> pages, std::span<const int> blocks, bool put) {
     if (pages.size() != blocks.size()) return fail("host tier: {} pages for {} blocks", pages.size(), blocks.size());
     for (size_t i = 0; i < pages.size(); ++i)
@@ -4549,35 +5059,49 @@ Result<void> Core::Impl::host_pages(std::span<const int> pages, std::span<const 
     host_dst.clear(), host_src.clear(), host_len.clear();
     for (size_t i = 0; i < pages.size();) {
         size_t j = i + 1;
-        while (j < pages.size() && pages[j] == pages[j - 1] + 1 && blocks[j] == blocks[j - 1] + 1) ++j;
-        uint8_t* pg = kv_pool + static_cast<size_t>(pages[i]) * page_b;
-        uint8_t* bl = host_pool + static_cast<size_t>(blocks[i]) * page_b;
+        const int step = j < pages.size() ? pages[j] - pages[i] : 0;
+        if ((step == 1 || step == -1) && blocks[j] - blocks[i] == step)
+            while (j < pages.size() && pages[j] - pages[j - 1] == step && blocks[j] - blocks[j - 1] == step) ++j;
+        const size_t lo = step < 0 && j > i + 1 ? j - 1 : i;   // the run's lowest page, with the lowest block
+        uint8_t* pg = kv_pool + static_cast<size_t>(pages[lo]) * page_b;
+        uint8_t* bl = host_pool + static_cast<size_t>(blocks[lo]) * page_b;
         host_dst.push_back(put ? bl : pg), host_src.push_back(put ? pg : bl), host_len.push_back((j - i) * page_b);
         if (host_k16) {   // Key16: the pages' copies of the index keys travel with them
-            uint8_t* pk = ikey16 + static_cast<size_t>(pages[i]) * qsa::kK16Page;
-            uint8_t* bk = host_k16 + static_cast<size_t>(blocks[i]) * qsa::kK16Page;
+            uint8_t* pk = ikey16 + static_cast<size_t>(pages[lo]) * qsa::kK16Page;
+            uint8_t* bk = host_k16 + static_cast<size_t>(blocks[lo]) * qsa::kK16Page;
             host_dst.push_back(put ? bk : pk), host_src.push_back(put ? pk : bk), host_len.push_back((j - i) * qsa::kK16Page);
         }
         i = j;
     }
-    return host_batch();
+    return host_batch(false);
 }
 
-// The copies in host_dst / host_src / host_len as one batch on the copy stream, after the main stream's work so far.
-// One call: a cudaMemcpyAsync per piece costs ~30 us of the host's time (engine_hostcache_tests copy).
-Result<void> Core::Impl::host_batch() {
+// The copies in host_dst / host_src / host_len on the copy stream, after the main stream's work so far. Measured
+// (engine_hostcache_tests copy, README "Host tier"): plain cudaMemcpyAsync copies run at 120-130 GB/s, one
+// cudaMemcpyBatchAsync call at 58-62 GB/s however few and large its pieces are; a plain call costs ~25 us of the host's
+// time, and a plain host-to-host copy (h2h: the snapshot entries) is fully synchronous (the host waits for the copy
+// stream's earlier work and the copy). So: device <-> host plain when the pieces are few (pages and blocks matched by
+// rank: 2-8 for 47K tokens), host <-> host plain when the caller waits anyway (host_sync); else one batch call, which
+// never holds the host.
+Result<void> Core::Impl::host_batch(bool h2h) {
     FP4_TRY(host_order());
     if (host_dst.empty()) return {};
-    cudaMemcpyAttributes at{};
-    at.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-    at.flags = cudaMemcpyFlagPreferOverlapWithCompute;
-    size_t idx = 0;
-    FP4_CUDA(cudaMemcpyBatchAsync(host_dst.data(), host_src.data(), host_len.data(), host_dst.size(), &at, &idx, 1,
-                                  copy_stream.get()));
+    constexpr size_t kPlainMax = 32;   // plain device <-> host calls: at most ~1 ms of the host's time
+    if (h2h ? host_sync : host_dst.size() <= kPlainMax) {
+        for (size_t i = 0; i < host_dst.size(); ++i)
+            FP4_CUDA(cudaMemcpyAsync(host_dst[i], host_src[i], host_len[i], cudaMemcpyDefault, copy_stream.get()));
+    } else {
+        cudaMemcpyAttributes at{};
+        at.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+        at.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+        size_t idx = 0;
+        FP4_CUDA(cudaMemcpyBatchAsync(host_dst.data(), host_src.data(), host_len.data(), host_dst.size(), &at, &idx, 1,
+                                      copy_stream.get()));
+    }
     return {};
 }
 
-// A snapshot entry to blocks (put) or back, one block per page_b bytes of the entry.
+// A snapshot entry to blocks (put) or back, one block per page_b bytes of the entry; neighbouring blocks are one copy.
 Result<void> Core::Impl::host_snap(int e, std::span<const int> blocks, bool put) {
     if (e < 0 || e >= opt.snapshots) return fail("snapshot entry {} out of range", e);
     const size_t nb = (snap_bytes + page_b - 1) / page_b;
@@ -4586,12 +5110,15 @@ Result<void> Core::Impl::host_snap(int e, std::span<const int> blocks, bool put)
         if (b < 0 || b >= host_n) return fail("host tier: block {} out of range", b);
     uint8_t* entry = snap_pool + static_cast<size_t>(e) * snap_bytes;
     host_dst.clear(), host_src.clear(), host_len.clear();
-    for (size_t i = 0; i < nb; ++i) {
-        const size_t off = i * page_b, len = std::min(page_b, snap_bytes - off);
+    for (size_t i = 0; i < nb;) {
+        size_t j = i + 1;
+        while (j < nb && blocks[j] == blocks[j - 1] + 1) ++j;
+        const size_t off = i * page_b, len = std::min(j * page_b, snap_bytes) - off;
         uint8_t* bl = host_pool + static_cast<size_t>(blocks[i]) * page_b;
         host_dst.push_back(put ? bl : entry + off), host_src.push_back(put ? entry + off : bl), host_len.push_back(len);
+        i = j;
     }
-    return host_batch();
+    return host_batch(true);
 }
 
 // Moves host_upto past every fence whose event has fired (in order); a failed copy is kept in host_error.
@@ -4622,6 +5149,7 @@ Result<void> Core::Impl::do_reset(int s) {
     SlotState& st = slot[s];
     for (int p : st.pages) release_page(p);
     st = SlotState{};
+    end_save[static_cast<size_t>(s)] = EndSave{};   // lever 84: a pending save goes with the content
     FP4_CUDA(cudaMemsetAsync(gdn_state + static_cast<size_t>(s) * 30 * gfl, 0, 30 * (gfl * 4),
                              stream.get()));
     if (drafter) FP4_CUDA(kern::draft_rings_clear(rings, s, stream.get()));
@@ -5088,10 +5616,43 @@ bool Core::prompt_run(int parts, int* read, bool* finished, std::string* error) 
 
 void Core::prompt_abort() { impl_->job.slot = -1; }
 int Core::prompt_slot() const { return impl_->job.slot; }
+bool Core::prompt_parts() const { return impl_->have_parts; }
 bool Core::prompt_mid_chunk() const { return impl_->job.slot >= 0 && impl_->job.part != 0; }
 void Core::set_part_chunk(int rows) { impl_->part_force = rows; }
+bool Core::prompt_joint(std::span<const JointSeq> seqs, std::string* error) {
+    if (auto r = impl_->do_prompt_joint(seqs); !r) return fail_out(r.error(), error);
+    return true;
+}
+int Core::joint_rows() const {
+    const Impl& m = *impl_;
+    return m.joint_b1 > 0 ? std::min(kJointRows, kChunkBuckets[m.joint_b1 - 1]) : 0;
+}
+int Core::joint_slots() const { return impl_->joint_b1 > 0 ? impl_->joint_slots : 0; }
+int Core::joint_keys_of(int end) {   // qsa kg16_kernel: the groups of the piece's last row when they select, even
+    const int g = end >> 2;
+    return g > qsa::kBudget ? (g + 1) & ~1 : 0;
+}
+int Core::joint_keys(int end) const { return joint_keys_of(end); }
+int Core::joint_key_cap() const { return impl_->kg16_groups; }
 
-int Core::kv_free_pages() const { return static_cast<int>(impl_->free_pages.size()); }
+int Core::kv_free_pages() const { return impl_->free_pages.size(); }
+bool Core::kv_on_demand() const { return impl_->kv_vm != nullptr; }
+int Core::kv_unused_pages() const { return impl_->free_pages.size() + impl_->free_unbacked.size(); }
+int Core::kv_room(int need) { return impl_->kv_room(need); }
+void Core::kv_trim() {
+    Impl& m = *impl_;
+    if (!m.kv_vm) return;
+    const double cost = static_cast<double>(m.page_b) + (m.key16 ? static_cast<double>(qsa::kK16Page) : 0.0);
+    if (static_cast<double>(m.free_pages.size()) * cost > kKvTrimHigh) m.kv_trim_to(static_cast<int>(kKvKeep / cost));
+}
+void Core::set_kv_map_cap(double gib) {
+    impl_->kv_map_cap = static_cast<size_t>(gib * kGiB);
+    impl_->kv_grow_failed = Clock::time_point{};   // the next kv_room tries at once
+}
+double Core::kv_mapped_gib() const {
+    return impl_->kv_vm ? static_cast<double>(impl_->kv_vm->mapped_bytes()) / kGiB
+                        : static_cast<double>(impl_->pool_block_bytes()) / kGiB;
+}
 std::span<const int> Core::slot_pages(int slot) const {
     if (slot < 0 || slot >= impl_->opt.slots) return {};
     return impl_->slot[static_cast<size_t>(slot)].pages;
@@ -5104,6 +5665,7 @@ void Core::release_pages(std::span<const int> pages) {
     for (int p : pages) impl_->release_page(p);
 }
 std::vector<int> Core::take_pages(int n) {
+    impl_->kv_room(n);
     std::vector<int> v;
     for (int p; static_cast<int>(v.size()) < n && (p = impl_->alloc_page()) >= 0;) v.push_back(p);
     return v;
@@ -5167,6 +5729,31 @@ bool Core::host_wait(uint64_t fence, std::string* error) {
     if (!m.host_error.empty()) return fail_out(Error{m.host_error}, error);
     return true;
 }
+void Core::set_host_wait(bool on) { impl_->host_sync = on; }
+uint8_t* Core::host_block(int block) const {
+    const Impl& m = *impl_;
+    return block >= 0 && block < m.host_n ? m.host_pool + static_cast<size_t>(block) * m.page_b : nullptr;
+}
+uint8_t* Core::host_block_k16(int block) const {
+    const Impl& m = *impl_;
+    return m.host_k16 && block >= 0 && block < m.host_n ? m.host_k16 + static_cast<size_t>(block) * qsa::kK16Page : nullptr;
+}
+size_t Core::host_k16_bytes() const { return impl_->host_k16 ? qsa::kK16Page : 0; }
+// Everything here changes the bits a prompt read leaves in the pages and the snapshot entries, or where they lie:
+// the forms are those in effect (after configure), not the options asked for.
+std::string Core::cache_fingerprint() const {
+    const Impl& m = *impl_;
+    std::string s = std::format("stage2 {:#x}; key16 {}; prompt_k8 {} min {} r16 {} hc2 {} gdnc {} a16 {} k4x2 {} qfuse {}; "
+                                "chunk {}; gdn16 {}; w4 ",
+                                m.stage2g, m.key16 ? 1 : 0, m.prompt_k8 ? 1 : 0, m.prompt_k8 ? m.k8_min : 0,
+                                m.prompt_r16 ? 1 : 0, m.hc2, m.gdnc ? 1 : 0, m.a16 ? 1 : 0, m.k4x2 ? 1 : 0, m.qfuse ? 1 : 0,
+                                m.opt.prompt_chunk, m.gdn16);
+    s += m.w4 ? std::format("{} skip {}", m.w4_hash_got, m.w4_skip_list) : std::string("off");
+    s += std::format("; page {} k16 {}; snapshot {} tail {} ple {} dkv {} dtag {} ring {} gdn {} drafter {}", m.page_b,
+                     m.host_k16 ? qsa::kK16Page : 0, m.snap_bytes, m.snap_off_tail, m.snap_off_ple, m.snap_off_dkv,
+                     m.snap_off_dtag, m.ring_rows, m.gfl, m.drafter ? 1 : 0);
+    return s;
+}
 
 int Core::snapshot_count() const { return impl_->opt.snapshots; }
 size_t Core::snapshot_bytes() const { return impl_->snap_bytes; }
@@ -5180,6 +5767,21 @@ bool Core::snapshot_save(int slot, int entry, std::string* error) {
 bool Core::snapshot_save_staged(int slot, int entry, std::string* error) {
     if (auto r = impl_->do_snapshot_save_staged(slot, entry); !r) return fail_out(r.error(), error);
     return true;
+}
+bool Core::end_save_begin(int slot, int entry, bool* begun, std::string* error) {
+    auto r = impl_->do_end_save_begin(slot, entry);
+    if (!r) return fail_out(r.error(), error);
+    *begun = *r;
+    return true;
+}
+bool Core::end_save_finish(int slot, bool* saved, std::string* error) {
+    auto r = impl_->do_end_save_finish(slot);
+    if (!r) return fail_out(r.error(), error);
+    *saved = *r;
+    return true;
+}
+void Core::end_save_drop(int slot) {
+    if (slot >= 0 && slot < impl_->opt.slots) impl_->end_save[static_cast<size_t>(slot)] = Impl::EndSave{};
 }
 bool Core::resume(int slot, int entry, std::span<const int32_t> history, std::span<const int> pages, bool adopt,
                   std::string* error) {
@@ -5276,6 +5878,7 @@ bool Core::restore_state(int slot, std::string* error) {
     st.pos = sv.pos, st.prev1 = sv.prev1, st.prev2 = sv.prev2;   // pages stay: KV is position-addressed
     st.delta = sv.delta, st.media_end = sv.media_end;
     st.pkeep = 0, st.nlog = 0;   // the saved state holds every committed row
+    m.end_save[static_cast<size_t>(slot)] = Impl::EndSave{};   // lever 84: the state is replaced
     return true;
 }
 

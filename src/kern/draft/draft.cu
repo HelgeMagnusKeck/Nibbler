@@ -2038,6 +2038,50 @@ cudaError_t draft_commit(const DraftModel& m, const DraftRings& rings, const uin
     return commit(m, rings, taps16, XFmt::x16, ldt, rows, ncap, n_live, ring_end, scratch, st, pdl);
 }
 
+int g_draft_commit_fc = -1, g_draft_commit_kv = -1;
+
+// Lever 68b: the same five steps over all rows at once. Each step is per row (the products give prod()'s bits for a
+// row whatever the others, the norm and the store kernels run a CTA per row), so a row's cells are the 32-row
+// commit's. fc's output is normed in place (its f32 copy is read by nothing; the products take the f16 rows) and k|v
+// go over it once the norm is done.
+cudaError_t draft_commit_rows(const DraftModel& m, const DraftRings& rings, const uint16_t* taps16, int ldt,
+                              const DraftCommitRow* rows, int ncap, const int* n_live, const int* ring_end, void* work,
+                              void* scratch, cudaStream_t st, bool pdl) {
+    if (ncap >= 1 && ncap <= kDraftMaxCommit)
+        return commit(m, rings, taps16, XFmt::x16, ldt, rows, ncap, n_live, ring_end, scratch, st, pdl);
+    if (ncap < 1 || !taps16 || ldt % 8 || ldt < kDraftTapWidth || !rows || !work || !scratch || m.fc.fmt != WFmt::nvfp4)
+        return cudaErrorInvalidValue;
+    constexpr int kKv = 2 * kDraftLayers * 256;
+    float* e = static_cast<float*>(work);
+    float* kv = e;
+    uint16_t* c16 = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(work) + al(size_t(ncap) * kKv * 4));
+    const Layout L = layout(m.scratch_slots);
+    // the tile shapes (ProdTileLaunch; 0 = prod_rows' default, 64 x 128); fc 0 = draft_prod_rows (tests). fc's K of
+    // 10,240 runs best on 128 x 64 tiles (kern_draft_tests commitspeed, two sessions, the pass at 2,048 rows 2.41 ->
+    // 2.31 ms and 3.63 -> 3.22, 3-9 % faster at every row count from 128); k|v keep the default (alone 423 us against
+    // 460 / 577 and 537 against 635 / 736)
+    const int fc_form = g_draft_commit_fc < 0 ? 2 : g_draft_commit_fc, kv_form = g_draft_commit_kv < 0 ? 0 : g_draft_commit_kv;
+    cudaError_t r;
+    if (g_draft_commit_fc == 0) {
+        if (ncap > kDraftRowsMax) return cudaErrorInvalidValue;
+        r = draft_prod_rows(m.fc, taps16, ldt, e, N, ncap, n_live, at<float>(scratch, L.logits), at<int>(scratch, L.cnt) + 16,
+                            st, pdl);
+    } else {
+        r = prod_rows_tiles(m.fc, taps16, ldt, e, N, ncap, n_live, st, pdl, ProdTileLaunch{fc_form});
+    }
+    if (r != cudaSuccess) return r;
+    if ((r = launch(commit_norm_kernel, ncap, 256, 0, st, pdl, (const float*)e, e, c16, m.w.hidden_norm, ncap, n_live, m.nvfp4)) !=
+        cudaSuccess)
+        return r;
+    for (int l = 0; l < kDraftLayers; ++l)
+        if ((r = prod_rows_tiles(m.layer[l].kv, c16, N, kv + 2 * l * 256, kKv, ncap, n_live, st, pdl, ProdTileLaunch{kv_form})) !=
+            cudaSuccess)
+            return r;
+    CommitStore a{kv, rows, n_live, ring_end, rings.kv, rings.tag, {}, ncap, theta_of(m)};
+    for (int l = 0; l < kDraftLayers; ++l) a.k_norm[l] = m.w.layer[l].k_norm;
+    return launch(commit_store_kernel, ncap, 320, 0, st, pdl, a);
+}
+
 // Which product takes an NVFP4 matrix of the drafter at R f16 rows (README "Many-row products"; kern_draft_tests
 // rowspeed): draft_prod_rows wherever it measured faster than prod() / the prod_rows tiles: gate|up (768 tiles of 4
 // chains) at any row count up to 64 (from 33 rows all chains of a tile in one warp), the long-K products (down, fc) at

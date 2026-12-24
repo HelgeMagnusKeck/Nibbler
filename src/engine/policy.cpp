@@ -88,9 +88,14 @@ double slot_row(const SlotRow& s, int rows, bool drafter) {
 // Key16; median of 5, 16 and 32 slots the mean of two runs; ms with the drafter block for every slot, two draft_round
 // calls above 16; 12 and 24 slots at 32 rows extrapolated by their last slope, 2 slots at 128 rows taken from 4). The
 // narrow table above is older (this session's rounds took 0.54-0.74 of its times) and keeps its shape: this
-// session's times in place of it made 4 and 8 at once take fewer rows and lose 10-14 % (one run each). Between the points
-// linear in R, before the first point and beyond the last the nearest segment's slope (the step from the 32-row graph
-// lies in that line: 4 slots 30.9 ms at 32 rows, 47.3 at 48); between slot counts linear in n.
+// session's times in place of it made 4 and 8 at once take fewer rows and lose 10-14 % (one run each). Re-measured
+// after levers 20c-20h (2026-12-23, branch pr-kmany, seven runs on a warm, busy GPU; each point the median of its run's
+// ratio): 48-64 rows 5-22 % less of the 32-row round, 96-128 rows 0-9 % less. That table in place of this one made 4
+// and 8 at once 4.4 / 1.5 % slower (`batch_probe serve speed`, greedy, two A B B A; at 4 one round of 161 differed, at
+// 8 4.36 rows per slot-round against 3.96, rounds 8.6 % longer for 4.9 % more tokens each) and gained nothing sure at
+// 16 / 32 (+1.4 / +0.9 %; the App's at-once test -2.4 / +0.6 %), so this one stays. Between the points linear in R,
+// before the first point and beyond the last the nearest segment's slope (the step from the 32-row graph lies in that
+// line: 4 slots 30.9 ms at 32 rows, 47.3 at 48); between slot counts linear in n.
 struct ManyRow {
     int n;
     double at32;   // ms of the 32-row round (narrow graph, at most 16 drafted)
