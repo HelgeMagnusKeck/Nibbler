@@ -18,6 +18,8 @@
 
 namespace fp4::engine {
 
+class DiskStore;
+
 class ConvCache {
 public:
     // max_snaps: snapshots one conversation keeps at most (its first, the root, and the newest ones).
@@ -64,6 +66,15 @@ public:
     // pages and, if `consistent` (the slot is not in the middle of a chunk), a snapshot at its end (design A17 (3)).
     // The caller resets the slot afterwards.
     bool close(int conv, std::span<const int32_t> committed, bool consistent, std::string* error);
+    // Exact repeats (docs/LEVERS.md 84, README "Exact repeats"): the state a read ended with (its slot at P - 1) as an
+    // entry of its own, Conv::end: find() resumes a request whose prompt holds those P - 1 tokens there, so an exact
+    // repeat reads nothing. Outside max_snaps (it displaces no point a later turn resumes from) and the first entry a
+    // full pool gives up (alloc_snap); alloc_end takes one only where no later turn loses its point. end_begin right after
+    // the read (Core::end_save_begin), end_finish right after the slot's first decode window (Core::end_save_finish),
+    // end_abort when the request ends before it. false only on a GPU error.
+    bool end_begin(int conv, std::string* error);
+    bool end_finish(int conv, std::string* error);
+    void end_abort(int conv);
     // Forgets a running conversation (its snapshots are released; the slot keeps its pages until reset).
     void drop(int conv);
     // Evicts idle conversations, least recently used first, until `pages` KV pages are free. False if impossible.
@@ -71,11 +82,14 @@ public:
     bool make_room(int pages);
 
     // Host tier (Core::host_blocks, README "Host tier"): an evicted conversation's KV pages and snapshots are copied
-    // to pinned Windows RAM (LRU there too) and copied back when a later request matches it best. The copies run
-    // beside the rounds: before a request's find/open the batch calls prepare() until it says ready (false: copies are
-    // in flight, back or out to make room; call again after the next round, or wait_copies() when nothing else runs).
-    // Without the host tier prepare() is always ready and nothing changes.
+    // to pinned Windows RAM (LRU there too) and copied back when a later request matches it best. Before a request's
+    // find/open the batch calls prepare() until it says ready (false: copies are in flight, back or out to make room;
+    // wait_copies(), or with host_waits() false call again after the next round: the copies then run beside the
+    // rounds). Without the host tier prepare() is always ready and nothing changes.
     bool host_enabled() const { return host_on_; }
+    // The batch waits for the copies at once (default): beside writers they share the memory with the rounds, and
+    // waiting gives them the whole of it (lever 36). NIBBLER_HOST_WAIT=0: copies beside the rounds, as before.
+    bool host_waits() const { return host_wait_; }
     void set_host(bool on);   // tests: a core with the host tier, the cache without it (on needs the core's tier)
     // ids, limit: as find(); read_pages: the KV pages the slot will hold for the read (prompt and first rounds).
     // salt: the request's cache_salt, as find()
@@ -84,6 +98,31 @@ public:
     bool wait_copies(std::string* error);
     // Tests: every idle conversation to the host tier (waits for the copies). False on a copy error.
     bool evict_all_to_host(std::string* error);
+
+    // Disk store (README "Disk store", cache_disk.cpp; lever 70): conversations written at a clean stop and read back
+    // after a restart, through the host tier (no effect without it). set_disk: the store (null: none); prepare() then
+    // reads a stored conversation into the host tier when it would restart the request later than both tiers.
+    void set_disk(DiskStore* store) { disk_ = store; }
+    // The stop: the idle conversations of both tiers, the most recently used first, while the store's cap holds;
+    // older files the cap still has room for stay, the rest are deleted. Waits for its copies; afterwards the cache
+    // holds nothing (call it last). *note: what it wrote, in one line. False on a failed copy or write (it goes on
+    // with the next conversation after a failed write).
+    bool disk_save(std::string* note);
+    // Read ahead (lever 54, src/engine README "Read ahead"): a conversation the batch reads while it idles, in the form
+    // a client that drops the thinking sends the last reply back. It forks from the conversation it continues without
+    // touching that one (no LRU refresh, not marked branched or superseded, no snapshots inherited), keeps the one
+    // snapshot at its end and takes only a free entry for it (close), and is the first to go when a request needs pages
+    // or an entry. A request that continues it whole takes it over: then it is an ordinary conversation.
+    // find_ahead: find() without the counters and the divergence report.
+    Match find_ahead(std::span<const int32_t> ids, int limit, std::string_view salt) const;
+    // Opens the read ahead in `slot` from `m` (a match of find_ahead with a snapshot). -1: not opened (with *error
+    // only after a GPU error).
+    int open_ahead(int slot, std::span<const int32_t> ids, const Match& m, std::string* error, std::string_view salt);
+    bool entry_free() const;   // a pool entry no one holds
+    // Before a new read ahead of `ids`: drops the idle read-ahead conversations it goes past (older turns of the same
+    // conversation, never wanted again), then the oldest beyond `keep`.
+    void drop_stale_ahead(std::span<const int32_t> ids, std::string_view salt, int keep);
+    void ahead_cancelled() { ++st_.ahead_cancelled; }
 
     struct Stats {
         int conversations = 0, idle = 0, snapshots_used = 0, snapshots = 0;
@@ -96,10 +135,19 @@ public:
         int64_t snapshots_thinned = 0;
         // entries a full pool took from idle conversations instead of evicting one (snap_victim.h; lever 35)
         int64_t snapshots_dropped = 0;
+        // lever 84: end entries kept (a read's end, Conv::end), hits that resumed from one, end saves the slot's state
+        // left impossible (not at a read's end, or its first window stored S), reads no entry could be found for, end
+        // entries a full pool took back
+        int64_t ends_taken = 0, ends_used = 0, ends_skipped = 0, ends_no_entry = 0, ends_dropped = 0;
         // lever 47: requests that left the conversation they continue before its end (find's div), the tokens read
         // again for it, and the newest one's positions
         int64_t divergences = 0, divergence_tokens_lost = 0;
         int divergence_last_at = -1, divergence_last_ideal = -1;
+        // lever 54: reads ahead kept and the tokens they read; requests that resumed from one and the tokens of it
+        // they did not read; reads ahead a request stopped; read-ahead conversations dropped unused (a later turn
+        // went past them, the cap, or room for a request)
+        int64_t ahead_reads = 0, ahead_tokens = 0, ahead_hits = 0, ahead_used = 0, ahead_cancelled = 0;
+        int64_t ahead_dropped = 0;
         double save_ms = 0, restore_ms = 0;   // totals
         // host tier: conversations kept there now and the blocks they use; copies out (evictions that kept the
         // conversation), copies back, conversations dropped from it (its LRU) or too large for it; bytes and the
@@ -107,6 +155,10 @@ public:
         int host_conversations = 0, host_blocks_used = 0, host_blocks = 0;
         int64_t host_saves = 0, host_restores = 0, host_drops = 0, host_too_large = 0;
         double host_out_gb = 0, host_in_gb = 0, host_restore_ms = 0, host_wait_ms = 0;
+        // disk store: conversations read back from it (whole files, and parts of one), files it refused when read
+        // (damaged: deleted), bytes and time of the reads
+        int64_t disk_loads = 0, disk_partial = 0, disk_failed = 0;
+        double disk_gb = 0, disk_ms = 0;
     };
     Stats stats() const;
 
@@ -125,12 +177,24 @@ private:
                                                     // sends replies back as written (snap_victim.h)
         bool superseded = false;                    // a request branched off it at its resume point or later: an
                                                     // older version of a conversation that went on (alloc_snap)
+        bool ahead = false;                         // a read ahead no request has taken over yet (open_ahead)
+        int ahead_from = 0;                         // where its read began (the fork point)
+        // lever 84: the end entry (position, pool entry; -1: none) and the one a running request is writing
+        int end_pos = 0, end_e = -1;
+        int pend_pos = 0, pend_e = -1;
     };
     int new_conv();
     bool save(int conv, int pos, bool staged, std::string* error);
     int alloc_snap(int keep_conv);
+    bool drop_ahead(int except);   // the oldest idle read ahead other than `except`; false: none
     // one entry of an idle conversation back to the pool, of snap_victim.h's ranks up to max_rank
     bool drop_idle_snap(int except, int max_rank);
+    // lever 84: an idle conversation's end entry back to the pool (one it holds alone first, then the least recently
+    // used); false: none. alloc_end: an entry for conversation c's end from the cheap steps of alloc_snap's order only
+    // (never an idle conversation's newest two entries, a whole conversation, a wait or c's own); -1: none
+    bool drop_idle_end(int except);
+    int alloc_end(int c);
+    void release_end(Conv& v);
     void release_snap(int e);
     void evict(int c);
     // wait: with the host tier, 1 waits until the evicted conversation's snapshot entries are free, 2 its pages too.
@@ -178,6 +242,13 @@ private:
     void host_free(int h);
     int coming_pages() const;
     int free_entries() const;
+    // disk store (cache_disk.cpp): the latest restart point a stored conversation gives this prompt (0: none); the
+    // stored conversation that would restart it later than `floor` read into the host tier (*h, *pos: that host
+    // conversation and its restart point, untouched when none is read); one host conversation to a file
+    int disk_restart(std::span<const int32_t> ids, int limit, std::string_view salt, int* which = nullptr) const;
+    bool disk_take(std::span<const int32_t> ids, int limit, std::string_view salt, int floor, int* h, int* pos,
+                   std::string* error);
+    bool disk_write(const HostConv& v, uint64_t stamp, std::string* error);
 
     Core& core_;
     int max_snaps_;
@@ -186,10 +257,12 @@ private:
     uint64_t clock_ = 0;
     mutable Stats st_{};
     bool host_on_ = false;
+    bool host_wait_ = true;          // host_waits()
     std::vector<HostConv> host_;
     std::vector<int> host_free_;     // free blocks
     std::vector<Drain> drains_;      // fence order
     Restore restore_;
+    DiskStore* disk_ = nullptr;
 };
 
 }  // namespace fp4::engine

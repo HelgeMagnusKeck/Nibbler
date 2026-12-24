@@ -84,6 +84,7 @@ void test_routes(const text::Tokenizer& tok, const std::string& repo) {
     fo.decode_tok_s = 50000;
     ServerConfig cfg;
     cfg.model_path = "C:/models/x";
+    cfg.checkpoint = "x";
     Rig rig(tok, fo, cfg);
 
     HttpResult r = rig.get("/health");
@@ -225,10 +226,11 @@ void test_routes(const text::Tokenizer& tok, const std::string& repo) {
         const json::Value& c = st["concurrency"];
         const json::Value& a = st["activity"];
         const json::Value& d = st["dialects"];
-        expect(r.status == 200 && join(keys(st.root())) == "engine,model,concurrency,activity,context,dialects" &&
+        expect(r.status == 200 && join(keys(st.root())) == "engine,model,checkpoint,concurrency,activity,context,dialects" &&
                    join(keys(c)) == "running,queued,serving" && join(keys(a)) == "requests,in_flight" &&
                    join(keys(st["context"])) == "native,max_positions" &&
                    st["engine"].as_string() == std::string("nibbler ") + kVersion && st["model"].as_string() == cfg.model_id &&
+                   st["checkpoint"].as_string() == "x" &&
                    c["running"].as_int64() == 0 && c["queued"].as_int64() == 0 && c["serving"].as_int64() == 8 &&
                    finished == 4 && a["requests"].as_int64() == finished && a["in_flight"].as_int64() == 0 &&
                    st["context"]["native"].as_int64() == 524288 && st["context"]["max_positions"].as_int64() == 524288 &&
@@ -420,8 +422,8 @@ void test_routes(const text::Tokenizer& tok, const std::string& repo) {
         expect(keyed.get("/health").status == 200, "key: /health without key");
         expect(keyed.get("/slots").status == 401, "key: /slots without key");
         expect(keyed.get("/v1/status").status == 401, "key: /v1/status without key");
-        expect(request(keyed.port, "GET", "/v1/status", {}, "Authorization: Bearer secret-key\r\n").status == 200,
-               "key: /v1/status with it");
+        const HttpResult ks = request(keyed.port, "GET", "/v1/status", {}, "Authorization: Bearer secret-key\r\n");
+        expect(ks.status == 200 && J(ks.body)["checkpoint"].is_null(), "key: /v1/status with it (no checkpoint name: null)");
         expect(request(keyed.port, "GET", "/slots", {}, "Authorization: Bearer secret-key\r\n").status == 200, "key: bearer");
         expect(request(keyed.port, "GET", "/slots", {}, "x-api-key: secret-key\r\n").status == 200, "key: x-api-key");
         expect(request(keyed.port, "GET", "/slots", {}, "Authorization: Bearer wrong\r\n").status == 401, "key: wrong key");
@@ -697,6 +699,29 @@ void test_stream(const text::Tokenizer& tok, const std::string& repo) {
     expect(r.status == 200 && r.body.find("\"text_completion.chunk\"") != std::string::npos &&
                r.body.find("\"logprobs\": {\"content\": [{\"token\"") != std::string::npos,
            "raw logprobs, streamed: %s", r.body.substr(0, 300).c_str());
+    // vLLM's forms, as RigMark's prefill lane sends them: /tokenize with "prompt", then the ids as the prompt of a raw
+    // completion (also as a list of one list); the usage counts exactly those ids. Ids outside the vocabulary: 400.
+    r = rig.post("/tokenize", "{\"prompt\": \"Say hi.<|im_end|>\", \"add_special_tokens\": false}");
+    expect(r.status == 200 && J(r.body)["tokens"].size() == 4 && J(r.body)["tokens"][3].as_int64() == 248046,
+           "tokenize, vLLM's prompt: %s", r.body.c_str());
+    r = rig.post("/tokenize", "{\"content\": \"Count fake:tokens=3\"}");
+    {
+        J ti(r.body);
+        std::string list;
+        for (const json::Value& v : ti["tokens"].items()) list += (list.empty() ? "" : ", ") + std::to_string(v.as_int64());
+        const size_t n = ti["tokens"].size();
+        r = rig.post("/v1/completions", "{\"prompt\": [" + list + "], \"max_tokens\": 3, \"add_special_tokens\": false}");
+        J ci(r.body);
+        expect(r.status == 200 && n > 0 && ci["usage"]["prompt_tokens"].as_int64() == static_cast<int64_t>(n) &&
+                   ci["usage"]["completion_tokens"].as_int64() == 3,
+               "completion from token ids (%zu): %s", n, r.body.substr(0, 300).c_str());
+        r = rig.post("/v1/completions", "{\"prompt\": [[" + list + "]], \"max_tokens\": 3}");
+        expect(r.status == 200 && J(r.body)["usage"]["prompt_tokens"].as_int64() == static_cast<int64_t>(n),
+               "completion from a list of one id list: %s", r.body.substr(0, 300).c_str());
+    }
+    r = rig.post("/v1/completions", "{\"prompt\": [5, 999999999], \"max_tokens\": 3}");
+    expect(r.status == 400 && r.body.find("token ids") != std::string::npos, "completion from a bad id: %d %s", r.status,
+           r.body.c_str());
 
     // The engine fails in the middle: an error chunk and [DONE] in a stream, a 500 without.
     r = rig.post("/v1/chat/completions", chat_body("fail fake:fail=3 fake:tokens=50", "\"reasoning_effort\": \"off\", \"stream\": true"));

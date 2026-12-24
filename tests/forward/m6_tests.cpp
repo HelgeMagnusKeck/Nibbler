@@ -35,6 +35,11 @@
 //   forward_tests parallel interleave tokens=T [chunk=C] [far=F] [forms=R,..]   T-token reads beside a writer, one per
 //                    part chunk R (0: the layout's own, -1: the read alone; set_part_chunk): read speed, state, and the
 //                    writer's gaps up to position F (default kPartFarPos) and beyond (docs/LEVERS.md 29).
+//   forward_tests parallel joint [costs|batch] [N ..]   lever 21, joint prompt windows (the server's wide 128): one
+//                    prompt window of several slots against each alone and against NVFP4 chunks (costs), then N
+//                    requests at once (default 2 4 8: distinct short tasks, one task N times, siblings of a shared
+//                    prefix with the cache) with NIBBLER_JOINT_READ=0 and on: first tokens, and every request's tokens
+//                    and state after its read equal to the request alone.
 //   forward_tests prompt small         prompt read time of 16..256 tokens: chunk path vs 32-row windows (the
 //                    chunk/window threshold of BatchConfig::window_prompt_max and the Generator).
 #include "src/model/devdirs.h"
@@ -49,6 +54,7 @@
 #include <format>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "src/engine/batch.h"
@@ -74,6 +80,7 @@ struct CoreSetup {
     bool hooks = true;
     int prompt_k8 = -1;   // CoreOptions::prompt_k8 (-1: NIBBLER_PROMPT_K8, default on with dense_w4)
     int prompt_chunk = 0; // CoreOptions::prompt_chunk (0: the core's default)
+    int wide = 0;         // CoreOptions::wide (0: off, the core's default; the server's 128)
 };
 
 std::unique_ptr<engine::Core> open_core(const CoreSetup& cs) {
@@ -88,6 +95,7 @@ std::unique_ptr<engine::Core> open_core(const CoreSetup& cs) {
     o.verbose = false;
     o.prompt_k8 = cs.prompt_k8;
     if (cs.prompt_chunk > 0) o.prompt_chunk = cs.prompt_chunk;
+    o.wide = cs.wide;
     std::string err;
     engine::Core::pin_launch_thread();
     const auto t = Clock::now();
@@ -113,6 +121,7 @@ struct Outcome {
     engine::Fingerprint fp;          // the slot's state right after the prompt read
     bool have_fp = false;
     std::vector<double> round_at;    // ms since the run started, per round with tokens
+    double read_at = -1;             // ms since the run started when the prompt was read (with fingerprints)
 };
 
 struct Job {
@@ -127,7 +136,8 @@ struct Job {
 
 // Runs the jobs through one Batch until all are done.
 bool run_batch(engine::Core& core, engine::ConvCache* cache, std::vector<Job>& jobs, std::vector<Outcome>& out,
-               const engine::BatchConfig& bc, bool fingerprints, double* wall_ms = nullptr) {
+               const engine::BatchConfig& bc, bool fingerprints, double* wall_ms = nullptr, uint64_t* joint = nullptr,
+               uint64_t* joint_chunks = nullptr) {
     engine::Batch batch(core, cache, bc);
     out.assign(jobs.size(), Outcome{});
     std::vector<int> rounds(jobs.size(), 0);
@@ -155,6 +165,7 @@ bool run_batch(engine::Core& core, engine::ConvCache* cache, std::vector<Job>& j
             r.progress = [&, i](int read, int, int) { jobs[i].progress->push_back({read, ms_since(t0)}); };
         if (fingerprints)
             r.prompt_read = [&, i](int slot) {
+                out[i].read_at = ms_since(t0);
                 std::string e;
                 out[i].have_fp = core.fingerprint(slot, &out[i].fp, &e);
                 if (!out[i].have_fp) std::printf("ERROR: fingerprint: %s\n", e.c_str());
@@ -177,6 +188,8 @@ bool run_batch(engine::Core& core, engine::ConvCache* cache, std::vector<Job>& j
         ++steps;
     }
     if (wall_ms) *wall_ms = ms_since(t0);
+    if (joint) *joint = batch.joint_windows();
+    if (joint_chunks) *joint_chunks = batch.joint_chunks();
     for (size_t i = 0; i < jobs.size(); ++i)
         if (out[i].done.finish == engine::kDoneError) {
             std::printf("ERROR: request %zu: %s\n", i, out[i].done.error.c_str());
@@ -379,7 +392,7 @@ int run_cache_identity(bool k8) {
         }
         // a full KV pool: resuming a cached conversation in the middle of a page needs a fresh page for its copy; idle
         // conversations make that room (int16 failed "2 at once" after a 128K read with "the KV pool is full")
-        const std::vector<int> held = core->take_pages(core->kv_free_pages());
+        const std::vector<int> held = core->take_pages(core->kv_unused_pages());
         const long long ev0 = cache.stats().evictions;
         const std::vector<int32_t> p = user_turn(turn1.back(), rep.back(), kUserTurns[1]);
         Outcome c;
@@ -973,12 +986,303 @@ int run_parallel_order() {
         }
         std::printf("  mean first token %.1f ms\n", mean);
         const std::vector<int> want = *order ? std::vector<int>{0, 1, 2, 3} : std::vector<int>{3, 1, 2, 0};
-        ck.expect(by_ttft == want, "%s: first tokens in the order %d %d %d %d", *order ? "fifo" : "short", by_ttft[0], by_ttft[1],
+        // nobody before a read ranked ahead of it; two short reads in one joint window (lever 21) get their first tokens
+        // in the same round (1 ms: their arrival times differ by microseconds, a round takes more than 10 ms)
+        bool in_order = true;
+        for (size_t k = 1; k < want.size(); ++k)
+            in_order = in_order && o[static_cast<size_t>(want[k - 1])].done.ttft_ms <= o[static_cast<size_t>(want[k])].done.ttft_ms + 1.0;
+        ck.expect(in_order, "%s: first tokens in the order %d %d %d %d", *order ? "fifo" : "short", by_ttft[0], by_ttft[1],
                   by_ttft[2], by_ttft[3]);
         // the sibling read second resumes where the first left the shared prefix (the leader's point (6); with fifo
         // the same point: sibling 2 still waits while sibling 1 reads)
         ck.expect(o[2].done.cached >= lcp - 1, "%s: sibling 2 took %d tokens from the cache, the shared prefix is %d",
                   *order ? "fifo" : "short", o[2].done.cached, lcp);
+    }
+    std::printf("%d checks passed, %d failed\nRESULT %s\n", ck.passed, ck.failed, ck.failed ? "FAIL" : "PASS");
+    return ck.failed ? 1 : 0;
+}
+
+// Lever 21 (src/engine README "Joint prompt windows", "Joint prompt chunks"): what one prompt piece costs read alone and
+// read with others in one window or chunk (costs), then 2, 4 and 8 requests at once with the joint reads off
+// (NIBBLER_JOINT_READ=0) and on: each one's first token, and its tokens and state after the read against the request
+// alone (one slot, no cache).
+int run_parallel_joint(const std::vector<std::string>& args) {
+    bool costs = true, batch = true;
+    std::vector<int> ns;
+    std::string only;   // set=<letters>: the sets to run (s short tasks, n one task n times, c siblings, m medium tasks,
+                        // l siblings with long questions); default all
+    for (const std::string& a : args) {
+        if (a == "costs") batch = false;
+        else if (a == "batch") costs = false;
+        else if (a.starts_with("set=")) only = a.substr(4);
+        else ns.push_back(std::atoi(a.c_str()));
+    }
+    if (ns.empty()) ns = {2, 4, 8};
+    text::Tokenizer tok;
+    std::string err;
+    if (!tok.load(::fp4::model::dev_model_dir(), &err)) return std::printf("ERROR: tokenizer: %s\n", err.c_str()), 1;
+    std::string doc;
+    if (!read_file(std::string(FP4_REPO_DIR) + "/src/engine/batch.cpp", doc))
+        return std::printf("ERROR: cannot read the source file used as a prompt\n"), 1;
+    std::vector<int32_t> doc_ids;
+    tok.encode(doc, doc_ids);
+    if (doc_ids.size() < 2400) return std::printf("ERROR: batch.cpp gave only %zu tokens\n", doc_ids.size()), 1;
+    auto core = open_core({8, 4096, 1.5, 16, true, -1, 0, 128});
+    if (!core) return 1;
+    std::printf("joint window cap: %d rows (multi_rows), prompt_k8 %s (k8_min %d)\n", core->multi_rows(),
+                core->prompt_k8() ? "on" : "off", core->prompt_k8_min());
+    Checks ck;
+    if (costs) {
+        // ms of one prompt window (median of 5), the slots reset before each; slot k reads doc tokens from 300 k
+        auto time_window = [&](int slots, int rows) -> double {
+            std::vector<double> ms;
+            for (int rep = 0; rep < 5; ++rep) {
+                std::vector<engine::WindowIn> in;
+                for (int k = 0; k < slots; ++k) {
+                    if (!core->reset(k, &err)) return -1;
+                    in.push_back({k, std::span<const int32_t>(doc_ids).subspan(static_cast<size_t>(300 * k), static_cast<size_t>(rows))});
+                }
+                std::vector<engine::WindowOut> out(in.size());
+                const auto t = Clock::now();
+                if (!core->window(in, engine::Mode::prompt, out, &err)) return std::printf("ERROR: %s\n", err.c_str()), -1;
+                ms.push_back(ms_since(t));
+            }
+            std::sort(ms.begin(), ms.end());
+            return ms[2];
+        };
+        auto time_chunk = [&](int rows) -> double {   // one slot, NVFP4 chunks (the windows' form, prompt_k8_min)
+            std::vector<double> ms;
+            for (int rep = 0; rep < 5; ++rep) {
+                if (!core->reset(0, &err)) return -1;
+                const auto t = Clock::now();
+                if (!core->prompt(0, std::span<const int32_t>(doc_ids).first(static_cast<size_t>(rows)), nullptr, &err, 1))
+                    return std::printf("ERROR: %s\n", err.c_str()), -1;
+                ms.push_back(ms_since(t));
+            }
+            std::sort(ms.begin(), ms.end());
+            return ms[2];
+        };
+        std::printf("prompt read costs, ms (median of 5):\n");
+        const std::pair<int, int> wins[] = {{1, 1}, {1, 8}, {1, 16}, {1, 32}, {2, 16}, {4, 8}, {8, 4},
+                                            {1, 64}, {1, 128}, {2, 32}, {2, 55}, {4, 32}, {8, 16}};
+        for (auto [n, w] : wins) {
+            if (n * w > core->multi_rows()) continue;
+            const double t = time_window(n, w);
+            if (t < 0) return 1;
+            std::printf("  window %d slot%s x %3d rows = %3d: %6.1f ms\n", n, n > 1 ? "s" : " ", w, n * w, t);
+        }
+        for (int r : {33, 55, 64, 110, 150, 220, 250, 350, 440, 500, 1000, 2000}) {
+            const double t = time_chunk(r);
+            if (t < 0) return 1;
+            std::printf("  chunk 1 slot  x %4d rows (NVFP4): %6.1f ms\n", r, t);
+        }
+        // joint chunks (lever 21): slot k reads doc tokens from 250 k; at 2,100 the attention selects groups
+        auto time_joint = [&](int slots, int rows, int at) -> double {
+            std::vector<double> ms;
+            for (int rep = 0; rep < 5; ++rep) {
+                std::vector<engine::JointSeq> in;
+                for (int k = 0; k < slots; ++k) {
+                    if (!core->reset(k, &err)) return -1;
+                    if (at > 0 && !core->prompt(k, std::span<const int32_t>(doc_ids).first(static_cast<size_t>(at)), nullptr, &err, 1))
+                        return std::printf("ERROR: %s\n", err.c_str()), -1;
+                    in.push_back({k, std::span<const int32_t>(doc_ids).subspan(static_cast<size_t>(at > 0 ? at : 250 * k),
+                                                                             static_cast<size_t>(rows))});
+                }
+                const auto t = Clock::now();
+                if (!core->prompt_joint(in, &err)) return std::printf("ERROR: %s\n", err.c_str()), -1;
+                ms.push_back(ms_since(t));
+            }
+            std::sort(ms.begin(), ms.end());
+            return ms[2];
+        };
+        if (core->joint_rows() > 0) {
+            const std::pair<int, int> joints[] = {{2, 128}, {2, 250}, {4, 250}, {8, 250}, {2, 500}, {4, 500}, {8, 128}};
+            for (auto [n, w] : joints) {
+                if (n * w > core->joint_rows() || n > core->joint_slots()) continue;
+                const double t = time_joint(n, w, 0);
+                if (t < 0) return 1;
+                std::printf("  joint chunk %d slots x %3d rows = %4d: %6.1f ms\n", n, w, n * w, t);
+            }
+            for (auto [n, w] : {std::pair{2, 250}, std::pair{4, 250}}) {   // rows that select (positions past 2,051)
+                const double t = time_joint(n, w, 2100);
+                if (t < 0) return 1;
+                std::printf("  joint chunk %d slots x %3d rows at 2100: %6.1f ms\n", n, w, t);
+            }
+            // exactness of the joint chunk itself: slots at mixed positions (dense rows, rows that select, a piece that
+            // crosses into selection at 2,051; slot borders inside the attention's 8- and 64-row CTAs), each slot's
+            // state after it against the same piece read alone (the same prefix read before both)
+            struct Piece {
+                int at, rows;
+            };
+            const Piece pieces[] = {{0, 250}, {2100, 250}, {1900, 250}, {500, 130}, {2000, 37}};
+            const int np = std::min(static_cast<int>(std::size(pieces)), core->joint_slots());
+            std::vector<engine::Fingerprint> fa(static_cast<size_t>(np)), fj(static_cast<size_t>(np));
+            for (int pass = 0; pass < 2; ++pass) {
+                std::vector<engine::JointSeq> in;
+                for (int k = 0; k < np; ++k) {
+                    const Piece& pc = pieces[k];
+                    const auto prefix = std::span<const int32_t>(doc_ids).first(static_cast<size_t>(pc.at));
+                    const auto rows = std::span<const int32_t>(doc_ids).subspan(static_cast<size_t>(pc.at), static_cast<size_t>(pc.rows));
+                    if (!core->reset(k, &err) || (pc.at > 0 && !core->prompt(k, prefix, nullptr, &err, 1)))
+                        return std::printf("ERROR: %s\n", err.c_str()), 1;
+                    if (pass == 0 && !core->prompt(k, rows, nullptr, &err, 1)) return std::printf("ERROR: %s\n", err.c_str()), 1;
+                    in.push_back({k, rows});
+                }
+                if (pass == 1 && !core->prompt_joint(in, &err)) return std::printf("ERROR: %s\n", err.c_str()), 1;
+                for (int k = 0; k < np; ++k)
+                    if (!core->fingerprint(k, pass ? &fj[static_cast<size_t>(k)] : &fa[static_cast<size_t>(k)], &err))
+                        return std::printf("ERROR: fingerprint: %s\n", err.c_str()), 1;
+            }
+            int same = 0;
+            for (int k = 0; k < np; ++k) {
+                const bool eq = fa[static_cast<size_t>(k)] == fj[static_cast<size_t>(k)];
+                same += eq;
+                if (!eq)
+                    std::printf("      slot %d alone  %s\n      slot %d joint  %s\n", k, fp_str(fa[static_cast<size_t>(k)]).c_str(), k,
+                                fp_str(fj[static_cast<size_t>(k)]).c_str());
+                ck.expect(eq, "joint chunk: slot %d's state differs from its piece read alone", k);
+            }
+            std::printf("  joint chunk of %d pieces at mixed positions: %d of %d states equal alone\n", np, same, np);
+        }
+    }
+    if (!batch) {
+        std::printf("%d checks passed, %d failed\nRESULT %s\n", ck.passed, ck.failed, ck.failed ? "FAIL" : "PASS");
+        return ck.failed ? 1 : 0;
+    }
+    // the requests: distinct short coding tasks (as the app's "n at once, different requests"), one task n times (its
+    // "n at once": cache_prompt false, every copy read whole), siblings of a 2,200-token shared prefix with short
+    // questions (the cache on: the first reads the prefix, the others resume where it leaves their prompts)
+    auto ws = code_set();
+    if (ws.size() != 8) return 1;
+    const char* questions[] = {"Name the main class in one word.", "What language is this? One word.",
+                               "Which function picks the next read? One name.", "How many slots at most? A number.",
+                               "Is there a destructor? Yes or no.", "Which header is included first? One name.",
+                               "Does it use exceptions? Yes or no.", "What does complete() call last? One name."};
+    std::vector<std::vector<int32_t>> sibs;
+    for (const char* q : questions) {
+        std::vector<int32_t> p, t;
+        tok.encode_with_special("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nRead this file:\n", p);
+        p.insert(p.end(), doc_ids.begin(), doc_ids.begin() + 2200);
+        tok.encode_with_special(std::string("\n") + q + "<|im_end|>\n<|im_start|>assistant\n<think></think>", t);
+        p.insert(p.end(), t.begin(), t.end());
+        sibs.push_back(std::move(p));
+    }
+    auto set_joint = [](const char* v) {
+#ifdef _WIN32
+        _putenv_s("NIBBLER_JOINT_READ", v);
+#else
+        if (*v) setenv("NIBBLER_JOINT_READ", v, 1);
+        else unsetenv("NIBBLER_JOINT_READ");
+#endif
+    };
+    struct Set {
+        const char* name;
+        bool cache;
+        std::vector<std::vector<int32_t>> prompts;   // request i of n sends prompts[i]
+    };
+    // Reads of ~130-500 tokens (lever 21's joint chunks): a piece of the file and a coding task each, 8 lengths; and
+    // siblings whose questions after the shared 2,200 tokens are that long (their rows lie past position 2,051, where
+    // the attention selects groups)
+    std::vector<std::vector<int32_t>> medium, sibs_long;
+    for (int i = 0; i < 8; ++i) {
+        const int len = 110 + 50 * i, at = 150 * i;
+        std::vector<int32_t> p, t;
+        tok.encode_with_special("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nSome code:\n", p);
+        p.insert(p.end(), doc_ids.begin() + at, doc_ids.begin() + at + len);
+        tok.encode_with_special(std::string("\n") + kCodeTasks[i] + "<|im_end|>\n<|im_start|>assistant\n<think></think>", t);
+        p.insert(p.end(), t.begin(), t.end());
+        medium.push_back(std::move(p));
+        std::vector<int32_t> q, u;
+        tok.encode_with_special("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nRead this file:\n", q);
+        q.insert(q.end(), doc_ids.begin(), doc_ids.begin() + 2200);
+        tok.encode_with_special("\nAlso look at this:\n", u);
+        q.insert(q.end(), u.begin(), u.end());
+        q.insert(q.end(), doc_ids.begin() + 2200 - len - at / 2, doc_ids.begin() + 2200 - at / 2);
+        tok.encode_with_special(std::string("\n") + questions[i] + "<|im_end|>\n<|im_start|>assistant\n<think></think>", u);
+        q.insert(q.end(), u.begin(), u.end());
+        sibs_long.push_back(std::move(q));
+    }
+    std::vector<Set> sets{{"distinct tasks", false, {}}, {"one task n times", false, {}}, {"siblings, cache on", true, sibs},
+                          {"medium tasks", false, medium}, {"siblings, long questions, cache on", true, sibs_long}};
+    for (const Golden& g : ws) sets[0].prompts.push_back(g.prompt);
+    sets[1].prompts.assign(8, ws[0].prompt);
+    if (!only.empty()) {
+        const char letter[] = {'s', 'n', 'c', 'm', 'l'};
+        std::vector<Set> keep;
+        for (size_t k = 0; k < sets.size(); ++k)
+            if (only.find(letter[k]) != std::string::npos) keep.push_back(std::move(sets[k]));
+        sets = std::move(keep);
+    }
+    // alone: each prompt in one slot without the cache (tokens and the state after the read)
+    engine::BatchConfig one;
+    one.slots = 1;
+    for (Set& set : sets) {
+        std::vector<Outcome> alone;
+        const size_t na = std::string_view(set.name) == "one task n times" ? 1 : set.prompts.size();   // one task n times: one alone run
+        for (size_t i = 0; i < na; ++i) {
+            std::vector<Job> js{{set.prompts[i], greedy(8)}};
+            std::vector<Outcome> o;
+            if (!run_batch(*core, nullptr, js, o, one, true)) return 1;
+            alone.push_back(o[0]);
+        }
+        std::printf("%s: prompts of %zu..%zu tokens\n", set.name,
+                    std::min_element(set.prompts.begin(), set.prompts.end(), [](auto& a, auto& b) { return a.size() < b.size(); })->size(),
+                    std::max_element(set.prompts.begin(), set.prompts.end(), [](auto& a, auto& b) { return a.size() < b.size(); })->size());
+        for (int n : ns) {
+            double mean[2] = {}, last[2] = {};
+            for (int on = 0; on < 2; ++on) {
+                set_joint(on ? "" : "0");
+                std::vector<Job> js;
+                for (int i = 0; i < n; ++i) js.push_back({set.prompts[static_cast<size_t>(i)], greedy(8)});
+                std::unique_ptr<engine::ConvCache> cache;
+                if (set.cache) cache = std::make_unique<engine::ConvCache>(*core);
+                engine::BatchConfig bc;
+                bc.slots = 8;
+                bc.snap_stride = 8192;   // the server's default: the leader's point (6) for the siblings
+                std::vector<Outcome> o;
+                double wall = 0;
+                uint64_t joint = 0, chunks = 0;
+                const bool ok = run_batch(*core, cache.get(), js, o, bc, true, &wall, &joint, &chunks);
+                set_joint("");
+                if (!ok) return 1;
+                std::vector<double> ft;
+                std::vector<std::pair<double, double>> rd;   // (read done, first token) per request
+                int eq_tok = 0, eq_fp = 0;
+                for (int i = 0; i < n; ++i) {
+                    const Outcome& c = o[static_cast<size_t>(i)];
+                    const Outcome& a = alone[std::min(static_cast<size_t>(i), alone.size() - 1)];
+                    ft.push_back(c.done.ttft_ms);
+                    rd.push_back({c.read_at, c.done.ttft_ms});
+                    const bool tok_ok = c.tokens == a.tokens, fp_ok = c.have_fp && a.have_fp && c.fp == a.fp;
+                    eq_tok += tok_ok, eq_fp += fp_ok;
+                    ck.expect(tok_ok, "%s, %d at once, joint %s: request %d's tokens differ from alone", set.name, n, on ? "on" : "off", i);
+                    ck.expect(fp_ok, "%s, %d at once, joint %s: request %d's state after the read differs from alone", set.name, n,
+                              on ? "on" : "off", i);
+                    if (!fp_ok) std::printf("      alone  %s\n      batch  %s\n", fp_str(a.fp).c_str(), fp_str(c.fp).c_str());
+                }
+                std::sort(ft.begin(), ft.end());
+                for (double f : ft) mean[on] += f / n;
+                last[on] = ft.back();
+                std::string fs;
+                std::sort(rd.begin(), rd.end());
+                for (auto [r, f] : rd) fs += std::format(" {:.0f}/{:.0f}", r, f);
+                int cached = 0;
+                for (const Outcome& c : o) cached += c.done.cached;
+                std::printf("  %d at once, joint %-3s: read done / first token (ms)%s; mean first token %.0f, last %.0f; %llu joint windows, "
+                            "%llu joint chunks; cached %d; tokens %d/%d, state %d/%d equal alone; wall %.0f ms\n",
+                            n, on ? "on" : "off", fs.c_str(), mean[on], last[on], static_cast<unsigned long long>(joint),
+                            static_cast<unsigned long long>(chunks), cached, eq_tok, n, eq_fp, n, wall);
+                // two siblings: the first reads the shared prefix alone (too long to join), the other follows alone
+                if (on && !(set.cache && n == 2))
+                    ck.expect(joint + chunks > 0, "%s, %d at once: no joint window or chunk", set.name, n);
+                // reads of ~130-500 tokens (lever 21's joint chunks) join in chunks
+                const std::string_view nm(set.name);
+                if (on && (nm == "medium tasks" || nm.find("long questions") != std::string_view::npos) && !(set.cache && n == 2))
+                    ck.expect(chunks > 0, "%s, %d at once: no joint chunk", set.name, n);
+            }
+            std::printf("  %d at once: mean first token %.0f -> %.0f ms (%+.0f %%), last %.0f -> %.0f ms (%+.0f %%)\n", n, mean[0],
+                        mean[1], 100.0 * (mean[1] / mean[0] - 1), last[0], last[1], 100.0 * (last[1] / last[0] - 1));
+        }
     }
     std::printf("%d checks passed, %d failed\nRESULT %s\n", ck.passed, ck.failed, ck.failed ? "FAIL" : "PASS");
     return ck.failed ? 1 : 0;
@@ -995,6 +1299,7 @@ int run_parallel(std::vector<std::string> args) {
     if (!args.empty() && args[0] == "rounds") return run_parallel_rounds(std::vector<std::string>(args.begin() + 1, args.end()));
     if (!args.empty() && args[0] == "order") return run_parallel_order();
     if (!args.empty() && args[0] == "slice") return run_parallel_slice();
+    if (!args.empty() && args[0] == "joint") return run_parallel_joint(std::vector<std::string>(args.begin() + 1, args.end()));
     return run_parallel_identity();
 }
 

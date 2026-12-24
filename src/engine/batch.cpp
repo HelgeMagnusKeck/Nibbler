@@ -19,10 +19,21 @@ using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 constexpr int32_t kImStart = 248045;   // <|im_start|>
+constexpr int32_t kThinkOpen = 248068;     // <think>
+constexpr int32_t kThinkClose = 248069;    // </think>
+constexpr int32_t kToolCallOpen = 248058;  // <tool_call>
+constexpr int32_t kToolCallEnd = 248059;   // </tool_call>
+constexpr int32_t kNewline = 198;          // "\n", after <|im_end|> in the chat format
+// Read ahead: tokens per piece (one chunk in the 256-row bucket, whose parts are 10 layers; README "Read ahead")
+constexpr int kAheadPiece = 256;
 constexpr int kMinDraftRows = 3;       // rows left for drafts below which a round runs no drafter block (batch-tp)
 // snap_stride: the fork point (4) is taken only this far past the restart point (a cut costs a ring commit and a
 // snapshot entry; a shorter rest is cheap to read again)
 constexpr int kForkMin = 1024;
+// Lever 21's joint chunks (README "Joint prompt chunks"): another read's piece joins the reading slot's only up to this
+// many times its length (or 256 rows): a short read waits for the whole chunk, so a long piece would cost it more than
+// the weight pass it shares
+constexpr int kJointSpread = 4;
 // The copy corpus (README "Copy corpus") takes at most this many of a request's new prompt tokens (a long first read
 // would push everything else out of the ring; the reply and the newest tool results are what a later request copies)
 constexpr size_t kCorpusPromptMax = 65536;
@@ -44,6 +55,21 @@ void keyed_ids(const BatchRequest& q, std::vector<int32_t>& out) {
         const bool video = q.prompt[static_cast<size_t>(m.span.cell)] == kVideoPad;
         for (int j = 0; j < span_rows(m.span); ++j) out[static_cast<size_t>(m.span.cell + j)] = media_key(video, m.key, j);
     }
+}
+
+// Read ahead: did the client send its last reply's thinking back? The turn header the prompt ends with (from its last
+// <|im_start|>: "assistant\n<think>") also opens the previous reply; a thinking there that is not empty says yes, and
+// such a client's next turn continues the conversation as written. No earlier reply, or an empty thinking (dropped,
+// or the model wrote none): no.
+bool keeps_thinking(std::span<const int32_t> p) {
+    size_t h = p.size();
+    while (h > 0 && p[h - 1] != kImStart) --h;
+    if (h == 0) return false;
+    const std::span<const int32_t> head = p.subspan(h - 1);
+    for (size_t i = h - 1; i-- > 0;)
+        if (p[i] == kImStart && i + head.size() < h - 1 && std::equal(head.begin(), head.end(), p.begin() + static_cast<ptrdiff_t>(i)))
+            return p[i + head.size()] != kThinkClose;
+    return false;
 }
 
 }  // namespace
@@ -97,6 +123,7 @@ struct Batch::Running {
     bool windows = false;           // the whole read goes through 32-row windows (else the chunk path), see start_read
     bool w4 = false;                // prompt_k8: the read is shorter than prompt_k8_min: NVFP4 chunks, see start_read
     bool preparing = false;         // host tier: the cache's copies for this request are in flight (prepare_read)
+    bool end_armed = false;         // lever 84: its read's end entry waits for its first round (decode_round)
     // images (docs/design/vision.md 2-4): the prompt with media keys in its image cells (what the cache matches; the
     // Core reads the pad ids), and req.media's spans and rows (the MediaPlan of every chunk of the read). Empty: text.
     std::vector<int32_t> match;
@@ -116,12 +143,19 @@ Batch::Batch(Core& core, ConvCache* cache, const BatchConfig& cfg) : core_(core)
     n = std::clamp(n, 1, kMaxWindowSlots);
     slots_.resize(static_cast<size_t>(n));
     if (cache_ && !cache_->enabled()) cache_ = nullptr;
+    // without part graphs (one slot) a request that comes would wait for a whole chunk of the read ahead
+    if (!cache_ || core_.prompt_chunk() == 0 || !core_.prompt_parts()) cfg_.read_ahead = false;
+    cfg_.read_ahead_min = std::max(cfg_.read_ahead_min, kMaxWindow + 1);   // a request's rest this short may be windows
     if (cfg_.copy_corpus_mib > 0) corpus_ = std::make_unique<CopyCorpus>(static_cast<int64_t>(cfg_.copy_corpus_mib) << 20);
     const char* e = std::getenv("NIBBLER_READ_ORDER");
     read_fifo_ = e && std::string_view(e) == "fifo";
+    const char* j = std::getenv("NIBBLER_JOINT_READ");
+    joint_ = !(j && j[0] == '0');
+    const char* rp = std::getenv("NIBBLER_REPEAT");
+    repeat_ = cfg_.repeat >= 0 ? cfg_.repeat != 0 : !(rp && rp[0] == '0');
 }
 
-Batch::~Batch() = default;
+Batch::~Batch() { stop_ahead(); }   // a read ahead between two parts: its slot and conversation go with it
 
 uint64_t Batch::add(BatchRequest r) {
     auto run = std::make_unique<Running>();
@@ -210,6 +244,28 @@ int Batch::next_read() {
     return s;
 }
 
+// Lever 21: the waiting read next_read would rank first among those that look short enough to join a prompt window
+// (text only, at most `cap` tokens left after the cache match it would get now), taken out of read_order_; -1: none.
+// A sibling that waits for the reading slot's prefix ranks by its long rest here and stays waiting (next_read).
+int Batch::next_joinable(int cap) {
+    size_t best = read_order_.size();
+    ReadWait bw{};
+    for (size_t k = 0; k < read_order_.size(); ++k) {
+        const Running* r = slots_[static_cast<size_t>(read_order_[k])].get();
+        if (!r || !r->req.media.empty()) continue;
+        const int P = static_cast<int>(r->req.prompt.size());
+        const int restart = cache_ && r->req.cache ? cache_->restart_estimate(r->req.prompt, P - 1, r->req.salt) : 0;
+        const ReadWait w{std::max(0, P - 1 - restart), read_total_ - r->wait_from, r->id};
+        if (w.left > cap) continue;
+        const ReadWait two[2] = {bw, w};   // fifo: the first in admission order
+        if (best == read_order_.size() || (!read_fifo_ && pick_read(two) == 1)) best = k, bw = w;
+    }
+    if (best == read_order_.size()) return -1;
+    const int s = read_order_[best];
+    read_order_.erase(read_order_.begin() + static_cast<std::ptrdiff_t>(best));
+    return s;
+}
+
 // The request's conversation: a cache match (A17) or a fresh slot, the snapshot points of its read, the Generator.
 bool Batch::start_read(int s, std::string* error) {
     Running& r = *slots_[static_cast<size_t>(s)];
@@ -227,13 +283,14 @@ bool Batch::start_read(int s, std::string* error) {
     r.spans.clear(), r.rows.clear();
     keyed_ids(r.req, r.match);
     for (const MediaInput& m : r.req.media) r.spans.push_back(m.span), r.rows.push_back(m.rows);
-    // host tier: copies back or out first, beside the rounds (prepare_read); none for cache_prompt false (open_read
+    // host tier: copies back or out first (prepare_read), waited for at once (they would share the memory with the
+    // rounds: README "Host tier") or with NIBBLER_HOST_WAIT=0 beside them; none for cache_prompt false (open_read
     // bypasses the cache; make_room may still copy idle conversations out)
     if (cache_ && cache_->host_enabled() && r.req.cache) {
         r.preparing = true;
         r.state = State::reading;
         reading_ = s;
-        return prepare_read(s, false, error);
+        return prepare_read(s, cache_->host_waits(), error);
     }
     return open_read(s, error);
 }
@@ -299,7 +356,7 @@ bool Batch::open_read(int s, std::string* error) {
     }
     // KV pages for the prompt and the first rounds (A17: idle conversations make room)
     const int need = (std::min(P + kMaxWindow, n_ctx) + 255) / 256 - static_cast<int>(core_.slot_pages(s).size());
-    if (need > core_.kv_free_pages() && !(cache_ && cache_->make_room(need))) {
+    if (need > core_.kv_room(need) && !(cache_ && cache_->make_room(need))) {
         complete(s, kDoneError, "the KV pool is full");
         return true;
     }
@@ -384,7 +441,12 @@ bool Batch::open_read(int s, std::string* error) {
 // One piece of the reading slot's prompt: a window of up to 32 rows, or a whole chunk (alone) / one chunk part.
 bool Batch::read_piece(Running& r, bool alone, std::string* error) {
     const int s = reading_;
-    if (r.preparing) return prepare_read(s, alone, error);   // host tier copies first
+    if (r.preparing) {   // host tier copies first
+        if (!prepare_read(s, alone, error)) return false;
+        // the copies are done and the read is open: its first piece now, as after a resume from the GPU pool, not
+        // one decode round later (open_read may have ended the request, or found everything cached)
+        if (reading_ != s || !slots_[static_cast<size_t>(s)] || r.preparing) return true;
+    }
     const std::span<const int32_t> ids = r.req.prompt;
     const int P = static_cast<int>(ids.size());
     const int body = P - 1;
@@ -415,6 +477,14 @@ bool Batch::read_piece(Running& r, bool alone, std::string* error) {
         }
         seg = std::min(seg, cap);
         const int len = seg - pos;
+        // on demand, the piece's pages: open_read made room for the whole read, but other slots' rounds may have
+        // taken pages since; the pool maps more (Core::kv_room), idle conversations make room when it cannot (the
+        // fixed pool goes on as it always did)
+        const int need = (seg + 255) / 256 - static_cast<int>(core_.slot_pages(s).size());
+        if (len > 0 && core_.kv_on_demand() && need > core_.kv_room(need) && !(cache_ && cache_->make_room(need))) {
+            complete(s, kDoneError, "the KV pool is full");
+            return true;
+        }
         if (len > 0 && windows(seg)) {
             const int n = std::min({len, kMaxWindow, r.req.cfg.prompt_window > 0 ? r.req.cfg.prompt_window : kMaxWindow});
             const WindowIn wi{s, ids.subspan(static_cast<size_t>(pos), static_cast<size_t>(n))};
@@ -465,12 +535,236 @@ bool Batch::read_piece(Running& r, bool alone, std::string* error) {
         }
     if (r.req.progress) r.req.progress(pos, P, r.cached);
     if (pos >= body) {
+        // lever 84 (README "Exact repeats"): the state the read ended with becomes an entry of its own, so the same
+        // prompt again resumes here and reads nothing; the copy is finished after the slot's first round (decode_round)
+        if (repeat_ && cache_ && r.conv >= 0 && r.cached < body) {
+            if (!cache_->end_begin(r.conv, &err)) {
+                *error = err;
+                return false;
+            }
+            r.end_armed = true;
+        }
         r.state = State::decoding;
         r.prompt_ms = r.read_ms = ms_since(r.read_start);
         r.decode_start = Clock::now();
         reading_ = -1;
         if (r.req.prompt_read) r.req.prompt_read(s);
     }
+    return true;
+}
+
+// Lever 21 (README "Joint prompt windows"): may slot s's rest share a prompt window? Open, no chunk of it in progress,
+// text only, at most `cap` tokens left, and rows whose window form has the bits its chunks have (no K8 chunk form).
+bool Batch::joinable(int s, int cap) const {
+    const Running* r = slots_[static_cast<size_t>(s)].get();
+    if (!r || r->state != State::reading || r->preparing || !r->req.media.empty() || core_.prompt_slot() == s) return false;
+    const int left = static_cast<int>(r->req.prompt.size()) - 1 - core_.position(s);
+    return left > 0 && left <= cap && (r->windows || !core_.prompt_k8() || r->w4);
+}
+
+// The rows of slot s's piece in a joint window with `room` rows left: up to its next snapshot point (taken after the
+// window, as read_piece does) or the end of its read.
+int Batch::join_rows(int s, int room) const {
+    const Running& r = *slots_[static_cast<size_t>(s)];
+    const int pos = core_.position(s), body = static_cast<int>(r.req.prompt.size()) - 1;
+    const auto next = std::upper_bound(r.points.begin(), r.points.end(), pos);
+    int n = std::min(next != r.points.end() ? *next : body, body) - pos;
+    if (r.req.cfg.prompt_window > 0) n = std::min(n, r.req.cfg.prompt_window);
+    return std::clamp(n, 0, room);
+}
+
+// After slot s's piece of a joint window or chunk: the snapshot at its point, progress, and its decode once the prompt
+// is read (read_piece's end). After a chunk (no rows kept back) also lever 84's end entry, as read_piece takes it.
+bool Batch::piece_read(int s, bool chunk, std::string* error) {
+    Running& r = *slots_[static_cast<size_t>(s)];
+    const int P = static_cast<int>(r.req.prompt.size()), pos = core_.position(s);
+    std::string err;
+    r.read_ms = ms_since(r.read_start);
+    if (std::find(r.points.begin(), r.points.end(), pos) != r.points.end())
+        if (!cache_->snapshot(r.conv, &err)) {
+            *error = err;
+            return false;
+        }
+    if (r.req.progress) r.req.progress(pos, P, r.cached);
+    if (pos >= P - 1) {
+        if (chunk && repeat_ && cache_ && r.conv >= 0 && r.cached < P - 1) {
+            if (!cache_->end_begin(r.conv, &err)) {
+                *error = err;
+                return false;
+            }
+            r.end_armed = true;
+        }
+        r.state = State::decoding;
+        r.prompt_ms = r.read_ms;
+        r.decode_start = Clock::now();
+        if (reading_ == s) reading_ = -1;
+        std::erase(joined_, s);
+        if (r.req.prompt_read) r.req.prompt_read(s);
+    }
+    return true;
+}
+
+// Lever 21: the reading slot's next piece with those of other reads, in a joint prompt chunk when the core has them
+// (README "Joint prompt chunks": a chunk costs what one read's chunk of the same rows costs, less than a window of
+// several slots), else in a prompt window. *done: one of them ran; false: nobody could join, the caller reads as before.
+bool Batch::joint_read(bool* done, std::string* error) {
+    *done = false;
+    if (core_.joint_rows() > 0) {
+        if (!joint_chunk(done, error)) return false;
+        if (*done) return true;
+    }
+    return joint_window(done, error);
+}
+
+// Lever 21 (README "Joint prompt windows"): the reading slot's next piece and those of other short reads in one prompt
+// window - reads joined before, then waiting ones that look short, opened here in next_read's order - so they pay one
+// weight pass instead of one each and none waits for the others' reads and the decode rounds between them. Every row
+// has the bits it gets read alone (a prompt window's rows are those of the NVFP4 chunks and of narrower windows, A1).
+bool Batch::joint_window(bool* done, std::string* error) {
+    const int cap = core_.multi_rows();   // 32, or `wide` with many-row windows of several slots
+    const int s0 = reading_;
+    if (!joinable(s0, cap)) return true;
+    int part[kMaxWindowSlots][2];         // slot, rows
+    int n = 0, used = 0;
+    // the reading slot as much as fits, the others only whole pieces (each then ends its read or reaches its point;
+    // a cut rest would cost a window of its own later)
+    auto add = [&](int s, bool whole) {
+        const int k = join_rows(s, cap);
+        if (k > 0 && n < kMaxWindowSlots && (!whole || k <= cap - used))
+            part[n][0] = s, part[n][1] = std::min(k, cap - used), used += part[n][1], ++n;
+    };
+    add(s0, false);
+    for (size_t k = 0; k < joined_.size() && used < cap; ++k)
+        if (joinable(joined_[k], cap)) add(joined_[k], true);
+    while (used < cap && n < kMaxWindowSlots) {
+        const int c = next_joinable(cap - used);
+        if (c < 0) break;
+        // opened as step() opens a read: start_read makes it reading_ while its read is open
+        reading_ = -1;
+        const bool ok = start_read(c, error);
+        const int opened = reading_;
+        reading_ = s0;
+        if (!ok) return false;
+        if (opened != c) continue;   // ended, or all of it came from the host tier's copies (it decodes)
+        Running& q = *slots_[static_cast<size_t>(c)];
+        if (!q.preparing && core_.position(c) >= static_cast<int>(q.req.prompt.size()) - 1) {   // all cached
+            q.state = State::decoding;
+            q.prompt_ms = q.read_ms = ms_since(q.read_start);
+            q.decode_start = Clock::now();
+            if (q.req.prompt_read) q.req.prompt_read(c);
+            continue;
+        }
+        joined_.push_back(c);   // a read longer than it looked waits there for its turn as reading_
+        if (joinable(c, cap)) add(c, true);
+    }
+    if (n < 2) return true;
+    WindowIn in[kMaxWindowSlots];
+    WindowOut out[kMaxWindowSlots];
+    for (int i = 0; i < n; ++i) {
+        const int s = part[i][0];
+        in[i] = WindowIn{s, std::span<const int32_t>(slots_[static_cast<size_t>(s)]->req.prompt)
+                                .subspan(static_cast<size_t>(core_.position(s)), static_cast<size_t>(part[i][1]))};
+    }
+    std::string err;
+    if (!core_.window(std::span(in, static_cast<size_t>(n)), Mode::prompt, std::span(out, static_cast<size_t>(n)), &err)) {
+        *error = err;
+        return false;
+    }
+    ++joint_windows_, joint_rows_ += used;
+    for (int i = 0; i < n; ++i)
+        if (!piece_read(part[i][0], false, error)) return false;
+    *done = true;
+    return true;
+}
+
+// Lever 21 (README "Joint prompt chunks"): may slot s's next piece go into a joint prompt chunk? Open, text only, no
+// prompt read in progress (a joint chunk runs whole, between the chunks of none), a read that may take chunks, and
+// rows whose NVFP4 chunk form has the bits its read gets alone (windows, NVFP4 chunks: no K8 chunk form).
+bool Batch::chunk_joinable(int s) const {
+    const Running* r = slots_[static_cast<size_t>(s)].get();
+    if (!r || r->state != State::reading || r->preparing || !r->req.media.empty() || core_.prompt_slot() >= 0) return false;
+    if (!r->req.cfg.prompt_chunks) return false;   // the request asked for windows only
+    const int left = static_cast<int>(r->req.prompt.size()) - 1 - core_.position(s);
+    return left > 0 && (r->windows || !core_.prompt_k8() || r->w4);
+}
+
+// Lever 21 (README "Joint prompt chunks"): the reading slot's next piece and the whole next pieces of other reads (joined
+// before, then waiting ones opened here in next_read's order) in one prompt chunk of up to Core::joint_rows() rows, the
+// NVFP4 form: one weight pass for all of them, each row with the bits its read gets alone. While other slots decode
+// the chunk holds at most whole_prompt_max rows (it runs whole, their rounds wait for it, as for a segment that
+// short). A piece joins only if it is at most kJointSpread times the reading slot's (or 256 rows): the shorter
+// reads, read first, would otherwise wait for a long one.
+bool Batch::joint_chunk(bool* done, std::string* error) {
+    *done = false;
+    const int s0 = reading_;
+    if (!chunk_joinable(s0)) return true;
+    int decoders = 0;
+    for (const auto& r : slots_) decoders += r && r->state == State::decoding;
+    const int cap = decoders > 0 ? std::min(core_.joint_rows(), cfg_.whole_prompt_max) : core_.joint_rows();
+    const int nmax = std::min(core_.joint_slots(), kMaxWindowSlots);
+    if (cap < 2 || nmax < 2) return true;
+    // a slot's piece: up to its next snapshot point (taken after the chunk, as read_piece does) or the end of its read
+    auto piece = [&](int s) {
+        const Running& r = *slots_[static_cast<size_t>(s)];
+        const int pos = core_.position(s), body = static_cast<int>(r.req.prompt.size()) - 1;
+        const auto next = std::upper_bound(r.points.begin(), r.points.end(), pos);
+        return std::min({next != r.points.end() ? *next : body, body, pos + kDraftReach}) - pos;
+    };
+    int part[kMaxWindowSlots][2];   // slot, rows
+    int n = 0, used = 0, keys = 0, limit = 0;
+    // a member's KV pages (on demand: other slots' rounds may have taken pages since open_read made room) and its
+    // attention keys within the core's scratch; false: it stays out
+    auto add = [&](int s) {
+        const int k = piece(s);
+        if (k <= 0 || n >= nmax || k > cap - used || (n > 0 && k > limit)) return false;
+        const int end = core_.position(s) + k, kk = core_.joint_keys(end);
+        if (keys + kk > core_.joint_key_cap()) return false;
+        const int need = (end + 255) / 256 - static_cast<int>(core_.slot_pages(s).size());
+        if (core_.kv_on_demand() && need > core_.kv_room(need) && !(cache_ && cache_->make_room(need))) return false;
+        part[n][0] = s, part[n][1] = k, used += k, keys += kk, ++n;
+        if (n == 1) limit = std::max(kJointSpread * k, 256);
+        return true;
+    };
+    if (!add(s0)) return true;
+    for (size_t k = 0; k < joined_.size() && used < cap; ++k)
+        if (chunk_joinable(joined_[k])) add(joined_[k]);
+    while (used < cap && n < nmax) {
+        const int c = next_joinable(std::min(cap - used, limit));
+        if (c < 0) break;
+        // opened as step() opens a read: start_read makes it reading_ while its read is open
+        reading_ = -1;
+        const bool ok = start_read(c, error);
+        const int opened = reading_;
+        reading_ = s0;
+        if (!ok) return false;
+        if (opened != c) continue;   // ended, or all of it came from the host tier's copies (it decodes)
+        Running& q = *slots_[static_cast<size_t>(c)];
+        if (!q.preparing && core_.position(c) >= static_cast<int>(q.req.prompt.size()) - 1) {   // all cached
+            q.state = State::decoding;
+            q.prompt_ms = q.read_ms = ms_since(q.read_start);
+            q.decode_start = Clock::now();
+            if (q.req.prompt_read) q.req.prompt_read(c);
+            continue;
+        }
+        joined_.push_back(c);   // a read longer than it looked waits there for its turn as reading_
+        if (chunk_joinable(c)) add(c);
+    }
+    if (n < 2) return true;
+    JointSeq seq[kMaxWindowSlots];
+    for (int i = 0; i < n; ++i) {
+        const int s = part[i][0];
+        seq[i] = JointSeq{s, std::span<const int32_t>(slots_[static_cast<size_t>(s)]->req.prompt)
+                                 .subspan(static_cast<size_t>(core_.position(s)), static_cast<size_t>(part[i][1]))};
+    }
+    std::string err;
+    if (!core_.prompt_joint(std::span(seq, static_cast<size_t>(n)), &err)) {
+        *error = err;
+        return false;
+    }
+    ++joint_chunks_, joint_chunk_rows_ += used;
+    for (int i = 0; i < n; ++i)
+        if (!piece_read(part[i][0], true, error)) return false;
+    *done = true;
     return true;
 }
 
@@ -487,8 +781,9 @@ bool Batch::prompt_slice(bool alone, std::string* error) {
     const auto t0 = Clock::now();
     const double limit = alone ? 0 : slice_ms();
     do {
-        Running& r = *slots_[static_cast<size_t>(reading_)];
-        if (!read_piece(r, alone, error)) return false;
+        bool joint = false;
+        if (joint_ && !joint_read(&joint, error)) return false;
+        if (!joint && !read_piece(*slots_[static_cast<size_t>(reading_)], alone, error)) return false;
     } while (!alone && reading_ >= 0 && slots_[static_cast<size_t>(reading_)] && ms_since(t0) < limit);
     return true;
 }
@@ -617,7 +912,7 @@ bool Batch::decode_round(std::string* error) {
         const int upto = core_.position(s) + 1 + drafts[static_cast<size_t>(i)] + prop[static_cast<size_t>(i)].forced;
         need += std::max(0, (upto + 255) / 256 - static_cast<int>(core_.slot_pages(s).size()));
     }
-    if (need > core_.kv_free_pages() && !(cache_ && cache_->make_room(need))) {
+    if (need > core_.kv_room(need) && !(cache_ && cache_->make_room(need))) {
         // the pool is full of running conversations: the newest one ends (context full)
         complete(ds.back(), kFinishLength, "");
         return true;
@@ -649,6 +944,16 @@ bool Batch::decode_round(std::string* error) {
         return false;
     }
     const double ms = ms_since(t0);
+    // lever 84: a slot whose first round this was finishes its end entry before anything else touches its state
+    for (const int i : order) {
+        Running& r = *slots_[static_cast<size_t>(ds[static_cast<size_t>(i)])];
+        if (!r.end_armed) continue;
+        r.end_armed = false;
+        if (!cache_->end_finish(r.conv, &err)) {
+            *error = err;
+            return false;
+        }
+    }
     ++rounds_;
     last_round_ms_ = ms, last_round_rows_ = rows;
     if (n > 1) cost_.observe(rows, any_drafter, ms);
@@ -721,7 +1026,8 @@ void Batch::complete(int s, int finish, const std::string& error) {
         corpus_->add(seq.subspan(from));
     }
     if (r.state == State::decoding) d.decode_ms = ms_since(r.decode_start);
-    if (reading_ == s && r.counted > 0)   // a read cut short: its unread rest was never read for anyone (next_read)
+    const bool open = reading_ == s || std::find(joined_.begin(), joined_.end(), s) != joined_.end();
+    if (open && r.counted > 0)   // a read cut short: its unread rest was never read for anyone (next_read)
         read_total_ -= std::min<int64_t>(r.counted, std::max(0, d.prompt_tokens - 1 - core_.position(s)));
     const bool mid = core_.prompt_slot() == s && core_.prompt_mid_chunk();
     if (core_.prompt_slot() == s) core_.prompt_abort();
@@ -740,10 +1046,12 @@ void Batch::complete(int s, int finish, const std::string& error) {
             if (!cache_->close(r.conv, seq, !mid, &err)) std::fprintf(stderr, "engine: cache: %s\n", err.c_str());
         }
     }
+    queue_ahead(r, finish);
     std::string err;
     if (r.state != State::waiting) core_.reset(s, &err);
     if (reading_ == s) reading_ = -1;
     std::erase(read_order_, s);
+    std::erase(joined_, s);
     if (r.req.done) r.req.done(d);
 }
 
@@ -752,7 +1060,143 @@ void Batch::fail_all(const std::string& error) {
         if (slots_[s]) complete(static_cast<int>(s), kDoneError, error);
 }
 
+// Read ahead (docs/LEVERS.md 54, README "Read ahead"): a reply without a call that ended by itself after a thinking,
+// as a client that drops the thinking sends it back: the chat format's rule for an earlier reply, "<think></think>" +
+// the answer + "<|im_end|>\n" (the format strips the answer's outer white space, so the ids after the model's </think>
+// are the format's own, as the cache's divergence check found for clients that send replies back whole, docs/LEVERS.md
+// 47). Its read waits until the batch idles.
+void Batch::queue_ahead(const Running& r, int finish) {
+    if (!cfg_.read_ahead) return;
+    const std::span<const int32_t> p = r.req.prompt;
+    // a job of the conversation this request went on with (or a retry of that turn) is moot: one per conversation
+    std::erase_if(ahead_, [&](const Ahead& o) { return o.salt == r.req.salt && common_prefix(o.ids, p) >= o.prompt - 8; });
+    if (r.conv < 0 || !r.req.cache || !r.req.media.empty() || finish != kFinishStop || !r.gen) return;
+    const std::span<const int32_t> seq = r.gen->sequence();
+    const size_t P = p.size();
+    if (P < 8 || p[P - 1] != kThinkOpen || seq.size() < P + 2) return;
+    // the reply's own end (a one-call stop's </tool_call> ends a call: not read ahead, below); another stop id is not
+    // the format's end
+    const int32_t last = seq.back();
+    if (last != kEndOfTurn && last != kEndOfText) return;
+    size_t k = P;
+    while (k < seq.size() && seq[k] != kThinkClose) ++k;
+    if (k == P || k + 1 >= seq.size()) return;   // no thinking (both forms are one) or it never closed
+    // A reply with a call: the tool's result comes back within the tool's run time, mostly before a read ahead of the
+    // call could end (a request stops it, and waits for its part). Only a turn's end without a call is read ahead,
+    // where a person reads and types next.
+    if (std::find_if(seq.begin() + static_cast<ptrdiff_t>(k), seq.end(),
+                     [](int32_t t) { return t == kToolCallOpen || t == kToolCallEnd; }) != seq.end())
+        return;
+    if (keeps_thinking(p)) return;                // that client's next turn continues the reply as written
+    const size_t end = seq.size() - 1;
+    if (static_cast<int>(end - k) + 2 < cfg_.read_ahead_min) return;
+    Ahead a;
+    a.ids.reserve(P + (end - k) + 2);
+    a.ids.assign(p.begin(), p.end());
+    a.ids.insert(a.ids.end(), seq.begin() + static_cast<ptrdiff_t>(k), seq.begin() + static_cast<ptrdiff_t>(end));
+    a.ids.push_back(kEndOfTurn);
+    a.ids.push_back(kNewline);
+    a.salt = r.req.salt;
+    a.prompt = static_cast<int>(P);
+    ahead_.push_back(std::move(a));
+    while (ahead_.size() > slots_.size()) ahead_.pop_front();
+}
+
+void Batch::stop_ahead() {
+    if (ahead_slot_ < 0) return;
+    if (core_.prompt_slot() == ahead_slot_) core_.prompt_abort();
+    cache_->drop(ahead_conv_);
+    cache_->ahead_cancelled();
+    std::string err;
+    if (!core_.reset(ahead_slot_, &err)) std::fprintf(stderr, "engine: read ahead: %s\n", err.c_str());
+    ahead_slot_ = ahead_conv_ = -1;   // the job stays: it starts over when the batch idles, unless a newer reply replaces it
+}
+
+bool Batch::ahead_step(std::string* error) {
+    if (ahead_.empty() || busy()) return true;
+    std::string err;
+    const Ahead& a = ahead_.front();
+    const std::span<const int32_t> ids = a.ids;
+    const int len = static_cast<int>(ids.size());
+    if (ahead_slot_ < 0) {
+        // first the read aheads this reply goes past (older turns of its conversation): never wanted again, and never
+        // the source of this one
+        cache_->drop_stale_ahead(ids, a.salt, static_cast<int>(slots_.size()) - 1);
+        const ConvCache::Match m = cache_->find_ahead(ids, len - 1, a.salt);
+        const int n = len - (m.conv >= 0 ? m.pos : 0);
+        // The reply's conversation, resumed at its last turn header (a few tokens before its prompt's end): an earlier
+        // point means it was evicted or thinned, and the read would be long and likely for nothing. Only free pages
+        // and a free snapshot entry: a read ahead never makes a request's conversation go. With prompt_k8 a read of
+        // prompt_k8_min tokens or more would run on K8 (a request's rule, start_read) in chunks whose parts are too
+        // long to wait for: such a reply is left as it is.
+        const int pages = (len + 255) / 256 - (m.conv >= 0 ? m.pos / 256 : 0);
+        if (m.conv < 0 || m.pos < a.prompt - 8 || n < cfg_.read_ahead_min || (core_.prompt_k8() && n >= core_.prompt_k8_min()) ||
+            pages > core_.kv_free_pages() || !cache_->entry_free()) {
+            ahead_.pop_front();
+            return true;
+        }
+        const int slot = 0;   // the batch idles: every slot is free
+        const int c = cache_->open_ahead(slot, ids, m, &err, a.salt);
+        if (c < 0) {
+            ahead_.pop_front();
+            if (err.empty()) return true;
+            *error = "read ahead: " + err;
+            ahead_.clear();
+            return false;
+        }
+        ahead_slot_ = slot, ahead_conv_ = c, ahead_pos_ = m.pos;
+        ahead_start_ = Clock::now();
+        return true;   // the caller looks for requests before the first part runs
+    }
+    // In pieces of kAheadPiece tokens: the parts of a small chunk are short (a request that comes waits for the one in
+    // flight), and the 4-bit chunks give the same bits however a read is cut (F4). On the windows' bits, as a request's
+    // rest under prompt_k8_min.
+    if (core_.prompt_slot() != ahead_slot_) {
+        const int b = std::min(len, ahead_pos_ + kAheadPiece);
+        if (!core_.prompt_start(ahead_slot_, ids.subspan(static_cast<size_t>(ahead_pos_), static_cast<size_t>(b - ahead_pos_)),
+                                &err, core_.prompt_k8() ? 1 : 0)) {
+            std::fprintf(stderr, "engine: read ahead: %s\n", err.c_str());
+            cache_->drop(ahead_conv_);
+            const int slot = ahead_slot_;
+            ahead_slot_ = ahead_conv_ = -1;
+            ahead_.pop_front();
+            if (!core_.reset(slot, &err)) {
+                *error = "read ahead: " + err;
+                ahead_.clear();
+                return false;
+            }
+            return true;
+        }
+        ahead_pos_ = b;
+    }
+    int read = 0;
+    bool fin = false;
+    const auto t0 = Clock::now();
+    if (!core_.prompt_run(1, &read, &fin, &err)) {   // the GPU is in trouble: no more reads ahead
+        *error = "read ahead: " + err;
+        cache_->drop(ahead_conv_);
+        ahead_slot_ = ahead_conv_ = -1;
+        ahead_.clear();
+        return false;
+    }
+    ahead_part_max_ms_ = std::max(ahead_part_max_ms_, ms_since(t0));
+    if (!fin || ahead_pos_ < len) return true;
+    // the slot holds the whole form: the conversation keeps it with a snapshot at its end (its next turn resumes there)
+    if (!cache_->close(ahead_conv_, ids, true, &err)) std::fprintf(stderr, "engine: read ahead: %s\n", err.c_str());
+    ahead_ms_ += ms_since(ahead_start_);
+    const int slot = ahead_slot_;
+    ahead_slot_ = ahead_conv_ = -1;
+    ahead_.pop_front();
+    if (!core_.reset(slot, &err)) {
+        *error = "read ahead: " + err;
+        ahead_.clear();
+        return false;
+    }
+    return true;
+}
+
 bool Batch::step(std::string* error) {
+    stop_ahead();   // a request came: it goes first, on a slot of its own
     // cancellation per request (A12: between rounds; a round in flight completes, its tokens are dropped)
     for (auto it = queue_.begin(); it != queue_.end();) {
         if ((*it)->req.cancelled && (*it)->req.cancelled()) {
@@ -770,7 +1214,12 @@ bool Batch::step(std::string* error) {
         if (slots_[s] && slots_[s]->req.cancelled && slots_[s]->req.cancelled()) complete(static_cast<int>(s), kDoneCancelled, "");
     admit();
     std::string err;
-    while (reading_ < 0 && !read_order_.empty()) {
+    while (reading_ < 0 && (!joined_.empty() || !read_order_.empty())) {
+        if (!joined_.empty()) {   // lever 21: a read opened beside the last one goes on (it is open already)
+            reading_ = joined_.front();
+            joined_.erase(joined_.begin());
+            continue;
+        }
         const int s = next_read();
         if (!slots_[static_cast<size_t>(s)]) continue;
         if (!start_read(s, &err)) {

@@ -13,8 +13,11 @@
 // the cross-request copy corpus (no model): keys, pieces, ties, the ring, a retry; engine: the same tokens with edit copy
 // off and on, and a request's retry from the corpus (the engine is opened with 16 MiB of corpus; salted requests stay
 // out of it).
-// usage: engine_predict_tests [lookup] [unnumbered] [editcopy] [corpus] [engine] [wide] (none: all but wide; wide: the
-// engine part with 128-row rounds)
+// Levers 85 and 86 (README "Diff and JSON views"): views - the views' text (text::diff_views, json_views), and the
+// lookup's rounds on the host for a diff and a JSON answer with and without them (the tokenizer from the model folder);
+// engine: a unified diff and a JSON answer with their views as copies give the same tokens, greedy and sampled.
+// usage: engine_predict_tests [lookup] [unnumbered] [views] [editcopy] [corpus] [engine] [wide] (none: all but wide;
+// wide: the engine part with 128-row rounds)
 #include <array>
 #include <chrono>
 #include <condition_variable>
@@ -32,6 +35,7 @@
 #include "src/engine/lookup.h"
 #include "src/model/devdirs.h"
 #include "src/server/engine_api.h"
+#include "src/text/copy_views.h"
 #include "src/text/line_numbers.h"
 #include "src/text/tokenizer.h"
 
@@ -133,10 +137,10 @@ struct Sim {
     EditCopy::View rep0;
 };
 Sim simulate(const V& prompt, const V& target, bool edit, const CopyCorpus* corpus = nullptr, int window = 32,
-             const V& copies = {}, int offer = 1 << 30, int drafter_every = 0) {
+             const V& copies = {}, int offer = 1 << 30, int drafter_every = 0, const V& views = {}) {
     PromptLookup look;
     look.push(prompt);
-    if (!copies.empty()) look.set_side(V{}, copies);
+    if (!copies.empty() || !views.empty()) look.set_side(V{}, copies, views);
     EditCopy ec;
     ec.clear();
     Sim s;
@@ -592,6 +596,195 @@ void test_unnumbered() {
     }
 }
 
+// Levers 85 and 86 (README "Diff and JSON views"): the views' text, then the lookup's rounds on the host for a diff
+// and a JSON answer written from the views as the server makes them (the tokenizer from the model folder, no GPU).
+std::string unified_diff(const std::string& a, const std::string& b, const char* path);
+std::string json_escaped(std::string_view s);
+
+void test_views() {
+    std::printf("views: the diff and JSON views' text (levers 85, 86)\n");
+    using fp4::text::diff_views;
+    using fp4::text::json_views;
+    using fp4::text::shows_diffs;
+    expect(shows_diffs("Use the apply_patch tool") && shows_diffs("x\n@@ -1,3 +1,4 @@\n") && shows_diffs("Reply with a unified diff") &&
+               shows_diffs("*** Begin Patch\n") && shows_diffs("Diffs: none") && shows_diffs("two patches"),
+           "shows_diffs: apply_patch, a hunk header, the words, a patch's start, plurals");
+    expect(!shows_diffs("This is src/a.cpp:\nint x = a - b;\n--- \nRename x.") && !shows_diffs("dispatch the different, patchy, diffuse") &&
+               !shows_diffs(""),
+           "shows_diffs: a file and a request without a diff format, the words inside longer words");
+    {
+        const std::vector<std::string> v = diff_views("<|im_start|>system\nhi<|im_end|>\n<|im_start|>user\nint a;\n    b();\n\n}\n"
+                                                      "<|im_end|>\n<|im_start|>assistant\n");
+        // the system block and the user's in three forms each; the assistant's opening has one line end: none
+        expect(v.size() == 6 && v[0] == "+system\n+hi<|im_end|>\n" && v[3] == "+user\n+int a;\n+    b();\n+\n+}\n+<|im_end|>\n" &&
+                   v[4] == "-user\n-int a;\n-    b();\n-\n-}\n-<|im_end|>\n" && v[5] == " user\n int a;\n     b();\n \n }\n <|im_end|>\n",
+               std::format("diff_views: per message block '+', '-' then ' ' ({} views)", v.size()));
+        const std::vector<std::string> n = diff_views("<|im_start|>user\nread:\n     1\tint a;\n     2\t    b();\n     3\t}\nok");
+        expect(n.size() == 3 && n[2] == " user\n read:\n int a;\n     b();\n }\n ok",
+               std::format("diff_views: a line-numbered run without its numbers, a last line without a line end ({} views)", n.size()));
+    }
+    {
+        const std::vector<std::string> j = json_views("<|im_start|>user\na\"b\\c\nd\te\x01/\xC3\xA9<|im_end|>\n");
+        expect(j.size() == 1 && j[0] == "user\\na\\\"b\\\\c\\nd\\te\\u0001/\xC3\xA9<|im_end|>\\n",
+               std::format("json_views: \\\" \\\\ \\n \\t \\u0001, '/' and UTF-8 as they are ({} views)", j.size()));
+        const std::vector<std::string> n = json_views("<|im_start|>user\n     1\tx\n     2\ty\n");
+        expect(n.size() == 1 && n[0] == "user\\nx\\ny\\n", "json_views: a line-numbered run without its numbers");
+    }
+    {
+        using fp4::text::without_line_numbers;
+        expect(without_line_numbers("x\n     1\ta\n     2\tb\ny\n5: lone\n1: p\n2: q") == "x\na\nb\ny\n5: lone\np\nq",
+               "without_line_numbers: runs stripped in place, a lone numbered line kept");
+    }
+
+    std::printf("views: the lookup's rounds on the host (geometry.h, edit copy on, 32-row rounds)\n");
+    fp4::text::Tokenizer tok;
+    std::string err;
+    if (!expect(tok.load(fp4::model::dev_model_dir(), &err), "the tokenizer loads: " + err)) return;
+    const std::string file = source_file(false), want = source_file(true);
+    const char* ask = "\nRename the function `scale` to `scale_by` everywhere.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    const std::string shown = "<|im_start|>user\nThis is include/geometry.h as the read tool shows it:\n" + file + ask;
+    const std::string shown_n = "<|im_start|>user\nThis is include/geometry.h as the read tool shows it:\n" + numbered(file) + ask;
+    auto ids = [&](const std::string& s) {
+        V v;
+        tok.encode_with_special(s, v);
+        return v;
+    };
+    auto views = [&](const std::vector<std::string>& texts) {
+        V v;
+        for (const std::string& t : texts) {
+            if (!v.empty()) v.push_back(PromptLookup::kPieceEnd);
+            tok.encode(t, v);
+        }
+        return v;
+    };
+    const std::string diff = unified_diff(file, want, "include/geometry.h");
+    V target;
+    tok.encode("```diff\n" + diff + "```", target);
+    for (int numbered_view = 0; numbered_view < 2; ++numbered_view) {
+        const std::string& p = numbered_view ? shown_n : shown;
+        const V lever10 = numbered_view ? views(fp4::text::strip_line_numbers(p)) : V{};
+        const V dv = views(diff_views(p));
+        const Sim a = simulate(ids(p), target, true, nullptr, 32, lever10),
+                  b = simulate(ids(p), target, true, nullptr, 32, lever10, 1 << 30, 0, dv);
+        std::printf("  unified diff (%zu tokens) from the file %s: %d rounds, %d kept without the views; %d rounds, %d kept with "
+                    "(%zu view tokens)\n", target.size(), numbered_view ? "with line numbers" : "as is", a.rounds, a.kept,
+                    b.rounds, b.kept, dv.size());
+        expect(b.rounds * 10 < a.rounds * 9, std::format("unified diff, file {}: 10 % fewer rounds with the diff views ({} -> {})",
+                                                     numbered_view ? "cat -n" : "as is", a.rounds, b.rounds));
+    }
+    {   // a JSON answer: the whole renamed file as a JSON string
+        V json;
+        tok.encode("{\"path\": \"include/geometry.h\", \"content\": \"" + json_escaped(want) + "\"}", json);
+        const Sim a = simulate(ids(shown), json, true),
+                  b = simulate(ids(shown), json, true, nullptr, 32, {}, 1 << 30, 0, views(json_views(shown)));
+        std::printf("  JSON answer (%zu tokens): %d rounds, %d kept without the view; %d rounds, %d kept with\n", json.size(), a.rounds,
+                    a.kept, b.rounds, b.kept);
+        expect(b.rounds * 3 < a.rounds * 2, std::format("JSON answer: a third fewer rounds with the JSON view ({} -> {})", a.rounds, b.rounds));
+    }
+    {   // a reply in the prompt's own form (the whole file back) from a prompt that names a diff: the views are made but
+        // lose every tie to the prompt, so the rounds are the same as without them (32 and 128 rows)
+        V plain;
+        tok.encode("```cpp\n" + want + "```", plain);
+        const V dv = views(diff_views(shown));
+        for (int w : {32, 128}) {
+            const Sim a = simulate(ids(shown), plain, true, nullptr, w), b = simulate(ids(shown), plain, true, nullptr, w, {}, 1 << 30, 0, dv);
+            expect(a.rounds == b.rounds && a.kept == b.kept,
+                   std::format("the file back as is ({} tokens, {}-row rounds): {} rounds without the diff views, {} with", plain.size(), w,
+                               a.rounds, b.rounds));
+        }
+    }
+    {   // the rule itself: a tie goes to the prompt, a longer view match wins, a view match is a copy
+        PromptLookup l;
+        l.push(V{5, 1, 2, 7});
+        l.set_side(V{}, V{}, V{1, 2, 8});
+        l.push(V{1, 2});
+        const PromptLookup::Match m = l.find();
+        expect(!m.side && m.length == 2 && l.proposal(m)[0] == 7,
+               std::format("a tie between a view and the prompt goes to the prompt: side {} proposes {}", m.side, show(l.proposal(m))));
+        PromptLookup l2;
+        l2.push(V{5, 1, 2, 7});
+        l2.set_side(V{}, V{1, 2, 9}, V{3, 1, 2, 8});
+        l2.push(V{3, 1, 2});
+        const PromptLookup::Match m2 = l2.find();
+        expect(m2.side && m2.copy && m2.length == 3 && l2.proposal(m2)[0] == 8,
+               std::format("a longer view match wins over the prompt and the copies: length {} copy {} proposes {}", m2.length, m2.copy,
+                           show(l2.proposal(m2))));
+        PromptLookup l3;
+        l3.push(V{5});
+        l3.set_side(V{}, V{1, 2, 9}, V{1, 2, 8});
+        l3.push(V{1, 2});
+        const PromptLookup::Match m3 = l3.find();
+        expect(m3.side && m3.copy && l3.proposal(m3)[0] == 9,
+               std::format("a tie between a view and the copies goes to the copies: proposes {}", show(l3.proposal(m3))));
+    }
+    {   // host time of the views on a large prompt: 400 copies of the file in 100 messages (~0.5 MB)
+        std::string big;
+        for (int m = 0; m < 100; ++m) big += "<|im_start|>user\n" + file + file + file + file + "<|im_end|>\n";
+        const auto t0 = std::chrono::steady_clock::now();
+        const V dv = views(diff_views(big));
+        const auto t1 = std::chrono::steady_clock::now();
+        const V pv = ids(big);
+        PromptLookup l;
+        l.push(pv);
+        const auto t2 = std::chrono::steady_clock::now();
+        l.set_side(V{}, V{}, dv);
+        const auto t3 = std::chrono::steady_clock::now();
+        auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        std::printf("  host time, a %zu-token prompt (%zu bytes): diff views %zu tokens, made and tokenized in %.1f ms, the lookup's "
+                    "set_side %.1f ms\n", pv.size(), big.size(), dv.size(), ms(t0, t1), ms(t2, t3));
+        expect(dv.size() > 2 * pv.size(), std::format("the diff views are about three times the prompt ({} / {} tokens)", dv.size(), pv.size()));
+    }
+}
+
+// A unified diff of two texts with the same number of lines that differ only line by line (a rename), 3 lines of
+// context, hunks merged when their context meets; as git writes it.
+std::string unified_diff(const std::string& a, const std::string& b, const char* path) {
+    auto lines = [](const std::string& s) {
+        std::vector<std::string> v;
+        for (size_t at = 0; at < s.size();) {
+            size_t nl = s.find('\n', at);
+            if (nl == std::string::npos) nl = s.size() - 1;
+            v.push_back(s.substr(at, nl + 1 - at));
+            at = nl + 1;
+        }
+        return v;
+    };
+    const std::vector<std::string> x = lines(a), y = lines(b);
+    std::string out = std::format("--- a/{}\n+++ b/{}\n", path, path);
+    const int n = static_cast<int>(x.size());
+    for (int i = 0; i < n;) {
+        if (x[i] == y[i]) {
+            ++i;
+            continue;
+        }
+        const int from = std::max(0, i - 3);
+        int last = i;   // the hunk's last changed line
+        for (int k = i + 1; k < n && k <= last + 6; ++k)
+            if (x[k] != y[k]) last = k;
+        const int to = std::min(n, last + 4);
+        out += std::format("@@ -{},{} +{},{} @@\n", from + 1, to - from, from + 1, to - from);
+        for (int k = from; k < to; ++k) {
+            if (x[k] == y[k]) out += " " + x[k];
+            else out += "-" + x[k];
+            if (x[k] != y[k]) out += "+" + y[k];
+        }
+        i = to;
+    }
+    return out;
+}
+
+std::string json_escaped(std::string_view s) {
+    std::string o;
+    for (char c : s) {
+        if (c == '"') o += "\\\"";
+        else if (c == '\\') o += "\\\\";
+        else if (c == '\n') o += "\\n";
+        else if (c == '\t') o += "\\t";
+        else o.push_back(c);
+    }
+    return o;
+}
+
 class Wait final : public fp4::Sink {
 public:
     void tokens(std::span<const int32_t> ids, std::span<const fp4::TokenInfo>) override {
@@ -630,11 +823,12 @@ struct Got {
 };
 
 Got run(fp4::Engine& e, const V& prompt, const V& prediction, float temperature, std::string_view salt, int max_tokens,
-        const V& unnumbered = {}) {
+        const V& unnumbered = {}, const V& views = {}) {
     fp4::RequestSpec spec;
     spec.ids = prompt;
     spec.prediction = prediction;
     spec.unnumbered = unnumbered;
+    spec.views = views;
     spec.sampling.temperature = temperature;
     spec.sampling.top_p = 0.95f;
     spec.sampling.top_k = 20;
@@ -809,29 +1003,70 @@ int test_engine(int wide) {
     set_spec(nullptr);
     expect(c3.ok && c3.ids == s0.ids, std::format("corpus: a sampled retry (T 0.7, seed 42, match) writes the same {} tokens ({})",
                                                   s0.ids.size(), c3.ids.size()));
+    // levers 85 and 86: a unified diff and a JSON answer from the file as is, with the views (RequestSpec::views, as the
+    // server makes them from the prompt's text): the same tokens as without, greedy and sampled
+    auto views = [&](const std::vector<std::string>& texts) {
+        V v;
+        for (const std::string& t : texts) {
+            if (!v.empty()) v.push_back(PromptLookup::kPieceEnd);
+            tok.encode(t, v);
+        }
+        return v;
+    };
+    const std::string head = "<|im_start|>user\nThis is include/geometry.h:\n" + file + "\nRename the function `scale` to `scale_by` everywhere. ";
+    const std::string tail = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    const std::string diff_text = head + "Reply with a unified diff of include/geometry.h (as git diff writes it, 3 lines of "
+                                         "context) in one ```diff block, and nothing else." + tail;
+    const std::string json_text = head + "Reply with only a JSON object: \"path\" (the file's path) and \"content\" (the whole "
+                                         "new file), nothing else." + tail;
+    V dp, jp;
+    tok.encode_with_special(diff_text, dp);
+    tok.encode_with_special(json_text, jp);
+    const V dv = views(fp4::text::diff_views(diff_text)), jv = views(fp4::text::json_views(json_text));
+    const Got d0 = run(en, dp, {}, 0.0f, "d0", 1024), d1 = run(en, dp, {}, 0.0f, "d1", 1024, {}, dv);
+    expect(d0.ok && d1.ok && d0.ids == d1.ids && !d0.ids.empty(),
+           std::format("diff views, greedy: the same {} tokens with and without ({} with them)", d0.ids.size(), d1.ids.size()));
+    std::printf("  diff views, greedy: kept drafts %d of %d without, %d of %d with (%zu view tokens); %.1f / %.1f tok/s\n",
+                d0.fin.draft_accepted, d0.fin.draft_n, d1.fin.draft_accepted, d1.fin.draft_n, dv.size(), d0.tok_s(), d1.tok_s());
+    const Got j0 = run(en, jp, {}, 0.0f, "j0", 1536), j1 = run(en, jp, {}, 0.0f, "j1", 1536, {}, jv);
+    expect(j0.ok && j1.ok && j0.ids == j1.ids && !j0.ids.empty(),
+           std::format("JSON view, greedy: the same {} tokens with and without ({} with it)", j0.ids.size(), j1.ids.size()));
+    std::printf("  JSON view, greedy: kept drafts %d of %d without, %d of %d with; %.1f / %.1f tok/s\n", j0.fin.draft_accepted,
+                j0.fin.draft_n, j1.fin.draft_accepted, j1.fin.draft_n, j0.tok_s(), j1.tok_s());
+    set_spec("match");
+    const Got d2 = run(en, dp, {}, 0.7f, "d2", 1024), d3 = run(en, dp, {}, 0.7f, "d3", 1024, {}, dv);
+    const Got j2 = run(en, jp, {}, 0.7f, "j2", 1536), j3 = run(en, jp, {}, 0.7f, "j3", 1536, {}, jv);
+    set_spec(nullptr);
+    expect(d2.ok && d3.ok && d2.ids == d3.ids && !d2.ids.empty(),
+           std::format("diff views, sampled (T 0.7, seed 42, match): the same {} tokens ({} with them)", d2.ids.size(), d3.ids.size()));
+    expect(j2.ok && j3.ok && j2.ids == j3.ids && !j2.ids.empty(),
+           std::format("JSON view, sampled (T 0.7, seed 42, match): the same {} tokens ({} with it)", j2.ids.size(), j3.ids.size()));
     return 0;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool lookup = false, engine = false, unnumbered = false, editcopy = false, corpus = false;
+    bool lookup = false, engine = false, unnumbered = false, editcopy = false, corpus = false, views = false;
     int wide = -1;
     for (int a = 1; a < argc; ++a) {
         if (std::strcmp(argv[a], "lookup") == 0) lookup = true;
         else if (std::strcmp(argv[a], "unnumbered") == 0) unnumbered = true;
+        else if (std::strcmp(argv[a], "views") == 0) views = true;
         else if (std::strcmp(argv[a], "editcopy") == 0) editcopy = true;
         else if (std::strcmp(argv[a], "corpus") == 0) corpus = true;
         else if (std::strcmp(argv[a], "engine") == 0) engine = true;
         else if (std::strcmp(argv[a], "wide") == 0) engine = true, wide = 128;
         else {
-            std::printf("usage: engine_predict_tests [lookup] [unnumbered] [editcopy] [corpus] [engine] [wide]\n");
+            std::printf("usage: engine_predict_tests [lookup] [unnumbered] [views] [editcopy] [corpus] [engine] [wide]\n");
             return 1;
         }
     }
-    if (!lookup && !engine && !unnumbered && !editcopy && !corpus) lookup = engine = unnumbered = editcopy = corpus = true;
+    if (!lookup && !engine && !unnumbered && !editcopy && !corpus && !views)
+        lookup = engine = unnumbered = editcopy = corpus = views = true;
     if (lookup) test_lookup();
     if (unnumbered) test_unnumbered();
+    if (views) test_views();
     if (editcopy) test_editcopy();
     if (corpus) test_corpus();
     if (engine && test_engine(wide) != 0) return 1;

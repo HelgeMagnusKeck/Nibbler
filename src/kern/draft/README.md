@@ -16,6 +16,7 @@ below). Fixture: `tests/kern/draft/data/draft_cases.bin`, written by `drafter_re
 | `draft_model(w)` | once at load: the weight pointers plus the K-plan of every matrix and the RoPE table (`theta[d] = f32(1e7^(-d/64))`, from double) |
 | `draft_rings_clear(rings, ring, stream)` | tags of one ring (or all, ring < 0) to -1: fresh rings, or a slot given to a new conversation |
 | `draft_commit(m, rings, taps, ldt, rows, ncap, n_live, ring_end, scratch, stream, pdl)` | rows i < n: taps row i -> fc, hidden_norm, k/v of the 5 layers, k_norm, RoPE at `rows[i].pos` -> ring cells, then the tag. A row is written only if `pos < ring_end[ring]`. ncap <= 32, 13 launches |
+| `draft_commit_rows(m, rings, taps16, ldt, rows, ncap, n_live, ring_end, work, scratch, stream, pdl)` | the same over any number of rows in one pass (lever 68b, section "Many-row commit"): fc and the 5 k/v products as `prod_rows` tiles that read each weight once, a row's bits as in `draft_commit`, rows gated by `ring_end` as there (lever 68d; nullptr: every row lands). Up to 32 rows it is `draft_commit`; `work` (`draft_commit_rows_bytes(ncap)`, 29.8 MB at 2,080 rows) holds fc's output, normed in place, then k/v |
 | `draft_round(m, rings, slots, ncap, n_live, out, scratch, stream, pdl)` | slots s < n (ncap <= `m.scratch_slots` <= 16, M8): block + candidates + walk -> `out.drafts[s][0..6]`, `out.q[s][0..6]`. Reads the rings, never writes them. 92 launches up to 4 slots; above, every product is one `prod_rows` tile pass over all 8 ncap rows (each weight read once) and the head selection and rescoring run per 32 rows (95-99 launches). A slot's bits do not depend on ncap |
 | `draft_block`, `draft_walk` | the two halves of `draft_round` (timing, tests) |
 | `draft_scratch_bytes(slots = 4)` | scratch for passes of up to `slots` slots: 47.8 MB for 4 (27.8 MB of it the 28 candidate logit rows), about 94 MB for 8, 187.7 MB for 16; one scratch serves commit and round in turn. A scratch for more than 4 slots needs `DraftModel::scratch_slots` set to the same number (M8) |
@@ -52,14 +53,15 @@ conversation and cells of positions below a resume point (lo) are never read, wh
    n0 in its `DraftSlot`s (spec 08 5.4); with a ring snapshot (A17): lo = 0.
 4. **Prompt.** After the prefill sub-graph(s): `draft_commit` for positions max(lo, n - 2047) .. n - 1 (earlier ones
    are never read), at most 32 rows per call, `ring_end = nullptr`. Chunked prefill may commit each chunk's rows
-   right after the chunk.
+   right after the chunk. Since lever 68b the engine commits 128 rows or more in one `draft_commit_rows` pass.
 5. **Every round, after acceptance (A14), in the same graph.** Window rows of slot s are at positions p .. p+w-1
    (anchor + drafts). Accept writes, per slot, on the device: `ring_end[ring] = p + m + 1` (anchor + kept drafts) and
    the next `DraftSlot{ring, anchor = t_m (the bonus / sampled token), pos = p + m + 1, lo}`. Then
    `draft_commit` over all window rows (taps of this window, `rows[i] = {ring of the row's slot, its position}`,
    ncap = window rows, at most 32 per call) - only kept rows land in the ring, so the host never needs m (its
    products on a graph branch from the last tap, only the store after the accept: measured, dropped, src/engine
-   README "Round tail leftovers"). Then
+   README "Round tail leftovers"); the engine's 128-row windows commit in one `draft_commit_rows` pass with the same
+   `ring_end` (lever 68d). Then
    `draft_round` over all drafted slots (one call) -> drafts and q into the result block (mapped) for the next plan (A13:
    `q` is the calibration input of `f_class`).
 6. **Limits.** Up to 16 slots per `draft_round` call (M8; before: 4, and 8 slots needed two calls that read the
@@ -619,6 +621,73 @@ shorter: attn_tc2 alone measured 631.8 -> 653.7 us per 1-slot block) and attn_tc
   8 at once 325.4 / 319.3 / 329.8 / 327.5. The expected -0.06 to -0.1 ms of a 38-48 ms round (0.2 %) is below the
   run-to-run spread (1-3 %): not measurable in the engine.
 
+## Many-row commit (lever 68b of docs/LEVERS.md, 2026-12-24, branch pr-q68)
+
+The ring commit after a chunked read (up to 2,080 rows: the last 2,047 positions and the rows of a part-filled call)
+ran as 64-65 `draft_commit` calls of 32 rows, each reading the commit's weights again (fc 10,240 x 2,048 NVFP4 and the
+5 k/v matrices). `draft_commit_rows` runs the same five steps once over all rows: fc as `prod_rows` tiles into the
+work buffer, commit_norm on every row (it writes c in place and the f16 copy), the 5 k/v products as tiles over the
+f16 rows, k_norm, RoPE and the cells with commit_store. The tiles give prod()'s bits row by row (design A1, section
+"Many-row products"), and commit_norm and commit_store run a CTA per row as before, so every ring cell and tag is the
+one the 32-row calls write.
+
+Measured (`kern_draft_tests commitspeed`, graph, median of 7; the time of the commit graph; fc's tiles 128 x 64, the
+pass's default, against prod_rows' default 64 x 128):
+
+| rows | 32-row calls | one pass | one pass, fc 64 x 128 |
+| --- | --- | --- | --- |
+| 64 | 173.1 us | 229.0 (fc as draft_prod_rows 199.2) | 236.9 |
+| 128 | 323.6 | 239.0 | 247.9 |
+| 256 | 642.4 | 364.4 | 378.5 |
+| 512 | 1,326.5 | 505.7 | 524.2 |
+| 1,024 | 3,006.8 | 1,208.3 | 1,295.4 |
+| 2,048 | 6,060.5 | 2,312.3 | 2,414.6 |
+| 2,080 | 5,990.0 | 2,292.5 | 2,512.6 |
+
+At 2,048 rows fc alone takes 1,612 / 1,469 / 1,445 us on the tile shapes 1 / 2 / 3 and the pass with it 2,314 /
+2,181 / 2,346; the 5 k/v products alone 423 / 460 / 577 (an earlier, slower session: fc 2,696 / 2,252 / 2,317, k/v
+537 / 635 / 736, the pass 3.63 ms with fc on shape 1 and 3.22 on shape 2). So fc runs on shape 2 (128 x 64) and k/v on
+the default. The engine (`kRingPassMin`) runs the pass
+from 4 calls' worth of rows (128) and keeps the 32-row calls below.
+
+Bits: `kern_draft_tests commit` commits the same rows (fixture taps times a factor per row) both ways into two ring
+sets and compares every byte of the cells and tags: 2,080 rows with 2,063 live at position 5,000 (ring wrap), 2,048 /
+2,047 at 0, 1,024 / 1,000, 256 / 200, 128 / 100 (tiles), 128 / 128 and 64 / 33 (fc as draft_prod_rows), 64 / 64 and
+2,048 with the tile shapes 1 to 3, 32 / 17 (the draft_commit path): 11 of 11 equal.
+
+### A many-row window's commit (lever 68d, 2026-12-24, branch pr-q68d)
+
+A wide copy round (and any many-row window of 64 or 128 rows) committed its rows as 32-row `draft_commit` slices,
+each with its live count (`Control::dcn`) and the accept's `ring_end`. `draft_commit_rows` takes `ring_end` now (the
+store kernel's gate, as in `draft_commit`), and the engine's 128-row graphs commit in one pass with all live rows
+(`Control::dc_n`); the 64-row graphs keep the slices.
+
+Measured (`kern_draft_tests windowspeed`, graphs, 21 rounds of one launch of each form, interleaved, median; one slot,
+the last 9 live rows past `ring_end`; cold: each launch after a 96 MB memset, so none of the commit's ~26 MB of weights
+sits in the 24 MiB L2, as in a round, where the head and the accept run before the commit):
+
+| graph, live rows | slices, cold L2 | one pass, cold | slices, warm L2 | one pass, warm |
+| --- | --- | --- | --- | --- |
+| 64, 33 | 187.1 us | 233.5 | 101.7 | 229.2 |
+| 64, 48 | 203.1 | 237.4 | 117.9 | 233.2 |
+| 64, 64 | 216.8 | 243.1 | 135.2 | 232.9 |
+| 128, 65 | 346.4 | 263.0 | 193.4 | 234.8 |
+| 128, 80 | 357.2 | 263.8 | 210.0 | 238.7 |
+| 128, 96 | 359.0 | 257.3 | 229.4 | 241.1 |
+| 128, 112 | 374.1 | 259.6 | 240.8 | 240.6 |
+| 128, 128 | 388.7 | 259.5 | 259.2 | 242.1 |
+
+So a 128-row round's commit takes 83-129 us less (the round policy fills the bucket, so mostly near 128 live rows);
+at 64 rows the slices stay faster. The slices without `ring_end` (the read's commit) time as the slices with it.
+With a warm L2 the slices at 65-96 live rows beat the pass (each slice reads part of the weights from L2); a round
+never has them there. The 68b table's 32-row calls (each form timed alone, back to back) sit between the two.
+
+Bits: `kern_draft_tests commit` (and `windowspeed`) also commits as a window does, the slices on one pair of rings
+and the pass on another of a ring set of its own, with ring ends per slot: 128 rows with 128 / 65 / 100 live rows,
+kept 77 / 65 / 1 (positions from 1,990, 300, 2,040: ring wraps); two slots in one window (113 live, rows 0..59 and
+60..127, kept 31 and 50; 128 live, 64 and 64 all kept); 64 rows with 64 live kept 40, and 47 live over two slots, the
+second kept 0. Every kv byte and tag equal, the cells set as many as the kept live rows: 7 of 7.
+
 ## Kernels (one round, per layer)
 
 conv_addnorm (the previous half's output conv, residual add, norm; layer 0: embed_norm, which also writes the RoPE
@@ -659,7 +728,7 @@ thinking tokens per prompt, 1,905 first drafts):
   the selector's second candidate in 28.6 % of the first drafts it rejects, so the first position would hold 68.3 %
   instead of 55.6 % (three candidates: 74.3 %).
 
-## Tests (`tests/kern/draft`, `kern_draft_tests [all|check|wide|speed|speed4|hot [N]|many [N]|hotsel|rows|rowspeed|dump <file>]`)
+## Tests (`tests/kern/draft`, `kern_draft_tests [all|check|wide|speed|speed4|hot [N]|many [N]|hotsel|rows|rowspeed|commit|commitspeed|windowspeed|dump <file>]`)
 
 `hotsel` (no model files): `draft_hot_select` on random rows full of ties (coarse grids, +0 / -0, rows of one value)
 at T = 1,024 .. 247,936 and n_live, against a CPU sort; `draft_hot_pick` on the same rows (T >= 65,536) from chunk keys
@@ -669,7 +738,9 @@ candidates, head values, g, path, drafts, q) of fixed cases for the 16-bit draft
 and the fast drafter with the hot vocabulary, 1 and 4 slots, ring wrap and window cut; two builds' files compare bit
 for bit.
 
-39 checks (wide: only the three 8/16-slot checks; speed4: only the fast drafter's speeds). Wide passes (M8), for the
+58 checks in `check` (2026-12-24; wide: only the three 8/16-slot checks; speed4: only the fast drafter's speeds;
+commit: the 18 of section "Many-row commit" (11 and the 7 window commits of lever 68d), commitspeed: those and the
+speeds, windowspeed: those and the window commit's speeds). Wide passes (M8), for the
 16-bit drafter, with the screen and for the fast drafter: each of 16 slots alone equals its row in a 16-slot pass,
 an 8-slot pass, a 5-slot pass and a 16-slot pass with n_live 11 equal their rows of it, bit for bit. The fast path: screen candidates and drafts 28/28, tensor-core
 attention drafts >= 26/28 (h <= 5e-2), NVFP4 drafter h rel. RMS <= 0.35 (measured 0.21-0.23) and drafts >= 24/28

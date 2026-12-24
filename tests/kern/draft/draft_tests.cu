@@ -11,6 +11,9 @@
 //   kern_draft_tests many [N]   lever 20f: whole rounds at 9..16 slots with g_draft_many 0 and -1 bit for bit (hot
 //   screen of N ids, default 131072, and of 16,384), then both forms' speeds A B B A in one process
 //   kern_draft_tests dump <file>   round outputs of fixed cases for every drafter form, to compare two builds' bits
+//   kern_draft_tests commit|commitspeed|windowspeed   lever 68b / 68d: the many-row commit against 32-row commits bit
+//   for bit, also as a many-row window commits (with ring_end); commitspeed: the speed of both, windowspeed: only the
+//   window commit's
 #include "src/model/devdirs.h"
 #include "src/kern/draft/draft.h"
 #include "tests/kern/fixture.h"
@@ -661,6 +664,271 @@ void run_fp4_checks(Gpu& G, const fix::Fixture& fx, Checks& ck, const RoundResul
     const bool tags = std::memcmp(tag.data() + kDraftRingCells, tag.data() + 2 * kDraftRingCells, T * 4) == 0;
     ck.check(diff == 0 && tags, "NVFP4 commit of %d real positions with f16 taps (groups of 1..32) = f32 taps: %zu "
              "layers differ, tags %s", T, diff, tags ? "equal" : "differ");
+}
+
+// Lever 68b (README "Many-row commit"): draft_commit_rows against the engine's ring commit before it (32-row f16
+// commits, each with its live count from the device) on the NVFP4 drafter. Taps: the fixture's real rows, each copy
+// scaled by its own factor (distinct rows), as f16. Cases of ncap / live rows / first position (the last two wrap the
+// ring's cells) with the fc product as tiles and, up to 128 rows, as draft_prod_rows; ring 1 by the 32-row commits,
+// ring 2 by one pass, both cleared first; every kv byte and tag of the two rings compared. speed 1: both forms as graphs
+// (the engine's ring graphs), median of 7 launches; at 2,048 rows also the tile shapes of fc and k|v, alone and in the
+// pass; then (and with speed 2 alone) the many-row windows' commit of lever 68d.
+void run_commit_rows(Gpu& G, const fix::Fixture& fx, Checks& ck, int speed) {
+    constexpr int kMax = 2080;   // the engine's kRingTapRows
+    const auto& taps = fx.get("taps");
+    const int T0 = int(taps.dims[0]);
+    const float* tp = taps.as<float>();
+    std::vector<uint16_t> h(size_t(kMax) * kDraftTapWidth);
+    for (int i = 0; i < kMax; ++i) {
+        const float f = 0.75f + 0.5f * float((i * 37) % 101) / 101.f;
+        for (int e = 0; e < kDraftTapWidth; ++e)
+            h[size_t(i) * kDraftTapWidth + e] = __half_as_ushort(__float2half_rn(f * tp[size_t(i % T0) * kDraftTapWidth + e]));
+    }
+    uint16_t* t16 = nullptr;
+    DraftCommitRow* rows = nullptr;
+    int* cnt = nullptr;   // [0..64] the 32-row calls' live counts, [65] the pass's
+    void* work = nullptr;
+    CK(cudaMalloc(&t16, h.size() * 2));
+    CK(cudaMalloc(&rows, sizeof(DraftCommitRow) * kMax));
+    CK(cudaMalloc(&cnt, 4 * 66));
+    CK(cudaMalloc(&work, draft_commit_rows_bytes(kMax)));
+    CK(cudaMemcpyAsync(t16, h.data(), h.size() * 2, cudaMemcpyHostToDevice, G.st));
+    CK(cudaStreamSynchronize(G.st));
+    // the commit of `ncap` rows (live of them) for ring `ring` from position p0: 32-row calls (old) or one pass
+    auto setup = [&](int ring, int ncap, int live, int p0) {
+        std::vector<DraftCommitRow> r(kMax);
+        std::vector<int> c(66);
+        for (int i = 0; i < kMax; ++i) r[i] = {ring, p0 + i};
+        for (int k = 0; k < 65; ++k) c[k] = std::clamp(live - 32 * k, 0, 32);
+        c[65] = live;
+        (void)ncap;
+        CK(cudaMemcpyAsync(rows, r.data(), sizeof(DraftCommitRow) * kMax, cudaMemcpyHostToDevice, G.st));
+        CK(cudaMemcpyAsync(cnt, c.data(), 4 * 66, cudaMemcpyHostToDevice, G.st));
+        CK(cudaStreamSynchronize(G.st));
+    };
+    auto old_form = [&](int ncap) {
+        for (int k = 0; 32 * k < ncap; ++k)
+            CK(draft_commit(G.m, G.rings, t16 + size_t(32) * k * kDraftTapWidth, kDraftTapWidth, rows + 32 * k, 32, cnt + k,
+                            nullptr, G.scratch, G.st));
+    };
+    auto new_form = [&](int ncap) {
+        CK(draft_commit_rows(G.m, G.rings, t16, kDraftTapWidth, rows, ncap, cnt + 65, nullptr, work, G.scratch, G.st));
+    };
+    struct Case {
+        int ncap, live, p0, fc;
+    } cases[] = {{2080, 2063, 5000, -1}, {2048, 2047, 0, -1}, {1024, 1000, 2050, -1}, {256, 200, 7, -1},
+                 {128, 100, 2000, -1},   {128, 128, 70, 0},   {64, 33, 2040, 0},      {64, 64, 0, 1},
+                 {2048, 2047, 100, 2},   {2048, 2000, 9, 3},  {32, 17, 900, -1}};
+    for (const Case& c : cases) {
+        CK(draft_rings_clear(G.rings, 1, G.st));
+        CK(draft_rings_clear(G.rings, 2, G.st));
+        CK(cudaMemsetAsync(reinterpret_cast<uint8_t*>(G.rings.kv) + kDraftRingKvBytes, 0, 2 * kDraftRingKvBytes, G.st));
+        setup(1, c.ncap, c.live, c.p0);
+        old_form(c.ncap);
+        CK(cudaStreamSynchronize(G.st));
+        setup(2, c.ncap, c.live, c.p0);
+        g_draft_commit_fc = c.fc, g_draft_commit_kv = c.fc > 0 ? c.fc : -1;
+        new_form(c.ncap);
+        CK(cudaStreamSynchronize(G.st));
+        g_draft_commit_fc = g_draft_commit_kv = -1;
+        const std::vector<uint16_t> kv = fix::to_host(G.rings.kv, 3 * kDraftRingKvBytes / 2);
+        const std::vector<int> tag = fix::to_host(G.rings.tag, 3 * kDraftRingCells);
+        const bool kv_eq = std::memcmp(kv.data() + kDraftRingKvBytes / 2, kv.data() + kDraftRingKvBytes, kDraftRingKvBytes) == 0;
+        int set = 0, tag_eq = 1;
+        for (int i = 0; i < kDraftRingCells; ++i) {
+            tag_eq &= tag[kDraftRingCells + i] == tag[2 * kDraftRingCells + i];
+            set += tag[2 * kDraftRingCells + i] >= 0;
+        }
+        ck.check(kv_eq && tag_eq && set == c.live,
+                 "many-row commit (lever 68b), %d rows (%d live) from position %d, products %s: ring = 32-row commits' "
+                 "(kv %s, tags %s, %d cells set)", c.ncap, c.live, c.p0,
+                 c.fc == 0 ? "fc draft_prod_rows" : c.fc > 0 ? (c.fc == 1 ? "tiles 64x128" : c.fc == 2 ? "tiles 128x64" : "tiles 128x128")
+                           : "default",
+                 kv_eq ? "equal" : "DIFFER", tag_eq ? "equal" : "DIFFER", set);
+    }
+    // Lever 68d: a many-row window's commit (the engine's record(): 32-row slices, each with its live count, gated by
+    // ring_end, against one pass with all live rows and the same ring_end). Rows of one or two slots (a joint window),
+    // consecutive positions per slot from p0 (2,000 wraps the ring's cells); the old form writes rings 0 / 1 of a ring
+    // set of its own, the pass rings 2 / 3, every kv byte and tag compared per slot.
+    DraftRings wr{nullptr, nullptr, 4};
+    int* wend = nullptr;
+    CK(cudaMalloc(&wr.kv, kDraftRingKvBytes * 4));
+    CK(cudaMalloc(&wr.tag, kDraftRingTagBytes * 4));
+    CK(cudaMalloc(&wend, 16));
+    struct WideCase {
+        int ncap, live, split;   // rows [0, split) slot 0, [split, ncap) slot 1
+        int p0[2], keep[2];      // per slot: first position, rows kept (ring_end = p0 + keep)
+    };
+    // rows, live counts and ring ends of a case; a slot's rows go to ring slot + ring_add (slices 0, the pass 2)
+    auto wide_setup = [&](const WideCase& c, int ring_add) {
+        std::vector<DraftCommitRow> r(kMax);
+        std::vector<int> cn(66), e(4);
+        for (int i = 0; i < c.ncap; ++i) {
+            const int sl = i < c.split ? 0 : 1;
+            r[i] = {sl + ring_add, c.p0[sl] + (sl ? i - c.split : i)};
+        }
+        for (int k = 0; k < 65; ++k) cn[k] = std::clamp(c.live - 32 * k, 0, 32);
+        cn[65] = c.live;
+        for (int sl = 0; sl < 2; ++sl) e[sl] = e[sl + 2] = c.p0[sl] + c.keep[sl];
+        CK(cudaMemcpyAsync(rows, r.data(), sizeof(DraftCommitRow) * kMax, cudaMemcpyHostToDevice, G.st));
+        CK(cudaMemcpyAsync(cnt, cn.data(), 4 * 66, cudaMemcpyHostToDevice, G.st));
+        CK(cudaMemcpyAsync(wend, e.data(), 16, cudaMemcpyHostToDevice, G.st));
+        CK(cudaStreamSynchronize(G.st));
+    };
+    auto wide_old = [&](int ncap, const int* end) {
+        for (int k = 0; 32 * k < ncap; ++k)
+            CK(draft_commit(G.m, wr, t16 + size_t(32) * k * kDraftTapWidth, kDraftTapWidth, rows + 32 * k, 32, cnt + k, end,
+                            G.scratch, G.st));
+    };
+    auto wide_new = [&](int ncap) {
+        CK(draft_commit_rows(G.m, wr, t16, kDraftTapWidth, rows, ncap, cnt + 65, wend, work, G.scratch, G.st));
+    };
+    const WideCase wcases[] = {{128, 128, 128, {1990, 0}, {77, 0}},  {128, 65, 128, {300, 0}, {65, 0}},
+                               {128, 100, 128, {2040, 0}, {1, 0}},   {128, 113, 60, {500, 2030}, {31, 50}},
+                               {128, 128, 64, {7, 1200}, {64, 64}},  {64, 64, 64, {2050, 0}, {40, 0}},
+                               {64, 47, 20, {10, 2000}, {20, 0}}};
+    for (const WideCase& c : wcases) {
+        CK(draft_rings_clear(wr, -1, G.st));
+        CK(cudaMemsetAsync(wr.kv, 0, kDraftRingKvBytes * 4, G.st));
+        wide_setup(c, 0);
+        wide_old(c.ncap, wend);
+        CK(cudaStreamSynchronize(G.st));
+        wide_setup(c, 2);
+        wide_new(c.ncap);
+        CK(cudaStreamSynchronize(G.st));
+        const std::vector<uint16_t> kv = fix::to_host(wr.kv, 4 * kDraftRingKvBytes / 2);
+        const std::vector<int> tag = fix::to_host(wr.tag, 4 * kDraftRingCells);
+        bool kv_eq = true, tag_eq = true;
+        int set = 0, want = 0;
+        for (int sl = 0; sl < 2; ++sl) {
+            kv_eq &= std::memcmp(kv.data() + size_t(sl) * kDraftRingKvBytes / 2, kv.data() + size_t(sl + 2) * kDraftRingKvBytes / 2,
+                                 kDraftRingKvBytes) == 0;
+            for (int i = 0; i < kDraftRingCells; ++i) {
+                tag_eq &= tag[size_t(sl) * kDraftRingCells + i] == tag[size_t(sl + 2) * kDraftRingCells + i];
+                set += tag[size_t(sl + 2) * kDraftRingCells + i] >= 0;
+            }
+            const int lo = sl ? c.split : 0, hi = std::min(c.live, sl ? c.ncap : c.split);
+            want += std::clamp(std::min(hi - lo, c.keep[sl]), 0, c.ncap);
+        }
+        ck.check(kv_eq && tag_eq && set == want,
+                 "many-row window commit (lever 68d), %d rows (%d live; slot 0 rows 0..%d from %d keeps %d, slot 1 from %d "
+                 "keeps %d): one pass with ring_end = 32-row slices' (kv %s, tags %s, %d cells set of %d)",
+                 c.ncap, c.live, c.split - 1, c.p0[0], c.keep[0], c.p0[1], c.keep[1], kv_eq ? "equal" : "DIFFER",
+                 tag_eq ? "equal" : "DIFFER", set, want);
+    }
+    if (speed == 1) {
+        // a graph of `body`, median of 7 launches (us)
+        auto timed = [&](const std::function<void()>& body) {
+            cudaGraph_t gr;
+            cudaGraphExec_t ge;
+            CK(cudaStreamBeginCapture(G.st, cudaStreamCaptureModeGlobal));
+            body();
+            CK(cudaStreamEndCapture(G.st, &gr));
+            CK(cudaGraphInstantiate(&ge, gr, 0));
+            auto [best, med] = fix::time_ms([&] { CK(cudaGraphLaunch(ge, G.st)); }, 7, G.st);
+            CK(cudaGraphExecDestroy(ge));
+            CK(cudaGraphDestroy(gr));
+            return std::pair<double, double>{med * 1000, best * 1000};
+        };
+        std::printf("ring commit (graph; median of 7): 32-row calls against one pass; fc %d chains, k|v %d chains\n",
+                    G.m.fc.chains, G.m.layer[0].kv.chains);
+        for (const int n : {64, 128, 256, 512, 1024, 2048, 2080}) {
+            setup(1, n, n == 2048 ? 2047 : n, 3000);
+            for (int form = 0; form < (n <= kDraftRowsMax ? 4 : 3); ++form) {
+                g_draft_commit_fc = form == 2 ? 1 : form == 3 ? 0 : -1;
+                const auto [med, best] = timed([&] {
+                    if (form == 0) old_form(n);
+                    else new_form(n);
+                });
+                g_draft_commit_fc = -1;
+                static const char* const what[] = {"32-row calls", "one pass (default)", "one pass (fc tiles 64x128)",
+                                                   "one pass (fc draft_prod_rows)"};
+                std::printf("  %4d rows, %-30s %8.1f us (best %8.1f)\n", n, what[form], med, best);
+            }
+        }
+        // 2,048 rows: tile shapes (1 64x128, 2 128x64, 3 128x128) of fc and of the 5 k|v products, alone and in the pass
+        setup(1, 2048, 2047, 3000);
+        float* e = static_cast<float*>(work);
+        uint16_t* c16 = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(work) + ((size_t(2048) * 2560 * 4 + 255) & ~size_t(255)));
+        CK(cudaMemsetAsync(c16, 0, size_t(2048) * kDraftHidden * 2, G.st));
+        for (int sh = 1; sh <= 3; ++sh) {
+            const auto [fm, fb] = timed([&] {
+                CK(prod_rows_tiles(G.m.fc, t16, kDraftTapWidth, e, kDraftHidden, 2048, cnt + 65, G.st, true, ProdTileLaunch{sh}));
+            });
+            const auto [km, kb] = timed([&] {
+                for (int l = 0; l < kDraftLayers; ++l)
+                    CK(prod_rows_tiles(G.m.layer[l].kv, c16, kDraftHidden, e + 2 * l * 256, 2560, 2048, cnt + 65, G.st, true,
+                                       ProdTileLaunch{sh}));
+            });
+            g_draft_commit_fc = sh;
+            const auto [pf, pfb] = timed([&] { new_form(2048); });
+            g_draft_commit_fc = -1, g_draft_commit_kv = sh;
+            const auto [pk, pkb] = timed([&] { new_form(2048); });
+            g_draft_commit_kv = -1;
+            std::printf("  2048 rows, tile shape %d: fc alone %7.1f us, 5 k|v alone %7.1f us; the pass with fc in it %7.1f, "
+                        "with k|v in it %7.1f\n", sh, fm, km, pf, pk);
+        }
+    }
+    if (speed) {
+        // Lever 68d: the many-row windows' commit (one slot, ring_end - p0 = live - 9 rows kept) at the live counts a 64-
+        // and a 128-row graph runs with: the slices as the round runs them (ring_end), the pass, and the slices without
+        // ring_end (the read's ring commit above). Graphs; 21 rounds of one launch each, interleaved, after a sync;
+        // cold: each launch after a 96 MB memset that leaves none of the commit's 26 MB of weights in the 24 MiB L2, as
+        // in a round, where the head and the accept run before the commit. Median (best) in us.
+        void* evict = nullptr;
+        CK(cudaMalloc(&evict, size_t(96) << 20));
+        cudaEvent_t ea, eb;
+        CK(cudaEventCreate(&ea));
+        CK(cudaEventCreate(&eb));
+        std::printf("window commit (graphs, 21 interleaved rounds): 32-row slices (ring_end) / one pass (ring_end) / "
+                    "32-row slices without ring_end, median (best) us\n");
+        for (const int n : {64, 128})
+            for (const int live : {33, 48, 64, 65, 80, 96, 112, 128}) {
+                if (live > n || (n == 128 && live <= 64)) continue;
+                wide_setup(WideCase{n, live, n, {3000, 0}, {live - 9, 0}}, 0);
+                const std::function<void()> body[3] = {[&] { wide_old(n, wend); }, [&] { wide_new(n); },
+                                                       [&] { wide_old(n, nullptr); }};
+                cudaGraph_t gr[3];
+                cudaGraphExec_t ge[3];
+                for (int f = 0; f < 3; ++f) {
+                    CK(cudaStreamBeginCapture(G.st, cudaStreamCaptureModeGlobal));
+                    body[f]();
+                    CK(cudaStreamEndCapture(G.st, &gr[f]));
+                    CK(cudaGraphInstantiate(&ge[f], gr[f], 0));
+                }
+                for (int cold = 0; cold < 2; ++cold) {
+                    std::vector<float> t[3];
+                    for (int r = -2; r < 21; ++r)
+                        for (int f = 0; f < 3; ++f) {
+                            if (cold) CK(cudaMemsetAsync(evict, r & 0xff, size_t(96) << 20, G.st));
+                            CK(cudaEventRecord(ea, G.st));
+                            CK(cudaGraphLaunch(ge[f], G.st));
+                            CK(cudaEventRecord(eb, G.st));
+                            CK(cudaEventSynchronize(eb));
+                            float ms = 0;
+                            CK(cudaEventElapsedTime(&ms, ea, eb));
+                            if (r >= 0) t[f].push_back(ms * 1000.f);
+                        }
+                    for (auto& v : t) std::sort(v.begin(), v.end());
+                    std::printf("  %3d-row graph, %3d live, %s L2: %7.1f (%7.1f) / %7.1f (%7.1f) / %7.1f (%7.1f)\n", n, live,
+                                cold ? "cold" : "warm", t[0][10], t[0][0], t[1][10], t[1][0], t[2][10], t[2][0]);
+                }
+                for (int f = 0; f < 3; ++f) {
+                    CK(cudaGraphExecDestroy(ge[f]));
+                    CK(cudaGraphDestroy(gr[f]));
+                }
+            }
+        CK(cudaEventDestroy(ea));
+        CK(cudaEventDestroy(eb));
+        CK(cudaFree(evict));
+    }
+    CK(cudaFree(wr.kv));
+    CK(cudaFree(wr.tag));
+    CK(cudaFree(wend));
+    CK(cudaFree(t16));
+    CK(cudaFree(rows));
+    CK(cudaFree(cnt));
+    CK(cudaFree(work));
 }
 
 // Passes of 8 and 16 slots (above 4 the products run as prod_rows tiles and the head selection in groups of 32 rows):
@@ -1490,6 +1758,8 @@ int main(int argc, char** argv) {
     if (mode == "all" || mode == "check") bf = run_round(G, real);   // ring 0 holds the real taps' cells (run_checks)
     CK(draft_compress(G.m, G.scratch, G.st));
     if (mode == "all" || mode == "check") run_fp4_checks(G, fx, ck, bf);
+    if (mode == "all" || mode == "check" || mode == "commit" || mode == "commitspeed" || mode == "windowspeed")
+        run_commit_rows(G, fx, ck, mode == "commitspeed" ? 1 : mode == "windowspeed" ? 2 : 0);
     if (mode == "all" || mode == "check" || mode == "wide") run_wide_checks(G, fx, ck, "fast drafter (screen, NVFP4, tensor-core attention)");
     if (mode == "all" || mode == "speed" || mode == "speed4" || mode == "hot") {
         std::printf("with the candidate screen and the NVFP4 drafter:\n");

@@ -188,19 +188,27 @@ json.dump({'format': 1, 'files': nvidia + others, 'checkpoints': {'dir': cp, 'de
     {'id': 'nvidia', 'name': 'NVIDIA', 'repo': 'example/nvidia', 'detail': '', 'files': nvidia}]}}, sys.stdout, indent=1)
 EOF
 # bin/nibbler: answers --plan, else serves /health and /slots on --host and --port until SIGTERM, which it says and
-# obeys; with --api-key, /slots wants the key as the real server does
+# obeys; with --api-key, /slots wants the key as the real server does. A file "held" in the install folder ("<bytes>
+# <seconds>") makes it hold that much memory, name it as pinned memory in /health as the real server does, and keep
+# it for that many seconds after its end (in a child), as a DGX Spark has been seen to give a GPU program's memory back
 cat > "$PKG/bin/nibbler" <<'EOF'
 #!/usr/bin/python3
-import http.server, json, os, signal, sys
+import http.server, json, os, signal, sys, time
 args = sys.argv[1:]
 if '--plan' in args:
     print(json.dumps({'format': 1, 'ok': True, 'need': {'device': 27 * 2**30, 'pinned': 22.75 * 2**30}, 'plan': {'kvGib': 4.0}}))
     sys.exit(0)
-busy = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'busy')
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+busy = os.path.join(root, 'busy')
+hold, late = None, 0
+if os.path.exists(os.path.join(root, 'held')):
+    n, late = (int(x) for x in open(os.path.join(root, 'held')).read().split())
+    hold = b'\x01' * n   # written, so resident
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
-        if self.path == '/health': data = b'{"status":"ok"}'
+        if self.path == '/health' and hold is not None: data = json.dumps({'status': 'ok', 'memory': {'device': 0, 'pinned': len(hold)}}).encode()
+        elif self.path == '/health': data = b'{"status":"ok"}'
         elif self.path == '/slots' and '--api-key' in args and self.headers.get('Authorization') != 'Bearer ' + args[args.index('--api-key') + 1]:
             self.send_response(401); self.send_header('Content-Length', '0'); self.end_headers(); return
         elif self.path == '/slots':
@@ -210,11 +218,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
 def stop(signum, frame):
     print('nibbler: stopping (signal %d)' % signum, flush=True)
+    if hold is not None and late > 0 and os.fork() == 0:   # the child: the memory, without the port, a while longer
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        httpd.socket.close()
+        with open(os.path.join(root, 'held.pid'), 'w') as f: f.write(str(os.getpid()))
+        time.sleep(late)
     os._exit(0)
 signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
 print('nibbler: stand-in, NIBBLER_PROMPT_K8=%s, arguments: %s' % (os.environ.get('NIBBLER_PROMPT_K8'), ' '.join(args)), flush=True)
-http.server.HTTPServer((args[args.index('--host') + 1], int(args[args.index('--port') + 1])), Handler).serve_forever()
+httpd = http.server.HTTPServer((args[args.index('--host') + 1], int(args[args.index('--port') + 1])), Handler)
+httpd.serve_forever()
 EOF
 chmod +x "$PKG/bin/nibbler"
 
@@ -426,20 +441,21 @@ cat > "$A/settings.json" <<'EOF'
  "snapStride": 8192, "promptSliceMs": 600, "agentSliceMs": 900, "hostCacheGib": 8, "qsaKey16": true, "tablesGpu": true, "snapshots": 8, "w4File": "/nowhere/dense.safetensors",
  "k8Tma": true, "qfuse": true, "hc2Level": 3, "sel8": "v3", "pickParts": true, "ultra": true, "ngramSsd": true,
  "ngramCacheMib": 512, "gdn16": true, "blockVerify": true, "copyCorpusMib": 64, "sc5": true, "ultraAccept": "4,0.2",
- "ultraAcceptSampled": "0"}
+ "ultraAcceptSampled": "0", "kvOnDemand": true}
 EOF
 run bash "$A/start-nibbler.sh" --print-only
-WANT="nibbler --port 8123 --ctx 524288 --slots 4 --host 0.0.0.0 --api-key 'se cret' --kv-gib 12.5 --prompt-chunk 16384 --kv8 --copy-wide 128 --snap-stride 8192 --prompt-slice-ms 600 --agent-slice-ms 900 --qsa-key16 --tables-gpu --ngram-ssd --ngram-cache-mib 512 --gdn16 --snapshots 8 --prompt-k8-min 0 --host-cache-gib 8 --k8-tma --qfuse --pick-parts --ultra --ultra-accept 4,0.2 --ultra-accept-sampled 0 --copy-corpus 64 --sc5 --models '$A/models' --alias 'my model' --no-vision --image-max-pixels 1048576 --image-cache-mib 64 --no-image-fetch --image-fetch-private --unknown-calls-as-text --thinking-loop 0 --answer-room -1 --allowed-host spark.local --allowed-host '*' --trusted-origin http://a"
-expect 'every key of settings.json becomes the option start-nibbler.ps1 gives it, in its order; the keys of removed options (lateSystemAsUser, buildInfo, promptR16 .. promptA16, hc2Level, sel8, blockVerify) give none' '[ "$CODE" = 0 ] && [ "$(printf "%s\n" "$OUT" | tail -n 1)" = "$WANT" ]'
+WANT="nibbler --port 8123 --ctx 524288 --slots 4 --host 0.0.0.0 --api-key 'se cret' --kv-gib 12.5 --prompt-chunk 16384 --kv8 --copy-wide 128 --snap-stride 8192 --prompt-slice-ms 600 --agent-slice-ms 900 --qsa-key16 --tables-gpu --ngram-ssd --ngram-cache-mib 512 --gdn16 --kv-on-demand --snapshots 8 --prompt-k8-min 0 --host-cache-gib 8 --ultra --ultra-accept 4,0.2 --ultra-accept-sampled 0 --copy-corpus 64 --models '$A/models' --alias 'my model' --no-vision --image-max-pixels 1048576 --image-cache-mib 64 --no-image-fetch --image-fetch-private --unknown-calls-as-text --thinking-loop 0 --answer-room -1 --allowed-host spark.local --allowed-host '*' --trusted-origin http://a"
+expect 'every key of settings.json becomes the option start-nibbler.ps1 gives it, in its order; the keys of removed options (lateSystemAsUser, buildInfo, promptR16 .. promptA16, hc2Level, sel8, blockVerify, k8Tma, qfuse, pickParts, sc5) give none' '[ "$CODE" = 0 ] && [ "$(printf "%s\n" "$OUT" | tail -n 1)" = "$WANT" ]'
 expect 'a W4 file that does not exist is a note, not an option' 'has "$OUT" "the W4 file /nowhere/dense.safetensors does not exist" && ! has "$OUT" "--w4-file"'
 SAVED=$(cat "$A/settings.json")
 cat > "$A/settings.json" <<'EOF'
 {"port": 8123, "promptR16": false, "promptHc2": false, "promptGdnc": false, "promptA16": false, "qsaKey16": false,
  "copyWide": 0, "snapStride": 0, "k8Tma": false, "qfuse": false, "hc2Level": 2, "sel8": "v1", "pickParts": false,
- "gdn16": false, "ultra": false, "blockVerify": false, "copyCorpusMib": 0, "sc5": false, "ultraAccept": "4,0.2"}
+ "gdn16": false, "ultra": false, "blockVerify": false, "copyCorpusMib": 0, "sc5": false, "ultraAccept": "4,0.2",
+ "kvOnDemand": false}
 EOF
 run bash "$A/start-nibbler.sh" --print-only
-expect 'false and 0 turn off the options that are on by default (2026-12-20), false the kernel forms of 2026-12-21; gdn16 and sc5 false give their --no- forms, ultra false and copyCorpusMib 0 nothing, the keys of removed options nothing' '[ "$CODE" = 0 ] && [ "$OUT" = "nibbler --port 8123 --ctx 196608 --slots 8 --host 127.0.0.1 --copy-wide 0 --snap-stride 0 --no-qsa-key16 --no-gdn16 --no-k8-tma --no-qfuse --no-pick-parts --no-sc5 --models $Q$A/models$Q" ]'
+expect 'false and 0 turn off the options that are on by default (2026-12-20); gdn16 false gives --no-gdn16, ultra false and copyCorpusMib 0 nothing, the keys of removed options (k8Tma, qfuse, pickParts, sc5 false too) nothing' '[ "$CODE" = 0 ] && [ "$OUT" = "nibbler --port 8123 --ctx 196608 --slots 8 --host 127.0.0.1 --copy-wide 0 --snap-stride 0 --no-qsa-key16 --no-gdn16 --models $Q$A/models$Q" ]'
 printf '%s\n' "$SAVED" > "$A/settings.json"
 install "$A"
 expect 'a rerun of the installer keeps the keys it does not know' '[ "$CODE" = 0 ] && [ "$(setting "$A" copyWide)" = 128 ] && [ "$(setting "$A" copyCorpusMib)" = 64 ] && [ "$(setting "$A" sc5)" = True ] &&[ "$(setting "$A" port)" = 8123 ] && has "$OUT" "settings.json: port 8123, context 524288, 4 slots, listening on 0.0.0.0, with an API key"'
@@ -514,6 +530,42 @@ run bash "$A/stop-nibbler.sh"
 expect 'stopping again says it is not running' '[ "$CODE" = 0 ] && has "$OUT" "Nibbler is not running on port $PORT."'
 run bash "$A/start-nibbler.sh" --plan
 expect 'start-nibbler.sh --plan prints the server'"'"'s plan and starts nothing' '[ "$CODE" = 0 ] && has "$OUT" "\"ok\": true" && ! curl -fsS -m 1 -o /dev/null "http://127.0.0.1:$PORT/health" 2> /dev/null'
+
+# the memory the server held: stop-nibbler.sh waits until MemAvailable has it back. The stand-in holds 2 GiB (the
+# file "held"), names them in /health, and a child of it keeps them some seconds past its end
+start_holding() {   # seconds the memory stays held after the end
+    echo "$((2 << 30)) $1" > "$A/held"
+    bash "$A/start-nibbler.sh" > "$WORK/server.out" 2>&1 &
+    SERVER=$!
+    wait_health "$PORT" || true
+}
+stop_timed() {   # stop-nibbler.sh's options; ELAPSED: its seconds
+    local t0=$SECONDS
+    run bash "$A/stop-nibbler.sh" "$@"
+    ELAPSED=$((SECONDS - t0))
+    wait "$SERVER" 2> /dev/null || true
+    SERVER=''
+}
+held_gone() {   # waits (15 s at most) until the stand-in's child that keeps the memory has ended
+    local p
+    p=$(cat "$A/held.pid" 2> /dev/null || true)
+    for _ in $(seq 150); do if [ -z "$p" ] || ! kill -0 "$p" 2> /dev/null; then break; fi; sleep 0.1; done
+    rm -f "$A/held.pid"
+}
+start_holding 4
+stop_timed
+expect 'stop-nibbler.sh waits until the memory the server held is free again (2 GiB, 4 s after its end)' '[ "$CODE" = 0 ] && has "$OUT" "waiting up to 60 s for the memory it held (about 2.0 GB)" && has "$OUT" "Nibbler stopped; its memory is free." && has "$OUT" "GB came back" && [ "$ELAPSED" -ge 3 ] && [ "$ELAPSED" -lt 30 ]'
+held_gone
+start_holding 6
+stop_timed --mem-wait 2
+expect '--mem-wait 2: after 2 s it says that not all came back yet, and how to see what a start would get' '[ "$CODE" = 0 ] && has "$OUT" "of the about 2.0 GB it held came back within 2 s" && has "$OUT" "start-nibbler.sh --plan" && ! has "$OUT" "its memory is free" && [ "$ELAPSED" -lt 6 ]'
+held_gone
+start_holding 0
+stop_timed
+expect 'memory that is free at the end: it says so at once' '[ "$CODE" = 0 ] && has "$OUT" "Nibbler stopped; its memory is free." && [ "$ELAPSED" -lt 10 ]'
+run bash "$A/stop-nibbler.sh" --mem-wait x
+expect '--mem-wait wants a number of seconds' '[ "$CODE" = 2 ] && has "$OUT" "--mem-wait: x is not a number of seconds"'
+rm -f "$A/held"
 
 # a server on a specific address (127.0.0.2 stands for a LAN address) does not answer on 127.0.0.1: stop-nibbler.sh
 # asks it where it listens

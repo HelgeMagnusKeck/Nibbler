@@ -186,6 +186,10 @@ int main(int argc, char** argv) {
                         c.max_tokens, wide.tokens.size(), narrow.rounds, n * 1000 / narrow.ms, wide.rounds,
                         wide.wide_rounds, wide.max_rows, n * 1000 / wide.ms,
                         equal ? "" : std::format("; DIFFER at token {}", same).c_str());
+            // the wide run's whole state, the DFlash ring included: runs with NIBBLER_RING_PASS=0 and without (the
+            // 128-row rounds' commit as 32-row slices or one pass, lever 68d) must print the same line
+            std::printf("       wide state: %s draft %016llx\n", fp_str(wide.fp).c_str(),
+                        static_cast<unsigned long long>(wide.fp.draft));
             ck.expect(equal, "%s %s: wide rounds change the output (first difference at token %zu)", g.c_str(),
                       c.golden.c_str(), same);
             ck.expect(a == b, "%s %s: state after the request: wide %s, narrow %s", g.c_str(), c.golden.c_str(),

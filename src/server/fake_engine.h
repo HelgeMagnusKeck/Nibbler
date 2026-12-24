@@ -102,6 +102,7 @@ public:
         bool cache_prompt = true; // RequestSpec::cache_prompt
         bool watched = true;      // RequestSpec::watched
         std::vector<int32_t> prediction;   // RequestSpec::prediction
+        std::vector<int32_t> views;        // RequestSpec::views (the diff and JSON views, levers 85, 86)
         size_t call_names = 0;             // RequestSpec::call_names: the names it holds (0: none)
         bool call_names_now = false;
         int64_t names_overridden = 0;      // planned ids the constraint refused (filled in when the request ends)

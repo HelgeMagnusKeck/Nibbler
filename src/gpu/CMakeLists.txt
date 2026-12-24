@@ -1,6 +1,7 @@
 # The GPU component: device and process start-up, the arena (share block + mapped host memory) with its placement
-# check, stream/graph/PDL helpers, the mapped done word. CUDA runtime and Win32 only; on Linux the CUDA runtime, /proc
-# and /sys (device_linux.cpp stands for counters.cpp and for the Windows parts of device.cpp).
+# check, device ranges mapped on demand (vmm.h), stream/graph/PDL helpers, the mapped done word. CUDA runtime and
+# Win32 only; on Linux the CUDA runtime, /proc and /sys (device_linux.cpp stands for counters.cpp and for the Windows
+# parts of device.cpp).
 find_package(CUDAToolkit REQUIRED)
 if(WIN32)
     set(fp4_gpu_platform counters.cpp)
@@ -12,12 +13,14 @@ add_library(fp4_gpu STATIC
     ${fp4_gpu_platform}
     arena.cpp
     stream.cpp
+    vmm.cpp
     kernels.cu
     result.h
     gpu.h
     held.h
     arena.h
     stream.h
+    vmm.h
     kernels.h
     kernels.cuh
 )

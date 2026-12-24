@@ -23,15 +23,17 @@
 # machines), ngramSsd (true: --ngram-ssd, the n-gram table on the SSD) and ngramCacheMib (MiB, with ngramSsd), gdn16
 # (true: --gdn16, the linear attention state in 16 bits, lossy; false: --no-gdn16, 32 bits also under Ultra mode),
 # snapshots (entries; absent: auto), w4 (false: --no-w4, the dense W4 side file is not read; absent or true:
-# it is used), and the kernel forms of 2026-12-21, on by default: k8Tma, qfuse and pickParts (false: --no-k8-tma,
-# --no-qfuse, --no-pick-parts), ultra (true: --ultra, Ultra mode: lossy speed levers, off by default), ultraAccept and
+# it is used), ultra (true: --ultra, Ultra mode: lossy speed levers, off by default), ultraAccept and
 # ultraAcceptSampled ("K,A" or "0", with ultra only: --ultra-accept, --ultra-accept-sampled; absent: the server's
-# 3,0.1), copyCorpusMib
-# (MiB: --copy-corpus, earlier requests' text as lookup drafts for later ones, exact, off by default: a timing side
-# channel between users; absent or 0: off), sc5 (false: --no-sc5, the routed experts' block scales as loaded instead
-# of 5-bit codes, the same tokens; on by default). A key that is absent leaves the server's default. Keys of options
-# the server no longer has are ignored: promptR16, promptHc2, promptGdnc, promptK4x2, promptA16 (those forms are
-# always on), lateSystemAsUser, buildInfo, hc2Level, sel8 and blockVerify.
+# 3,0.1), copyCorpusMib (MiB: --copy-corpus, earlier requests' text as lookup drafts for later ones, exact, off by
+# default: a timing side channel between users; absent or 0: off), kvDiskDir (a folder: --kv-disk-dir, the cached
+# conversations kept across a restart; off by default, it stores what users wrote; a folder in the user's own home,
+# e.g. ~/.local/share/nibbler/kv-cache, made with mode 0700, its files 0600) and kvDiskGib (GiB: --kv-disk-gib;
+# absent: the server's 8), kvOnDemand (true: --kv-on-demand, the conversation cache takes GPU memory as
+# conversations need it; absent or false: off). A key that is absent leaves the server's default.
+# Keys of options the server no longer has are ignored: promptR16, promptHc2, promptGdnc, promptK4x2, promptA16,
+# k8Tma, qfuse, pickParts and sc5 (those forms are always on), lateSystemAsUser, buildInfo, hc2Level, sel8 and
+# blockVerify.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -118,16 +120,13 @@ if s.get('gdn16') is True:
     a += ['--gdn16']
 elif s.get('gdn16') is False:
     a += ['--no-gdn16']   # keeps the 32-bit state under Ultra mode
+if s.get('kvOnDemand') is True: a += ['--kv-on-demand']   # the KV pool's memory on demand (off by default)
 snaps = number(s.get('snapshots'), int)
 if snaps is not None and snaps >= 0: a += ['--snapshots', snaps]
 k8min = number(s.get('promptK8Min'), int)
 if k8min is not None and k8min >= 0: a += ['--prompt-k8-min', k8min]
 host_cache = number(s.get('hostCacheGib'), float)
 if host_cache and host_cache > 0: a += ['--host-cache-gib', text(host_cache)]
-# the kernel forms of 2026-12-21 (on by default, the same tokens): false goes back to the forms before them
-switch('k8Tma', '--k8-tma')
-switch('qfuse', '--qfuse')
-switch('pickParts', '--pick-parts')
 if s.get('ultra') is True:
     a += ['--ultra']   # Ultra mode (lossy speed levers; off by default)
     # its acceptance, top K and ratio A, for greedy and sampled requests: only with it, as start-nibbler.ps1
@@ -135,7 +134,12 @@ if s.get('ultra') is True:
         if str(s.get(key) or '').strip(): a += [flag, str(s[key]).strip()]
 corpus_mib = number(s.get('copyCorpusMib'), int)   # the copy corpus (exact; off by default: a side channel between users)
 if corpus_mib and corpus_mib > 0: a += ['--copy-corpus', corpus_mib]   # 0 is the server's off: nothing, as the app
-switch('sc5', '--sc5')   # the experts' 5-bit scale codes (on by default, the same tokens): false gives --no-sc5
+# the disk store: off unless a folder is given (it stores what users wrote), not for the fake engine
+disk_dir = str(s.get('kvDiskDir') or '').strip()
+if disk_dir and not fake:
+    a += ['--kv-disk-dir', os.path.expanduser(disk_dir)]
+    disk_gib = number(s.get('kvDiskGib'), float)
+    if disk_gib and disk_gib > 0: a += ['--kv-disk-gib', text(disk_gib)]
 # the fake engine takes only the tokenizer's folder (the checkpoint's: the model folder when there is one); the real
 # one the models root (qwen4-nvfp4, dflash2, w4)
 if fake:

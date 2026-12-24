@@ -207,52 +207,47 @@ try {
     Expect (Has (Get-PlanArguments ([ordered]@{ ctx = 196608; slots = 8; w4 = $false }) 'C:\m') ' --no-w4') 'w4 false gives --plan --no-w4'
     Expect (-not (Has (Get-PlanArguments ([ordered]@{ ctx = 196608; slots = 8 }) 'C:\m') '--no-w4')) 'absent: no --no-w4'
 
-    # ---- G: the kernel forms' switches (2026-12-21) ----------------------------------------------------------------
-    Write-Host 'G: the kernel forms'' switches, Ultra mode, sc5 and the copy corpus in settings.json and on the command line'
-    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly')
-    Expect ($s.Code -eq 0 -and -not ($s.Text -match '--(no-)?(k8-tma|qfuse|pick-parts)')) "absent: none of them, the server's defaults: $($s.Text)"
+    # ---- G: keys of removed options, Ultra mode and the copy corpus ----------------------------------------------------
+    Write-Host 'G: keys of removed options, Ultra mode and the copy corpus in settings.json and on the command line'
     $j = Settings $A
-    # hc2Level and sel8 name options the server no longer has (2026-12-22): ignored
-    foreach ($kv in @(@('k8Tma', $false), @('qfuse', $false), @('hc2Level', 2), @('sel8', 'v1'), @('pickParts', $false))) {
+    # hc2Level and sel8 (2026-12-22), k8Tma, qfuse, pickParts and sc5 (2026-12-23) name options the server no longer
+    # has: ignored, false and true alike
+    $gone = '--hc2-level|--sel8|--(no-)?(k8-tma|qfuse|pick-parts|sc5)'
+    foreach ($kv in @(@('k8Tma', $false), @('qfuse', $false), @('hc2Level', 2), @('sel8', 'v1'), @('pickParts', $false), @('sc5', $false))) {
         $j | Add-Member -NotePropertyName $kv[0] -NotePropertyValue $kv[1] -Force
     }
     [IO.File]::WriteAllText((Join-Path $A 'settings.json'), ($j | ConvertTo-Json))
     $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly')
-    Expect ($s.Code -eq 0 -and (Has $s.Text ' --no-k8-tma --no-qfuse --no-pick-parts ')) "false turns them off, in the Linux script's order: $($s.Text)"
-    Expect ($s.Code -eq 0 -and -not ($s.Text -match '--hc2-level|--sel8')) "hc2Level and sel8 pass nothing: $($s.Text)"
-    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-K8Tma', '-Qfuse', '-PickParts')
-    Expect ($s.Code -eq 0 -and (Has $s.Text ' --k8-tma --qfuse --pick-parts ')) "the command line wins over settings.json: $($s.Text)"
-    foreach ($kv in @(@('k8Tma', $true), @('qfuse', $true), @('pickParts', $true))) {
+    Expect ($s.Code -eq 0 -and -not ($s.Text -match $gone)) "k8Tma, qfuse, pickParts, sc5 false, hc2Level and sel8 pass nothing: $($s.Text)"
+    foreach ($kv in @(@('k8Tma', $true), @('qfuse', $true), @('pickParts', $true), @('sc5', $true))) {
         $j | Add-Member -NotePropertyName $kv[0] -NotePropertyValue $kv[1] -Force
     }
     [IO.File]::WriteAllText((Join-Path $A 'settings.json'), ($j | ConvertTo-Json))
-    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-NoK8Tma', '-NoPickParts')
-    Expect ($s.Code -eq 0 -and (Has $s.Text ' --no-k8-tma --qfuse --no-pick-parts ')) "true says on; -NoK8Tma / -NoPickParts win over true: $($s.Text)"
+    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly')
+    Expect ($s.Code -eq 0 -and -not ($s.Text -match $gone)) "k8Tma, qfuse, pickParts and sc5 true pass nothing: $($s.Text)"
     # Ultra mode (src/engine/README.md "Ultra mode"): off unless settings.json "ultra" is true or -Ultra is given
     Expect ($s.Code -eq 0 -and -not ($s.Text -match '--ultra')) "ultra absent: no --ultra: $($s.Text)"
     $j | Add-Member -NotePropertyName 'ultra' -NotePropertyValue $true -Force
     [IO.File]::WriteAllText((Join-Path $A 'settings.json'), ($j | ConvertTo-Json))
     $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly')
-    Expect ($s.Code -eq 0 -and (Has $s.Text ' --pick-parts --ultra ')) "ultra true: --ultra after the kernel forms: $($s.Text)"
+    Expect ($s.Code -eq 0 -and (Has $s.Text ' --ultra --models ')) "ultra true: --ultra: $($s.Text)"
     $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-NoUltra')
     Expect ($s.Code -eq 0 -and -not ($s.Text -match '--ultra')) "-NoUltra wins over ultra true: $($s.Text)"
-    # The expert scale codes (on by default, the same tokens) and the copy corpus (off by default): sc5 false gives
-    # --no-sc5 and true --sc5; copyCorpusMib above 0 gives --copy-corpus N and 0 nothing, as start-nibbler.sh and the app
-    Expect ($s.Code -eq 0 -and -not ($s.Text -match '--(no-)?sc5|--copy-corpus')) "sc5 and copyCorpusMib absent: neither: $($s.Text)"
-    $j | Add-Member -NotePropertyName 'sc5' -NotePropertyValue $false -Force
+    # The copy corpus (off by default): copyCorpusMib above 0 gives --copy-corpus N and 0 nothing, as start-nibbler.sh
+    # and the app
+    Expect ($s.Code -eq 0 -and -not ($s.Text -match '--copy-corpus')) "copyCorpusMib absent: nothing: $($s.Text)"
     $j | Add-Member -NotePropertyName 'copyCorpusMib' -NotePropertyValue 64 -Force
     [IO.File]::WriteAllText((Join-Path $A 'settings.json'), ($j | ConvertTo-Json))
     $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly')
-    Expect ($s.Code -eq 0 -and (Has $s.Text ' --ultra --copy-corpus 64 --no-sc5 --models ')) "sc5 false, copyCorpusMib 64: after Ultra mode: $($s.Text)"
-    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-Sc5', '-CopyCorpusMib', '0')
-    Expect ($s.Code -eq 0 -and (Has $s.Text ' --sc5 ') -and -not ($s.Text -match '--no-sc5|--copy-corpus')) "-Sc5 and -CopyCorpusMib 0 win over settings.json, 0 passes nothing: $($s.Text)"
-    $j | Add-Member -NotePropertyName 'sc5' -NotePropertyValue $true -Force
+    Expect ($s.Code -eq 0 -and (Has $s.Text ' --ultra --copy-corpus 64 --models ')) "copyCorpusMib 64: after Ultra mode: $($s.Text)"
+    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-CopyCorpusMib', '0')
+    Expect ($s.Code -eq 0 -and -not ($s.Text -match '--copy-corpus')) "-CopyCorpusMib 0 wins over settings.json and passes nothing: $($s.Text)"
     $j | Add-Member -NotePropertyName 'copyCorpusMib' -NotePropertyValue 0 -Force
     [IO.File]::WriteAllText((Join-Path $A 'settings.json'), ($j | ConvertTo-Json))
     $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly')
-    Expect ($s.Code -eq 0 -and (Has $s.Text ' --ultra --sc5 --models ') -and -not (Has $s.Text '--copy-corpus')) "sc5 true says on, copyCorpusMib 0 nothing: $($s.Text)"
-    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-NoSc5', '-CopyCorpusMib', '128')
-    Expect ($s.Code -eq 0 -and (Has $s.Text ' --copy-corpus 128 --no-sc5 ') -and -not (Has $s.Text ' --sc5')) "-NoSc5 wins over true, -CopyCorpusMib 128 over 0: $($s.Text)"
+    Expect ($s.Code -eq 0 -and (Has $s.Text ' --ultra --models ') -and -not (Has $s.Text '--copy-corpus')) "copyCorpusMib 0: nothing: $($s.Text)"
+    $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-CopyCorpusMib', '128')
+    Expect ($s.Code -eq 0 -and (Has $s.Text ' --copy-corpus 128 --models ')) "-CopyCorpusMib 128 wins over 0: $($s.Text)"
 } finally {
     $listener.Stop(); $server.Dispose()
 }

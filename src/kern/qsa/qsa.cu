@@ -1414,31 +1414,44 @@ __device__ __forceinline__ void hist_add(uint32_t row, uint32_t lb) {
 // registers are live across the mma. M1, M2: the norms of the block's groups from the stage (groups past gb with the
 // norms of a zero key). The forms with one barrier per block and with each CTA converting the f32 keys itself
 // (NIBBLER_BOUND_FORM 1, 2) gave the same bounds bit for bit; removed 2026-12-22.
+// Joint chunks (lever 21, src/engine README "Joint prompt chunks"): the rows of a chunk may belong to several slots,
+// each slot's f16 keys at its own offset in L.kg16 (kg16_offset). A CTA whose rows hold several selecting slots runs
+// one pass per slot over that slot's groups (the other rows' stores and counts masked off); the ring's stages and
+// phases go on across the passes (global block index bb + b). A CTA of one slot runs one pass: the old kernel's work.
+__host__ __device__ __forceinline__ int kg16_cap(const Layer& L) { return L.kg16_groups > 0 ? L.kg16_groups : L.ld_scores; }
+__device__ __forceinline__ int kg16_offset(const Layer& L, int state) {
+    int off = 0;
+    for (int i = 0; i < L.max_slots; ++i) {
+        const Slot s = L.slots[i];
+        if (s.nrows <= 0) continue;
+        if (s.state == state) break;
+        const int G = (s.pos0 + s.nrows) >> 2;
+        if (G > L.budget) off += (G + 1) & ~1;   // even: the 16-byte copies of two groups' norms stay aligned
+    }
+    return off;
+}
+
 __global__ void __launch_bounds__(32 * kBdWarps, 2) bound2_kernel(const Layer L, int rb, int re) {
     pdl_trigger();
     __shared__ __align__(16) Bd2Shared sh;
-    __shared__ int s_cg;
+    __shared__ int s_st[kBdRows], s_cgr[kBdRows];   // per row: its slot's state when it selects (-1: done or none), groups
+    __shared__ int s_pass, s_cg, s_off;              // the pass: slot state (-1: none left), its largest groups, kg16 offset
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, t = lane & 3;
     // lane (g, t): B fragments of row 8 w + g; results of rows 8 w + 2 t, + 1
     const int r = rb + kBdRows * blockIdx.x + 8 * w + g;
     Row row;
     const bool found = r < re && find_row(L.slots, L.max_slots, r, row);
     const int cg = found ? (row.pos + 1) >> 2 : 0;
-    const int on = cg > L.budget ? cg : 0;   // groups of row 8 w + g that get bounds
-    if (tid == 0) {
-        s_cg = 0, sh.m1 = 0, sh.m2 = 0;
+    const int sel = cg > L.budget ? cg : 0;   // groups of row 8 w + g that get bounds (in its slot's pass)
+    const int st_row = sel ? row.state : -1;
+    if (tid == 0)
         for (int i = 0; i < kBdStages; ++i) bd_bar_init(&sh.full[i], 32 * kBdWarps), bd_bar_init(&sh.empty[i], kBdWarps);
-    }
+    if (t == 0) s_st[8 * w + g] = st_row, s_cgr[8 * w + g] = sel;
     __syncthreads();
-    if (on && t == 0) atomicMax(&s_cg, cg);   // the rows of a prompt chunk are one slot (its keys are in L.kg16)
-    __syncthreads();
-    const int cg_max = s_cg;
-    // slice edges even (4-byte stores of two groups), the last one cg_max
-    auto edge = [&](int y) { return y == (int)gridDim.y ? cg_max : (int)((long long)cg_max * y / gridDim.y) & ~1; };
-    const int ga = edge(blockIdx.y), gb = edge(blockIdx.y + 1);
-    const int lim0 = min(gb, __shfl_sync(kFull, on, 8 * t)), lim1 = min(gb, __shfl_sync(kFull, on, 8 * t + 4));
     pdl_wait();
-    if (cg_max <= L.budget || ga >= gb) return;
+    bool any = false;
+    for (int i = 0; i < kBdRows; ++i) any |= s_st[i] >= 0;
+    if (!any) return;
     for (int i = tid; i < kBdRows * kBdHistPitch; i += 32 * kBdWarps) (&sh.hist[0][0])[i] = 0;
     uint32_t qf[kIdxHeads][8][2];
     float ra1[2], ra2[2];   // A1, A2 of rows 8 w + 2 t + j
@@ -1452,8 +1465,8 @@ __global__ void __launch_bounds__(32 * kBdWarps, 2) bound2_kernel(const Layer L,
             for (int kk = 0; kk < 8; ++kk)
 #pragma unroll
                 for (int hf = 0; hf < 2; ++hf) {
-                    const float2 v = on ? *reinterpret_cast<const float2*>(qp + h * kIdxDim + 16 * kk + 8 * hf)
-                                        : make_float2(0.f, 0.f);
+                    const float2 v = sel ? *reinterpret_cast<const float2*>(qp + h * kIdxDim + 16 * kk + 8 * hf)
+                                         : make_float2(0.f, 0.f);
                     const uint32_t h0 = f16_bits(v.x), h1 = f16_bits(v.y);
                     const float d0 = __fsub_rn(v.x, f16_val(h0)), d1 = __fsub_rn(v.y, f16_val(h1));
                     ss = __fmaf_ru(v.y, v.y, __fmaf_ru(v.x, v.x, ss));
@@ -1468,7 +1481,7 @@ __global__ void __launch_bounds__(32 * kBdWarps, 2) bound2_kernel(const Layer L,
             a1 = h ? __fadd_ru(a1, dn) : dn;
             a2 = h ? __fadd_ru(a2, an) : an;
         }
-        if (t == 0 && on && blockIdx.y == 0) {
+        if (t == 0 && sel && blockIdx.y == 0) {
             uint32_t* hw = L.hist + (size_t)(r - rb) * 256 + kNormWord;
             hw[0] = __float_as_uint(a1);
             hw[1] = __float_as_uint(a2);
@@ -1479,179 +1492,204 @@ __global__ void __launch_bounds__(32 * kBdWarps, 2) bound2_kernel(const Layer L,
             ra2[j] = __shfl_sync(kFull, a2, 8 * t + 4 * j);
         }
     }
-    // block b's keys and norms by cp.async into its stage, then this thread's arrival on full when they land.
-    // Thread tid copies 16-byte pieces tid and tid + 256 of the block's 32 x 256 B keys (piece c: group c >> 4 at
-    // its physical row: ldmatrix row m of a 16-group tile holds group 2 (m & 7) + (m >> 3)) and threads 0..15 the
-    // norms of groups 2 tid, 2 tid + 1; pieces past gb are zero-filled.
-    const uint8_t* k16 = L.kg16;
-    const uint8_t* kn16 = L.kg16 + (size_t)L.ld_scores * 256;
-    auto issue = [&](int b) {
-        const int st = b % kBdStages, g0 = ga + kBdBlock * b;
-#pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const int c = tid + 32 * kBdWarps * k, gq = c >> 4, gg = g0 + gq;
-            const int pq = (gq & ~15) + ((gq & 15) >> 1) + 8 * (gq & 1);
-            cp_async16(smem_u32(&sh.key[st][pq][0]) + 16 * (c & 15), k16 + (size_t)min(gg, gb - 1) * 256 + 16 * (c & 15),
-                       gg < gb);
-        }
-        if (tid < kBdBlock / 2)
-            cp_async16(smem_u32(&sh.bn[st][tid]), kn16 + (size_t)min(g0 + 2 * tid, gb - 1) * 8, g0 + 2 * tid < gb);
-        bd_bar_cp_arrive(&sh.full[st]);
-    };
-    // the largest B1, B2 bits of the blocks warp w read (blocks b with b % 8 == w; one group per lane)
-    uint32_t pm1 = 0, pm2 = 0;
-    auto norms_max = [&](int b) {
-        const int gg = ga + kBdBlock * b + lane;
-        float b1, b2;
-        if (gg < gb) {
-            const float2 v = reinterpret_cast<const float2*>(&sh.bn[b % kBdStages][0])[lane];
-            b1 = v.x, b2 = v.y;
-        } else {   // a zero key's norms (kg16_kernel's formula)
-            b1 = __fsqrt_ru(__fadd_ru(0.f, 0x1p-100f));
-            const float dn = __fsqrt_ru(__fadd_ru(0.f, 0x1p-100f));
-            b2 = __fmaf_ru(0x1p-14f, __fadd_ru(b1, dn), dn);
-        }
-        pm1 = max(pm1, __float_as_uint(b1));   // NaN bits order above +inf: W becomes NaN, every group a candidate
-        pm2 = max(pm2, __float_as_uint(b2));
-    };
     const uint32_t hrow = smem_u32(&sh.hist[8 * w + 2 * t][0]);   // row 8 w + 2 t + j: hrow + 4 kBdHistPitch j
-    const int nb = (gb - ga + kBdBlock - 1) / kBdBlock;
-    auto arrive = [&](unsigned long long* bar) {   // this warp's shared accesses of a stage are done
-        __syncwarp();
-        if (lane == 0) bd_bar_arrive(bar);
-    };
-    for (int i = 0; i < kBdStages - 1 && i < nb; ++i) issue(i);
-    __syncthreads();   // also the zeroed histogram
     uint16_t* out = reinterpret_cast<uint16_t*>(L.scores) + (size_t)(r - rb - g + 2 * t) * 2 * L.ld_scores;
     // ldmatrix: lane l gives the address of physical row (l & 7) + 8 ((l >> 3) & 1), dims 8 (l >> 4) + 16 kk ..
     const uint32_t aoff = (uint32_t)(((lane & 7) + 8 * ((lane >> 3) & 1)) * kBdPitch * 2 + 16 * (lane >> 4));
     constexpr int la = kBdStages - 1;   // blocks issued ahead
-    for (int b = 0; b < nb; ++b) {
-        const int st = b % kBdStages, g0 = ga + kBdBlock * b;
-        bd_bar_wait(&sh.full[st], (uint32_t)(b / kBdStages) & 1u);
-        if ((b & (kBdWarps - 1)) == w) norms_max(b);
-        const uint32_t kbase = smem_u32(&sh.key[st][0][0]) + aoff;
-#pragma unroll 1
-        for (int mt = 0; mt < kBdBlock / 16; ++mt) {
-            if (g0 + 16 * mt >= gb) break;
-            float acc[kIdxHeads][4] = {};
-            const uint32_t abase = kbase + mt * 16 * kBdPitch * 2;
+    int bb = 0;                         // blocks of the earlier passes
+    for (;;) {
+        __syncthreads();   // the last pass's ring, m1, m2 and rows are done with
+        if (tid == 0) {
+            int ps = -1, cm = 0;
+            for (int i = 0; i < kBdRows; ++i)
+                if (s_st[i] >= 0 && (ps < 0 || s_st[i] == ps)) ps = s_st[i], cm = max(cm, s_cgr[i]), s_st[i] = -1;
+            s_pass = ps, s_cg = cm, s_off = ps >= 0 ? kg16_offset(L, ps) : 0;
+            sh.m1 = 0, sh.m2 = 0;
+        }
+        __syncthreads();
+        const int ps = s_pass;
+        if (ps < 0) break;
+        const int cg_max = s_cg;
+        const int on = st_row == ps ? sel : 0;   // groups of row 8 w + g in this pass
+        // slice edges even (4-byte stores of two groups), the last one cg_max
+        auto edge = [&](int y) { return y == (int)gridDim.y ? cg_max : (int)((long long)cg_max * y / gridDim.y) & ~1; };
+        const int ga = edge(blockIdx.y), gb = edge(blockIdx.y + 1);
+        const int lim0 = min(gb, __shfl_sync(kFull, on, 8 * t)), lim1 = min(gb, __shfl_sync(kFull, on, 8 * t + 4));
+        if (ga >= gb) continue;
+        // block b's keys and norms by cp.async into its stage, then this thread's arrival on full when they land.
+        // Thread tid copies 16-byte pieces tid and tid + 256 of the block's 32 x 256 B keys (piece c: group c >> 4 at
+        // its physical row: ldmatrix row m of a 16-group tile holds group 2 (m & 7) + (m >> 3)) and threads 0..15 the
+        // norms of groups 2 tid, 2 tid + 1; pieces past gb are zero-filled.
+        const uint8_t* k16 = L.kg16 + (size_t)s_off * 256;
+        const uint8_t* kn16 = L.kg16 + (size_t)kg16_cap(L) * 256 + (size_t)s_off * 8;
+        auto issue = [&](int b) {
+            const int st = (bb + b) % kBdStages, g0 = ga + kBdBlock * b;
 #pragma unroll
-            for (int kk = 0; kk < 8; ++kk) {
-                uint32_t a[4];
-                ldsm_x4(a, abase + 32 * kk);
-#pragma unroll
-                for (int h = 0; h < kIdxHeads; ++h) mma_f16(acc[h], a, qf[h][kk][0], qf[h][kk][1]);
+            for (int k = 0; k < 2; ++k) {
+                const int c = tid + 32 * kBdWarps * k, gq = c >> 4, gg = g0 + gq;
+                const int pq = (gq & ~15) + ((gq & 15) >> 1) + 8 * (gq & 1);
+                cp_async16(smem_u32(&sh.key[st][pq][0]) + 16 * (c & 15), k16 + (size_t)min(gg, gb - 1) * 256 + 16 * (c & 15),
+                           gg < gb);
             }
-            // acc[h][e]: group gp + (e >> 1), row 8 w + 2 t + (e & 1)
-            const int gp = g0 + 16 * mt + 2 * g;
-            const float4 bb = sh.bn[st][8 * mt + g];
+            if (tid < kBdBlock / 2)
+                cp_async16(smem_u32(&sh.bn[st][tid]), kn16 + (size_t)min(g0 + 2 * tid, gb - 1) * 8, g0 + 2 * tid < gb);
+            bd_bar_cp_arrive(&sh.full[st]);
+        };
+        // the largest B1, B2 bits of the blocks warp w read (blocks b with b % 8 == w; one group per lane)
+        uint32_t pm1 = 0, pm2 = 0;
+        auto norms_max = [&](int b) {
+            const int gg = ga + kBdBlock * b + lane;
+            float b1, b2;
+            if (gg < gb) {
+                const float2 v = reinterpret_cast<const float2*>(&sh.bn[(bb + b) % kBdStages][0])[lane];
+                b1 = v.x, b2 = v.y;
+            } else {   // a zero key's norms (kg16_kernel's formula)
+                b1 = __fsqrt_ru(__fadd_ru(0.f, 0x1p-100f));
+                const float dn = __fsqrt_ru(__fadd_ru(0.f, 0x1p-100f));
+                b2 = __fmaf_ru(0x1p-14f, __fadd_ru(b1, dn), dn);
+            }
+            pm1 = max(pm1, __float_as_uint(b1));   // NaN bits order above +inf: W becomes NaN, every group a candidate
+            pm2 = max(pm2, __float_as_uint(b2));
+        };
+        const int nb = (gb - ga + kBdBlock - 1) / kBdBlock;
+        auto arrive = [&](unsigned long long* bar) {   // this warp's shared accesses of a stage are done
+            __syncwarp();
+            if (lane == 0) bd_bar_arrive(bar);
+        };
+        for (int i = 0; i < kBdStages - 1 && i < nb; ++i) issue(i);
+        __syncthreads();   // also the zeroed histogram
+        for (int b = 0; b < nb; ++b) {
+            const int B = bb + b, st = B % kBdStages, g0 = ga + kBdBlock * b;
+            bd_bar_wait(&sh.full[st], (uint32_t)(B / kBdStages) & 1u);
+            if ((b & (kBdWarps - 1)) == w) norms_max(b);
+            const uint32_t kbase = smem_u32(&sh.key[st][0][0]) + aoff;
+#pragma unroll 1
+            for (int mt = 0; mt < kBdBlock / 16; ++mt) {
+                if (g0 + 16 * mt >= gb) break;
+                float acc[kIdxHeads][4] = {};
+                const uint32_t abase = kbase + mt * 16 * kBdPitch * 2;
 #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                float lo[2];
+                for (int kk = 0; kk < 8; ++kk) {
+                    uint32_t a[4];
+                    ldsm_x4(a, abase + 32 * kk);
 #pragma unroll
-                for (int k = 0; k < 2; ++k) {
-                    const int e = j + 2 * k;
-                    float p = fmaxf(acc[0][e], 0.f);
-#pragma unroll
-                    for (int h = 1; h < kIdxHeads; ++h) p = __fadd_rd(p, fmaxf(acc[h][e], 0.f));
-                    const float E = __fmaf_ru(ra2[j], k ? bb.w : bb.y, __fmaf_ru(ra1[j], k ? bb.z : bb.x, 0x1p-98f));
-                    lo[k] = fmaxf(__fmaf_rd(p, 1.f - 0x1p-22f, -E), 0.f);
+                    for (int h = 0; h < kIdxHeads; ++h) mma_f16(acc[h], a, qf[h][kk][0], qf[h][kk][1]);
                 }
-                const uint32_t pk = f16x2_rz(lo[0], lo[1]);
-                const int lim = j ? lim1 : lim0;
-                if (gp + 1 < lim) {
-                    *reinterpret_cast<uint32_t*>(out + (size_t)j * 2 * L.ld_scores + gp) = pk;
-                    hist_add(hrow + 4 * kBdHistPitch * j, pk & 0xffffu);
-                    hist_add(hrow + 4 * kBdHistPitch * j, pk >> 16);
-                } else if (gp < lim) {
-                    out[(size_t)j * 2 * L.ld_scores + gp] = (uint16_t)pk;
-                    hist_add(hrow + 4 * kBdHistPitch * j, pk & 0xffffu);
+                // acc[h][e]: group gp + (e >> 1), row 8 w + 2 t + (e & 1)
+                const int gp = g0 + 16 * mt + 2 * g;
+                const float4 bq = sh.bn[st][8 * mt + g];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    float lo[2];
+#pragma unroll
+                    for (int k = 0; k < 2; ++k) {
+                        const int e = j + 2 * k;
+                        float p = fmaxf(acc[0][e], 0.f);
+#pragma unroll
+                        for (int h = 1; h < kIdxHeads; ++h) p = __fadd_rd(p, fmaxf(acc[h][e], 0.f));
+                        const float E = __fmaf_ru(ra2[j], k ? bq.w : bq.y, __fmaf_ru(ra1[j], k ? bq.z : bq.x, 0x1p-98f));
+                        lo[k] = fmaxf(__fmaf_rd(p, 1.f - 0x1p-22f, -E), 0.f);
+                    }
+                    const uint32_t pk = f16x2_rz(lo[0], lo[1]);
+                    const int lim = j ? lim1 : lim0;
+                    if (gp + 1 < lim) {
+                        *reinterpret_cast<uint32_t*>(out + (size_t)j * 2 * L.ld_scores + gp) = pk;
+                        hist_add(hrow + 4 * kBdHistPitch * j, pk & 0xffffu);
+                        hist_add(hrow + 4 * kBdHistPitch * j, pk >> 16);
+                    } else if (gp < lim) {
+                        out[(size_t)j * 2 * L.ld_scores + gp] = (uint16_t)pk;
+                        hist_add(hrow + 4 * kBdHistPitch * j, pk & 0xffffu);
+                    }
                 }
+            }
+            arrive(&sh.empty[st]);
+            if (b + la < nb) {   // into the stage of block b - 1, once every warp is done with it
+                const int s2 = (B + la) % kBdStages;
+                if (b >= 1) bd_bar_wait(&sh.empty[s2], (uint32_t)((B - 1) / kBdStages) & 1u);
+                issue(b + la);
             }
         }
-        arrive(&sh.empty[st]);
-        if (b + la < nb) {   // into the stage of block b - 1, once every warp is done with it
-            const int s2 = (b + la) % kBdStages;
-            if (b >= 1) bd_bar_wait(&sh.empty[s2], (uint32_t)((b - 1) / kBdStages) & 1u);
-            issue(b + la);
+        bb += nb;
+        pm1 = __reduce_max_sync(kFull, pm1);
+        pm2 = __reduce_max_sync(kFull, pm2);
+        if (lane == 0) atomicMax(&sh.m1, pm1), atomicMax(&sh.m2, pm2);
+        __syncthreads();
+        // M1, M2 of this slice into the rows that select in this pass (the row's histogram words 254, 255)
+        if (t == 0 && on) {
+            uint32_t* hw = L.hist + (size_t)(r - rb) * 256 + kNormWord + 2;
+            atomicMax(hw, sh.m1);
+            atomicMax(hw + 1, sh.m2);
         }
     }
-    pm1 = __reduce_max_sync(kFull, pm1);
-    pm2 = __reduce_max_sync(kFull, pm2);
-    if (lane == 0) atomicMax(&sh.m1, pm1), atomicMax(&sh.m2, pm2);
-    __syncthreads();
     for (int i = tid; i < kBdRows * 64; i += 32 * kBdWarps) {
         const uint32_t n = sh.hist[i >> 6][i & 63];
         const int rs = kBdRows * blockIdx.x + (i >> 6);
         if (n & 0xffffu) atomicAdd(L.hist + (size_t)rs * 256 + 2 * (i & 63), n & 0xffffu);
         if (n >> 16) atomicAdd(L.hist + (size_t)rs * 256 + 2 * (i & 63) + 1, n >> 16);
     }
-    // M1, M2 of this slice into the rows that select (the row's histogram words 254, 255)
-    if (t == 0 && on) {
-        uint32_t* hw = L.hist + (size_t)(r - rb) * 256 + kNormWord + 2;
-        atomicMax(hw, sh.m1);
-        atomicMax(hw + 1, sh.m2);
-    }
 }
 
 // kg16_kernel (bound form 3, 2026-12-17): the f16 group keys and their B1, B2 of the chunk's slot, groups 0 .. G - 1
-// with G = (pos0 + nrows) / 4 (the groups of the chunk's last row), into L.kg16 ([ld_scores][128] f16, then
-// [ld_scores][2] f32): per group 8 lanes (c8: dims 4 c8 + 32 i ..), the keys rounded by f16x2_bits, the norms of the
+// with G = (pos0 + nrows) / 4 (the groups of the chunk's last row), into L.kg16 ([kg16_cap][128] f16, then
+// [kg16_cap][2] f32): per group 8 lanes (c8: dims 4 c8 + 32 i ..), the keys rounded by f16x2_bits, the norms of the
 // bound's proof (sums of squares rounded up, reduced over the 8 lanes rounded up, roots rounded up). Nothing when no
-// row selects (G <= budget). The prompt chunk is one slot (as bound2_kernel assumes). Memory-bound: 512 B read, 264 B
-// written per group.
+// row selects (G <= budget). Memory-bound: 512 B read, 264 B written per group.
+// A joint chunk (lever 21): every slot of the table whose last row selects, one after the other, each at its offset
+// (kg16_offset: the groups of the selecting slots before it, each rounded up to even; the engine keeps their sum within
+// kg16_cap). One slot:
+// offset 0, the work of before.
 __global__ void __launch_bounds__(32 * kBdWarps) kg16_kernel(const Layer L) {
     pdl_trigger();
-    int G = 0, state = 0;
-    for (int i = 0; i < L.max_slots; ++i) {
-        const Slot s = L.slots[i];
-        if (s.nrows > 0) {
-            G = (s.pos0 + s.nrows) >> 2, state = s.state;
-            break;
-        }
-    }
     pdl_wait();   // prep wrote the chunk's group keys (and bound must see prep done when this kernel ends)
-    if (G <= L.budget) return;
     const int tid = threadIdx.x, lane = tid & 31, c8 = lane & 7, gi = tid >> 3;
-    const int32_t* pages = L.pages + (size_t)state * L.ld_pages;
     const uint8_t* kgbase = L.pool + (size_t)L.layer * layer_bytes(L.kv8) + layer_kg(L.kv8);
-    float2* norms = reinterpret_cast<float2*>(L.kg16 + (size_t)L.ld_scores * 256);
-    for (int g0 = kBdBlock * blockIdx.x; g0 < G; g0 += kBdBlock * gridDim.x) {
-        const int gg = g0 + gi;
-        float4 kv[4];
-        if (gg < G) {
-            const float4* p = reinterpret_cast<const float4*>(kgbase + (size_t)pages[gg >> 6] * page_bytes(L.kv8) +
-                                                              (size_t)(gg & 63) * kIdxDim * 4) + c8;
+    int off = 0;
+    for (int si = 0; si < L.max_slots; ++si) {
+        const Slot sl = L.slots[si];
+        if (sl.nrows <= 0) continue;
+        const int G = (sl.pos0 + sl.nrows) >> 2;
+        if (G <= L.budget) continue;
+        const int32_t* pages = L.pages + (size_t)sl.state * L.ld_pages;
+        uint8_t* const kg = L.kg16 + (size_t)off * 256;
+        float2* norms = reinterpret_cast<float2*>(L.kg16 + (size_t)kg16_cap(L) * 256) + off;
+        off += (G + 1) & ~1;   // kg16_offset's even offsets
+        for (int g0 = kBdBlock * blockIdx.x; g0 < G; g0 += kBdBlock * gridDim.x) {
+            const int gg = g0 + gi;
+            float4 kv[4];
+            if (gg < G) {
+                const float4* p = reinterpret_cast<const float4*>(kgbase + (size_t)pages[gg >> 6] * page_bytes(L.kv8) +
+                                                                  (size_t)(gg & 63) * kIdxDim * 4) + c8;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) kv[i] = __ldg(p + 8 * i);
-        } else {
+                for (int i = 0; i < 4; ++i) kv[i] = __ldg(p + 8 * i);
+            } else {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) kv[i] = make_float4(0.f, 0.f, 0.f, 0.f);
-        }
-        uint8_t* krow = L.kg16 + (size_t)gg * 256 + 8 * c8;
-        float a = 0.f, d = 0.f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float x[4] = {kv[i].x, kv[i].y, kv[i].z, kv[i].w};
-            const uint32_t hb[2] = {f16x2_bits(x[0], x[1]), f16x2_bits(x[2], x[3])};
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                const __half2 h2 = *reinterpret_cast<const __half2*>(&hb[c >> 1]);
-                const float dx = __fsub_rn(x[c], (c & 1) ? __high2float(h2) : __low2float(h2));
-                a = __fmaf_ru(x[c], x[c], a);
-                d = __fmaf_ru(dx, dx, d);
+                for (int i = 0; i < 4; ++i) kv[i] = make_float4(0.f, 0.f, 0.f, 0.f);
             }
-            if (gg < G) *reinterpret_cast<uint2*>(krow + 64 * i) = make_uint2(hb[0], hb[1]);
-        }
+            uint8_t* krow = kg + (size_t)gg * 256 + 8 * c8;
+            float a = 0.f, d = 0.f;
 #pragma unroll
-        for (int o = 1; o <= 4; o <<= 1) {   // over the group's 8 lanes, rounded up
-            a = __fadd_ru(a, __shfl_xor_sync(kFull, a, o));
-            d = __fadd_ru(d, __shfl_xor_sync(kFull, d, o));
-        }
-        if (c8 == 0 && gg < G) {
-            const float b1 = __fsqrt_ru(__fadd_ru(a, 0x1p-100f)), dn = __fsqrt_ru(__fadd_ru(d, 0x1p-100f));
-            norms[gg] = make_float2(b1, __fmaf_ru(0x1p-14f, __fadd_ru(b1, dn), dn));
+            for (int i = 0; i < 4; ++i) {
+                const float x[4] = {kv[i].x, kv[i].y, kv[i].z, kv[i].w};
+                const uint32_t hb[2] = {f16x2_bits(x[0], x[1]), f16x2_bits(x[2], x[3])};
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const __half2 h2 = *reinterpret_cast<const __half2*>(&hb[c >> 1]);
+                    const float dx = __fsub_rn(x[c], (c & 1) ? __high2float(h2) : __low2float(h2));
+                    a = __fmaf_ru(x[c], x[c], a);
+                    d = __fmaf_ru(dx, dx, d);
+                }
+                if (gg < G) *reinterpret_cast<uint2*>(krow + 64 * i) = make_uint2(hb[0], hb[1]);
+            }
+#pragma unroll
+            for (int o = 1; o <= 4; o <<= 1) {   // over the group's 8 lanes, rounded up
+                a = __fadd_ru(a, __shfl_xor_sync(kFull, a, o));
+                d = __fadd_ru(d, __shfl_xor_sync(kFull, d, o));
+            }
+            if (c8 == 0 && gg < G) {
+                const float b1 = __fsqrt_ru(__fadd_ru(a, 0x1p-100f)), dn = __fsqrt_ru(__fadd_ru(d, 0x1p-100f));
+                norms[gg] = make_float2(b1, __fmaf_ru(0x1p-14f, __fadd_ru(b1, dn), dn));
+            }
         }
     }
 }
@@ -2474,7 +2512,7 @@ template <bool KV8>
 __global__ void __launch_bounds__(32 * kPromptWarps, 1) prompt_dense_kernel(const Layer L) {
     pdl_trigger();
     extern __shared__ __align__(128) uint8_t dsm[];
-    __shared__ int s_T[kPromptWarps];
+    __shared__ int s_T[kPromptWarps], s_S[kPromptWarps];
     __shared__ long long s_off[2][kChunk];
     __shared__ long long s_eo[KV8 ? 2 : 1][kChunk];
     const int j = blockIdx.y, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
@@ -2482,144 +2520,152 @@ __global__ void __launch_bounds__(32 * kPromptWarps, 1) prompt_dense_kernel(cons
     Row row;
     const bool found = find_row(L.slots, L.max_slots, r, row);
     pdl_wait();
-    const bool mine = found && row_dense(row.pos, L.budget);
-    const int T = mine ? row.pos + 1 : 0;
-    if (lane == 0) s_T[w] = T;
+    const bool dense = found && row_dense(row.pos, L.budget);
+    if (lane == 0) s_T[w] = dense ? row.pos + 1 : 0, s_S[w] = found ? row.state : -1;
     __syncthreads();
-    int Tmax = 0, state = -1;
+    // The CTA's rows read one slot's cells together. A joint chunk (lever 21) may put rows of several slots into one
+    // CTA: one pass per slot, in row order, each over its own rows (a row's chunks and merges are its own either way).
+    // The rows of one slot: one pass, the work of before.
+    unsigned left = 0;
 #pragma unroll
-    for (int i = 0; i < kPromptWarps; ++i) Tmax = max(Tmax, s_T[i]);
-    if (Tmax == 0) return;
-    // the rows of a prompt chunk are one slot: take the state from any row of this tile
-    for (int i = 0; i < kPromptWarps && state < 0; ++i) {
-        Row q;
-        if (s_T[i] > 0 && find_row(L.slots, L.max_slots, kPromptWarps * blockIdx.x + i, q)) state = q.state;
-    }
-    const int32_t* pages = L.pages + (size_t)state * L.ld_pages;
-    const uint32_t sK = smem_u32(dsm), sV = sK + kChunk * 512;
-    const int nch = (Tmax + kChunk - 1) / kChunk;
-    auto offsets = [&](int z) {
-        const int c0 = z * kChunk;
-        if constexpr (KV8)
-            cell_offsets8(s_off[z & 1], s_eo[z & 1], L, pages, j, min(kChunk, Tmax - c0), [c0](int s) { return c0 + s; }, tid);
-        else cell_offsets(s_off[z & 1], L, pages, j, min(kChunk, Tmax - c0), [c0](int s) { return c0 + s; }, tid);
-    };
-    offsets(0);
-    __syncthreads();
-    if constexpr (KV8) {
-        constexpr int nthr = 32 * kPromptWarps;
-        Stage8<kChunk * 16 / nthr> st;
-        issue_rows(st, L, s_off[0], s_eo[0], min(kChunk, Tmax), 0, 0, tid, nthr);
-        land_rows(st, sK, 0, tid, nthr);
-        issue_rows(st, L, s_off[0], s_eo[0], min(kChunk, Tmax), 1, 0, tid, nthr);
-        QFrag f;
-        if (mine) load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
-        float acc[16][4];
+    for (int i = 0; i < kPromptWarps; ++i) left |= s_T[i] > 0 ? 1u << i : 0u;
+    while (left) {
+        const int state = s_S[__ffs(left) - 1];
+        int Tmax = 0;
+        unsigned in = 0;
 #pragma unroll
-        for (int m = 0; m < 16; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
-        float M0 = -INFINITY, M1 = -INFINITY, L0 = 0.f, L1 = 0.f;
-        for (int z = 0; z < nch; ++z) {
-            const int c0 = z * kChunk, n = min(kChunk, T - c0), nn = min(kChunk, Tmax - c0 - kChunk);
-            const bool next = z + 1 < nch;
-            if (next) offsets(z + 1);
-            __syncthreads();   // K of chunk z in sK (and V of z - 1 read by all rows), offsets of z + 1
-            uint32_t pf[4][4];
-            float m0 = 0.f, m1 = 0.f, l0 = 0.f, l1 = 0.f;
-            int nt = 0;
-            if (n > 0) nt = warp_softmax(sK, n, f, lane, pf, m0, m1, l0, l1);
-            land_rows(st, sV, 0, tid, nthr);   // V of chunk z
-            if (next) issue_rows(st, L, s_off[(z + 1) & 1], s_eo[(z + 1) & 1], nn, 0, 0, tid, nthr);
-            __syncthreads();   // K read by all rows, V of chunk z in sV
-            if (n > 0) {
-                float a0, b0, a1, b1;
-                merge_factors(M0, m0, a0, b0);
-                merge_factors(M1, m1, a1, b1);
-                L0 = merge_one(L0, l0, a0, b0);
-                L1 = merge_one(L1, l1, a1, b1);
+        for (int i = 0; i < kPromptWarps; ++i)
+            if (((left >> i) & 1u) && s_S[i] == state) Tmax = max(Tmax, s_T[i]), in |= 1u << i;
+        left &= ~in;
+        const bool mine = (in >> w) & 1u;
+        const int T = mine ? s_T[w] : 0;
+        const int32_t* pages = L.pages + (size_t)state * L.ld_pages;
+        const uint32_t sK = smem_u32(dsm), sV = sK + kChunk * 512;
+        const int nch = (Tmax + kChunk - 1) / kChunk;
+        auto offsets = [&](int z) {
+            const int c0 = z * kChunk;
+            if constexpr (KV8)
+                cell_offsets8(s_off[z & 1], s_eo[z & 1], L, pages, j, min(kChunk, Tmax - c0), [c0](int s) { return c0 + s; }, tid);
+            else cell_offsets(s_off[z & 1], L, pages, j, min(kChunk, Tmax - c0), [c0](int s) { return c0 + s; }, tid);
+        };
+        offsets(0);
+        __syncthreads();
+        if constexpr (KV8) {
+            constexpr int nthr = 32 * kPromptWarps;
+            Stage8<kChunk * 16 / nthr> st;
+            issue_rows(st, L, s_off[0], s_eo[0], min(kChunk, Tmax), 0, 0, tid, nthr);
+            land_rows(st, sK, 0, tid, nthr);
+            issue_rows(st, L, s_off[0], s_eo[0], min(kChunk, Tmax), 1, 0, tid, nthr);
+            QFrag f;
+            if (mine) load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+            float acc[16][4];
 #pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    float o[8][4];
+            for (int m = 0; m < 16; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
+            float M0 = -INFINITY, M1 = -INFINITY, L0 = 0.f, L1 = 0.f;
+            for (int z = 0; z < nch; ++z) {
+                const int c0 = z * kChunk, n = min(kChunk, T - c0), nn = min(kChunk, Tmax - c0 - kChunk);
+                const bool next = z + 1 < nch;
+                if (next) offsets(z + 1);
+                __syncthreads();   // K of chunk z in sK (and V of z - 1 read by all rows), offsets of z + 1
+                uint32_t pf[4][4];
+                float m0 = 0.f, m1 = 0.f, l0 = 0.f, l1 = 0.f;
+                int nt = 0;
+                if (n > 0) nt = warp_softmax(sK, n, f, lane, pf, m0, m1, l0, l1);
+                land_rows(st, sV, 0, tid, nthr);   // V of chunk z
+                if (next) issue_rows(st, L, s_off[(z + 1) & 1], s_eo[(z + 1) & 1], nn, 0, 0, tid, nthr);
+                __syncthreads();   // K read by all rows, V of chunk z in sV
+                if (n > 0) {
+                    float a0, b0, a1, b1;
+                    merge_factors(M0, m0, a0, b0);
+                    merge_factors(M1, m1, a1, b1);
+                    L0 = merge_one(L0, l0, a0, b0);
+                    L1 = merge_one(L1, l1, a1, b1);
 #pragma unroll
-                    for (int m = 0; m < 8; ++m) o[m][0] = o[m][1] = o[m][2] = o[m][3] = 0.f;
-                    for (int kb = 0; kb < nt; ++kb)
+                    for (int h = 0; h < 2; ++h) {
+                        float o[8][4];
 #pragma unroll
-                        for (int m = 0; m < 8; ++m) pv_step(sV, kb, 8 * h + m, pf[kb], lane, o[m]);
+                        for (int m = 0; m < 8; ++m) o[m][0] = o[m][1] = o[m][2] = o[m][3] = 0.f;
+                        for (int kb = 0; kb < nt; ++kb)
 #pragma unroll
-                    for (int m = 0; m < 8; ++m) {
-                        acc[8 * h + m][0] = merge_one(acc[8 * h + m][0], o[m][0], a0, b0);
-                        acc[8 * h + m][1] = merge_one(acc[8 * h + m][1], o[m][1], a1, b1);
-                        acc[8 * h + m][2] = merge_one(acc[8 * h + m][2], o[m][2], a0, b0);
-                        acc[8 * h + m][3] = merge_one(acc[8 * h + m][3], o[m][3], a1, b1);
+                            for (int m = 0; m < 8; ++m) pv_step(sV, kb, 8 * h + m, pf[kb], lane, o[m]);
+#pragma unroll
+                        for (int m = 0; m < 8; ++m) {
+                            acc[8 * h + m][0] = merge_one(acc[8 * h + m][0], o[m][0], a0, b0);
+                            acc[8 * h + m][1] = merge_one(acc[8 * h + m][1], o[m][1], a1, b1);
+                            acc[8 * h + m][2] = merge_one(acc[8 * h + m][2], o[m][2], a0, b0);
+                            acc[8 * h + m][3] = merge_one(acc[8 * h + m][3], o[m][3], a1, b1);
+                        }
                     }
                 }
-            }
-            if (next) {
-                land_rows(st, sK, 0, tid, nthr);   // K of chunk z + 1 (sK is free since the barrier above)
-                issue_rows(st, L, s_off[(z + 1) & 1], s_eo[(z + 1) & 1], nn, 1, 0, tid, nthr);
-            }
-        }
-        if (mine) store_rows_u(L, r, j, lane, acc, L0, L1);
-        return;
-    }
-    load_cells(sK, L, s_off[0], min(kChunk, Tmax), 0, 0, tid, 32 * kPromptWarps);
-    cp_commit();
-    load_cells(sV, L, s_off[0], min(kChunk, Tmax), 1, 1, tid, 32 * kPromptWarps);
-    cp_commit();
-    QFrag f;
-    if (mine) load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
-    float acc[16][4];
-#pragma unroll
-    for (int m = 0; m < 16; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
-    float M0 = -INFINITY, M1 = -INFINITY, L0 = 0.f, L1 = 0.f;
-    for (int z = 0; z < nch; ++z) {
-        const int c0 = z * kChunk, n = min(kChunk, T - c0);
-        const bool next = z + 1 < nch;
-        if (next) offsets(z + 1);
-        cp_wait<1>();   // K of chunk z
-        __syncthreads();
-        uint32_t pf[4][4];
-        float m0 = 0.f, m1 = 0.f, l0 = 0.f, l1 = 0.f;
-        int nt = 0;
-        if (n > 0) nt = warp_softmax(sK, n, f, lane, pf, m0, m1, l0, l1);
-        __syncthreads();   // K free
-        if (next) {
-            load_cells(sK, L, s_off[(z + 1) & 1], min(kChunk, Tmax - c0 - kChunk), 0, 0, tid, 32 * kPromptWarps);
-            cp_commit();
-            cp_wait<1>();   // V of chunk z
-        } else {
-            cp_wait<0>();
-        }
-        __syncthreads();
-        if (n > 0) {
-            float a0, b0, a1, b1;
-            merge_factors(M0, m0, a0, b0);
-            merge_factors(M1, m1, a1, b1);
-            L0 = merge_one(L0, l0, a0, b0);
-            L1 = merge_one(L1, l1, a1, b1);
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                float o[8][4];
-#pragma unroll
-                for (int m = 0; m < 8; ++m) o[m][0] = o[m][1] = o[m][2] = o[m][3] = 0.f;
-                for (int kb = 0; kb < nt; ++kb)
-#pragma unroll
-                    for (int m = 0; m < 8; ++m) pv_step(sV, kb, 8 * h + m, pf[kb], lane, o[m]);
-#pragma unroll
-                for (int m = 0; m < 8; ++m) {
-                    acc[8 * h + m][0] = merge_one(acc[8 * h + m][0], o[m][0], a0, b0);
-                    acc[8 * h + m][1] = merge_one(acc[8 * h + m][1], o[m][1], a1, b1);
-                    acc[8 * h + m][2] = merge_one(acc[8 * h + m][2], o[m][2], a0, b0);
-                    acc[8 * h + m][3] = merge_one(acc[8 * h + m][3], o[m][3], a1, b1);
+                if (next) {
+                    land_rows(st, sK, 0, tid, nthr);   // K of chunk z + 1 (sK is free since the barrier above)
+                    issue_rows(st, L, s_off[(z + 1) & 1], s_eo[(z + 1) & 1], nn, 1, 0, tid, nthr);
                 }
             }
-        }
-        __syncthreads();   // V free
-        if (next) {
-            load_cells(sV, L, s_off[(z + 1) & 1], min(kChunk, Tmax - c0 - kChunk), 1, 1, tid, 32 * kPromptWarps);
+            if (mine) store_rows_u(L, r, j, lane, acc, L0, L1);
+        } else {
+            load_cells(sK, L, s_off[0], min(kChunk, Tmax), 0, 0, tid, 32 * kPromptWarps);
             cp_commit();
+            load_cells(sV, L, s_off[0], min(kChunk, Tmax), 1, 1, tid, 32 * kPromptWarps);
+            cp_commit();
+            QFrag f;
+            if (mine) load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+            float acc[16][4];
+#pragma unroll
+            for (int m = 0; m < 16; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
+            float M0 = -INFINITY, M1 = -INFINITY, L0 = 0.f, L1 = 0.f;
+            for (int z = 0; z < nch; ++z) {
+                const int c0 = z * kChunk, n = min(kChunk, T - c0);
+                const bool next = z + 1 < nch;
+                if (next) offsets(z + 1);
+                cp_wait<1>();   // K of chunk z
+                __syncthreads();
+                uint32_t pf[4][4];
+                float m0 = 0.f, m1 = 0.f, l0 = 0.f, l1 = 0.f;
+                int nt = 0;
+                if (n > 0) nt = warp_softmax(sK, n, f, lane, pf, m0, m1, l0, l1);
+                __syncthreads();   // K free
+                if (next) {
+                    load_cells(sK, L, s_off[(z + 1) & 1], min(kChunk, Tmax - c0 - kChunk), 0, 0, tid, 32 * kPromptWarps);
+                    cp_commit();
+                    cp_wait<1>();   // V of chunk z
+                } else {
+                    cp_wait<0>();
+                }
+                __syncthreads();
+                if (n > 0) {
+                    float a0, b0, a1, b1;
+                    merge_factors(M0, m0, a0, b0);
+                    merge_factors(M1, m1, a1, b1);
+                    L0 = merge_one(L0, l0, a0, b0);
+                    L1 = merge_one(L1, l1, a1, b1);
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        float o[8][4];
+#pragma unroll
+                        for (int m = 0; m < 8; ++m) o[m][0] = o[m][1] = o[m][2] = o[m][3] = 0.f;
+                        for (int kb = 0; kb < nt; ++kb)
+#pragma unroll
+                            for (int m = 0; m < 8; ++m) pv_step(sV, kb, 8 * h + m, pf[kb], lane, o[m]);
+#pragma unroll
+                        for (int m = 0; m < 8; ++m) {
+                            acc[8 * h + m][0] = merge_one(acc[8 * h + m][0], o[m][0], a0, b0);
+                            acc[8 * h + m][1] = merge_one(acc[8 * h + m][1], o[m][1], a1, b1);
+                            acc[8 * h + m][2] = merge_one(acc[8 * h + m][2], o[m][2], a0, b0);
+                            acc[8 * h + m][3] = merge_one(acc[8 * h + m][3], o[m][3], a1, b1);
+                        }
+                    }
+                }
+                __syncthreads();   // V free
+                if (next) {
+                    load_cells(sV, L, s_off[(z + 1) & 1], min(kChunk, Tmax - c0 - kChunk), 1, 1, tid, 32 * kPromptWarps);
+                    cp_commit();
+                }
+            }
+            if (mine) store_rows_u(L, r, j, lane, acc, L0, L1);
         }
+        __syncthreads();   // the next pass reuses the cell buffers and offsets
     }
-    if (mine) store_rows_u(L, r, j, lane, acc, L0, L1);
 }
 
 // Rows that select: CTA (row, key/value head j), split layout, chunks in order with the merge in registers (warp w
@@ -3431,9 +3477,11 @@ cudaError_t prompt(const Layer& L, int rows_cap, int tile_rows, cudaStream_t s, 
     if (tile_rows <= 0 || rows_cap <= 0 || L.kg16 == nullptr) return cudaErrorInvalidValue;
     cudaError_t e = big_smem();
     if (e == cudaSuccess) e = launch(prep_kernel, dim3(rows_cap), dim3(32 * kPrepWarps), 0, s, pdl, L, tile_rows);
-    if (e == cudaSuccess)   // up to 1,024 CTAs of 32 groups, a grid-stride loop beyond (1M: 8 per CTA)
-        e = launch(kg16_kernel, dim3(L.ld_scores < 1024 * kBdBlock ? (L.ld_scores + kBdBlock - 1) / kBdBlock : 1024),
-                   dim3(32 * kBdWarps), 0, s, pdl, L);
+    if (e == cudaSuccess) {   // up to 1,024 CTAs of 32 groups, a grid-stride loop beyond (1M: 8 per CTA)
+        const int kc = kg16_cap(L);
+        e = launch(kg16_kernel, dim3(kc < 1024 * kBdBlock ? (kc + kBdBlock - 1) / kBdBlock : 1024), dim3(32 * kBdWarps), 0,
+                   s, pdl, L);
+    }
     for (int t0 = 0; t0 < rows_cap && e == cudaSuccess; t0 += tile_rows) {
         const int nt = rows_cap - t0 < tile_rows ? rows_cap - t0 : tile_rows;
         // slices of the groups: about 2 CTAs per SM, and < 65,536 groups per slice (16-bit histogram counts)
