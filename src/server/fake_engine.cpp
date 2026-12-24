@@ -1032,6 +1032,7 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
     seen.watched = spec.watched;
     j->prediction.assign(spec.prediction.begin(), spec.prediction.end());
     seen.prediction = j->prediction;
+    seen.views.assign(spec.views.begin(), spec.views.end());
     if (spec.call_names && !spec.call_names->empty()) {
         j->names = spec.call_names;
         j->name_state = spec.call_names_now ? 0 : kNameOff;

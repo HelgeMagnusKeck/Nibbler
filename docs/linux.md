@@ -108,18 +108,17 @@ the top of `start-nibbler.sh` lists. `start-nibbler.sh` turns them into the serv
 `start-nibbler.ps1` does; `start-nibbler.sh --print-only` shows the command line. Options for `nibbler` itself can
 follow `--`: `start-nibbler.sh -- --kv8`. Settings apply at the next start. Keys of options the server no longer
 has (`lateSystemAsUser`, `buildInfo`, `promptR16`, `promptHc2`, `promptGdnc`, `promptK4x2`, `promptA16`, `hc2Level`,
-`sel8`, `blockVerify`) are ignored.
+`sel8`, `blockVerify`, `k8Tma`, `qfuse`, `pickParts`, `sc5`) are ignored.
 
-**Ultra mode, the copy corpus and the expert scale codes** (2026-12-22): four more keys, as on Windows; all but
-`sc5` off by default (block verification, once the key `blockVerify`, is always on since the same day). Options
-after `--` win over them for one start: `start-nibbler.sh -- --no-ultra`.
+**Ultra mode and the copy corpus** (2026-12-22): three more keys, as on Windows, all off by default (block
+verification, once the key `blockVerify`, is always on since the same day; so are the expert scale codes, whose key
+`sc5` went on 2026-12-23). Options after `--` win over them for one start: `start-nibbler.sh -- --no-ultra`.
 
 | Key | Option | What it does |
 | --- | --- | --- |
 | `ultra` | `--ultra` | Ultra mode: speed levers that change the written text a little (lossy). A drafted token the exact test refused is still kept when it is among the model's 3 most likely with at least a tenth of the best one's probability, for greedy and for sampled requests; never at end, think or tool-call tokens. Also turns on `gdn16`. On the laptop: new code +6 % at one request, +11-13 % at four and eight. The start log's `engine: ultra mode:` line says what runs; `--ultra-accept K,A` and `--ultra-accept-sampled K,A` (after `--`) tune the two acceptances |
 | `gdn16` | `--gdn16` | the linear attention layers' state in 16 bits: 31.5 MB less per slot and per snapshot (8 slots and 128 snapshots: about 4.2 GB less, mostly pinned memory, which on a DGX Spark comes out of the same 128 GB); the text changes slightly. `false` (`--no-gdn16`) keeps 32 bits under Ultra mode |
 | `copyCorpusMib` | `--copy-corpus N` | N MiB of RAM (1..4096; 64 hold about 4M tokens) that keep what earlier requests read new and wrote, as drafts for later ones: a retried request, or a file a subagent wrote and the parent writes again, comes faster; the same tokens. A request's speed then shows whether another user's text continued the same way, so it stays off on a server that others use; requests with a `cache_salt` neither add to it nor read from it. `0` or absent: off (nothing is passed). The start log's `engine: copy corpus` line says what runs |
-| `sc5` | `--no-sc5` when `false` | on by default: the routed experts' 8-bit block scales are re-coded at start as 5-bit codes, the same tokens with about 4 % fewer expert bytes per round. `false` keeps them as loaded; `true` passes `--sc5`. The start log's `expert scales:` line says what runs |
 
 The other changes of that day (prompt reads shortest first, copies across line-numbered file views, a refitted
 round-cost table, two faster kernels) need no setting. All of it was built and tested in WSL; none of it has run on a
@@ -142,7 +141,12 @@ setting.
 **Stopping.** `nibbler` stops cleanly on SIGINT (Ctrl+C), SIGTERM (`stop-nibbler.sh`, `systemctl --user stop`) and
 SIGHUP (the terminal went away): it ends the running requests and exits with 0. `stop-nibbler.sh` leaves a server
 that is working on requests unless `--force` is given, sends SIGTERM, and kills the process if it has not ended after
-15 s. Exit code 1 is an error at start, 2 a wrong option.
+15 s. Then it waits until the memory the server held is free again, 60 s at most (`--mem-wait <seconds>`, `0`: not at
+all), and says how long that took: in another engine's two-Spark setup (with Docker) the memory took 30-60 s to come
+back after a server ended, and a start before that would plan with less. It waits for what `nibbler --plan` counts
+for a running server: the device block and the pinned memory the server names in `/health`, and the rest of its own
+RAM; 9 parts in 10 of it back count as free, since other programs move the figure too. Exit code 1 is an error at
+start, 2 a wrong option.
 
 **Uninstall.** `~/.local/share/nibbler/uninstall.sh` stops the server, removes the service and the program, and asks
 whether to keep the model files (kept by default; `--remove-models`, `--keep-models`). A model folder of your own is
@@ -431,6 +435,14 @@ What to look at:
   benchmark, so they do not compare one to one with the laptop's.
 - **Staying awake.** A DGX Spark without a monitor, at the login screen, may suspend after about 20 minutes
   (reported by users): switch that off in the system's power settings if the server should stay reachable.
+- **Kernel page compaction.** In another engine's two-Spark setup (vLLM), the kernel's proactive compaction stalled
+  the server for 4-5 s about every 37 s, about a tenth of its throughput; `vm.compaction_proactiveness=0` turned it
+  off. Whether it touches Nibbler is not known yet. `spark-check.py` prints the current value (the kernel's default is
+  20); `sudo sysctl -w vm.compaction_proactiveness=0` sets 0 until the next boot, a file in `/etc/sysctl.d/` for
+  good. Neither the installer nor the scripts change it.
+- **The page cache.** The side file goes through the page cache twice at the start (its hash, then its matrices);
+  the server then drops it from the cache (`POSIX_FADV_DONTNEED`), as the loader does with the checkpoint's blocks,
+  so the 0.76 GB do not stay there.
 - **Building there.** DGX OS's own GCC is 13; `build.sh` uses `g++-14` (`sudo apt install g++-14`), which is what
   the project builds and tests with. One user built it with GCC 13.3 too (`NIBBLER_CXX=g++ bash build.sh ...`). A program built
   on the laptop runs on the Spark: the laptop's CPU features are a subset of the Spark's (same chip).

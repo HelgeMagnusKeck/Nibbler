@@ -30,8 +30,13 @@ public:
     // copies: more side text, older than the prediction (README "Line-numbered views": the prompt's line-numbered file
     // views without their numbers, tokenized by the server): pieces separated by kPieceEnd; a match never runs across a
     // piece's ends either.
+    // views: copies too, after them (levers 85, 86, README "Diff and JSON views": the prompt's lines as a diff writes
+    // them, its text JSON-escaped), but a match in them is taken only when it is longer than every match elsewhere:
+    // their text differs from the prompt's at every line start or escape, so on a tie the prompt's copy goes on
+    // further, and a reply that is no diff (no JSON) is never drafted from them.
     static constexpr int32_t kPieceEnd = -1;
-    void set_side(std::span<const int32_t> side, std::span<const int32_t> copies = {});
+    void set_side(std::span<const int32_t> side, std::span<const int32_t> copies = {},
+                  std::span<const int32_t> views = {});
 
     // The longest suffix of the sequence that also ends at an earlier position j (newest j on ties), and the tokens
     // that followed it there: seq[j + 1 .. n - 1] (avail of them; they may overlap the suffix itself), or with `side`,
@@ -68,6 +73,7 @@ private:
     std::vector<int32_t> side_;
     std::vector<int32_t> side_prev_;              // the same for the side text's places
     std::vector<int32_t> side_ends_;              // each side piece's end (index of its kPieceEnd, or the size), ascending
+    int32_t views_begin_ = 0;                     // side places from this to copies_end_ are the views'
     int32_t copies_end_ = 0;                      // side places below this are the copies'
     std::unordered_map<int32_t, int32_t> behind_side_;   // token -> its newest prompt place behind the side's places
     std::unordered_map<int32_t, int32_t> last_;   // token -> its newest place

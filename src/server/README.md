@@ -56,18 +56,18 @@ FakeEngine checks it again.
 | `GET /health`, `/api/health` | `{"status": "ok", "max_context", "model", "images": bool, "image_fetch": bool}`, and with the engine `"memory": {"device", "pinned"}` (bytes the server holds by its own count, `gpu::held`; a `--plan` beside it on Linux counts them as free); no API key needed. |
 | `GET /props`, `/v1/models`, `/models`, `/v1/models/<id>` | Model id `qwen4-35b-a3b-nibbler` (`--alias`), n_ctx, slots, `build_info`. `/props`: `modalities: {"vision", "video"}` and `nibbler.capabilities` with `"vision"` / `"video"` when served; `/v1/models`: `architecture.input_modalities` `["text", "image", "video"]` as served. |
 | `GET /slots` | Basalt's field names, one row per slot, from the snapshot. |
-| `GET /v1/status` | The part of Basalt's status object that tools read to wait until the server is idle (the shape of a Basalt 0.10.0 capture, the same as the Mistral fork's): `{"engine": "nibbler 0.4.12", "model", "concurrency": {"running", "queued", "serving"}, "activity": {"requests", "in_flight"}, "context": {"native", "max_positions"}, "dialects": [...]}` (below). `/status` is not served (404): Basalt's is another object. API key as `/slots`. |
+| `GET /v1/status` | The part of Basalt's status object that tools read to wait until the server is idle (the shape of a Basalt 0.10.0 capture, the same as the Mistral fork's): `{"engine": "nibbler 0.4.12", "model", "checkpoint", "concurrency": {"running", "queued", "serving"}, "activity": {"requests", "in_flight"}, "context": {"native", "max_positions"}, "dialects": [...]}` (below). `model` is the model id (`--alias`), `checkpoint` the name of the checkpoint's folder behind it (the last component only, never the path; null with the fake engine). `/status` is not served (404): Basalt's is another object. API key as `/slots`. |
 | `GET /metrics` | Basalt's JSON: the 12 newest finished requests and the totals (llmtop reads it because `build_info` starts with "basalt"); a request's `decode_tok_s` is the engine's `decoded_n / predicted_ms` (that clock starts before the round that writes the first token, so all n tokens fall inside it; the Mistral fork's starts at the first token and takes n - 1), null for a one-token answer, whose one round is a latency and no writing speed (the fork's issue #8 showed 500,000 tok/s and more there); the answers' final `timings` give `predicted_per_second` and `predicted_per_token_ms` 0 for one token, and the live ones (`timings_per_token`, the monitor record; the server's clock from the first batch of ids) count the ids after that batch, 0 until a later one came; `engine.vision` holds the image counters (below), `engine.cache` the conversation cache's (hits, tokens reused, evictions, snapshots; below), `engine.grammar` the compiled grammars' (structured output, below). |
 | `GET /api/monitor`, `?id=`; `POST /api/monitor/clear` | Last 100 requests; detail with input (indented as Basalt, so llmtop splits the messages), reasoning, answer, tool calls, usage, as they stream. |
 | `GET /api/agents?window=S` | The monitor's requests as agents (agents.h, for the dashboard page), conversations active in the last S seconds (default 10800): `{"now", "agents": [{key, title, state, kind, requests, tools, ctx_tokens, slot, started_at, last_at, active}]}`, working ones first. 400 for a window that is not a number >= 0. |
 | `GET /api/agents/detail?key=K` | One agent's task, latest instruction, error, and its latest request's thinking, answer and tool calls (main argument), unwrapped: `{"key", "lines": [{"kind": "text\|thinking\|answer\|call\|info", "s"}]}`; `info` lines head the sections. 404 for an unknown key, 400 without one. |
 | `GET /api/routes?since=N` | The model view (below): the routed experts of the tokens the engine ran after record N, `{"layers": 40, "experts": 256, "next", "dropped", "tokens": [{"seq", "request", "slot", "id", "text", "experts": [320 ints]}]}`. since 0 or absent: the newest 64. At most 512 tokens per answer. 400 for a since that is not a number. |
 | `POST /v1/chat/completions` | Plain and streamed; `image_url` / `video_url` parts with data: URLs (below); reasoning_effort, tools/tool_choice (forced call; required among several tools holds the name to the offered ones), `parallel_tool_calls` (tool calls, below), `response_format` and strict tools (structured output, below), stop strings, logprobs/top_logprobs, return_progress, stream_options.include_usage, seed, sampling ranges as Basalt; keep-alive comments while the prompt is read. |
-| `POST /v1/completions` | Raw prompt (special tokens parsed), plain and streamed; `<\|image_pad\|>` / `<\|video_pad\|>` refused (a raw prompt has no pictures). `logprobs: true` / `top_logprobs` (since lever 46) in the chat form, `"logprobs": {"content": [...]}` in the choice and the stream chunks (not OpenAI's legacy `logprobs: <n>` form, which stays a 400). `response_format` as in chat, its grammar from the first token. |
+| `POST /v1/completions` | Raw prompt (special tokens parsed), or token ids as vLLM takes them (a list of integers, or a list of one such list; ids outside the vocabulary are a 400: RigMark's prefill lane reads exact depths this way), plain and streamed; `<\|image_pad\|>` / `<\|video_pad\|>` refused (a raw prompt has no pictures). `logprobs: true` / `top_logprobs` (since lever 46) in the chat form, `"logprobs": {"content": [...]}` in the choice and the stream chunks (not OpenAI's legacy `logprobs: <n>` form, which stays a 400). `response_format` as in chat, its grammar from the first token. |
 | `POST /v1/messages` (also `/v1/v1/...`) | Anthropic Messages as Basalt 0.7.1 (dialects.cpp rewrites it as a chat request, writers.cpp answers): system blocks, text/image (base64 source)/thinking/tool_use/tool_result blocks, tools with `input_schema` (and `strict`), `tool_choice` auto/any/tool/none (and `disable_parallel_tool_use`), `output_config.format` (and the beta's `output_format`), `thinking` disabled/enabled with `budget_tokens`, `output_config.effort`, `stop_sequences` (no limit; `stop_reason` `stop_sequence` with the string), typed SSE events (`message_start`, `content_block_*`, `message_delta` with usage and timings, `message_stop`, `error`). Unknown model 404 `not_found_error`. |
 | `POST /v1/messages/count_tokens` | `{"input_tokens": N}`: the prompt the same request would get (tool order included), without the engine. |
 | `POST /v1/responses` | OpenAI Responses, stateless (`previous_response_id`, `conversation`, `background`, `prompt` 400): input items (message with `input_text` / `input_image` (data: URL), reasoning with `reasoning_text` or our `encrypted_content`, function_call, custom_tool_call, function_call_output; namespaces flattened), function/custom/namespace tools (hosted ones dropped; function tools' `strict`), `text.format`, `parallel_tool_calls`, `reasoning.effort`, `max_output_tokens`, `include: ["reasoning.encrypted_content"]`; events with `sequence_number`, `response.in_progress` as keep-alive; `incomplete` at the cap. `GET`/`POST /v1/responses/<id>...` 404 `not_found`. |
-| `POST /apply-template`, `/tokenize`, `/detokenize` | As llama.cpp/Basalt (`/apply-template` with the stable tool order). |
+| `POST /apply-template`, `/tokenize`, `/detokenize` | As llama.cpp/Basalt (`/apply-template` with the stable tool order); `/tokenize` also takes vLLM's `prompt` for `content` (its `add_special_tokens` changes nothing: Qwen's tokenizer adds no BOS). |
 | other known families (`/v1/embeddings`, `/v1/audio`, ...) | 501 with a JSON error. Unknown paths 404, wrong method 405 with `Allow`. |
 
 Beyond the route table (S14 2.2, 2.8):
@@ -172,12 +172,14 @@ Beyond the route table (S14 2.2, 2.8):
   alone; the split into `running` and `queued` takes the busy slots from the engine's snapshot (`running` = the busy
   slots, at most the requests the engine has), so for a moment after a request enters or leaves a slot it can stand
   on the other side. A request
-  refused before the engine is queued while it is checked, never in `requests`. `context.native` and
-  `max_positions`: the context in tokens; `dialects`: the chat routes. Basalt's other members (preempted, swap,
-  models, startup) are left out. Idle, 8 slots, 1M context: `{"engine": "nibbler 0.4.12", "model":
-  "qwen4-35b-a3b-nibbler", "concurrency": {"running": 0, "queued": 0, "serving": 8}, "activity": {"requests": 42,
-  "in_flight": 0}, "context": {"native": 1048576, "max_positions": 1048576}, "dialects": ["/v1/chat/completions",
-  "/v1/messages", "/v1/responses"]}`.
+  refused before the engine is queued while it is checked, never in `requests`. `checkpoint` (2026-12-24, as on the
+  fork): the name of the checkpoint folder the engine loaded (its model dir: `--model-dir`, settings.json `modelDir` or
+  the installation's `models\qwen4-nvfp4`), the last component only, never the path; null with the fake engine.
+  `context.native` and `max_positions`: the context in tokens; `dialects`: the chat routes. Basalt's other members
+  (preempted, swap, models, startup) are left out. Idle, 8 slots, 1M context: `{"engine": "nibbler 0.4.12", "model":
+  "qwen4-35b-a3b-nibbler", "checkpoint": "qwen4-nvfp4", "concurrency": {"running": 0, "queued": 0, "serving": 8},
+  "activity": {"requests": 42, "in_flight": 0}, "context": {"native": 1048576, "max_positions": 1048576}, "dialects":
+  ["/v1/chat/completions", "/v1/messages", "/v1/responses"]}`.
 
 - **Tool calls: how many, and to which names** (2026-12-23, pr-i8q; the findings 2-4 of the Mistral fork's GitHub
   issue #8, the same rules as the fork's pull request #10). How many calls a reply may have:
@@ -462,7 +464,7 @@ through tools\gpu.ps1 (`-Is`, because gpu.ps1 takes a bare `-I` for one of its o
 [--w4-file file] [--no-w4] [--api-key k] [--ctx n] [--slots n] [--kv-gib g] [--answer-room n]
 [--thinking-loop n] [--unknown-calls-as-text] [--allowed-host name] [--trusted-origin url] [--fake-speed tok/s] [--fake-read tok/s]
 [--fake-round n] [--fake-reply n] [--fake-think-control] [--no-vision] [--image-max-pixels n] [--image-cache-mib n]
-[--no-image-fetch] [--image-fetch-private]`.
+[--no-image-fetch] [--image-fetch-private] [--kv-on-demand]`.
 Without `--fake` it runs the real engine (refused in a build without src/engine). The tokenizer comes from the
 checkpoint folder.
 
@@ -587,11 +589,32 @@ text and calls showed no drift. Divergences came only from clients changing text
 of 11, 59-120 tokens; compact spacing alone changes nothing), old tool results cleared (every request after the
 clear re-read 2.7-5.1K tokens, 300-900 of them only because the restart snapshot lies at the end of the system turn).
 
+Read ahead (docs/LEVERS.md lever 54, 2026-12-24; on with 2 slots or more, `NIBBLER_READ_AHEAD=0` turns it off): after
+a reply with thinking that ends the turn without a tool call, the engine reads it again while it idles, in the form a
+client that drops the thinking sends it back, so that client's next turn reads only its own new turn (after a
+1,500-token answer ~20 tokens in ~30 ms instead of ~1,500 in ~300 ms; src/engine README "Read ahead"). A request that
+comes meanwhile stops it at once (it waits at most for the chunk part in flight); it takes only free pages and
+snapshot entries and goes first when a request needs room; the same tokens. `/metrics` `engine.cache` counts it:
+`ahead_reads`, `ahead_tokens`, `ahead_hits`, `ahead_used`, `ahead_cancelled`, `ahead_dropped`, `ahead_ms`,
+`ahead_part_max_ms`. A dropping client's turn that a read ahead served is no divergence (it continues a cached
+conversation whole).
+
 `--host-cache-gib N` (2026-12-17, default 0 = off): the conversation cache's host tier (engine `host_cache_gib`,
 src/engine README "Host tier"): conversations the GPU pool evicts keep their KV pages and snapshots in N GiB of pinned
 Windows RAM (taken at start) and are copied back when a later request continues them, instead of the whole prompt
 being read again; the same tokens. `tools\start-nibbler.ps1 -HostCacheGib N`, installed settings.json
 `"hostCacheGib": N`.
+
+`--kv-disk-dir DIR`, `--kv-disk-gib G` (2026-12-24, docs/LEVERS.md 70, default off): the disk store (src/engine README
+"Disk store"): a clean stop writes the cached conversations to DIR (at most G GiB, default 8, the most recently used
+first), and after a restart a request that continues one reads it back through the host tier (2 GiB of it when
+`--host-cache-gib` is not given) instead of the whole prompt; the same tokens. It stores what users wrote, so it is
+never on unasked; the server makes DIR readable by the current user alone (Windows: a protected DACL with that user
+only, on the folder when it makes it and on every file; Linux: mode 0700 and 0600). A clean stop is Ctrl+C, SIGTERM
+(Linux), or on Windows the named event `Local\nibbler-stop-<pid>` (tools\stop-nibbler.ps1 sets it and kills the
+process only if it has not ended in 30 s; a plain TerminateProcess writes nothing). `tools\start-nibbler.ps1
+-KvDiskDir DIR [-KvDiskGib G]`, installed settings.json `"kvDiskDir"`, `"kvDiskGib"` (installer/linux/start-nibbler.sh
+the same keys).
 
 `--qsa-key16` (2026-12-17; default on since 2026-12-20, `--no-qsa-key16` off): decode windows pick the attended groups of the 10 full-attention layers from
 an f16 copy of the QSA index keys, with exact rescoring of the uncertain ones: the same groups and tokens bit for bit,
@@ -617,33 +640,36 @@ default 1024). Without `--tables-gpu` it frees 19 GiB of pinned Windows RAM; wit
 15 % slower (src/engine README "N-gram table on the SSD"). `/metrics` `engine.ngram_ssd`: pages, hits, ssd_reads,
 stage_us. `tools\start-nibbler.ps1 -NgramSsd [-NgramCacheMib N]`, settings.json `"ngramSsd": true`, `"ngramCacheMib"`.
 
-**Kernel forms of 2026-12-21, with switches back** (branch pr-offswitch): kernel paths of that day are on by default
-and give the bits of the forms before them (docs/LEVERS.md 23, 26, 32). Until then only an environment variable could
-turn one off, which neither the Nibbler app nor settings.json can set. If one misbehaves on a machine, these turn it off:
+`--kv-on-demand` (2026-12-24, default off, `--no-kv-on-demand`; docs/LEVERS.md 50): the KV pool (`--kv-gib`) takes
+GPU memory as conversations need it, 8 MiB at a time, and gives free memory above 1 GiB back while the engine is idle,
+instead of holding its whole size from the start (engine `kv_on_demand`, src/engine README "On-demand KV memory").
+With the defaults (the automatic 16 GiB pool) the server holds 16.0 GiB less at start (GET /health `memory.device`
+26.65 against 42.64 GiB) and grows with its conversations; the same tokens. Off by default: a program that fills the
+GPU after the start can leave the pool smaller than planned (idle conversations then make room; a request that still
+finds none ends as with a full pool). `tools\start-nibbler.ps1 -KvOnDemand`, settings.json `"kvOnDemand": true`.
 
-| option (settings.json) | goes back to | variable (the option wins) | the form's gain |
-|---|---|---|---|
-| `--no-k8-tma` (`"k8Tma": false`) | the K8 prompt tiles before the TMA-fed shape 6 (`kern::prod8g_tma_select`, `CoreOptions::k8_tma`) | - | reads +1 % |
-| `--no-qfuse` (`"qfuse": false`) | the quantization passes in front of out_proj / o_proj (`CoreOptions::prompt_qfuse`) | `NIBBLER_QFUSE=0` | reads +1.8-2.1 % |
-| `--no-pick-parts` (`"pickParts": false`) | pick in one CTA per row in decode windows (`qsa::set_pick_parts(0)`, `CoreOptions::pick_parts`) | - | attention x 0.93-0.98 past 256K |
+**Kernel forms of 2026-12-21** (docs/LEVERS.md 23, 26, 32): the K8 prompt tiles on TMA (shape 6), the GDN scan and
+the attention writing out_proj's / o_proj's int8 rows themselves in long prompts (prompt_qfuse), and pick's partitioned
+pass in decode windows past 256K always run; they give the bits of the forms before them. Their switches back
+(`--no-k8-tma`, `--no-qfuse`, `--no-pick-parts`, branch pr-offswitch, 2026-12-21) were removed on 2026-12-23 with
+`--no-sc5` (below; branch pr-rmfb, the maintainer's decision: the new kernels work, no fallback is needed). The server
+still takes all eight spellings (`--k8-tma`, `--qfuse`, `--pick-parts`, `--sc5` and their `--no-` forms) and ignores
+them with one start-log line each (`nibbler: ignored --no-qfuse: the fallback kernels are gone`), so an older Nibbler
+app that passes them still starts the server. The start scripts pass them no more and ignore the settings.json keys
+`k8Tma`, `qfuse`, `pickParts` and `sc5`. The start report's line `kernel forms: K8 prompt tiles on TMA on,
+prompt_qfuse on, pick partitions on` still shows what runs (the TMA tiles are off only when the driver gives no
+tensor-map encoder, prompt_qfuse without dense_a8). Lever 3 and lever 6 rewrote kernels in place and never had a
+switch. Two more switches of 2026-12-21, `--hc2-level 2` (hc2 level 2, the kernels before the tensor copies of lever
+28) and `--sel8 v1` (prompt_sel8 v1, before lever 31), were removed on 2026-12-22 with the kernels they selected
+(`NIBBLER_PROMPT_HC2` now takes only 0 and 1, `NIBBLER_SEL8` is gone): hc2 level 3 and prompt_sel8 v3 are simply what
+runs.
 
-The plain forms (`--k8-tma`, `--qfuse`, `--pick-parts`) are on, also over a variable. The kernel setters are
-process-wide, and `Core::open` applies them before it captures any graph. The start report's line `kernel forms: K8
-prompt tiles on TMA on, prompt_qfuse on, pick partitions on` shows what runs. `tools\start-nibbler.ps1` takes
-`-NoK8Tma -NoQfuse -NoPickParts` (and the plain forms), and installer/linux/start-nibbler.sh passes the keys. Lever 3
-and lever 6 rewrote kernels in place and have no switch. Two more switches of that day, `--hc2-level 2` (hc2 level 2,
-the kernels before the tensor copies of lever 28) and `--sel8 v1` (prompt_sel8 v1, before lever 31), were removed on
-2026-12-22 with the kernels they selected (`NIBBLER_PROMPT_HC2` now takes only 0 and 1, `NIBBLER_SEL8` is gone): hc2
-level 3 and prompt_sel8 v3 are simply what runs.
-
-Tests: `forward_tests prompt switches` opens one engine in the server's prompt set (kv8, r16, hc2, gdnc, a16, k4x2)
-with every form on, then one engine per switch with its form off. Each engine must show its form as asked and read K8
-prompts of 4,096 and 8,192 tokens (in one call, and as 37 + rest) to the same states, the same 6 decode steps and the
-same states after. The run of 2026-12-21 (then with five switches) passed all 56 checks, with every read equal to the
-all-on engine; the server itself, started with all five switches, logged every form off.
-Past 256K, pick's partitions are covered by `kern_qsa_tests` (`NIBBLER_AB=parts`); the 8K reads
-here only show the switch in effect. The installers' tests (tests/installer/install_w4_tests.ps1 G,
-tests/installer/linux/install_tests.sh H) cover settings.json and the command line.
+Tests: `forward_tests prompt qfuse` still compares prompt_qfuse with the quantization passes (it sets
+`NIBBLER_QFUSE=0`, a test's variable, for its pass engines); past 256K, pick's partitions are covered by
+`kern_qsa_tests` (`NIBBLER_AB=parts`), the expert scale codes by `kern_moe_tests sc5all`. `forward_tests prompt
+switches` went with the switches. The installers' tests (tests/installer/install_w4_tests.ps1 G,
+tests/installer/linux/install_tests.sh H, tests/installer/start_args_tests.ps1) check that the scripts pass none of
+the removed options.
 
 **Block verification** (2026-12-22, branch pr-l67; docs/LEVERS.md 67; always on since the same day's cleanup,
 pr-clean-bv): sampled requests (temperature > 0, also the default 1.0) check a drafted block as a whole instead of
@@ -668,15 +694,21 @@ Edit copy (lever 44, src/engine README "Edit copy") has no option: drafts that c
 made while copying (a rename) to its later places; always on, the same text (`NIBBLER_EDIT_COPY=0` turns it off for
 tests).
 
+Diff and JSON views (levers 85 and 86, src/engine README "Diff and JSON views") have no option either: when the
+prompt shows a diff format (an apply_patch tool, a hunk header, "a diff", ...) the server adds the prompt's lines as
+a diff writes them (after ' ', '-' and '+') to the lookup's copies, and when the answer is JSON (`response_format`
+json_object or json_schema) the prompt's text JSON-escaped, so a patch or a JSON string that quotes a file copies
+from it. Drafts only, the same text; `NIBBLER_DIFF_VIEW=0` and `NIBBLER_JSON_VIEW=0` turn them off for tests.
+
 **Expert scale codes** (2026-12-22, branch pr-l66; docs/LEVERS.md 66): on by default. At start the routed experts'
 8-bit block scales are re-coded in place as 5-bit offsets from a base per row, which gives the same tokens with
 3.73 % fewer routed expert bytes per decode round. Decode windows and wide rounds are 0.3-2.2 % faster per MoE
 layer. Long prompt chunks are 1-3 % slower in their routed stage, about 0.2-0.5 % of a long read.
-`--no-sc5` keeps the scales as loaded. The start log says
-`expert scales: sc5 codes in 40 of 40 layers, 2013.3 MB -> 1336.5 MB (...)`. The 677 MB saved stay unused in the
-scale region. settings.json `"sc5": false` (`start-nibbler.ps1 -NoSc5`, installer/linux/start-nibbler.sh; `true` and
-`-Sc5` pass `--sc5`) turns it off; the Nibbler app passes `--no-sc5` for `false` where the server's `--help` names it
-and nothing while on (no switch on its settings page). Details: src/kern/moe README "Scale codes".
+The start log says `expert scales: sc5 codes in 40 of 40 layers, 2013.3 MB -> 1336.5 MB (...)`. The 677 MB saved stay
+unused in the scale region. Always on since 2026-12-23: the switch `--no-sc5` (settings.json `"sc5": false`) is gone,
+and the server ignores it as above. A layer whose codes would not give every byte back, or a KV pool too small for
+the encoder's scratch, keeps its scales as loaded, and the start log says so. Details: src/kern/moe README "Scale
+codes".
 
 **Ultra mode** (2026-12-22, branch pr-ultra-a; docs/LEVERS.md "Ultra mode"): `--ultra` (settings.json `"ultra": true`,
 `start-nibbler.ps1 -Ultra`, off by default, `--no-ultra`) turns on lossy speed levers, U1 and U2: greedy requests
@@ -909,8 +941,9 @@ the start of the calls it would write (the server's pass after a one-call stop a
   cut off: text blocks with the model's text, `end_turn` without a `tool_use` block left.
 - routes (`sections.cpp` `test_routes`) also: a one-token answer has no rate (`decode_tok_s` null, the answer's and
   the streamed pieces' `predicted_per_second` and `predicted_per_token_ms` 0, a longer answer's rate kept);
-  `/v1/status` idle (its keys in order, the version, 8 slots, the context, the three dialects, `activity.requests`
-  equal to /metrics' finished requests, in flight 0), a request refused with 400 not counted, `/status` 404; one slot
+  `/v1/status` idle (its keys in order, the version, the checkpoint's name, 8 slots, the context, the three dialects,
+  `activity.requests` equal to /metrics' finished requests, in flight 0; with the key and no checkpoint name
+  `checkpoint` null), a request refused with 400 not counted, `/status` 404; one slot
   and two slow requests: running 1, queued 1, in flight 2 as `/slots` and /metrics' `engine.queued` say, the count
   never lower, running 0, queued 0 and in flight 0 right after both answers, /metrics catching up to 2; a 2 MB prompt
   being prepared (then refused): queued 1, in flight 1, never in requests (held there by `ServerConfig::preparing`

@@ -50,12 +50,11 @@
 #   start-nibbler.ps1 -NgramSsd        for 64 GB machines: the 19 GiB n-gram table stays in the checkpoint files on the
 #                                      SSD behind a page cache (--ngram-ssd; -NgramCacheMib N, default 1024): about 18 GB
 #                                      less Windows RAM, writing about 9 % and long reads about 15 % slower, the same tokens
+#   start-nibbler.ps1 -KvOnDemand      the conversation cache takes GPU memory as conversations need it instead of its
+#                                      whole size at start (--kv-on-demand; default off): ~16 GiB less at start with
+#                                      the automatic cache, the same tokens; installed: settings.json "kvOnDemand": true
 #   start-nibbler.ps1 -Snapshots 8     the snapshot pool's entries (--snapshots; resume points of the conversation
 #                                      cache, 74.4 MiB of pinned RAM each; 0 none); -1: auto (the default)
-#   start-nibbler.ps1 -NoK8Tma         the kernel forms of 2026-12-21 back to the ones before them, for a machine where a
-#   start-nibbler.ps1 -NoQfuse         new kernel misbehaves (the same tokens, reads 1-3 % slower each): --no-k8-tma,
-#   start-nibbler.ps1 -NoPickParts     --no-qfuse, --no-pick-parts (writing beyond 256K tokens of context); installed:
-#                                      settings.json "k8Tma": false, "qfuse": false, "pickParts": false
 #   start-nibbler.ps1 -Ultra           Ultra mode (--ultra): speed levers that change the written text a little (lossy
 #                                      draft acceptance on greedy requests); default off;
 #                                      installed: settings.json "ultra": true
@@ -66,9 +65,12 @@
 #   start-nibbler.ps1 -CopyCorpusMib 64  earlier requests' new prompt text and replies as lookup drafts for later ones
 #                                      (--copy-corpus N MiB, 1..4096; exact; default 0, off: a timing side channel
 #                                      between the server's users); installed: settings.json "copyCorpusMib": 64
-#   start-nibbler.ps1 -NoSc5           the routed experts' block scales as loaded instead of 5-bit codes (--no-sc5; the
-#                                      same tokens, ~4 % more expert bytes per round; the server's default is the
-#                                      codes); installed: settings.json "sc5": false
+#   start-nibbler.ps1 -KvDiskDir "$env:LOCALAPPDATA\Nibbler\kv-cache"  keep the cached conversations across a
+#                                      restart (--kv-disk-dir; off by default: it stores what users wrote; the folder is
+#                                      made readable by you alone): the stop writes them, the first turn after a start
+#                                      reads its conversation back instead of the whole prompt; -KvDiskGib N the most
+#                                      the folder holds (--kv-disk-gib; the server's 8); installed: settings.json
+#                                      "kvDiskDir", "kvDiskGib"
 # Installed by installer\install.ps1 (bin\nibbler.exe next to this script): that nibbler.exe, the model files in
 # models\, the defaults from settings.json (the options above still win), the log in logs\nibbler-<port>.log.
 # settings.json keys, as the Nibbler app's settings page writes them: port, ctx, slots, listen, apiKey, kvGib, w4File,
@@ -84,13 +86,13 @@
 # recommended for coding agents; absent or 0: off), hostCacheGib (GiB of Windows RAM, --host-cache-gib; absent or 0: off),
 # qsaKey16 (false: --no-qsa-key16), tablesGpu (true: --tables-gpu, experimental, for 64 GB machines), ngramSsd (true:
 # --ngram-ssd) and ngramCacheMib (MiB, --ngram-cache-mib; with ngramSsd only), gdn16 (true: --gdn16, Ultra mode),
-# snapshots (entries, --snapshots; absent: auto); the kernel forms of 2026-12-21, on by default: k8Tma, qfuse and
-# pickParts (false: --no-k8-tma, --no-qfuse, --no-pick-parts); ultra (true: --ultra, Ultra mode; absent or false:
-# off), ultraAccept and ultraAcceptSampled ("K,A" or "0", with ultra only: --ultra-accept, --ultra-accept-sampled;
-# absent: the server's 3,0.1); copyCorpusMib (MiB, --copy-corpus; absent or 0: off); sc5 (false: --no-sc5; on by default);
-# a key that is absent leaves the server default. Keys of options the server no longer has are ignored: promptR16,
-# promptHc2, promptGdnc, promptK4x2, promptA16 (those forms are always on), lateSystemAsUser, buildInfo, hc2Level,
-# sel8 and blockVerify.
+# snapshots (entries, --snapshots; absent: auto); ultra (true: --ultra, Ultra mode; absent or false: off), ultraAccept
+# and ultraAcceptSampled ("K,A" or "0", with ultra only: --ultra-accept, --ultra-accept-sampled; absent: the server's
+# 3,0.1); copyCorpusMib (MiB, --copy-corpus; absent or 0: off); kvDiskDir (a folder, --kv-disk-dir; absent or empty:
+# off) and kvDiskGib (GiB, --kv-disk-gib; absent: the server's 8); kvOnDemand (true: --kv-on-demand; absent or false:
+# off); a key that is absent leaves the server default. Keys of
+# options the server no longer has are ignored: promptR16, promptHc2, promptGdnc, promptK4x2, promptA16, k8Tma, qfuse,
+# pickParts and sc5 (those forms are always on), lateSystemAsUser, buildInfo, hc2Level, sel8 and blockVerify.
 param(
     [string]$Build = '',        # a folder under build\; empty: the newest build that has bin\nibbler.exe
     [int]$Port     = 8085,
@@ -129,6 +131,8 @@ param(
                                 # writing at long context, same tokens; the server's default
     [switch]$NoQsaKey16,        # no 16-bit copy (--no-qsa-key16): 5 % more tokens in the cache; installed: settings.json
                                 # "qsaKey16": false
+    [switch]$KvOnDemand,        # the KV pool's memory mapped as conversations need it (--kv-on-demand; default off);
+                                # installed: settings.json "kvOnDemand": true
     [int]$Snapshots = -1,       # snapshot pool entries (--snapshots; 0 none); -1: auto; installed: settings.json "snapshots"
     [switch]$TablesGpu,         # the lookup tables in the GPU share instead of pinned Windows RAM (--tables-gpu):
                                 # experimental, for 64 GB machines; installed: settings.json "tablesGpu": true
@@ -137,14 +141,6 @@ param(
     [int]$NgramCacheMib = 0,    # its page cache in MiB (--ngram-cache-mib, 64..65536); 0: the server's 1024
     [switch]$Gdn16,             # the GDN state in 16 bits (--gdn16; Ultra mode, lossy); installed: settings.json "gdn16": true
     [switch]$NoGdn16,           # the 32-bit GDN state also under Ultra mode (--no-gdn16); settings.json "gdn16": false
-    # The kernel forms of 2026-12-21 are on by default and give the same tokens; the -No switches (settings.json false)
-    # go back to the forms before them on a machine where one misbehaves
-    [switch]$K8Tma,             # long prompts' 8-bit dense products on TMA-fed tiles (--k8-tma); the server's default
-    [switch]$NoK8Tma,           # the tiles before them (--no-k8-tma); installed: settings.json "k8Tma": false
-    [switch]$Qfuse,             # the GDN scan and attention write the 8-bit rows themselves (--qfuse); the server's default
-    [switch]$NoQfuse,           # a quantization pass reads them back (--no-qfuse); installed: settings.json "qfuse": false
-    [switch]$PickParts,         # deep decode windows pick in several blocks per row (--pick-parts); the server's default
-    [switch]$NoPickParts,       # one block per row (--no-pick-parts); installed: settings.json "pickParts": false
     [switch]$Ultra,             # Ultra mode (--ultra; lossy speed levers, default off); installed: settings.json "ultra": true
     [switch]$NoUltra,           # Ultra mode off (--no-ultra), over settings.json
     [string]$UltraAccept = '',  # with Ultra mode: its acceptance's top K and ratio A as "K,A", "0" off (--ultra-accept);
@@ -153,8 +149,9 @@ param(
                                 # "ultraAcceptSampled"
     [int]$CopyCorpusMib = -1,   # the copy corpus in MiB (--copy-corpus, 1..4096; 0 off; exact; a timing side channel
                                 # between users); -1: settings.json "copyCorpusMib", else the server's (off)
-    [switch]$Sc5,               # the routed experts' block scales as 5-bit codes (--sc5); the server's default
-    [switch]$NoSc5,             # the scales as loaded (--no-sc5; the same tokens); installed: settings.json "sc5": false
+    [string]$KvDiskDir = '',    # the disk store's folder (--kv-disk-dir): conversations kept across a restart; empty:
+                                # settings.json "kvDiskDir", else off
+    [double]$KvDiskGib = 0,     # the most it holds in GiB (--kv-disk-gib); 0: settings.json "kvDiskGib", else the server's 8
     [switch]$Fake,              # tests only: the fake engine (no GPU, no weights; it still reads the tokenizer)
     [switch]$Minimized,         # the server window starts minimized
     [switch]$PrintOnly          # tests only: print nibbler.exe's arguments, start nothing
@@ -208,19 +205,18 @@ if ($Installed) {
         if (-not (& $given 'QsaKey16' 'NoQsaKey16')) { if ($s.qsaKey16 -eq $true) { $QsaKey16 = $true } elseif ($s.qsaKey16 -eq $false) { $NoQsaKey16 = $true } }
         if (-not $PSBoundParameters.ContainsKey('TablesGpu') -and $s.tablesGpu -eq $true) { $TablesGpu = $true }
         if (-not $PSBoundParameters.ContainsKey('NgramSsd') -and $s.ngramSsd -eq $true) { $NgramSsd = $true }
+        if (-not $PSBoundParameters.ContainsKey('KvOnDemand') -and $s.kvOnDemand -eq $true) { $KvOnDemand = $true }
         if (-not (& $given 'Gdn16' 'NoGdn16')) { if ($s.gdn16 -eq $true) { $Gdn16 = $true } elseif ($s.gdn16 -eq $false) { $NoGdn16 = $true } }
         if (-not $PSBoundParameters.ContainsKey('NgramCacheMib') -and "$($s.ngramCacheMib)".Trim() -ne '') { $NgramCacheMib = [int]$s.ngramCacheMib }
         if (-not $PSBoundParameters.ContainsKey('Snapshots') -and "$($s.snapshots)".Trim() -ne '') { $Snapshots = [int]$s.snapshots }
         if (-not $PSBoundParameters.ContainsKey('PromptK8Min') -and "$($s.promptK8Min)".Trim() -ne '') { $PromptK8Min = [int]$s.promptK8Min }
         if (-not $PSBoundParameters.ContainsKey('HostCacheGib') -and "$($s.hostCacheGib)".Trim() -ne '') { $HostCacheGib = [double]$s.hostCacheGib }
-        if (-not (& $given 'K8Tma' 'NoK8Tma')) { if ($s.k8Tma -eq $true) { $K8Tma = $true } elseif ($s.k8Tma -eq $false) { $NoK8Tma = $true } }
-        if (-not (& $given 'Qfuse' 'NoQfuse')) { if ($s.qfuse -eq $true) { $Qfuse = $true } elseif ($s.qfuse -eq $false) { $NoQfuse = $true } }
-        if (-not (& $given 'PickParts' 'NoPickParts')) { if ($s.pickParts -eq $true) { $PickParts = $true } elseif ($s.pickParts -eq $false) { $NoPickParts = $true } }
         if (-not (& $given 'Ultra' 'NoUltra') -and $s.ultra -eq $true) { $Ultra = $true }
         if (-not $PSBoundParameters.ContainsKey('UltraAccept') -and "$($s.ultraAccept)".Trim() -ne '') { $UltraAccept = "$($s.ultraAccept)".Trim() }
         if (-not $PSBoundParameters.ContainsKey('UltraAcceptSampled') -and "$($s.ultraAcceptSampled)".Trim() -ne '') { $UltraAcceptSampled = "$($s.ultraAcceptSampled)".Trim() }
         if (-not $PSBoundParameters.ContainsKey('CopyCorpusMib') -and "$($s.copyCorpusMib)".Trim() -ne '') { $CopyCorpusMib = [int]$s.copyCorpusMib }
-        if (-not (& $given 'Sc5' 'NoSc5')) { if ($s.sc5 -eq $true) { $Sc5 = $true } elseif ($s.sc5 -eq $false) { $NoSc5 = $true } }
+        if (-not $PSBoundParameters.ContainsKey('KvDiskDir') -and "$($s.kvDiskDir)".Trim() -ne '') { $KvDiskDir = "$($s.kvDiskDir)".Trim() }
+        if (-not $PSBoundParameters.ContainsKey('KvDiskGib') -and "$($s.kvDiskGib)".Trim() -ne '') { $KvDiskGib = [double]$s.kvDiskGib }
     }
     if ($Build) { Write-Host "-Build is for the repository; this is an installation ($PSScriptRoot)." -ForegroundColor Red; exit 1 }
     $exe = Join-Path $PSScriptRoot 'bin\nibbler.exe'
@@ -288,12 +284,10 @@ if ($NoQsaKey16) { $serverArgs += ' --no-qsa-key16' } elseif ($QsaKey16) { $serv
 if ($TablesGpu) { $serverArgs += ' --tables-gpu' }
 if ($NgramSsd) { $serverArgs += ' --ngram-ssd'; if ($NgramCacheMib -gt 0) { $serverArgs += ' --ngram-cache-mib ' + $NgramCacheMib } }
 if ($NoGdn16) { $serverArgs += ' --no-gdn16' } elseif ($Gdn16) { $serverArgs += ' --gdn16' }
+if ($KvOnDemand) { $serverArgs += ' --kv-on-demand' }
 if ($Snapshots -ge 0) { $serverArgs += ' --snapshots ' + $Snapshots }
 if ($PromptK8Min -ge 0) { $serverArgs += ' --prompt-k8-min ' + $PromptK8Min }
 if ($HostCacheGib -gt 0) { $serverArgs += ' --host-cache-gib ' + $HostCacheGib.ToString([Globalization.CultureInfo]::InvariantCulture) }
-if ($NoK8Tma) { $serverArgs += ' --no-k8-tma' } elseif ($K8Tma) { $serverArgs += ' --k8-tma' }
-if ($NoQfuse) { $serverArgs += ' --no-qfuse' } elseif ($Qfuse) { $serverArgs += ' --qfuse' }
-if ($NoPickParts) { $serverArgs += ' --no-pick-parts' } elseif ($PickParts) { $serverArgs += ' --pick-parts' }
 if ($Ultra -and -not $NoUltra) {
     $serverArgs += ' --ultra'
     # only with Ultra mode: the server ignores them without it, and says so
@@ -302,7 +296,11 @@ if ($Ultra -and -not $NoUltra) {
 }
 # off is the server's default: 0 passes nothing, as the Nibbler app does
 if ($CopyCorpusMib -gt 0) { $serverArgs += ' --copy-corpus ' + $CopyCorpusMib }
-if ($NoSc5) { $serverArgs += ' --no-sc5' } elseif ($Sc5) { $serverArgs += ' --sc5' }
+# off unless a folder is given (it stores what users wrote)
+if ($KvDiskDir -and -not $Fake) {
+    $serverArgs += ' --kv-disk-dir ' + (Q $KvDiskDir)
+    if ($KvDiskGib -gt 0) { $serverArgs += ' --kv-disk-gib ' + $KvDiskGib.ToString([Globalization.CultureInfo]::InvariantCulture) }
+}
 # the fake engine takes only the tokenizer's folder (the checkpoint's: the model folder when there is one); the real
 # one the models root (qwen4-nvfp4, dflash2, w4)
 if ($Fake) {

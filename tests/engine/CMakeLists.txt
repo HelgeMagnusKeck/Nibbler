@@ -102,3 +102,26 @@ target_compile_definitions(engine_reopen_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOU
 add_executable(engine_grammar_tests grammar_tests.cpp ../forward/common.h)
 target_link_libraries(engine_grammar_tests PRIVATE fp4_engine fp4_json fp4_text fp4_chat CUDA::cudart)
 target_compile_definitions(engine_grammar_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
+
+# engine_diskcache_tests: the conversation cache's disk store (src/engine/README "Disk store", docs/LEVERS.md 70)
+# through fp4::Engine: `identity` - the turn after a restart from the stored conversation gives the tokens, logprobs
+# and cached count of the same turn without the restart; files of another fingerprint, short or damaged ones are
+# deleted. `speed N` - the stop's time, the file size, the first token after the restart from the store and cold.
+# Loads the model twice: run through tools\gpu.ps1.
+add_executable(engine_diskcache_tests diskcache_tests.cpp)
+target_link_libraries(engine_diskcache_tests PRIVATE fp4_engine fp4_text)
+target_compile_definitions(engine_diskcache_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
+# engine_kvvmm_tests: on-demand KV memory (CoreOptions::kv_on_demand, src/engine/README "On-demand KV memory",
+# docs/LEVERS.md 50) - no pool memory after the start, memory that grows with the pages and goes back with kv_trim, a
+# read that finishes by evicting idle conversations when the pool may not grow (Core::set_kv_map_cap), and the same
+# tokens, cached counts and states as the fixed pool (the default) bit for bit. Loads the model twice: run through tools\gpu.ps1.
+add_executable(engine_kvvmm_tests kvvmm_tests.cpp ../forward/common.h)
+target_link_libraries(engine_kvvmm_tests PRIVATE fp4_engine fp4_json fp4_text)
+target_compile_definitions(engine_kvvmm_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
+# engine_repeat_tests: exact repeats (src/engine/README "Exact repeats", docs/LEVERS.md 84) - on a Core in the server's
+# form, a prompt sent again resumes from its first read's end entry (P - 1 tokens cached) with that read's tokens and
+# state, greedy and sampled with a seed, and the no-cache read's; with the lever off it reads the rest again. Prints
+# the time to the first token of a repeat, on and off. Loads the model: run through tools\gpu.ps1.
+add_executable(engine_repeat_tests repeat_tests.cpp ../forward/common.h)
+target_link_libraries(engine_repeat_tests PRIVATE fp4_engine fp4_json fp4_text)
+target_compile_definitions(engine_repeat_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")

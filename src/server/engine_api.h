@@ -115,6 +115,11 @@ struct RequestSpec {
     // from, since the model writes such a file back without the numbers. Like the prediction it changes drafts only.
     // Empty: none.
     std::span<const int32_t> unnumbered;
+    // The prompt's diff and JSON views (levers 85, 86; src/engine/README.md "Diff and JSON views", src/text/
+    // copy_views.h): its lines after '+', '-' and ' ' when it names a diff, its text JSON-escaped when the answer is
+    // JSON; pieces separated by -1. Copies the lookup takes only where they match longer than anything else, so a reply
+    // in the prompt's own form keeps copying from the prompt. Drafts only. Empty: none.
+    std::span<const int32_t> views;
     // A forced tool call's name (tool_choice "required" with several tools; src/chat/call_names.h, src/engine/README.md
     // "Call names"): after the opening "<tool_call>\n<function" the model's tokens must spell "=" + one of these names
     // + ">", the device only chooses among them. call_names_now: ids end with the opening; else the opening is
@@ -302,6 +307,12 @@ struct CacheStatus {
     // that cost (CacheDivergence::lost, summed), and the newest one's positions (-1: none yet)
     int64_t divergences = 0, divergence_tokens_lost = 0;
     int32_t divergence_last_at = -1, divergence_last_ideal = -1;
+    // lever 54 (src/engine README "Read ahead"): replies read again while the engine idled, in the form a client that
+    // drops the thinking sends them back, and the tokens read; requests that resumed from one and the tokens it spared
+    // them; reads a request stopped; ones dropped unused; the time the kept ones took, and the longest chunk part one
+    // ran (the longest a request that came during a read ahead waited for it)
+    int64_t ahead_reads = 0, ahead_tokens = 0, ahead_hits = 0, ahead_used = 0, ahead_cancelled = 0, ahead_dropped = 0;
+    double ahead_ms = 0, ahead_part_max_ms = 0;
 };
 
 // A copy, cheap enough to take for every status request (about 5 KB, no allocation).
@@ -374,19 +385,13 @@ struct Settings {
     bool tables_gpu = false;        // the gather tables (embedding, n-gram table, drafter codebooks, ~20.3 GiB) in the
                                     // GPU share instead of pinned Windows RAM (CoreOptions::tables_gpu): experimental, for 64 GB
                                     // machines, whose GPU maps too little of Windows' RAM; same tokens; off by default
+    bool kv_on_demand = false;      // the KV pool's memory mapped as conversations need it (engine::CoreOptions::
+                                    // kv_on_demand, docs/LEVERS.md 50): less GPU memory held, the same tokens; off by
+                                    // default (a program that fills the GPU later can leave the pool short)
     bool ngram_ssd = false;         // the PLE n-gram table stays on the SSD (engine::CoreOptions::ngram_ssd)
     int32_t ngram_cache_mib = 1024; // its page cache
     int32_t gdn16 = -1;             // 16-bit GDN state (engine::CoreOptions::gdn16; Ultra mode, lossy): 1 bf16, 2 f16,
                                     // 0 off, -1: NIBBLER_GDN16, else off
-    // The kernel forms of 2026-12-21 (docs/LEVERS.md 23, 26, 32): on by default and bit-identical to the forms
-    // before them; these turn them off on a machine where one misbehaves (the option wins over a variable)
-    int32_t k8_tma = -1;            // the K8 prompt tiles on TMA (CoreOptions::k8_tma): 1 on, 0 off, -1: on
-    int32_t prompt_qfuse = -1;      // the GDN scan / attention write the int8 rows themselves (CoreOptions::
-                                    // prompt_qfuse): 1 on, 0 off, -1: on unless NIBBLER_QFUSE=0
-    int32_t pick_parts = -1;        // pick's partitioned pass in deep decode windows (CoreOptions::pick_parts): 1 on,
-                                    // 0 off, -1: on
-    int32_t expert_sc5 = -1;        // the routed experts' block scales as 5-bit codes (CoreOptions::expert_sc5, docs/
-                                    // LEVERS.md 66; the same bits): 1 on, 0 off, -1: on
     // Ultra mode (src/engine/README.md "Ultra mode", docs/LEVERS.md U1, U10): lossy speed levers behind one master
     // switch, off by default (it also turns on gdn16 above). The tuning below acts only with ultra on (-1: Ultra's defaults, 0: that lever off).
     bool ultra = false;             // --ultra / settings.json "ultra"
@@ -398,6 +403,13 @@ struct Settings {
     // earlier requests read new and wrote, as lookup drafts for later ones (the same tokens; a timing side channel
     // between users, so off by default; requests with a cache_salt stay out); 0 off
     int32_t copy_corpus_mib = 0;    // --copy-corpus N / settings.json "copyCorpusMib"
+    // The disk store (src/engine/README.md "Disk store", docs/LEVERS.md 70): a folder where a clean stop writes the
+    // cached conversations and a later start reads them back through the host tier (which it turns on with
+    // kDiskHostTierGib when host_cache_gib is 0); empty: off, the default (it stores what users wrote). The same
+    // tokens. --kv-disk-dir / settings.json "kvDiskDir"; kv_disk_gib: the most the folder holds (--kv-disk-gib)
+    std::string kv_disk_dir;
+    double kv_disk_gib = 8;
+    std::string version;            // the server's version (part of the disk store's fingerprint)
 };
 
 // The model view (GET /api/routes, src/server/README.md "Model view"): per token a decode round ran through the model,

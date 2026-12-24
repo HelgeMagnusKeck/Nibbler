@@ -209,6 +209,23 @@ cudaError_t draft_commit(const DraftModel& m, const DraftRings& rings, const flo
 cudaError_t draft_commit(const DraftModel& m, const DraftRings& rings, const uint16_t* taps16, int ldt,
                          const DraftCommitRow* rows, int ncap, const int* n_live, const int* ring_end, void* scratch,
                          cudaStream_t stream, bool pdl = true);
+// Many rows in one pass (lever 68b, README "Many-row commit"; the engine's ring commit after a chunked prompt, up to
+// 2,080 rows, and its 128-row windows, lever 68d): the f16 commit above for any ncap >= 1, every row with the bits
+// draft_commit gives it (its products as prod_rows tiles or draft_prod_rows, both prod()'s bits per row), but fc and the
+// k|v products read their weights once for all rows instead of once per 32. ring_end gates the rows as in draft_commit
+// (nullptr: every row lands); positions of one call must be distinct per ring.
+// `work` (device, 256-byte aligned, draft_commit_rows_bytes(ncap)): fc's f32 rows, normed in place, then k|v; the f16
+// rows of the norm. Up to kDraftMaxCommit rows it is draft_commit (work unused). Scratch as draft_commit's.
+inline constexpr size_t draft_commit_rows_bytes(int ncap) {
+    return ((size_t(ncap) * 2 * kDraftLayers * kDraftKvHeads * kDraftHeadDim * 4 + 255) & ~size_t(255)) +
+           size_t(ncap) * kDraftHidden * 2;
+}
+cudaError_t draft_commit_rows(const DraftModel& m, const DraftRings& rings, const uint16_t* taps16, int ldt,
+                              const DraftCommitRow* rows, int ncap, const int* n_live, const int* ring_end, void* work,
+                              void* scratch, cudaStream_t stream, bool pdl = true);
+// Tests (lever 68b): the products of draft_commit_rows, -1 (default) the measured choice, 0 draft_prod_rows (fc only,
+// at most kDraftRowsMax rows), 1..3 prod_rows tiles of ProdTileLaunch shape 1..3. Same bits.
+extern int g_draft_commit_fc, g_draft_commit_kv;
 
 // Results of a round, per pass slot s < n_slots: drafts[s][0..6] (token ids d1..d7), q[s][0..6] (the chosen
 // candidate's share of its path row's softmax, f32; the calibration input of design A13).

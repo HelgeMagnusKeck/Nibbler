@@ -1,10 +1,11 @@
 # Writes Nibbler's README scoreboard (stats.svg): one picture of flat tiles on the banner's dark band. On top what it
 # runs (model, the two machines, memory), then the best numbers of the latest speed test, each keyed by its series
 # colour as on the dashboard (writing blue, reading orange), and at the bottom NVIDIA's checkpoint (NVIDIA green).
-# The numbers are the best of the user's speed tests (BENCHMARKS.md): the C++ rewrite from server 0.4.13, new code
-# (C#) and the mean of the 15 writing tests (one run's own mean) from 0.4.12, 32 at once from 0.4.13 (32 slots, a
-# seed per request), the edit (JavaScript), 8 at once (in the 32's detail: one seed for all, as Basalt and llama.cpp
-# were measured), the prefill peak (the fastest read, 16K) and the 1M read from 0.4.11; the checkpoint's scores from README "The model files" (GPQA) and "Accuracy against the original BF16 model" (KL divergence to BF16 on code, 0.4.2 as
+# The numbers are the best of the user's speed tests (BENCHMARKS.md): the C++ rewrite, the edit (C++), the mean of
+# the 15 writing tests (one run's own mean) and 32 at once (32 slots, a seed per request) from 0.4.14 (its
+# development build, 2026-12-24, the App's benchmark), new code (C#) from 0.4.12, 8 at once (in the 32's detail: one seed
+# for all, as Basalt and llama.cpp were measured), the prefill peak (the fastest read, 16K) and the 1M read from
+# 0.4.11; each ratio against the same test of Basalt and llama.cpp (the edit in C++, the mean against theirs); the checkpoint's scores from README "The model files" (GPQA) and "Accuracy against the original BF16 model" (KL divergence to BF16 on code, 0.4.2 as
 # served, against llama.cpp's GGUF of the same checkpoint). Change them here and run it again
 # (python docs/readme/stats.py docs/readme/stats.svg).
 import sys
@@ -18,12 +19,12 @@ INFO = [  # big text, small text after it, what, detail
     ("64 / 128", "GB", "memory, shared by CPU and GPU", "128 GB tested, 64 GB runs"),
 ]
 TILES = [  # big number, unit, what, detail, series
-    ("1,379", "tok/s", "rewriting a C++ file", "3.9x Basalt, 17x llama.cpp", "write"),
-    ("589", "tok/s", "editing a file like an agent", "2.1x Basalt, 7.6x llama.cpp", "write"),
+    ("1,382", "tok/s", "rewriting a C++ file", "3.9x Basalt, 17x llama.cpp", "write"),
+    ("692", "tok/s", "editing a file like an agent", "2.2x Basalt, 8.5x llama.cpp", "write"),
     ("268", "tok/s", "writing new code, one request", "1.6x Basalt, 4.6x llama.cpp", "write"),
-    ("1,037", "tok/s", "32 requests at once, in total", "620 with 8: 1.3x Basalt, 4.6x llama.cpp", "write"),
+    ("1,089", "tok/s", "32 requests at once, in total", "620 with 8: 1.3x Basalt, 4.6x llama.cpp", "write"),
     ("9,170", "tok/s", "prefill at its peak", "6,214 tok/s at 1M tokens, 1.53x Basalt", "read"),
-    ("436", "tok/s", "mean speed of 15 writing tests", "2.0x Basalt, 6.8x llama.cpp", "write"),
+    ("446", "tok/s", "mean speed of 15 writing tests", "2.1x Basalt, 7.0x llama.cpp", "write"),
 ]
 CHECKPOINT = ("THE CHECKPOINT NIBBLER RUNS", "nvidia/Qwen4-35B-A3B-NVFP4",
               "Quantized by NVIDIA with Model Optimizer from Qwen's official Qwen4-35B-A3B · Apache 2.0")

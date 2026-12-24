@@ -38,6 +38,13 @@ Build: `build.cmd <name> src/gpu` (with `src/json+src/model+src/load+tests/load`
 | `budget()` | One line per allocation tag, device and mapped totals. |
 | `device_base()`, `device_used()`, `device_capacity()`, `mapped_total()`, `allocations()` | |
 
+`src/gpu/vmm.h` (2026-12-24, docs/LEVERS.md 50): `VirtualRange::reserve(bytes, chunk)` reserves device addresses
+(`cuMemAddressReserve`, whole chunks of a multiple of `granularity()`, 2 MiB here) and maps nothing; `map(c)` creates
+chunk c's memory on the device and maps it read-write (`cuMemCreate`, `cuMemMap`, `cuMemSetAccess`; an out-of-memory
+failure says "out of memory"), `unmap(c)` gives it back (`cuMemUnmap`, `cuMemRelease`; nothing queued may still touch
+it); mapped chunks count in `held()`. The driver calls come through `cudaGetDriverEntryPointByVersion`: no library
+more. The engine's on-demand KV pool (src/engine README "On-demand KV memory"); lab/vmm measured the costs.
+
 `src/gpu/stream.h`: `Stream::create(priority)` (non-blocking), `Graph::capture(stream, record)` (captures what
 `record()` enqueues, instantiates with `cudaGraphInstantiateFlagUpload`, uploads; `launch(stream)`, `nodes()`),
 `DoneWord::create(arena)` (64 mapped bytes; `device_ptr()`, `load()`, `reset()`, `wait(seq, stream, timeout_ms)`:
