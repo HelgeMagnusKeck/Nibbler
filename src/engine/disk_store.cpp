@@ -267,6 +267,18 @@ std::FILE* open_read(const std::filesystem::path& p) { return std::fopen(p.c_str
 bool seek(std::FILE* f, uint64_t off) { return ::fseeko(f, static_cast<off_t>(off), SEEK_SET) == 0; }
 #endif
 
+// A file's name when it is plain ASCII, as every name of ours, else empty: path::string() throws on Windows for a name
+// the code page cannot hold, and the folder may hold anything of the user's.
+std::string plain_name(const std::filesystem::path& p) {
+    const std::filesystem::path f = p.filename();
+    std::string s;
+    for (const auto c : f.native()) {
+        if (c <= 0 || c > 126) return {};
+        s.push_back(static_cast<char>(c));
+    }
+    return s;
+}
+
 void delete_file(const std::filesystem::path& p) {
     std::error_code ec;
     std::filesystem::remove(p, ec);
@@ -387,7 +399,7 @@ std::unique_ptr<DiskStore> DiskStore::open(const std::filesystem::path& dir, std
     std::string why_first;
     for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
         if (!e.is_regular_file(ec)) continue;
-        const std::string name = e.path().filename().string();
+        const std::string name = plain_name(e.path());
         if (name.ends_with(".nkv.tmp")) {   // a write the last stop did not finish
             delete_file(e.path());
             ++leftovers;
