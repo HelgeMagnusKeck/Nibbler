@@ -315,6 +315,8 @@ int main(int argc, char** argv) {
     o[44] ^= 0x20;   // a letter of the fingerprint ("nibbler test; ...")
     reseal(o);
     spill(other, o);
+    const std::filesystem::path foreign = dir / u8"\u65e5\u672c.nkv";   // a name many code pages cannot hold: not ours
+    spill(foreign, {1, 2, 3});
     // a damaged page in the other conversation: found only when a request reads it
     std::vector<uint8_t> r = slurp(f_ref);
     uint32_t head = 0;
@@ -326,6 +328,8 @@ int main(int argc, char** argv) {
         if (!expect(e != nullptr, "engine B started")) return 1;
         expect(!std::filesystem::exists(cut) && !std::filesystem::exists(bad_head) && !std::filesystem::exists(other),
                "the start deleted the short file, the damaged header and the other fingerprint's file");
+        expect(std::filesystem::exists(foreign), "the start left a file with a name outside the code page alone");
+        std::filesystem::remove(foreign);
         expect(std::filesystem::exists(f_plain) && std::filesystem::exists(f_ref), "the start kept the two stored conversations");
         const Got r2disk = run(*e, p2, "", true, 32);
         expect(r2disk.ok && r2disk.cached == r2gpu.cached,
