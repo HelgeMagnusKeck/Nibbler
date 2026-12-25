@@ -843,6 +843,7 @@ installer/      the Windows installer; installer/linux/ the Linux one
 tools/          gpu.ps1 and gpu.sh (one GPU program at a time), start/stop scripts, gate and calibration tools,
                 release/ (the Windows zip and the Linux tar.gz)
 build.cmd, build.sh   the Windows and the Linux build
+PORTING.md, skills/   how to bring this code to another model, for people and for coding agents
 ```
 
 Platform code is a pair, `#ifdef _WIN32` and `#else`, or a `<name>_linux.cpp` beside the Windows file; small shared
@@ -868,6 +869,9 @@ The house rules:
 Pull requests are welcome, against the `development` branch. Speed claims need numbers measured on an RTX Spark or
 a DGX Spark, and the output has to stay the same: the rules, the checklist and the sign-off are in
 [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Another model is a repository of its own. [PORTING.md](PORTING.md) says how to get there, step by step, with a check
+after each one; [skills/port-model](skills/port-model/SKILL.md) leads a coding agent through the same steps.
 
 Bugs go to the [issues](https://github.com/HelgeMagnusKeck/Nibbler/issues). News about Nibbler, and questions that
 are not bug reports: [@HelgeKeck15038 on X](https://x.com/HelgeKeck15038).

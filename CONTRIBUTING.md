@@ -25,6 +25,7 @@ Windows 11 on Arm and in the DGX Spark under DGX OS. Most of these rules follow 
 - **One model, one chip.** CUDA arch `sm_121a`, nothing else: no fallbacks, no portability layers, no "if the GPU
   supports" branches. Windows (MSVC Arm64, CUDA 13.5) and Linux (GCC 14, CUDA 13.0) are the two builds of the same
   chip. Platform code is an `#ifdef _WIN32` / `#else` pair, or a `<name>_linux.cpp` file beside the Windows one.
+  Another model is a repository of its own: [PORTING.md](PORTING.md) is the guide.
 - **Our own C++ and CUDA.** No Python in the server (Python is fine in `tools/` and `tests/`). Code by others only
   where its license lets Nibbler stay MIT and a measurement shows it pays for itself, including what it adds to the
   download; every such library is listed in [third_party/README.md](third_party/README.md). No CUDA library DLLs.
