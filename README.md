@@ -48,7 +48,7 @@ made for coding agents, and it runs entirely on your machine, with no cloud and 
 - **Qwen4-35B-A3B**, a coding model, from NVIDIA's own NVFP4 checkpoint
   ([nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4)), with the DFlash 2 drafter
   ([Requirements](#requirements) has the files).
-- **Mistral 5 Nano 95B-A7B** (preview), in its own repository with its own engine core:
+- **Mistral 5 Nano 95B-A7B**, in its own repository with its own engine core:
   [Nibbler for Mistral 5 Nano](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano). The
   [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) installs either server or both and switches between them.
 
