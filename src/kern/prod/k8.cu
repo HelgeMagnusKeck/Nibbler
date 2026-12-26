@@ -1,6 +1,7 @@
 // k8.cu - K8 launches (k8.h): the 1..32-row product on k8_core.cuh, the many-row product (32-row slices, or the
 // int8 tiles of tile_core.cuh: codes decoded to bf16 in shared memory, the row scale in the store), the expansion to
 // bf16 (tests), and the load-time quantization of BF16 rows.
+#include "src/gpu/chip.h"
 #include "src/kern/prod/k8.h"
 #include "src/kern/prod/k8_core.cuh"
 #include "src/kern/prod/q8g.cuh"
@@ -442,7 +443,7 @@ struct Tile8G : Tile8 {
     __device__ void gate_exit() const { gate.exit(); }
 };
 
-constexpr int kSMs = 48;
+using gpu::kSMs;
 
 template <int C, int WM, int WN, int MI, int NI, int ST>
 cudaError_t tiles8(const K8Matrix& m, const uint16_t* x, int ldx, float* y, int ldy, int ncap, const int* n_live,

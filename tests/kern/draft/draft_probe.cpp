@@ -6,6 +6,7 @@
 //
 //   draft_probe <golden case> [tokens] [out.txt]      e.g. draft_probe chat/03_code_python 96
 //   draft_probe <case>,<case>,... [tokens]           several cases with one model load, then the pooled numbers
+//   draft_probe @<file> [tokens]                     every line of the file as one user turn (thinking off), pooled
 //   DRAFT_LATTICE=<prefix>: also writes per case <prefix><case, '/' -> '_'>.bin, the input of tools/treecut (the
 //   layer-5 tree-cut study): int32 count, then per reply position int32 token, int32 cand[7][16], f32 lattice[7][16][16]
 //   (the drafter's block for that token as anchor; Core::draft_lattice).
@@ -14,11 +15,14 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <string>
 #include <span>
 #include <vector>
 
 #include "src/engine/core.h"
+#include "src/model/devdirs.h"
+#include "src/text/tokenizer.h"
 #include "tests/forward/common.h"
 
 using namespace fp4;
@@ -28,9 +32,20 @@ struct Pool {
     int blocks = 0, rounds = 0, emitted = 0;
 };
 
-static int run_case(engine::Core* core, const std::string& name, int want, const char* out_path, Pool& pool) {
+// A line of a prompt file as a golden case without a stored reply.
+static ftest::Golden line_case(const text::Tokenizer& tok, const std::string& line) {
     ftest::Golden g;
-    if (!ftest::load_golden(name, g)) {
+    tok.encode_with_special("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n" + line +
+                                "<|im_end|>\n<|im_start|>assistant\n<think></think>",
+                            g.prompt);
+    return g;
+}
+
+static int run_case(engine::Core* core, const std::string& name, int want, const char* out_path, Pool& pool,
+                    const ftest::Golden* given = nullptr) {
+    ftest::Golden g;
+    if (given) g = *given;
+    else if (!ftest::load_golden(name, g)) {
         std::printf("ERROR: cannot read golden %s\n", name.c_str());
         return 1;
     }
@@ -161,8 +176,23 @@ int main(int argc, char** argv) {
     auto core = engine::Core::open(o, &err);
     if (!core) return std::printf("ERROR: %s\n", err.c_str()), 1;
     Pool pool;
-    for (const auto& n : names)
-        if (const int r = run_case(core.get(), n, want, names.size() == 1 && argc > 3 ? argv[3] : nullptr, pool)) return r;
+    std::vector<std::pair<std::string, ftest::Golden>> lines;
+    if (names.size() == 1 && names[0].starts_with('@')) {
+        text::Tokenizer tok;
+        if (!tok.load(model::dev_model_dir(), &err)) return std::printf("ERROR: tokenizer: %s\n", err.c_str()), 1;
+        std::ifstream f(names[0].substr(1));
+        for (std::string line; std::getline(f, line);)
+            if (!line.empty()) lines.emplace_back("line " + std::to_string(lines.size() + 1), line_case(tok, line));
+        if (lines.empty()) return std::printf("ERROR: no prompts in %s\n", names[0].c_str() + 1), 1;
+        names.clear();
+        for (const auto& [n, g] : lines) {
+            names.push_back(n);
+            if (const int r = run_case(core.get(), n, want, nullptr, pool, &g)) return r;
+        }
+    } else {
+        for (const auto& n : names)
+            if (const int r = run_case(core.get(), n, want, names.size() == 1 && argc > 3 ? argv[3] : nullptr, pool)) return r;
+    }
     if (names.size() > 1)
         std::printf("pooled over %zu cases: drafts kept per block %.3f of 7 (%d blocks); loop AL %.3f (%d rounds)\n",
                     names.size(), pool.blocks ? pool.kept / pool.blocks : 0.0, pool.blocks,

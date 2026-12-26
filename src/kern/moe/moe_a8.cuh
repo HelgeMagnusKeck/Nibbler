@@ -30,7 +30,8 @@
 namespace a8 {
 
 constexpr int kH4 = 0;   // the prompt kernel's FORM: MoeLayer::a8 (W4A8, h and down int8)
-constexpr int kK4 = 3;   // MoeLayer::a4 (k4x2, prompt kernel only; below "k4x2")
+constexpr int kK4 = 3;   // MoeLayer::a4 = 1 (k4x2, prompt kernel only; below "k4x2")
+constexpr int kK1 = 4;   // MoeLayer::a4 = 2 (k4x1: one term a column, tiles of kBN1 columns; prompt kernel only)
 
 constexpr int kBN = 64, kNI = 8, kST = 4, kU = 2, kLA = kST - kU;
 constexpr int kABytes = 8 * 512, kBBytes = kBN * 64, kStage = kABytes + kBBytes;
@@ -250,6 +251,12 @@ __global__ void __launch_bounds__(256) xq_kernel(const uint16_t* xh, int ldx, in
 // stored (codes and E4M3 block scales of the checkpoint, K3 fragment order), per K step term 0's mma then term 1's
 // into one accumulator, steps ascending; the epilogue multiplies by weight_scale_2 s. Row form: moe.h moe_a4_row_bytes.
 constexpr int kA4X = moe_a4_row_bytes(kMoeHidden), kA4H = moe_a4_row_bytes(kMoeInner);   // 2,304 and 576 bytes
+// k4x1: one term per column. A row has half the bytes, so a tile of twice the columns fits the same stages and scale
+// slots. A pair with weight MoeLayer::two_min or more keeps two terms: columns 2 i and 2 i + 1 (term 0, term 1), whose
+// products one lane holds, so the epilogue adds them. Column list entry = the pair, both columns with kTwo.
+constexpr int kBN1 = 2 * kBN;
+constexpr int kTwo = 1 << 30;
+constexpr int kA1X = moe_a4_row_bytes(kMoeHidden, 1), kA1H = moe_a4_row_bytes(kMoeInner, 1);   // 1,152 and 288 bytes
 
 // D += A B, A = 16 weight rows (codes, scales sa: lane 4g row g's 4 block bytes, lane 4g + 1 row g + 8's), B = 8 columns
 // (b0 values 8t.., b1 values 32 + 8t.. of the step; scales sb: lane 4g column g's 4 block bytes). K = 64.
@@ -284,7 +291,13 @@ __device__ __forceinline__ void k4_residual(uint32_t c, float q, float& v0, floa
     v1 = __fmaf_rn(-f.y, q, v1);
 }
 
-// x -> k4x2 rows, one CTA per row: thread i = values 8 i .. 8 i + 7 (step i / 8; a 16-value block is lanes i, i ^ 1).
+// The block magnitudes k4x1 tries for x, times the block's largest (README "k4x1"): one term has no second to repair a
+// poor grid, and the E2M1 grid of the largest value is not the best one for the other 15. The least squared error wins.
+__device__ __forceinline__ constexpr float k1_try(int k) { return k == 0 ? 1.f : k == 1 ? 0.9375f : k == 2 ? 1.0625f : 1.4375f; }
+
+// x -> k4x2 rows (ONE = false: both terms in a row) or k4x1 rows (ONE: row 2 r = term 0, searched, row 2 r + 1 = term 1
+// on its error), one CTA per row: thread i = values 8 i .. 8 i + 7 (step i / 8; a 16-value block is lanes i, i ^ 1).
+template <bool ONE>
 __global__ void __launch_bounds__(256) xq4_kernel(const uint16_t* xh, int ldx, int ncap, const int* n_live, float s,
                                                   float r6, uint8_t* xq) {
     ptx::pdl_trigger();
@@ -301,6 +314,7 @@ __global__ void __launch_bounds__(256) xq4_kernel(const uint16_t* xh, int ldx, i
         v[2 * p] = f.x, v[2 * p + 1] = f.y;
     }
     uint8_t* row = xq + static_cast<size_t>(r) * kA4X;
+    static_assert(kA4X == 2 * kA1X);
     uint32_t kb[2];
 #pragma unroll
     for (int term = 0; term < 2; ++term) {
@@ -309,10 +323,32 @@ __global__ void __launch_bounds__(256) xq4_kernel(const uint16_t* xh, int ldx, i
         for (int p = 0; p < 8; ++p) a = fmaxf(a, fabsf(v[p]));
         a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
         float q, inv;
-        kb[term] = k4_scale(a, s, r6, q, inv);
-        const uint32_t c = e2m1x4(__fmul_rn(v[0], inv), __fmul_rn(v[1], inv), __fmul_rn(v[2], inv), __fmul_rn(v[3], inv)) |
-                           e2m1x4(__fmul_rn(v[4], inv), __fmul_rn(v[5], inv), __fmul_rn(v[6], inv), __fmul_rn(v[7], inv)) << 16;
-        *reinterpret_cast<uint32_t*>(row + st * 64 + 16 * (j & 3) + 4 * (j >> 2) + 8 * term) = c;
+        auto codes = [&](float inv) {
+            return e2m1x4(__fmul_rn(v[0], inv), __fmul_rn(v[1], inv), __fmul_rn(v[2], inv), __fmul_rn(v[3], inv)) |
+                   e2m1x4(__fmul_rn(v[4], inv), __fmul_rn(v[5], inv), __fmul_rn(v[6], inv), __fmul_rn(v[7], inv)) << 16;
+        };
+        uint32_t c;
+        if (!ONE || term == 1) {
+            kb[term] = k4_scale(a, s, r6, q, inv);
+            c = codes(inv);
+        } else {
+            float best = 0.f, bq = 0.f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t kbk = k4_scale(__fmul_rn(a, k1_try(k)), s, r6, q, inv), ck = codes(inv);
+                float e = 0.f;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    float r0 = v[2 * p], r1 = v[2 * p + 1];
+                    k4_residual(ck >> (8 * p), q, r0, r1);
+                    e = __fmaf_rn(r1, r1, __fmaf_rn(r0, r0, e));
+                }
+                e += __shfl_xor_sync(0xffffffffu, e, 1);
+                if (k == 0 || e < best) best = e, kb[0] = kbk, c = ck, bq = q;
+            }
+            q = bq;
+        }
+        *reinterpret_cast<uint32_t*>(row + (ONE ? term * kA1X + st * 32 + 8 * (j & 3) : 2 * (st * 32 + 8 * (j & 3)) + 8 * term) + 4 * (j >> 2)) = c;
         if (term == 0)
 #pragma unroll
             for (int p = 0; p < 4; ++p) k4_residual(c >> (8 * p), q, v[2 * p], v[2 * p + 1]);
@@ -324,7 +360,9 @@ __global__ void __launch_bounds__(256) xq4_kernel(const uint16_t* xh, int ldx, i
         w0 |= __shfl_sync(0xffffffffu, kb[0], base + 2 * b) << (8 * b);
         w1 |= __shfl_sync(0xffffffffu, kb[1], base + 2 * b) << (8 * b);
     }
-    if (j == 0) *reinterpret_cast<uint2*>(row + kMoeHidden + (st >> 2) * 32 + (st & 3) * 8) = make_uint2(w0, w1);
+    if (j != 0) return;
+    if constexpr (!ONE) *reinterpret_cast<uint2*>(row + kMoeHidden + (st >> 2) * 32 + (st & 3) * 8) = make_uint2(w0, w1);
+    else *reinterpret_cast<uint32_t*>(row + kMoeHidden / 2 + st * 4) = w0, *reinterpret_cast<uint32_t*>(row + kA1X + kMoeHidden / 2 + st * 4) = w1;
 }
 
 // ---- decode (moe(), 1..32 rows): routed gate+up and down on the jobs of the top-k kernel ------------------------

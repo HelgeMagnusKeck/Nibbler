@@ -102,6 +102,7 @@ engine::CoreOptions core_options(const Settings& s) {
     o.prompt_hc2 = server_default(-1, "NIBBLER_PROMPT_HC2", 1);
     o.prompt_gdnc = server_default(-1, "NIBBLER_PROMPT_GDNC", 1);
     // prompt_k4x2 stays -1: the core's own default is on (NIBBLER_PROMPT_K4X2=0 off)
+    o.prompt_k4x1 = s.prompt_k4x1;        // its one-term form (Ultra mode, off by default)
     o.prompt_a16 = server_default(-1, "NIBBLER_PROMPT_A16", 1);   // acts only with kv8
     o.wide = s.copy_wide >= 0 ? s.copy_wide : tight ? 0 : 128;
     o.host_cache_gib = std::max(0.0, s.host_cache_gib);
@@ -111,7 +112,9 @@ engine::CoreOptions core_options(const Settings& s) {
     o.kv_on_demand = s.kv_on_demand;      // the KV pool's memory on demand (off by default)
     o.ngram_ssd = s.ngram_ssd;            // the n-gram table on the SSD (off by default)
     o.ngram_cache_mib = s.ngram_cache_mib;
+    o.ngram_bits = s.ngram_bits;          // the n-gram table in 5 or 4 bits (0: NIBBLER_NGRAM_BITS, else as stored)
     o.gdn16 = s.gdn16;                    // 16-bit GDN state (Ultra mode, off by default)
+    o.head3 = s.head3;                    // the head's screen in 3 bits (off by default)
     if (s.prompt_k8_min >= 0) o.prompt_k8_min = s.prompt_k8_min;   // else NIBBLER_PROMPT_K8_MIN / 4,096
     // stage-2 groups: the gated set (core.h kStageServe) with kv8, the server's default since 2026-12-20 (docs/LEVERS.md
     // 40; serve_stage2() applies NIBBLER_KV8 when the setting leaves it to the variable), unless NIBBLER_STAGE2 /
@@ -144,6 +147,9 @@ engine::CoreOptions core_options(const Settings& s) {
         // 16-bit GDN state (U10): within the KLD runs' error bars, -31.5 MB per slot and snapshot, rounds -2 to -7 %
         // with several requests; --no-gdn16 (0) keeps the 32-bit state
         if (s.gdn16 < 0) o.gdn16 = 1;
+        // one-term expert activations in long reads, but for a token's weightiest experts (U27, U29): MoE block -12 to
+        // -15 % per 8K or 16K chunk; --no-prompt-k4x1 (0) keeps two
+        if (s.prompt_k4x1 < 0) o.prompt_k4x1 = 1;
     }
     return o;
 }
@@ -411,7 +417,8 @@ private:
         cache_ = std::make_unique<engine::ConvCache>(*core_);
         if (!settings_.kv_disk_dir.empty()) open_disk(o);
         const bool ultra_gdn16 = settings_.ultra && o.gdn16 > 0;
-        if (o.ultra_accept_k > 0 || o.ultra_accept_sampled_k > 0 || ultra_gdn16) {
+        const bool ultra_k4x1 = settings_.ultra && o.prompt_k4x1 > 0 && core_->prompt_k8();   // nothing to do without K8 chunks
+        if (o.ultra_accept_k > 0 || o.ultra_accept_sampled_k > 0 || ultra_gdn16 || ultra_k4x1) {
             std::string u;
             if (o.ultra_accept_k > 0)
                 u += std::format("lossy acceptance (greedy rows keep a draft in their top {} with p >= {:g} x the best's)",
@@ -420,6 +427,7 @@ private:
                 u += std::format("{}lossy acceptance of sampled rows (top {}, p >= {:g} x the best's)",
                                  u.empty() ? "" : ", ", o.ultra_accept_sampled_k, o.ultra_accept_sampled_alpha);
             if (ultra_gdn16) u += std::format("{}16-bit GDN state", u.empty() ? "" : ", ");
+            if (ultra_k4x1) u += std::format("{}one-term experts in long reads", u.empty() ? "" : ", ");
             std::printf("engine: ultra mode: %s\n", u.c_str());
         } else if (settings_.ultra) {
             std::printf("engine: ultra mode on with every Ultra lever off\n");
@@ -453,6 +461,7 @@ private:
                         static_cast<double>(c->memory()) / 1048576.0, static_cast<long long>(c->capacity()));
         batch_->set_routes(&routes_);
         trace_.open();
+        publish();   // before ready: the server reads the context size from the first status, once
         ready.set_value(std::string());
         bool ahead_ran = false;   // read ahead since the last request: the trace counts that time as idle
         for (;;) {

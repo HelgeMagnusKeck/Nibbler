@@ -214,6 +214,33 @@ otherwise two kernels could contract the same expression differently.
     E4M3 scales {row g block 4s+lo, row g block 4s+lo+2, row g+8 block 4s+lo, row g+8 block 4s+lo+2}.
   - `M % 16 == 0`, `K % 256 == 0`.
 
+### 2-bit codes (`ProdMatrix::code_bits` = 2, 2026-12-26, branch pr-bu9)
+
+An NVFP4 matrix whose values are all +-2 or +-6 times their block scale can store its codes in 2 bits (sign, 2 or 6):
+`prod_pack2` turns fragment-order codes into 512 bytes per tile and pair of K steps (lane l's 16 bytes: the even step's
+8, then the odd one's); the scales stay where they are. 2.5 bits per weight instead of 4.5. The kernels expand two
+packed words to the four NVFP4 code words with six logic operations (`ptx::code2_words`) right before the decode, so
+everything after it, and every bit of the result, is the NVFP4 product of the same values. Read by `prod()` (1..32
+rows), the staged rows kernel (`rows_core.cuh`, `BITS` = 2, one-chain form) and the tiles (`tile_core.cuh`, format
+`kNV2`, used by the drafter's screen above 64 rows); `prod_rows` above 32 rows, `prod_rows_mid` and the row gate refuse
+such a matrix. Used by: the drafter's hot screen (src/kern/draft README "The hot screen in 2 bits").
+Test: `kern_prod_tests packed`.
+
+### 3-bit codes (`code_bits` = 3, 2026-12-26, branches pr-b74 and pr-b87)
+
+An NVFP4 matrix with NVFP4's odd codes only (magnitudes .5, 1.5, 3, 6: their lowest bit is always 1, so it is not
+stored) and one E4M3 scale per 32 values instead of 16: 3.25 bits per weight. Four K steps of a tile take three 16-byte
+vectors per lane (step 3's three stored bits sit in the free bit of vectors 0-2) and 128 scale bytes instead of 256.
+`prodcore::code_words<3, J>` gives the four NVFP4 code words back with two or three logic operations each
+(`ptx::code3_words`), and the block scale is read twice, so the result has the bits of an NVFP4 matrix with these
+values. How codes are stored is described in one place, prod_core.cuh: `nv_bits(format)`, `nv_scale_bytes(bits)`,
+`nv_scale_slot`, `tile_nv<bits>`, `code_words<bits, step>`; the loops take the width as a template argument (formats
+`kNVFP4`, `kNV2`, `kNV3`). Read by `prod()` with f16 rows (one chain), the staged rows kernel (`BITS` = 3) and the tiles
+(`kNV3`: no codes in the K-step stages; a group's three vectors go to a ring of two groups, because its last step reads
+all three again). `prod_rows` above 32 rows, `prod_rows_mid` and the row gate refuse it. Used by: the output head's
+screen with `--head3` (src/kern/head README "Screen in 3 bits"; built there, `head2_screen3_build`). Test:
+`kern_head2_tests approx3`.
+
 ### Scale codes (sc5, `sc5.h`, `sc5.cu`; docs/LEVERS.md 66, 2026-12-22, branch pr-l66)
 
 The NVFP4 scales of one row rarely use more than 32 neighbouring E4M3 codes (all positive, no zeros, and a row's
@@ -345,7 +372,7 @@ K8 matrices change only in the 32-row bucket (4 and more at once).
 `gdn::scan_kernel` (src/kern/gdn) still has register ids, but 384 threads x 127-168 registers fill the SM's register
 file: one CTA per SM either way. hc, head and head2 kernels use at most one barrier.
 
-## Tests (`tests/kern/prod`, `kern_prod_tests [all|speed|speed16|chain|sweep|rows|tiles|staged|occ|mid|midspeed ...]`)
+## Tests (`tests/kern/prod`, `kern_prod_tests [all|speed|speed16|chain|sweep|rows|tiles|staged|occ|mid|midspeed|packed|packedcheck ...]`)
 
 - 16 matrices (15 real ones from layers 0, 9, 20 incl. NVFP4 experts and a fused gate+up, 1 synthetic): every
   output against a CPU double sum, max error 3.3e-7 of sum|p| (bound `2 (K/16 + 8 + C) 2^-24` of sum|p|).

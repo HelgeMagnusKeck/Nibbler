@@ -18,7 +18,11 @@ namespace fp4::kern::tilecore {
 using prodcore::kBF16;
 using prodcore::kI8G;
 using prodcore::kInt8;
+using prodcore::kNV2;
+using prodcore::kNV3;
 using prodcore::kNVFP4;
+using prodcore::nv_bits;
+using prodcore::nv_fmt;
 using prodcore::sfor;
 using prodcore::TileRef;
 
@@ -66,8 +70,10 @@ __device__ __forceinline__ void e2m1x8_to_f16x2(uint32_t w, uint32_t (&o)[4]) {
 // One CTA = WM x WN warps; a warp computes MI m16 tiles x NI n8 tiles. C = the matrix's K-plan chains (1, 2, 4, 8),
 // a template parameter because the pairwise tree keeps log2(C) finished partial sums in registers. ST stages of one
 // 64-value K step each. Shared memory per stage: the A tiles (BF16: BM rows x 128 B; NVFP4: BM/16 tiles x 512 B of
-// codes; int8: BM/16 tiles x 2,048 B, the 1,024 code bytes decoded in place to bf16 fragments) and BN activation rows
-// x 128 B. NVFP4 scale blocks (256 B per tile and group of 4 steps) go to a ring of 2.
+// codes (2-bit codes, kNV2: 256 B); int8: BM/16 tiles x 2,048 B, the 1,024 code bytes decoded in place to bf16 fragments) and BN activation rows
+// x 128 B. NVFP4 scale blocks (256 B per tile and group of 4 steps) go to a ring of 2. 3-bit codes (kNV3) have no part in the
+// stages: a group of 4 steps is three vectors per lane, which its last step reads again, so they go to a ring of 2 groups
+// too (1,536 B per tile and group), vector j loaded with step j's rows and the last step loading none.
 // C2 (optional): a second chain count for jobs the policy marks `alt` (two matrices with different K-plans in one
 // persistent kernel, e.g. an expert's gate+up and its down product).
 // U (optional): K steps per barrier, 1 or 2 (then every chain needs an even number of K steps). The loads run ST - U
@@ -78,24 +84,27 @@ struct Cfg {
     static constexpr int kFmt = FMT, kC = C, kC2 = C2, kWM = WM, kWN = WN, kMI = MI, kNI = NI, kST = ST, kMinB = MINB;
     static constexpr int kU = U;
     static_assert((U == 1 || U == 2) && ST > U);
-    static_assert(FMT != kNVFP4 || ST <= 5, "the scale ring holds 2 groups of 4 steps: loads at most 4 steps ahead");
+    static_assert(!nv_fmt(FMT) || ST <= 5, "the scale ring holds 2 groups of 4 steps: loads at most 4 steps ahead");
     static constexpr int BM = WM * MI * 16, BN = WN * NI * 8, NT = 32 * WM * WN;
     static constexpr int M16 = BM / 16;
     static constexpr bool I8X = FMT == kI8G;   // int8 activation rows
-    static constexpr int ABYTES = FMT == kNVFP4 ? M16 * 512 : I8X ? M16 * 1024 : BM * 128;
+    static constexpr int ABYTES = FMT == kNVFP4 ? M16 * 512 : FMT == kNV2 ? M16 * 256 : FMT == kNV3 ? 0 : I8X ? M16 * 1024 : BM * 128;
     static constexpr int BROW = I8X ? 64 : 128;   // activation bytes per row and K step
     static constexpr int BBYTES = BN * BROW;
     static constexpr int SBYTES = FMT == kI8G ? BN * 8 : 0;   // kI8G: the two group scales of each row and K step
     static constexpr int STAGE = ABYTES + BBYTES + SBYTES;
-    static constexpr int SRING = FMT == kNVFP4 ? M16 * 256 : 0;   // one scale slot (the ring has two)
-    static constexpr int ST_BYTES = ST * STAGE + 2 * SRING;
+    static constexpr int SBLK = nv_fmt(FMT) ? prodcore::nv_scale_bytes(nv_bits(FMT)) : 0;   // a tile's scales of 4 steps
+    static constexpr int SRING = M16 * SBLK;                    // one scale slot (the ring has two)
+    static constexpr int CBLK = FMT == kNV3 ? 1536 : 0;         // a tile's codes of 4 steps, in their own ring of two
+    static constexpr int CRING0 = ST * STAGE + 2 * SRING, CRING = M16 * CBLK;
+    static constexpr int ST_BYTES = CRING0 + 2 * CRING;
     static constexpr int LC = C == 1 ? 0 : C == 2 ? 1 : C == 4 ? 2 : 3;
     static constexpr int LC2 = C2 == 1 ? 0 : C2 == 2 ? 1 : C2 == 4 ? 2 : 3;
     static constexpr int LCM = LC > LC2 ? LC : LC2;   // stack levels held
     // 16-byte chunk c of row r is stored at chunk c ^ swz(r): the fragment loads of 8 lanes (2 rows x 4 quads)
     // then hit 8 different bank groups. BF16 (and int8: bf16 rows) lanes read chunks 2t, 2t+1; NVFP4 activation
     // lanes read t, 4 + t.
-    static constexpr int BSWZ = FMT == kNVFP4 ? 4 : 1;
+    static constexpr int BSWZ = nv_fmt(FMT) ? 4 : 1;
     static_assert(C == 1 || C == 2 || C == 4 || C == 8);
     static_assert(C2 == 1 || C2 == 2 || C2 == 4 || C2 == 8);
     static_assert(NT % 32 == 0);
@@ -289,6 +298,8 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
     // A fragments of the step's k16 steps (k16 step i of mma lane (g, t) = K 16 t + 4 i .. + 3 of rows g, g + 8, the
     // order of k8_core and prod_core's K0), fragment i at chunk i ^ sw(l). The decoded values are K0's on the
     // expanded weights, so the sums are K8's bits (A1).
+    // kNV2: item q is lane q % 32 of m16 tile q / 32, its 8 bytes of the step (a pair of steps lies in one 16-byte piece).
+    // kNV3: item q is lane q % 32 of m16 tile q / 32, vector j (0..2) of the step's group of 4 (none at the group's last step).
     // NVFP4: item q is code chunk q % 32 of m16 tile q / 32 (a warp copies one tile's 512 contiguous bytes of the
     // step), at q 16 in the stage; scale item q (< M16 16, every 4 steps) is chunk q % 16 of tile q / 16's group
     // of 4 steps, at q 16 in the ring slot.
@@ -298,9 +309,9 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
     // Scales: thread tid < BN copies row tid's 8 bytes (groups 2 s, 2 s + 1) after the stage's activation rows.
     constexpr int AITEMS = FMT == kBF16 ? M16 * 64 : M16 * 32;
     constexpr int AROWS = (AITEMS + NT - 1) / NT;
-    constexpr int ADST = FMT == kBF16 ? 32 : FMT == kNVFP4 ? 16 : G::I8X ? 32 : 64;
+    constexpr int ADST = FMT == kBF16 ? 32 : FMT == kNVFP4 ? 16 : FMT == kNV2 ? 8 : FMT == kNV3 ? 48 : G::I8X ? 32 : 64;
     constexpr int ASTEP = FMT == kBF16 ? 128 : FMT == kNVFP4 ? 512 : 1024;   // source bytes per K step
-    constexpr int SITEMS = FMT == kNVFP4 ? M16 * 16 : 0;
+    constexpr int SPER = nv_fmt(FMT) ? G::SBLK / 16 : 1, SITEMS = nv_fmt(FMT) ? M16 * SPER : 0;
     constexpr int SROWS = (SITEMS + NT - 1) / NT;
     static_assert(FMT != kBF16 || NT % 64 == 0, "BF16 items of one thread must share g, ih and t");
     const int cb = tid & (BCH - 1), rb = tid / BCH;
@@ -320,8 +331,10 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
     } else if constexpr (FMT == kI8G) {
         const int gg = lane >> 3;   // copy 0: piece l; copy 1 (piece 32 + l, region g + 4: the same f) 512 B later
         aoff = warp * 1024 + gg * 128 + 16 * ((lane & 7) ^ ((gg & 1) | ((gg & 2) << 1)));
+    } else if constexpr (FMT == kNV3) {
+        aoff = warp * G::CBLK + lane * 16;   // vector 0's place in a slot of the codes' ring; vector j 512 j after it
     } else {
-        aoff = tid * 16;
+        aoff = tid * ADST;
     }
     // Zero-filling copies (no row or tile) read nothing; their source is `safe` plus the step offset, an address
     // inside the first job's operands (set after the first prepare).
@@ -378,7 +391,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
         }
 #pragma unroll
         for (int j = 0; j < SROWS; ++j) {
-            const int q = tid + j * NT, ti = q >> 4;
+            const int q = tid + j * NT, ti = q / SPER;
             sok[j] = (SITEMS % NT == 0 || q < SITEMS) && p.arows[ti] > 0;
             if constexpr (SC5) {
                 const uint32_t h = sok[j] ? p.esc[ti] : 0u;
@@ -387,7 +400,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
                           : sraw[j] ? p.ao[ti] + static_cast<size_t>(h & 0x7fffu) * kj + (q & 15) * 16
                                     : p.as[ti];
             } else {
-                ssrc[j] = sok[j] ? p.as[ti] + (q & 15) * 16 : safe;
+                ssrc[j] = sok[j] ? p.as[ti] + (q % SPER) * 16 : safe;
             }
         }
     };
@@ -401,9 +414,18 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
 #pragma unroll
         for (int j = 0; j < AROWS; ++j) {
             if (AITEMS % NT != 0 && tid + j * NT >= AITEMS) break;
+            if constexpr (FMT == kNV3) {   // the group's ring slot: load_next counts the group (lgrp) at its first step
+                const int w = lst & 3;
+                if (w < 3)
+                    cp16(sbase + G::CRING0 + ((lgrp - (w > 0)) & 1) * G::CRING + aoff + j * NT * ADST + w * 512,
+                         asrc[j] + (lst >> 2) * 1536u + w * 512u, aok[j]);
+                continue;
+            }
             const uint32_t d = sb + aoff + j * NT * ADST;
-            const uint8_t* s = asrc[j] + static_cast<uint32_t>(lst) * ASTEP;
-            if constexpr (FMT == kBF16) {
+            const uint8_t* s = asrc[j] + (FMT == kNV2 ? (lst >> 1) * 512u + (lst & 1) * 8u : static_cast<uint32_t>(lst) * ASTEP);
+            if constexpr (FMT == kNV2) {
+                cp8(d, s, aok[j]);
+            } else if constexpr (FMT == kBF16) {
                 cp16(d, s, aok[j]);
                 cp16(d + 8 * 128, asrc8[j] + static_cast<uint32_t>(lst) * ASTEP, aok8[j]);
             } else if constexpr (FMT == kInt8) {
@@ -418,7 +440,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
         }
         if constexpr (FMT == kI8G)
             if (tid < BN) cp8(sb + G::ABYTES + G::BBYTES + tid * 8, gsrc + static_cast<uint32_t>(lst) * 8, gok);
-        if constexpr (FMT == kNVFP4) {
+        if constexpr (nv_fmt(FMT)) {
             if ((lst & 3) == 0) {
                 const uint32_t d = sbase + ST * G::STAGE + (lgrp & 1) * G::SRING + tid * 16;
                 const int qd = lst >> 2;
@@ -437,7 +459,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
                                 cp4(d + j * NT * 16 + 12, ssrc[j] + 4 * (e >> 2), sok[j]);
                             }
                         } else {
-                            cp16(d + j * NT * 16, ssrc[j] + static_cast<uint32_t>(qd) * 256, sok[j]);
+                            cp16(d + j * NT * 16, ssrc[j] + static_cast<uint32_t>(qd) * G::SBLK, sok[j]);
                         }
                     }
                 if constexpr (SC5) {
@@ -551,13 +573,22 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
         } else {
             uint32_t sc[MI][4];   // NVFP4: the f16x2 block scales of each tile (rows g, g + 8; words 0-1 and 2-3)
             uint4 wv[MI];         // NVFP4: the step's code words of each tile
-            if constexpr (FMT == kNVFP4) {
+            if constexpr (nv_fmt(FMT)) {
 #pragma unroll
                 for (int mi = 0; mi < MI; ++mi) {
                     const int tl = wm * MI + mi;
-                    wv[mi] = *reinterpret_cast<const uint4*>(As + tl * 512 + lane * 16);
-                    const uint8_t* sr = smem + ST * G::STAGE + (cgrp & 1) * G::SRING + tl * 256;
-                    const uint32_t s4 = *reinterpret_cast<const uint32_t*>(sr + (2 * g + (t >> 1)) * 16 + (st & 3) * 4);
+                    if constexpr (FMT == kNV2) {
+                        const uint2 q = *reinterpret_cast<const uint2*>(As + tl * 256 + lane * 8);
+                        wv[mi] = ptx::code2_words(q.x, q.y);
+                    } else if constexpr (FMT == kNV3) {
+                        const uint4* q = reinterpret_cast<const uint4*>(smem + G::CRING0 + (cgrp & 1) * G::CRING + tl * G::CBLK + lane * 16);
+                        const int w = st & 3;
+                        wv[mi] = w < 3 ? ptx::code3_words(q[32 * w]) : ptx::code3_words(q[0], q[32], q[64]);
+                    } else {
+                        wv[mi] = *reinterpret_cast<const uint4*>(As + tl * 512 + lane * 16);
+                    }
+                    const uint8_t* sr = smem + ST * G::STAGE + (cgrp & 1) * G::SRING + tl * G::SBLK;
+                    const uint32_t s4 = *reinterpret_cast<const uint32_t*>(sr + prodcore::nv_scale_slot(nv_bits(FMT), g, t) * 16 + (st & 3) * 4);
                     const uint32_t c01 = ptx::e4m3x2_to_f16x2(s4), c23 = ptx::e4m3x2_to_f16x2(s4 >> 16);
                     sc[mi][0] = __byte_perm(c01, 0, 0x1010), sc[mi][1] = __byte_perm(c23, 0, 0x1010);
                     sc[mi][2] = __byte_perm(c01, 0, 0x3232), sc[mi][3] = __byte_perm(c23, 0, 0x3232);
@@ -569,14 +600,14 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
 #pragma unroll
                 for (int ni = 0; ni < NI; ++ni) {
                     const int col = wn * NI * 8 + ni * 8 + g;
-                    const int c = FMT == kNVFP4 ? 4 * h + t : 2 * t + h;
+                    const int c = nv_fmt(FMT) ? 4 * h + t : 2 * t + h;
                     const uint4 v = *reinterpret_cast<const uint4*>(Bs + col * 128 + ((c ^ ((col & 1) * BSWZ)) * 16));
                     xb[ni][0] = v.x, xb[ni][1] = v.y, xb[ni][2] = v.z, xb[ni][3] = v.w;
                 }
                 uint32_t af[MI][2][4];   // A fragment of m16 tile mi for k16 step 2h + i
 #pragma unroll
                 for (int mi = 0; mi < MI; ++mi) {
-                    if constexpr (FMT == kNVFP4) {
+                    if constexpr (nv_fmt(FMT)) {
                         const uint32_t w[4] = {wv[mi].x, wv[mi].y, wv[mi].z, wv[mi].w};
                         uint32_t hv[2][4];   // code words 2h, 2h + 1 (rows g, g + 8), times the scale
 #pragma unroll
@@ -619,7 +650,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
 #pragma unroll
                             for (int ni = 0; ni < NN; ++ni) {
                                 const uint32_t B[2] = {xb[ni][2 * i], xb[ni][2 * i + 1]};
-                                if constexpr (FMT == kNVFP4) mma_f16(cur[mi][ni], af[mi][i], B);
+                                if constexpr (nv_fmt(FMT)) mma_f16(cur[mi][ni], af[mi][i], B);
                                 else mma_bf16(cur[mi][ni], af[mi][i], B);
                             }
                 };
@@ -630,7 +661,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
                         if (na == decltype(k)::value) mmas(k);
                 });
             });
-            if (FMT == kNVFP4 && (st & 3) == 3) ++cgrp;
+            if (nv_fmt(FMT) && (st & 3) == 3) ++cgrp;
         }
     };
 

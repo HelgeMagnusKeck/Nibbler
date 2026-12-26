@@ -9,7 +9,7 @@ target_compile_definitions(kern_draft_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE
 # draft_probe: the drafter inside the engine (one-row greedy rounds with the block in every round): drafts kept per
 # block and the loop AL of spec 08 4.7, comparable with drafter_ref.py accept. Loads the model: tools\gpu.ps1.
 add_executable(draft_probe draft_probe.cpp)
-target_link_libraries(draft_probe PRIVATE fp4_engine fp4_json)
+target_link_libraries(draft_probe PRIVATE fp4_engine fp4_json fp4_text)
 target_compile_definitions(draft_probe PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
 # think_probe: DFlash 2 drafts while the model thinks (the speed test's "think, then code" prompts, sampled like the
 # server): drafts offered / kept and tok/s per phase (gen), or every draft slot tested (all7). Loads the model.

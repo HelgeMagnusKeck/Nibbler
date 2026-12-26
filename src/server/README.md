@@ -464,7 +464,7 @@ through tools\gpu.ps1 (`-Is`, because gpu.ps1 takes a bare `-I` for one of its o
 [--w4-file file] [--no-w4] [--api-key k] [--ctx n] [--slots n] [--kv-gib g] [--answer-room n]
 [--thinking-loop n] [--unknown-calls-as-text] [--allowed-host name] [--trusted-origin url] [--fake-speed tok/s] [--fake-read tok/s]
 [--fake-round n] [--fake-reply n] [--fake-think-control] [--no-vision] [--image-max-pixels n] [--image-cache-mib n]
-[--no-image-fetch] [--image-fetch-private] [--kv-on-demand]`.
+[--no-image-fetch] [--image-fetch-private] [--kv-on-demand] [--head3]`.
 Without `--fake` it runs the real engine (refused in a build without src/engine). The tokenizer comes from the
 checkpoint folder.
 
@@ -640,6 +640,12 @@ default 1024). Without `--tables-gpu` it frees 19 GiB of pinned Windows RAM; wit
 15 % slower (src/engine README "N-gram table on the SSD"). `/metrics` `engine.ngram_ssd`: pages, hits, ssd_reads,
 stage_us. `tools\start-nibbler.ps1 -NgramSsd [-NgramCacheMib N]`, settings.json `"ngramSsd": true`, `"ngramCacheMib"`.
 
+`--ngram-bits N` (2026-12-26, 5 or 4; default 8, as stored; docs/LEVERS.md 49): the n-gram table in 5 or 4 bits, converted
+while it is read: 12.52 or 10.73 instead of 19.07 GiB of pinned Windows RAM, with `--tables-gpu` of the GPU share, at the
+same speed. Lossy: the text changes slightly, no further from Qwen's BF16 model than before within +-0.001 of KLD; both
+pass the quality gate (src/engine README "N-gram table in 5 or 4 bits"). Together
+with `--ngram-ssd`: exit 2. `tools\start-nibbler.ps1 -NgramBits N`, settings.json `"ngramBits": 4`.
+
 `--kv-on-demand` (2026-12-24, default off, `--no-kv-on-demand`; docs/LEVERS.md 50): the KV pool (`--kv-gib`) takes
 GPU memory as conversations need it, 8 MiB at a time, and gives free memory above 1 GiB back while the engine is idle,
 instead of holding its whole size from the start (engine `kv_on_demand`, src/engine README "On-demand KV memory").
@@ -647,6 +653,15 @@ With the defaults (the automatic 16 GiB pool) the server holds 16.0 GiB less at 
 26.65 against 42.64 GiB) and grows with its conversations; the same tokens. Off by default: a program that fills the
 GPU after the start can leave the pool smaller than planned (idle conversations then make room; a request that still
 finds none ends as with a full pool). `tools\start-nibbler.ps1 -KvOnDemand`, settings.json `"kvOnDemand": true`.
+
+`--head3` (2026-12-26, default off, `--no-head3`; docs/LEVERS.md 74, 87): the output head's first pass over all 248K
+tokens reads a 3-bit copy instead of a 4-bit one, and the best 256 tokens are scored exactly instead of 128 (engine
+`head3`, src/engine README "3-bit head screen"). 79.5 MB less GPU memory and about 0.25 ms less per written round of up
+to 16 rows (1.5 %), the same per wide copy round of 33-64 rows, 0.1-0.3 ms more per one of 65-128 (`--copy-wide`; at
+most 0.4 % of it, so long file copies keep their speed; kernel times, no speed run of the server). None of the 23,353
+measured rows lost one of its 20 best tokens, but nothing proves it for every row, so it is off by default. Requests
+with `logprobs` read the exact head either way.
+`tools\start-nibbler.ps1 -Head3`, settings.json `"head3": true`.
 
 **Kernel forms of 2026-12-21** (docs/LEVERS.md 23, 26, 32): the K8 prompt tiles on TMA (shape 6), the GDN scan and
 the attention writing out_proj's / o_proj's int8 rows themselves in long prompts (prompt_qfuse), and pick's partitioned
@@ -716,7 +731,10 @@ keep a drafted token that is among the model's top 3 with at least a tenth of th
 special or stop tokens); new code +5.6 % at one request, +11-13 % at four and eight. Sampled requests (temperature >
 0, also the default 1.0 when a client sends none, as the App's tests do) keep a drafted token the exact test refused by
 the same rule on their own temperature / top-p distribution (U2; tokens per round +18 % on the App's tests at 1.0).
-`--ultra` also keeps the linear attention state in 16 bits (`--gdn16`; `--no-gdn16` keeps 32 bits). `--ultra-accept
+`--ultra` also keeps the linear attention state in 16 bits (`--gdn16`; `--no-gdn16` keeps 32 bits) and
+reads long prompts with the routed experts' inputs in one 4-bit term instead of two, but for a token's weightiest
+experts (`--prompt-k4x1`, settings.json `"promptK4x1"`; `--no-prompt-k4x1` keeps two everywhere; docs/LEVERS.md U27 and
+U29, src/kern/moe README "k4x1"). `--ultra-accept
 K,A` and `--ultra-accept-sampled K,A` tune the two acceptances and act only with `--ultra`. The start log says `engine: ultra mode: ...`. Measurements: src/engine README "Ultra mode".
 
 `--snapshots N|auto` (2026-12-19): the snapshot pool's entries, the conversation cache's resume points (74.4 MiB of

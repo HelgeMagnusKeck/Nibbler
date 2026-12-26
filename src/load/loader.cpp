@@ -23,7 +23,10 @@ using Clock = std::chrono::steady_clock;
 double seconds(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
 uint32_t gpu_layout(Layout l) {
-    return l == Layout::fp4_codes ? kFp4Codes : l == Layout::fp4_scales ? kFp4Scales : kAsStored;
+    return l == Layout::fp4_codes     ? kFp4Codes
+           : l == Layout::fp4_scales  ? kFp4Scales
+           : l == Layout::ngram_codes ? kNgramCodes
+                                      : kAsStored;
 }
 
 }  // namespace
@@ -211,6 +214,20 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
     auto settled = arena.settle();
     if (!settled) return std::unexpected(settled.error());
     if (*settled > 0) mark("block written");
+    // --ngram-bits: the search tables of the conversion (288 KB on the GPU until the load ends).
+    struct DeviceTemp {
+        void* p = nullptr;
+        ~DeviceTemp() { if (p) cudaFree(p); }
+    } search;
+    if (p.ngram_values != UINT32_MAX) {
+        auto h = std::make_unique<NgramSearch>();
+        ngram_search(p.ngram_bits, h.get());
+        FP4_CUDA(cudaMalloc(&search.p, sizeof(NgramSearch)));
+        // On `stream`: it does not wait for the legacy stream, where a plain cudaMemcpy can stay queued (src/engine/README
+        // "Host writes and stream order (audit)"), and the first blocks would be converted with a table of zeros.
+        FP4_CUDA(cudaMemcpyAsync(search.p, h.get(), sizeof(NgramSearch), cudaMemcpyHostToDevice, stream));
+        FP4_CUDA(cudaStreamSynchronize(stream));   // h ends here
+    }
     std::vector<ReadQueue::Done> completions(buffers);
     auto io_end = io_start;
     while (done < n) {
@@ -225,13 +242,17 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
                 return fail("read of {} at {} returned {} of {} bytes (error {})", p.files[c.file].string(), c.offset,
                             d.bytes, c.need, d.error);
             auto* table = reinterpret_cast<GpuPiece*>(table_host + static_cast<size_t>(b) * table_bytes);
+            uint32_t coded = 0;   // pieces of a converted n-gram table
             for (uint32_t k = 0; k < c.pieces; ++k) {
                 const Piece& pc = p.pieces[c.first_piece + k];
                 table[k] = GpuPiece{reinterpret_cast<uint64_t>(p.regions[pc.region].ptr) + pc.dst_offset, pc.tofs, pc.src,
                                     pc.bytes, gpu_layout(pc.layout), pc.cols};
+                coded += pc.layout == Layout::ngram_codes;
             }
-            FP4_CUDA(enqueue_convert(reinterpret_cast<const GpuPiece*>(table_dev + static_cast<size_t>(b) * table_bytes),
-                                     c.pieces, ring_dev + static_cast<size_t>(b) * block, stream));
+            const auto* table_gpu = reinterpret_cast<const GpuPiece*>(table_dev + static_cast<size_t>(b) * table_bytes);
+            const uint8_t* block_gpu = ring_dev + static_cast<size_t>(b) * block;
+            if (coded < c.pieces) FP4_CUDA(enqueue_convert(table_gpu, c.pieces, block_gpu, stream));
+            if (coded) FP4_CUDA(enqueue_ngram_codes(p.ngram_bits, table_gpu, c.pieces, block_gpu, static_cast<const NgramSearch*>(search.p), stream));
             FP4_CUDA(cudaEventRecord(events[b], stream));
             converting.push_back(b);
             st.read_bytes += c.bytes;

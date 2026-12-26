@@ -368,7 +368,7 @@ __global__ void __launch_bounds__(32 * kPrepWarps) prep_kernel(const Layer L, in
 // value l >> S, S = 5 - log2(4 R). Every dot product adds the same lane pairs in the same order (16, 8, 4, 2, 1)
 // whatever R is, so R (chosen from the bucket) never changes a bit. Scores and histogram rows are r - rb (a prompt
 // scores its chunk in tiles of rows that share one scratch).
-constexpr int kScoreWarps = 4, kScoreX = 192, kScoreUnroll = 4;
+constexpr int kScoreWarps = 4, kScoreX = 4 * gpu::kSMs, kScoreUnroll = 4;
 
 template <int R>
 __global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const Layer L, int batches_per_slot, int rb, int re) {
@@ -1312,7 +1312,7 @@ __global__ void __launch_bounds__(kDim) merge_kernel(const Layer L) {
 // (the 4 heads, 128 dims) in registers; the slot's f16 group keys and their norms (kg16_kernel, once per chunk) arrive
 // in blocks of 32 by cp.async into a 3-stage ring. mma: A = 16 groups x 16 dims (ldmatrix), B = 16 dims x 8 rows of
 // one head; the accumulators of the 4 heads give each lane 2 rows x 2 groups with all their heads.
-constexpr int kBdWarps = 8, kBdRows = 8 * kBdWarps, kBdBlock = 32, kBdCtas = 96;
+constexpr int kBdWarps = 8, kBdRows = 8 * kBdWarps, kBdBlock = 32, kBdCtas = 2 * gpu::kSMs;
 constexpr int kNormWord = 252;      // histogram words 252..255 of a row: A1, A2, M1, M2 (f32 bits)
 constexpr int kPickPages = 2048;    // page table entries pick_kernel keeps in shared memory (512K positions)
 constexpr int kCand = 4096;         // candidates a row keeps in shared memory; more: every group exactly (one pass)
@@ -1711,7 +1711,7 @@ __global__ void __launch_bounds__(32 * kBdWarps) kg16_kernel(const Layer L) {
 // then each row block takes 32 mma and the epilogue of bound2. A leaf entry (anchor > 0) that closes its group reads
 // that group's copy from block ikey16_leaf (prep put it at the leaf's window row). Groups past the slot's last row's
 // count in its last tile are loaded (same page) but neither stored nor counted.
-constexpr int kB16Warps = 8, kB16X = 96, kB16Rows = 32;
+constexpr int kB16Warps = 8, kB16X = 2 * gpu::kSMs, kB16Rows = 32;
 
 struct B16Shared {
     uint2 qf[kB16Rows / 8][kIdxHeads][8][32];   // B fragments [row block][head][k-step][lane]: (b0, b1)

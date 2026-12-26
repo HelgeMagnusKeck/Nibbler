@@ -37,10 +37,11 @@ struct LoadOptions {
     // changes no reader; there is still one copy.
     bool tables_device = false;
     bool skip_ngram = false;             // --ngram-ssd: the n-gram table stays on the SSD (plan skips its region)
+    int ngram_bits = 8;                  // --ngram-bits: 5 or 4 converts the n-gram table while it is read (ngram_codes.h)
 };
 
 enum class Where : uint8_t { device, mapped, skip };
-enum class Layout : uint8_t { as_stored, fp4_codes, fp4_scales };
+enum class Layout : uint8_t { as_stored, fp4_codes, fp4_scales, ngram_codes };   // ngram_codes: rows of ngram_codes.h
 
 // A destination: one piece of the device block, or one mapped allocation.
 struct Region {
@@ -95,6 +96,8 @@ public:
     std::vector<Piece> pieces;
     uint32_t max_pieces = 0;                 // per chunk
     uint32_t ngram_region = UINT32_MAX, embedding_region = UINT32_MAX;
+    uint32_t ngram_values = UINT32_MAX;      // ngram_bits 5, 4: device room for the values of its codes (ngram_code_values)
+    int ngram_bits = 8;
     uint32_t expert_codes = UINT32_MAX, expert_scales = UINT32_MAX, expert_scale2 = UINT32_MAX,
              expert_input_scale = UINT32_MAX;
 

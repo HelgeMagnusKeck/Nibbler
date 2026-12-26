@@ -56,6 +56,65 @@ and scales per group of G steps; here codes and scales are separate arrays (`Mat
 contiguous in both, so a kernel may take any G. Expert e of a layer: codes at `e * 1,572,864` (down at +1,048,576),
 scales at `e * 196,608` (down at +131,072).
 
+## The n-gram table in 5 or 4 bits (`LoadOptions::ngram_bits`, engine `--ngram-bits`, 2026-12-26)
+
+The PLE n-gram table (160,003,584 rows of 128 E4M3 values) is converted row by row while it is read: 84 or 72
+bytes a row, 12.52 or 10.73 instead of 19.07 GiB. There is no side file and the E4M3 form is never in memory as a whole:
+a 4 MiB read block goes through `ngram_codes_kernel` (convert.cu) straight into the table's place, pinned RAM or, with
+`tables_device`, the block.
+
+**The code** (`ngram_codes.h`; since levers 92 and 93, 2026-12-26). One scale byte per 32 (5 bits) or 16 values (4 bits):
+64 scales `60 * 2^(-k/16)`, a sign, and one of two sets of code values, denser near 0 and not symmetric. The scale, sign
+and set with the least squared error of the 64 worth trying are taken, then the nearest codes. The code values are
+written out for each of the 16 scales of an octave instead of being one shape times the scale: the values to code are
+E4M3, 8 steps to the octave, and codes that lie on those steps cost nothing (a quarter of all values are kept exactly in 5
+bits). That is what makes up for the coarser scale in 5 bits; a table of 256 free sets would be no better.
+
+Chosen on the rows real text uses: 100,396 positions of the gate's texts, wikitext-2 and this repo's
+`src/`, 796,935 distinct rows, each weighted by its use; the squared error of `e` (the 2,048 values a token gets) against
+Qwen's BF16 table, relative to `e`'s energy:
+
+| Table | scale per | bytes per row | error | dB |
+|---|---|---|---|---|
+| E4M3 as shipped | (one for all) | 128 | 0.0007 | -31.6 |
+| NVFP4, scale from the largest value | 16 | 72 | 0.0096 | -20.2 |
+| NVIDIA's own (Qwen4-35B-A3B-FP4-Local; from BF16) | 16 | 72 | 0.0091 | -20.4 |
+| NVFP4, scale searched | 16 / 32 | 72 / 68 | 0.0081 / 0.0095 | -20.9 / -20.2 |
+| int4 -7..7, scale searched | 16 | 72 | 0.0076 | -21.2 |
+| int4 -8..7 with a sign, searched | 16 / 32 / 128 | 72 / 68 / 65 | 0.0062 / 0.0078 / 0.0104 | -22.1 / -21.1 / -19.8 |
+| own 16 values, E4M3 scale, searched | 16 / 32 | 72 / 68 | 0.0051 / 0.0064 | -22.9 / -21.9 |
+| own 16 values, 64 scales and a sign (the first 4-bit form) | 16 | 72 | 0.0047 | -23.3 |
+| two sets of 16 values, 64 scales and a sign | 16 | 72 | 0.0043 | -23.7 |
+| **the same, values per scale of the octave: the 4-bit form** | 16 | 72 | **0.0041** | -23.9 |
+| the same | 32 | 68 | 0.0055 | -22.6 |
+| 22 own values (4.5 bits), 64 scales and a sign | 16 | 80 | 0.0028 | -25.6 |
+| 32 own values (5 bits), 64 scales and a sign (the first 5-bit form) | 16 | 88 | 0.0016 | -28.0 |
+| the same with fewer scales | 32 / 64 | 84 / 82 | 0.0019 / 0.0022 | -27.2 / -26.5 |
+| two sets of 32 values, 64 scales and a sign | 16 / 32 | 88 / 84 | 0.0014 / 0.0018 | -28.4 / -27.4 |
+| **the same, values per scale of the octave: the 5-bit form** | 32 | 84 | **0.0016** | -28.0 |
+| the same | 16 / 64 | 88 / 82 | 0.0012 / 0.0019 | -29.2 / -27.2 |
+
+So less than half of NVFP4's error at the same size, and against the E4M3 table 0.0034 (4 bits; the first form 0.0040)
+and 0.0009 (5; both forms). The values are fitted to 40,000 (4 bits) and 80,000 rows (5) of the table. The table leaves nothing else to use: its values are close to white noise (row energies within 0.2 dB, a
+decorrelating transform per head 0.1-0.2 dB). What it does to the model: src/engine/README "N-gram
+table in 5 or 4 bits".
+
+- The conversion takes 269-361 us per 4 MiB block in 5 bits (11.6-15.6 GB/s) and 238-242 us in 4 (17.5 GB/s; the first
+  forms 360 in either width), the disk 370-450 us (9-11 GB/s): the load waits 0.000-0.004 s for it. Four candidates per
+  scale (two sets, two signs) cost no more than the two before: their errors lie together, one 16-byte load for the four.
+- Load of model and drafter (`load_tensors`, two runs each, beside other work on the machine): 5.0 and 5.5 s (5 bits), 5.9
+  and 4.4 s (4 bits), the table as shipped 5.7 s (1 run). The differences are the pinning (0.4-1.3 s) and the disk.
+- The search tables go to the GPU on the load's own stream. The first version used a plain `cudaMemcpy`, for which that
+  stream does not wait (src/engine/README "Host writes and stream order (audit)"): `load_tensors`' own launch of the
+  kernel read zeros and wrote zeros, every time; the rows of the loads themselves were right in every run checked.
+- A row is never cut: a read block that would end inside one ends before it, the next begins at that row's 4 KiB page
+  (10,748 instead of 10,743 blocks; without the option the plan is the same as before).
+- `load_tensors --ngram-bits 5|4` compares the converted rows (ends of every shard, every block border, 64 random rows per
+  shard) with the files: every code is the nearest of its
+  scale byte, 3 of 72,856 blocks (5 bits) and 375 of 145,712 (4) have a scale byte nearer by more than 0.01 % (only 16 of
+  the 64 scales are tried), the kernel launched alone gives the load's bytes, and every other tensor equals the files
+  (470,424 checks).
+
 ## How it reads
 
 - Unbuffered (`FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`), one completion port, 4 MiB reads aligned to 4096 into

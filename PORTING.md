@@ -29,7 +29,8 @@ published. Read past them: what you need is in the comment itself or in the comp
   another chat format; a new kind of layer (new kernels, new state, new cache rules); several new kinds at once.
 - **The GPU is the same.** `src/gpu` refuses anything but compute capability 12.1, and `src/kern` uses that chip's 4-bit
   tensor-core instructions. Another GPU is a port of its own (the Cascade fork has one: x64, compute capability 8.9).
-  Do one first, then the other.
+  Do one first, then the other. See
+  [Another GPU](#another-gpu).
 
 Size of the two ports in C++ and CUDA: the first version that answered requests had 6,000 and 10,000 lines of engine and
 about 3,000 lines of tests. Today both engines have about 22,000 lines. Most of the difference is speed.
@@ -54,6 +55,28 @@ A port is a fork: this repository runs one model on one chip ([CONTRIBUTING.md](
 
 Put the new engine in a folder of its own (`src/<model>`), list it in `components.cmake`, and link the server with it
 instead of `src/engine` (`src/server/CMakeLists.txt`). Both ports did this.
+
+## Another GPU
+
+The kernels are written for compute capability 12.1. On a GPU that has the same 4-bit tensor-core instructions (compute
+capability 12.0) the order is:
+
+1. Compile for the new architecture and relax the check in `src/gpu/device.cpp` (`start()`).
+2. Set the SM count: `kSMs` in `src/gpu/chip.h`, or `-DNIBBLER_SMS=<n>` in the environment variables `CXXFLAGS` and
+   `CUDAFLAGS` before the first configure. It must not be larger than the GPU's: one prompt kernel could hang.
+3. Run the kernel tests. They compare the paths of one build with each other and with the CPU, so they must still pass:
+   the grids sized by `kSMs` never change a result.
+4. Then tune what is still cut for 48 SMs or a 24 MiB L2. The tables in [src/gpu/README.md](src/gpu/README.md) ("SM
+   count") list every such place and why it stayed: mainly the hyper-connection reads of the writing path, the number
+   of chains per matrix (`prod_chains`, `prod8_chains`) and the rows per sub-chunk of the hyper-connection chunk read.
+
+A change in step 4 that splits a sum in another way gives other last bits, and so may another architecture's `mma`
+instruction. That is not an error: judge it by the KL divergence and the top-1 agreement with the reference (step 8
+below) and the bounds of `forward_tests`, not by bit identity. Between paths of the same build (one row or many, one
+request or several) the bits must still agree.
+
+We have only 48-SM chips. There, a build for 36 SMs gives the same bits as one for 48, and a build for 170 compiles and
+passes the kernel tests that can run on fewer SMs. No speed above 48 SMs has been measured by us.
 
 ## The steps
 

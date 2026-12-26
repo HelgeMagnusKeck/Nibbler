@@ -29,8 +29,7 @@ Interface: `ple.h`. A pass is four launches, all PDL-ready, graph-capturable, no
   persistent grid of up to `ctas` CTAs x 128 threads, each CTA taking groups of 4 rows, every thread with its 4
   table loads in flight before it converts them. Hash, load and conversion are the same device functions as
   `gather_rows` (`table_row`, `store_part`), so `e` (and `g`) get the same bits; only the row-to-CTA mapping
-  differs. Not yet in `kern_ple_tests` (a check against `gather_rows` on the fixture rows would be cheap) and not
-  yet measured on its own.
+  differs. `kern_ple_tests` checks it against `gather_rows` and times it (2026-12-26, "5- and 4-bit table" below).
 - `mix` reads R = the streams after layer 0's MoE block without its write, plus `y`, `w_in` = that block's output
   and the `w_out` of layer 0's MoE read (or `y = nullptr` if R already holds H); it writes `H'` into R, so layer
   1's attention read is `hc::Source::kStreams`.
@@ -123,6 +122,37 @@ kern_ple_tests quick` pins the test's table as the server's arena does on Linux 
 32 rows 2.50 / 14.26 / 54.28 us (cudaHostAlloc) and 2.38 / 13.92 / 53.89 us (registered), whole block 158.6 / 170.3 /
 227.5 and 161.0 / 170.6 / 228.0 us; pinning the 19 GiB took 11.39 and 1.83 s. WSL maps both as Windows pinned memory;
 on a DGX Spark the registered memory is reached through the CPU's page tables (ATS), so run both there.
+
+## 5- and 4-bit table (`Gather::values`, engine `--ngram-bits`, 2026-12-26)
+
+A table row is 84 (5 bits) or 72 bytes (4) instead of 128: 4 or 8 scale bytes (one per 32 or 16 values), the low 4 bits
+of the 128 codes (value i in byte i / 2, even i: low nibble) and, of 5, their fifth bits (value i in bit i % 8 of byte
+i / 8).
+`values` [256 << bits] is the BF16 value of every scale byte and code (16 or 8 KB on the GPU), so the kernel does no
+arithmetic (the code: src/load README "The n-gram table in 5 or 4 bits").
+
+- `gather_codes_kernel<kRows, kBits>`: a thread takes the codes and the scale byte of 16 values from one table row, then
+  16 look-ups among its scale's values. kRows 1 is the window form (`gather_rows`, a CTA per row), 4 the
+  persistent grid of the prompt chunks (`gather_grid`). All its work comes before the PDL wait, as in `gather_kernel`.
+- Codes and scale of a row lie together because the gather waits for the table's pages, not for its bytes. With the scales in an array of
+  their own the 4-bit gather took up to 1.8 times as long (last line).
+- A row of 84 bytes is aligned to 4, so a thread takes its 8 bytes of low codes in two loads: no slower, they are on the
+  same page.
+- Same `Gather` otherwise; not together with `staged`. nullptr: the kernels of before.
+
+| gather, us (best) | 1 row | 8 rows | 32 rows | 8,192-row chunk, 32 CTAs |
+|---|---|---|---|---|
+| E4M3 table (19.07 GiB) | 2.43 | 14.4 | 54.4 | 13,655 |
+| 5-bit table (12.52 GiB) | 2.30 | 14.1 | 52.7 | 13,371 |
+| 4-bit table (10.73 GiB) | 2.44 | 14.0 | 52.6 | 13,210 |
+| the first 5-bit form (88 bytes a row, 13.11 GiB) | 2.43 | 14.2 | 53.3 | 13,388 |
+| 4 bits, scales in an array of their own | 3.7 | 24.5 | 97.0 | 24,679 |
+
+(`kern_ple_tests quick`, table in pinned Windows RAM, fresh random rows before every launch.) Equal
+within the noise of these runs, made beside other work on the machine: 1 row of the E4M3 table took 2.18-4.18 us at
+best, of the 4-bit table 2.36-2.83.
+`kern_ple_tests` checks both widths against a look-up on the host for both kernels and, since then, `gather_grid`
+against `gather_rows` for the E4M3 table too.
 
 ## Not done
 

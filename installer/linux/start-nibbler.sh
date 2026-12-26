@@ -20,8 +20,12 @@
 # (false: --no-kv8, --no-qsa-key16; on by default since 2026-12-20), promptK8Min, copyWide and snapStride (0:
 # off; absent: the server's 128 rows and 8,192 tokens), promptSliceMs, agentSliceMs (ms: --agent-slice-ms, 600
 # recommended for coding agents; absent or 0: off), hostCacheGib, tablesGpu (experimental, for 64 GB
-# machines), ngramSsd (true: --ngram-ssd, the n-gram table on the SSD) and ngramCacheMib (MiB, with ngramSsd), gdn16
+# machines), ngramSsd (true: --ngram-ssd, the n-gram table on the SSD) and ngramCacheMib (MiB, with ngramSsd), ngramBits
+# (5 or 4: --ngram-bits, that table in 5 or 4 bits, 6.6 or 8.3 GiB less memory, lossy; not with
+# ngramSsd), gdn16
 # (true: --gdn16, the linear attention state in 16 bits, lossy; false: --no-gdn16, 32 bits also under Ultra mode),
+# promptK4x1 (true: --prompt-k4x1, long reads faster, lossy; false: --no-prompt-k4x1, off also
+# under Ultra mode),
 # snapshots (entries; absent: auto), w4 (false: --no-w4, the dense W4 side file is not read; absent or true:
 # it is used), ultra (true: --ultra, Ultra mode: lossy speed levers, off by default), ultraAccept and
 # ultraAcceptSampled ("K,A" or "0", with ultra only: --ultra-accept, --ultra-accept-sampled; absent: the server's
@@ -30,7 +34,8 @@
 # conversations kept across a restart; off by default, it stores what users wrote; a folder in the user's own home,
 # e.g. ~/.local/share/nibbler/kv-cache, made with mode 0700, its files 0600) and kvDiskGib (GiB: --kv-disk-gib;
 # absent: the server's 8), kvOnDemand (true: --kv-on-demand, the conversation cache takes GPU memory as
-# conversations need it; absent or false: off). A key that is absent leaves the server's default.
+# conversations need it; absent or false: off), head3 (true: --head3, the output head's first pass in 3 bits;
+# absent or false: off). A key that is absent leaves the server's default.
 # Keys of options the server no longer has are ignored: promptR16, promptHc2, promptGdnc, promptK4x2, promptA16,
 # k8Tma, qfuse, pickParts and sc5 (those forms are always on), lateSystemAsUser, buildInfo, hc2Level, sel8 and
 # blockVerify.
@@ -115,12 +120,19 @@ if s.get('ngramSsd') is True:
     a += ['--ngram-ssd']
     cache_mib = number(s.get('ngramCacheMib'), int)
     if cache_mib and cache_mib > 0: a += ['--ngram-cache-mib', cache_mib]
+ngram_bits = number(s.get('ngramBits'), int)
+if ngram_bits and ngram_bits > 0: a += ['--ngram-bits', ngram_bits]
 # after the n-gram options, where start-nibbler.ps1 puts it
 if s.get('gdn16') is True:
     a += ['--gdn16']
 elif s.get('gdn16') is False:
     a += ['--no-gdn16']   # keeps the 32-bit state under Ultra mode
+if s.get('promptK4x1') is True:
+    a += ['--prompt-k4x1']
+elif s.get('promptK4x1') is False:
+    a += ['--no-prompt-k4x1']
 if s.get('kvOnDemand') is True: a += ['--kv-on-demand']   # the KV pool's memory on demand (off by default)
+if s.get('head3') is True: a += ['--head3']   # the output head's first pass in 3 bits (off by default)
 snaps = number(s.get('snapshots'), int)
 if snaps is not None and snaps >= 0: a += ['--snapshots', snaps]
 k8min = number(s.get('promptK8Min'), int)

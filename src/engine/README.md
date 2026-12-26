@@ -454,6 +454,30 @@ because of the trade below.
   taken the GPU from the other agents); a DGX Spark (unified memory: the grow takes RAM; its native driver's map
   costs; WSL's are 4-12 times Windows').
 
+## 3-bit head screen (2026-12-26, docs/LEVERS.md 74 and 87, branches pr-b74 and pr-b87; option, off by default: `--head3`)
+
+The approximate head's first pass scores all 248,320 ids with a coarse copy of the output head; the best are then
+scored exactly. With the option that copy has 3 bits instead of NVFP4's 4 (206.6 MB instead of 286.1) and 256 ids per
+row are scored exactly instead of 128 (src/kern/head README "Screen in 3 bits": the study, the format, the kernels,
+the times). `CoreOptions::head3`, the server's `--head3`, settings.json `"head3": true` in both start scripts;
+`NIBBLER_HEAD3=1` / `0` wins over it, for the tests, and `NIBBLER_HEAD_APPROX=C` still sets the count.
+
+- Memory: 79.5 MB less in the device block (`--plan` and the start's layout count it). The copy is built at load from
+  the BF16 head, like the NVFP4 one, and is the only screen the server then holds.
+- Who reads it: every sampled row of decode rounds, wide copy rounds and prompt ends. Logprob requests and score mode
+  read the exact head as before; the drafter has its own screen, unchanged.
+- Off, nothing changes: the same copy, kernels, addresses and tokens as before. The threshold kernel was changed for
+  both (one pass at rank C for C <= 128, as before).
+- Not proven: a row could lose one of its exact top 20. None of the 23,353 measured rows did, so on those the sampler
+  sees the same 20 ids and values.
+- Time (kernel times, src/kern/head README): 0.25 ms less per round of 1-16 rows, 0.2 at 32, 0.1-0.15 at 33-64, 0.1-0.2
+  more per wide copy round of 65-128 rows (since lever 87's 128 x 128 tiles; before them +0.8 and more). One decode pass
+  of 1 row: 11.24 -> 10.77 ms, the head family in it 1.167 -> 0.902 ms (`nibbler-run --profile 20`, one run each); of
+  32 / 64 / 128 rows the head family 1.36 / 1.71 / 2.78 -> 1.19 / 1.73 / 3.07 ms (`engine_wide_tests profile approx`).
+- Same tokens: `engine_wide_tests single approx`, also with `w64`, with `NIBBLER_HEAD3=0` and `1` ends every case (7
+  copies, 2,666 tokens, greedy and sampled at T 0.7 and 1, narrow and wide rounds) with the same GDN, tail, KV, PLE ring
+  and drafter fingerprints.
+
 ## Host tier (2026-12-17, option off by default: `--host-cache-gib N`, `CoreOptions::host_cache_gib`)
 
 The conversation cache keeps idle conversations' KV pages in the GPU pool until the pool (or the snapshot pool) is
@@ -926,6 +950,45 @@ the tokens do not change.
   --kv-gib 6 --snapshots 32 --image-cache-mib 512` started (block 30.93 GiB of 45.81 GiB free after the vision tower,
   dedicated memory grew by the block and nothing spilled; pinned 2.48 GiB; process 4.43 GB), read a 143,079-token
   prompt at 3,388 tok/s and wrote 1,536 greedy tokens at 201.3 tok/s, prose 144.1 tok/s.
+
+## N-gram table in 5 or 4 bits (option, off by default: `--ngram-bits 5|4`, `CoreOptions::ngram_bits`, docs/LEVERS.md 49, 92, 93)
+
+- Why: the PLE n-gram table is 19.07 GiB of the 20.26 GiB of gather tables. In 5 bits it is 12.52 GiB, in 4 bits 10.73:
+  6.56 or 8.34 GiB less pinned Windows RAM, or less of the GPU share with `--tables-gpu`, at the same speed by the
+  gather's own times (tok/s not measured; `--ngram-ssd` frees all 19 GiB but costs 9-15 %). Lossy: the text changes.
+- What: `LoadOptions::ngram_bits` converts the rows while they are read (src/load/README "The n-gram table in 5 or 4
+  bits": the code, and why not NVFP4); `ple::Gather::values` makes the gather read them (src/kern/ple/README "5- and
+  4-bit table"). Everything after `e` is unchanged, in decode windows and prompt chunks alike.
+- Off, nothing changes: the same regions, offsets, read blocks and kernels. The disk store keeps its files apart
+  (`cache_fingerprint` ends in "; ngram84" / "; ngram72", the bytes of a row).
+- **Quality** (2026-12-26). The gate as A7 defines it, stage 1 with this one change against F (tests/gate/README "The
+  n-gram table in 5 or 4 bits"): both widths pass both halves (forced KLD 0.0005 and 0.0009 of 0.005; free output dNLL,
+  95 % bound +0.0047 and +0.0075 of 0.01). Against Qwen's BF16 model (`tools/kld`, 16,376 positions each, as served,
+  "change" paired with the table as shipped):
+
+  | Table | KLD prose | change | KLD code | change | same top token, prose / code |
+  | --- | --- | --- | --- | --- | --- |
+  | as shipped (E4M3) | 0.0628 | | 0.0273 | | 90.2 / 95.9 % |
+  | 5 bits | 0.0634 | +0.0007 +- 0.0007 | 0.0276 | +0.0003 +- 0.0004 | 89.9 / 95.7 % |
+  | 4 bits | 0.0636 | +0.0008 +- 0.0007 | 0.0271 | -0.0001 +- 0.0004 | 89.8 / 95.8 % |
+  | 5 bits, first form (88 bytes a row) | 0.0623 | -0.0005 +- 0.0007 | 0.0275 | +0.0003 +- 0.0004 | 90.1 / 95.7 % |
+  | 4 bits, first form | 0.0636 | +0.0008 +- 0.0007 | 0.0272 | -0.0000 +- 0.0004 | 90.1 / 95.6 % |
+  | NVFP4, for comparison | 0.0636 | +0.0008 +- 0.0007 | 0.0268 | -0.0004 +- 0.0004 | 90.0 / 95.8 % |
+
+  No table is measurably further from BF16 than the one shipped. (The two 5-bit forms, whose tables have the same error,
+  differ by +0.0011 +- 0.0006 on prose: so much for the resolution.)
+- Memory (`--plan`): with a 16 GiB conversation cache and 96 snapshots 21.11 (5 bits) or 19.32 GiB (4) pinned instead of
+  27.67; with Ultra mode 18.30 or 16.51 instead of 24.86. With `--tables-gpu` the block shrinks instead, and the
+  automatic conversation cache takes what is freed. 64 GB machines: docs/memory.md.
+- Tests: `kern_ple_tests` (the gather), `load_tensors --ngram-bits 5|4` (the conversion), `engine_memplan_tests` (64 GB
+  machine). With `NIBBLER_NGRAM_BITS=5` (the option for programs without a command line for it): `gate_probe identity`
+  with the serving set (the prompt path's rows equal the windows'), and `engine_ngram_ssd_tests gpu --ssd 0` with and
+  without `NIBBLER_TABLES_GPU=1` (65 lines, 0 differ). `forward_tests window short`: no row differed in any run, but the
+  GDN state of one of the 576 windows did in two of three runs with 5 bits, not in one run with 4 bits and two with the
+  table as stored: the rare race of docs/LEVERS.md 48 by its looks (another window each time), not traced here.
+- Settings: settings.json `"ngramBits": 4`, `start-nibbler.ps1 -NgramBits 4`. `--ultra` alone keeps the table as stored.
+  Not together with `--ngram-ssd`, whose rows are
+  the files' own.
 
 ## Expert scale codes (lever 66, 2026-12-22; always on: the switch `--no-sc5` was removed 2026-12-23)
 
@@ -4597,9 +4660,10 @@ from the Nibbler-Ultra fork (its branch pr-ultra-1, commits 3fd8675 and a92a35b 
 and 1c16207 of the batch worktree for U3), ported onto master 633706a. Everything is off unless the server gets
 `--ultra` (settings.json `"ultra": true`, `start-nibbler.ps1 -Ultra`, `start-nibbler.sh` from the same key). The
 start log then says what runs: `engine: ultra mode: lossy acceptance (greedy rows keep a draft in their top 3 with p
->= 0.1 x the best's), lossy acceptance of sampled rows (top 3, p >= 0.1 x the best's), 16-bit GDN state`. Without `--ultra` the served bits are master's (measured below). No
+>= 0.1 x the best's), lossy acceptance of sampled rows (top 3, p >= 0.1 x the best's), 16-bit GDN state, one-term
+experts in long reads`. Without `--ultra` the served bits are master's (measured below). No
 environment variables. `--ultra` also turns on the 16-bit GDN state (U10, "16-bit GDN state" above; `--no-gdn16`
-keeps it off).
+keeps it off) and one-term experts in long reads (U27, "One-term experts" below; `--no-prompt-k4x1`).
 
 - **The switch and its tuning.** `--ultra` turns on Ultra's defaults (engine.cpp `kUltra*`); `--ultra-accept K,A`
   changes U1's and `--ultra-accept-sampled K,A` U2's, 0 turns each off. The tuning acts only together with
@@ -4661,6 +4725,19 @@ keeps it off).
   bits are master's (`relax_s_k` = 0 skips the new code; RadixArk checkpoint): `forward_tests golden` PASS (1520 /
   1524 safe steps), `forward_tests parallel identity` 22 / 22, `forward_tests drafted code` 1 / 1, `engine_wide_tests
   single` 22 / 22.
+- **U27, one-term experts (2026-12-26; on with `--ultra`; `--prompt-k4x1` / `--no-prompt-k4x1`, settings.json
+  `promptK4x1`, `CoreOptions::prompt_k4x1`, `NIBBLER_PROMPT_K4X1`).** In the 8-bit prompt
+  chunks (reads of 4,096 tokens and more) the routed experts take x and h as one NVFP4 term instead of two, except where
+  an expert's routing weight for the token is 0.17 or more (U29, the same day: 13 % of the (token, expert) pairs; src/kern/moe
+  README "k4x1"). Decode windows and shorter reads do not change. The MoE block of a chunk of 8,192 or 16,384 tokens takes
+  12-15 % less time (all pairs on one term: 17-18 % in the same runs), which should make a long read about 5 %
+  faster (estimated from the block; the server's read speed is not measured yet). Quality: over the gate (mean KLD
+  against stage 1 0.0355, bound 0.02; k4x2 0.0109, all pairs on one term 0.0605), so it is not a normal option; against
+  Qwen's BF16 model prose 0.0519 -> 0.0629 and code 0.0235 -> 0.0290 (all pairs: 0.0776 / 0.0324), perplexity -0.1 /
+  +0.3 %. With free routing it stays inside the bounds (37 of 4,200 safe steps lost, all pairs on one term 42). Each
+  row's codes depend on that row alone, so cached and fresh reads agree (`forward_tests cache k8`: 58 of 58 with it on
+  and off, `NIBBLER_PROMPT_K8_MIN=0`, gdnc off; with gdnc 56 of 58 either way, by gdnc's design). The conversation cache on disk keeps the two forms apart (`cache_fingerprint`). No memory
+  change.
 - **U3, expert budget (measured below, then removed from the code on 2026-12-22; it lives in the merge 3f37e6b,
   commit 3b4c7ad).** src/kern/moe `MoeLayer::budget`, as it was:
   between the routing and the grouping, per slot of a decode window at most B distinct routed experts per layer (the

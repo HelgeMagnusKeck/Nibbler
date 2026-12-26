@@ -119,6 +119,56 @@ __global__ void __launch_bounds__(kGatherThreads) gather_grid_kernel(const Gathe
     }
 }
 
+// A 5- or 4-bit table (Gather::values), for windows (kRows 1: one CTA per row) and for the persistent grid beside other
+// kernels (kGridRows in flight). Each thread takes 16 values: their codes and scale byte from one table row (one page
+// walk), then 16 look-ups among its scale's values. Everything before the wait, as in gather_kernel.
+template <int kRows, int kBits>
+__global__ void __launch_bounds__(kGatherThreads) gather_codes_kernel(const Gather a, const int ncap) {
+    constexpr int kHead = kBits == 5 ? 4 : 8, kRow = kHead + 16 * kBits;   // code_scale_bytes, code_row_bytes
+    const int tid = threadIdx.x, h = tid >> 3, part = tid & 7;
+    pdl_trigger();
+    const int W = min(max(*reinterpret_cast<const volatile int32_t*>(a.nrows), 0), ncap);
+    const uint64_t P = a.c.P[h], O = a.c.O[h];
+    for (int j0 = blockIdx.x * kRows; j0 < W; j0 += gridDim.x * kRows) {
+        uint64_t g[kRows];
+        uint2 c[kRows];
+        uint32_t s[kRows], high[kRows];   // high: the fifth bits
+#pragma unroll
+        for (int k = 0; k < kRows; ++k) {
+            g[k] = 0, c[k] = make_uint2(0u, 0u), s[k] = 0, high[k] = 0;
+            if (j0 + k >= W) continue;
+            g[k] = table_row(a.c, P, O, a.rows[j0 + k], h);
+            const uint8_t* row = a.table + g[k] * kRow;
+            s[k] = row[part * kHead >> 3];
+            const uint8_t* low = row + kHead + 8 * part;
+            if constexpr (kBits == 5) {   // rows of 84 bytes: aligned to 4
+                c[k] = make_uint2(reinterpret_cast<const uint32_t*>(low)[0], reinterpret_cast<const uint32_t*>(low)[1]);
+                high[k] = *reinterpret_cast<const uint16_t*>(row + kHead + 64 + 2 * part);
+            } else {
+                c[k] = *reinterpret_cast<const uint2*>(low);
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < kRows; ++k) {
+            if (j0 + k >= W) continue;
+            const uint16_t* v = a.values + (s[k] << kBits);
+            uint32_t o[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {   // one byte: two values
+                const uint32_t b = (i < 4 ? c[k].x : c[k].y) >> (8 * (i & 3));
+                uint32_t lo = b & 15, hi = (b >> 4) & 15;
+                if constexpr (kBits == 5) lo |= (high[k] >> (2 * i) & 1) << 4, hi |= (high[k] >> (2 * i + 1) & 1) << 4;
+                o[i] = v[lo] | static_cast<uint32_t>(v[hi]) << 16;
+            }
+            uint4* dst = reinterpret_cast<uint4*>(a.e + (size_t)(j0 + k) * kHidden + 128 * h + 16 * part);
+            dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
+            dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
+            if (a.g && part == 0) a.g[(j0 + k) * kHeads + h] = (int32_t)g[k];
+        }
+    }
+    pdl_wait();
+}
+
 // ---- mix ----------------------------------------------------------------------------------------------------------
 
 // 8 f32 (32 bytes) in one load, at L2 (ldcg4's cache operator). Two 16-byte loads 16 bytes apart per lane, 32 bytes
@@ -320,6 +370,7 @@ cudaError_t launch(K kernel, int grid, int threads, cudaStream_t stream, bool pd
 
 cudaError_t gather_rows(const Gather& a, int ncap, cudaStream_t stream, bool pdl) {
     if (ncap < 1) return cudaErrorInvalidValue;
+    if (a.values) return launch(a.bits == 5 ? gather_codes_kernel<1, 5> : gather_codes_kernel<1, 4>, ncap, kGatherThreads, stream, pdl, a, ncap);
     if (a.staged) return launch(gather_kernel<true>, ncap, kGatherThreads, stream, pdl, a, ncap);
     return launch(gather_kernel<false>, ncap, kGatherThreads, stream, pdl, a, ncap);
 }
@@ -327,6 +378,7 @@ cudaError_t gather(const Gather& a, cudaStream_t stream, bool pdl) { return gath
 cudaError_t gather_grid(const Gather& a, int ncap, int ctas, cudaStream_t stream, bool pdl) {
     if (ncap < 1 || ctas < 1) return cudaErrorInvalidValue;
     const int need = (ncap + kGridRows - 1) / kGridRows;   // more CTAs than row groups would only idle
+    if (a.values) return launch(a.bits == 5 ? gather_codes_kernel<kGridRows, 5> : gather_codes_kernel<kGridRows, 4>, ctas < need ? ctas : need, kGatherThreads, stream, pdl, a, ncap);
     if (a.staged) return launch(gather_grid_kernel<true>, ctas < need ? ctas : need, kGatherThreads, stream, pdl, a, ncap);
     return launch(gather_grid_kernel<false>, ctas < need ? ctas : need, kGatherThreads, stream, pdl, a, ncap);
 }

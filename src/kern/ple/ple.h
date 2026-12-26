@@ -20,6 +20,8 @@ inline constexpr int kHidden = 2048;
 inline constexpr int kWidth = 8192;       // 4 streams
 inline constexpr int kHeads = 16;         // 8 pair heads, 8 triple heads
 inline constexpr int kRowBytes = 128;     // one table row: 128 E4M3 values
+constexpr int code_scale_bytes(int bits) { return bits == 5 ? 4 : 8; }   // of a row of a 5- or 4-bit table (Gather::values)
+constexpr int code_row_bytes(int bits) { return code_scale_bytes(bits) + 16 * bits; }
 inline constexpr int kMaxRows = 16;       // rows per gather() / mix() call (the M1 interface)
 inline constexpr int kMaxWindow = 32;     // rows per window call of mix_rows (one kernel, grid barrier)
 inline constexpr int32_t kEos = 248044;   // the id that cuts the context and stands for "before the start"
@@ -51,6 +53,12 @@ struct Gather {
     // --ngram-ssd: [rows][16][128] E4M3 assembled on the host (row j, head h at staged + j * 2048 + h * 128);
     // non-null: the hash is skipped and the rows come from here instead of `table` (the same bytes)
     const uint8_t* staged = nullptr;
+    // A table in 5 or 4 bits (--ngram-bits, README "5- and 4-bit table"): `table` holds rows of code_row_bytes(bits), 4
+    // (5 bits) or 8 scale bytes (one per 32 or 16 values), the low 4 bits of the 128 codes (value i in byte i / 2, even i
+    // in the low nibble) and, of 5, the fifth bits (value i in bit i % 8 of byte i / 8). values [256 << bits] is the BF16
+    // value of every scale byte and code. c.scale is not read. nullptr: E4M3.
+    const uint16_t* values = nullptr;
+    int bits = 8;
 };
 cudaError_t gather(const Gather& a, cudaStream_t stream, bool pdl = true);   // up to kMaxRows rows
 // Up to ncap rows (any ncap >= 1: windows and prompt chunks), one CTA per row.

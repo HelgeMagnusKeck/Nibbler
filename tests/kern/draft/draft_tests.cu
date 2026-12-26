@@ -8,6 +8,8 @@
 //   the screens also draft_screen_rows, tiles vs staged rows (lever 20h);
 //   needs no model files
 //   kern_draft_tests hotsel   the hot selection against a CPU sort, and its speed; needs no model files
+//   kern_draft_tests hot [N]   the hot vocabulary of N ids (default 98304; the engine: 131072) and its script groups:
+//   candidates, whole rounds against the forms before, rings with other groups each, speeds
 //   kern_draft_tests many [N]   lever 20f: whole rounds at 9..16 slots with g_draft_many 0 and -1 bit for bit (hot
 //   screen of N ids, default 131072, and of 16,384), then both forms' speeds A B B A in one process
 //   kern_draft_tests dump <file>   round outputs of fixed cases for every drafter form, to compare two builds' bits
@@ -191,9 +193,24 @@ struct Gpu {
     DraftCommitRow* crows = nullptr;
     int* ring_end = nullptr;
     int* n_live = nullptr;
+    int* groups_on = nullptr;   // [4 rings] DraftModel::groups_on of the tests with script groups
     float* taps = nullptr;      // [32][10240]
     DraftOut out{};
 };
+
+// The script groups each ring's rows draw from (G.m on the screen in groups).
+void set_groups(Gpu& G, std::initializer_list<int> on) {
+    CK(cudaMemcpyAsync(G.groups_on, on.begin(), on.size() * 4, cudaMemcpyHostToDevice, G.st));
+    CK(cudaStreamSynchronize(G.st));
+    G.m.groups_on = G.groups_on;
+}
+// The ids of a screen's script group 0, ascending.
+std::vector<int> core_ids(const DraftModel& m) {
+    std::vector<int> ids(size_t(m.group_end[0]) * 128);
+    CK(cudaMemcpy(ids.data(), m.hot, ids.size() * 4, cudaMemcpyDeviceToHost));
+    return ids;
+}
+constexpr int kAllGroups = (1 << kDraftGroups) - 1;
 
 void commit_rows(Gpu& G, const float* taps_host, int ldt_host, const int* pos, int ring, int n, const int* ring_end_host,
                  int group) {
@@ -970,17 +987,17 @@ void fill_ring(Gpu& G, const DraftRings& rings, int ring) {
     }
 }
 
-// Lever 20f (README "9..16 slots"): the drafter at 9..16 slots with the hot screen, the forms before (g_draft_many 0:
-// prod_rows' default tiles, hot_select) and after (-1). Bits: whole rounds at 9, 10, 12, 16 slots (n_live too),
-// without and with extras that win places (ring 0: 300 ids outside the hot set), the screen's values poisoned before
+// Lever 20f (README "9..16 slots"): the drafter at 9..16 slots with the hot screen, the forms before (g_draft_many and
+// g_draft_hot_pick 0: prod_rows' default tiles, hot_select) and after (-1). Bits: whole rounds at 9, 10, 12, 16 slots
+// (n_live too), on every script group, on group 0 alone, and there with extras that win places (ring 0: 300 ids outside
+// it), the screen's values poisoned before
 // the new form runs (a chunk it skipped and the pick read anyway would show), every output bit for bit. Speed: block,
 // candidates + walk and the round at 16 slots on full rings (one shared, or one per slot), graphs of 5 calls captured
 // in both forms and launched A B B A three times in this one process (median of 7 launches each, then of the legs).
 void run_many(Gpu& G, const fix::Fixture& fx, Checks& ck, const std::vector<int>& extras, bool speed) {
     const int* rpos = fx.get("real_pos").as<int>();
     const int* ranc = fx.get("real_anchor").as<int>();
-    std::vector<int> ids(size_t(G.m.screen.M));
-    CK(cudaMemcpy(ids.data(), G.m.hot, ids.size() * 4, cudaMemcpyDeviceToHost));
+    const std::vector<int> ids = core_ids(G.m);
     std::vector<DraftSlot> sl(kDraftMaxSlots);
     for (int j = 0; j < kDraftMaxSlots; ++j) sl[j] = {0, ranc[j % 4] + j / 4, rpos[j % 4] - 3 * (j / 4), 0};
     int* dex = nullptr;
@@ -993,14 +1010,16 @@ void run_many(Gpu& G, const fix::Fixture& fx, Checks& ck, const std::vector<int>
     CK(cudaMemcpyAsync(dex, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice, G.st));
     CK(cudaMemcpyAsync(dexn, hxn.data(), hxn.size() * 4, cudaMemcpyHostToDevice, G.st));
     int same = 0, total = 0, xcand = 0;
-    for (int ex = 0; ex < 2; ++ex) {
+    for (int v = 0; v < 3; ++v) {
+        const bool ex = v == 2;
+        set_groups(G, {v ? 1 : kAllGroups, 1, 1, 1});
         G.m.extra = ex ? dex : nullptr, G.m.extra_n = ex ? dexn : nullptr;
         for (int n : {9, 10, 12, 16})
             for (int live : {-1, n - 3}) {
                 const std::vector<DraftSlot> s(sl.begin(), sl.begin() + n);
-                g_draft_many = 0;
+                g_draft_many = 0, g_draft_hot_pick = 0;
                 const RoundResult a = run_round(G, s, n, live);
-                g_draft_many = -1;
+                g_draft_many = -1, g_draft_hot_pick = -1;
                 CK(cudaMemsetAsync(draft_debug(G.scratch, G.m.scratch_slots).z, 0x7F,
                                    size_t(n) * kDraftDrafts * G.m.screen.M * 4, G.st));
                 const RoundResult b = run_round(G, s, n, live);
@@ -1013,8 +1032,8 @@ void run_many(Gpu& G, const fix::Fixture& fx, Checks& ck, const std::vector<int>
     }
     G.m.extra = nullptr, G.m.extra_n = nullptr;
     ck.check(same == total, "9..16 slots (lever 20f), hot screen %d ids: new forms vs before: %d of %d slots bit for bit "
-             "(9, 10, 12, 16 slots, n_live, without and with 300 extras; %d candidates from the extras)", G.m.screen.M,
-             same, total, xcand);
+             "(9, 10, 12, 16 slots, n_live, all script groups, group 0, group 0 and 300 extras; %d candidates from the extras)",
+             int(ids.size()), same, total, xcand);
     CK(cudaFree(dex));
     CK(cudaFree(dexn));
     if (!speed) return;
@@ -1058,8 +1077,8 @@ void run_many(Gpu& G, const fix::Fixture& fx, Checks& ck, const std::vector<int>
                  {"round, 16 slots, own, 4 live", 16, 2, 1, 1},
                  {"round, 16 slots, own, 8 live", 16, 2, 1, 2}};
     constexpr int reps = 5;
-    std::printf("9..16 slots, before / after lever 20f (graphs of %d calls, full ring, hot screen %d ids; us per call, "
-                "A B B A x 3 in one process):\n", reps, G.m.screen.M);
+    std::printf("9..16 slots, the block before / after lever 20f (graphs of %d calls, full ring, hot screen %d ids; us per call, "
+                "A B B A x 3 in one process):\n", reps, int(ids.size()));
     for (const Case& c : cases) {
         cudaGraphExec_t ge[2];
         for (int f = 0; f < 2; ++f) {
@@ -1104,6 +1123,132 @@ void run_many(Gpu& G, const fix::Fixture& fx, Checks& ck, const std::vector<int>
     CK(cudaFree(sown));
     CK(cudaFree(own.kv));
     CK(cudaFree(own.tag));
+}
+
+// The script groups (README "Script groups"). The table: every id in one group at most, the groups' ids of their own
+// script, the added tokens in group 0. The rule: which last tokens turn a group on. The pass: rings with other groups
+// each, at 1..16 slots, n_live: the pick after the gated screen == hot_select after the whole one (the screen's values and
+// chunk keys poisoned before the pick), each slot the same in a pass of its own, its candidates from its groups.
+void run_groups(Gpu& G, const fix::Fixture& fx, Checks& ck) {
+    std::vector<int> ids(size_t(G.m.screen.M));
+    CK(cudaMemcpy(ids.data(), G.m.hot, ids.size() * 4, cudaMemcpyDeviceToHost));
+    std::vector<int8_t> group(kHeadVocab), speaks(kHeadVocab);
+    draft_vocab_groups(G.m, ids.data(), group.data(), speaks.data());
+    int n[kDraftGroups + 1]{}, pads = 0, first[kDraftGroups];
+    bool added = true;
+    std::fill_n(first, kDraftGroups, -1);
+    for (int id = 0; id < kDraftAdded0 + kDraftAdded; ++id) {
+        ++n[group[size_t(id)]];
+        const int sp = speaks[size_t(id)], g = group[size_t(id)];
+        if (first[sp] < 0) first[sp] = id;
+        if (id >= kDraftAdded0) added = added && g == 0 && sp == 0;
+        else if (g >= 2 && g < kDraftGroups) pads += sp != g && !(g == 4 && sp == 3);   // chunks filled up with Latin ids
+    }
+    int total = 0;
+    bool whole = added && group.back() == kDraftGroups;
+    for (int g = 0; g < kDraftGroups; ++g) total += n[g], whole = whole && n[g] == (G.m.group_end[g] - (g ? G.m.group_end[g - 1] : 0)) * 128;
+    ck.check(whole && total == G.m.screen.M && n[kDraftGroups] < 128 && pads < (kDraftGroups - 2) * 128,
+             "script groups: %d / %d / %d / %d / %d / %d / %d ids, %d in none, %d Latin ids fill up the chunks of groups 2..6",
+             n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[kDraftGroups], pads);
+    std::vector<int> text(kDraftTextWindow, first[0]);
+    auto on = [&](std::initializer_list<int> signs) {   // a text with these signs in it
+        std::fill(text.begin(), text.end(), first[0]);
+        int i = 3;
+        for (int g : signs) text[size_t(i)] = first[g], i += 7;
+        return draft_text_groups(speaks.data(), text.data(), int(text.size()));
+    };
+    const int want[] = {1, 1, 3, 5, 9, 1 | 8 | 16, 33, 65, 1 | 2 | 4};
+    const int got[] = {on({}), on({1}), on({1, 1}), on({2}), on({3}), on({4}), on({5}), on({6}), on({1, 2, 1})};
+    ck.check(std::equal(std::begin(want), std::end(want), got) && draft_text_groups(speaks.data(), text.data(), 0) == 1,
+             "script groups: the rule on 9 texts (none, one and two Latin signs, Cyrillic, CJK, kana, Hangul, other, mixed)");
+
+    const int* rpos = fx.get("real_pos").as<int>();
+    const int* ranc = fx.get("real_anchor").as<int>();
+    const int masks[4] = {1, 1 | 2, 1 | 8 | 16, kAllGroups};
+    set_groups(G, {masks[0], masks[1], masks[2], masks[3]});
+    std::vector<DraftSlot> sl(kDraftMaxSlots);
+    for (int j = 0; j < kDraftMaxSlots; ++j) sl[j] = {j % 4, ranc[j % 3] + j / 4, rpos[j % 3] - 3 * (j / 4), 0};
+    int same = 0, alone = 0, slots = 0, out = 0, late = 0;
+    for (int k : {1, 2, 3, 4, 7, 8, 12, 16})
+        for (int live : {-1, k - 1}) {
+            if (!live) continue;
+            const int m = live >= 0 ? live : k;
+            const std::vector<DraftSlot> v(sl.begin() + (k < 16 ? k % 4 : 0), sl.begin() + (k < 16 ? k % 4 : 0) + k);
+            g_draft_hot_pick = 0;
+            const RoundResult a = run_round(G, v, k, live);
+            g_draft_hot_pick = -1;
+            const DraftDebug d = draft_debug(G.scratch, G.m.scratch_slots);
+            CK(cudaMemsetAsync(d.z, 0x7F, size_t(k) * kDraftDrafts * G.m.screen.M * 4, G.st));
+            CK(cudaMemsetAsync(d.ck, 0xFF, size_t(k) * kDraftDrafts * 2048 * 4, G.st));
+            const RoundResult b = run_round(G, v, k, live);
+            for (int j = 0; j < m; ++j, ++slots) {
+                same += same_bits(a, j, b, j);
+                for (int c = 0; c < 112; ++c) {
+                    const int g = group[size_t(b.cand[size_t(j) * 112 + c])];
+                    out += !(masks[v[size_t(j)].ring] >> g & 1), late += g > 0;
+                }
+                if (live < 0) alone += same_bits(run_round(G, {v[size_t(j)]}), 0, b, j);
+                else ++alone;
+            }
+        }
+    ck.check(same == slots && alone == slots && out == 0 && late > 0,
+             "script groups, rings with other groups each: gated screen and pick == hot_select on the whole screen in %d, a "
+             "slot alone the same in %d of %d slots (1..16 slots, n_live); %d candidates outside a slot's groups, %d in groups 1..6",
+             same, alone, slots, out, late);
+}
+
+// What the script groups cost and save: the walk and the whole round on ring 3 (run_speed filled it) with the screen
+// before them (one group of 131,072 rows: the first ones, whichever ids they hold), with group 0 alone, with one more
+// group and with all; graphs of 5 calls, the forms in turn forth and back, three times (medians).
+void run_groups_speed(Gpu& G) {
+    constexpr int reps = 5, forms = 6;
+    const int mask[forms] = {-1, 1, 1 | 2, 1 | 4, 1 | 8, kAllGroups};
+    const DraftModel gm = G.m;
+    std::printf("script groups (graphs of %d calls, us per call, medians of 6 legs): 131,072 rows | group 0 (%d) | 0 + 1 (Latin, "
+                "%d) | 0 + 2 (Cyrillic) | 0 + 3 (CJK) | all (%d)\n", reps, gm.group_end[0] * 128, gm.group_end[1] * 128, gm.screen.M);
+    for (int slots : {1, 2, 4, 8, 16})
+        for (int round = 0; round < 2; ++round) {
+            std::vector<DraftSlot> sp(static_cast<size_t>(slots));
+            for (int j = 0; j < slots; ++j) sp[size_t(j)] = {3, 1000 + j, 2100, 0};
+            CK(cudaMemcpyAsync(G.slots, sp.data(), sp.size() * sizeof(DraftSlot), cudaMemcpyHostToDevice, G.st));
+            cudaGraphExec_t ge[forms];
+            for (int f = 0; f < forms; ++f) {
+                G.m = gm;
+                if (mask[f] < 0) {
+                    G.m.screen.M = 131072;
+                    for (int& e : G.m.group_end) e = 1024;
+                }
+                CK(draft_block(G.m, G.rings, G.slots, slots, nullptr, G.scratch, G.st));
+                CK(cudaStreamSynchronize(G.st));
+                cudaGraph_t gr;
+                CK(cudaStreamBeginCapture(G.st, cudaStreamCaptureModeGlobal));
+                for (int r = 0; r < reps; ++r) {
+                    if (round) CK(draft_block(G.m, G.rings, G.slots, slots, nullptr, G.scratch, G.st));
+                    CK(draft_walk(G.m, G.slots, slots, G.out, G.scratch, G.st));
+                }
+                CK(cudaStreamEndCapture(G.st, &gr));
+                CK(cudaGraphInstantiate(&ge[f], gr, 0));
+                CK(cudaGraphDestroy(gr));
+            }
+            G.m = gm;
+            std::vector<double> leg[forms];
+            for (int i = 0; i < 6 * forms; ++i) {
+                const int q = i % (2 * forms), f = q < forms ? q : 2 * forms - 1 - q;
+                const int on = mask[f] < 0 ? 1 : mask[f];
+                set_groups(G, {on, on, on, on});
+                // the walk alone reads the gates of the block before it
+                CK(draft_block(G.m, G.rings, G.slots, slots, nullptr, G.scratch, G.st));
+                CK(cudaStreamSynchronize(G.st));
+                leg[f].push_back(fix::time_ms([&] { CK(cudaGraphLaunch(ge[f], G.st)); }, 7, G.st).second * 1000 / reps);
+            }
+            std::printf("  %-18s %2d slot%s:", round ? "round" : "candidates + walk", slots, slots > 1 ? "s" : " ");
+            for (int f = 0; f < forms; ++f) {
+                std::sort(leg[f].begin(), leg[f].end());
+                std::printf(" %7.1f", (leg[f][2] + leg[f][3]) / 2);
+            }
+            std::printf("\n");
+            for (auto& g : ge) CK(cudaGraphExecDestroy(g));
+        }
 }
 
 void run_speed(Gpu& G) {
@@ -1437,6 +1582,90 @@ void run_rows(Checks& ck, bool speed_only, const char* only) {
         CK(cudaFree(part));
         CK(cudaFree(w));
     }
+    // The hot screen in 2-bit codes (prod.h ProdMatrix::code_bits, what draft_screen_build writes): the same values as
+    // NVFP4 codes and packed, every form of the drafter's walk (prod() at 7 and 14 rows, the staged rows with their keys
+    // above) equal bit for bit, then both times.
+    if (!only || std::strstr("hotscreen 2-bit", only)) {
+        const int M = 131072, K = 2048, nch = M / 128;
+        const size_t nc = size_t(M) * K / 2, ns = size_t(M) * K / 16;
+        std::vector<uint8_t> hc(nc), hp(nc / 2);
+        uint64_t s = 99;
+        for (auto& v : hc) {
+            s = s * 6364136223846793005ull + 1442695040888963407ull;
+            const uint32_t r = uint32_t(s >> 40);
+            v = uint8_t((r & 1 ? 7 : 4) | (r & 2) << 2 | ((r & 4 ? 7 : 4) | (r & 8)) << 4);
+        }
+        ck.check(prod_pack2(hc.data(), M, K, hp.data()), "hot screen: the 2-bit values pack");
+        uint8_t* w[2];
+        uint32_t* c[2];
+        CK(cudaMalloc(&w[0], nc + ns));
+        CK(cudaMalloc(&w[1], nc / 2 + ns));
+        for (auto& p : c) CK(cudaMalloc(&p, size_t(Rmax) * nch * 4));
+        fill_nvfp4<<<48 * 16, 256, 0, st>>>(w[0], nc, w[0] + nc, ns, 77u);
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpy(w[0], hc.data(), nc, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(w[1], hp.data(), nc / 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(w[1] + nc / 2, w[0] + nc, ns, cudaMemcpyDeviceToDevice));
+        CK(cudaDeviceSynchronize());
+        ProdMatrix m[2];
+        for (int f = 0; f < 2; ++f) {
+            m[f] = ProdMatrix{WFmt::nvfp4, M, K, 1, w[f], w[f] + (f ? nc / 2 : nc), 0.0123f};
+            m[f].code_bits = f ? 2 : 4;
+        }
+        auto call = [&](int f, int R, const int* nlp, float* out, uint32_t* run, bool loop) {
+            if (loop) CK(prod_rows(m[f], XFmt::x16, x, K, out, M, R, nlp, st));
+            else CK(draft_screen_rows(m[f], x, K, out, M, R, nlp, c[f], nch, st, true, run));
+        };
+        if (!speed_only) {
+            int bad = 0, cases = 0;
+            for (int R : {7, 14, 21, 28, 35, 42, 49, 56, 63, 77, 112, 128})
+                for (int live : {R, R - 3, -R}) {   // -R: the 2-bit form on prod()'s loop (up to 32 rows), the tiles
+                    if (live < 0 && R > 32 && R <= 64) continue;
+                    const bool loop = live < 0 && R <= 32;
+                    g_draft_screen_tiles = live < 0 ? -1 : 0;
+                    if (live < 0) live = R;
+                    if (live < R) CK(cudaMemcpyAsync(nl, &live, 4, cudaMemcpyHostToDevice, st));
+                    float* yy[2] = {yr, y};
+                    for (int f = 0; f < 2; ++f) {
+                        CK(cudaMemsetAsync(yy[f], 0xFF, size_t(R) * M * 4, st));
+                        CK(cudaMemsetAsync(c[f], 0xFF, size_t(R) * nch * 4, st));
+                        call(f, R, live < R ? nl : nullptr, yy[f], nullptr, f && loop);
+                    }
+                    g_draft_screen_tiles = -1;
+                    CK(cudaStreamSynchronize(st));
+                    const auto a = fix::to_host(reinterpret_cast<const uint32_t*>(yr), size_t(R) * M);
+                    const auto b = fix::to_host(reinterpret_cast<const uint32_t*>(y), size_t(R) * M);
+                    bad += a != b || a[0] == 0xFFFFFFFFu ||
+                           (!loop && fix::to_host(c[0], size_t(R) * nch) != fix::to_host(c[1], size_t(R) * nch));
+                    ++cases;
+                }
+            ck.check(bad == 0, "hot screen in 2-bit codes == the same values as NVFP4 in %d of %d (rows, live) cases (y and keys)",
+                     cases - bad, cases);
+        }
+        std::printf("  hot screen, NVFP4 (%.0f MB) / 2-bit codes (%.0f MB), us per call, loop (above 64 rows: tiles) | staged rows with keys:", (nc + ns) / 1e6, (nc / 2 + ns) / 1e6);
+        for (int R : {7, 14, 28, 56, 112}) {
+            double us[4] = {};
+            for (int k = R > 32 && R <= 64 ? 2 : 0; k < 4; ++k) {   // k < 2: the loop, above 64 rows the tiles
+                g_draft_screen_tiles = k < 2 ? -1 : 0;
+                cudaGraph_t gr;
+                cudaGraphExec_t ge;
+                CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                for (int r = 0; r < 8; ++r) {
+                    CK(cudaMemsetAsync(ctr, 0, size_t(R) * 32 * 4, st));
+                    call(k & 1, R, nullptr, y, reinterpret_cast<uint32_t*>(ctr), k < 2 && R <= 32);
+                }
+                CK(cudaStreamEndCapture(st, &gr));
+                CK(cudaGraphInstantiate(&ge, gr, 0));
+                us[k] = fix::time_ms([&] { CK(cudaGraphLaunch(ge, st)); }, 7, st).second * 1000 / 8;
+                CK(cudaGraphExecDestroy(ge));
+                CK(cudaGraphDestroy(gr));
+            }
+            std::printf("  %d: %.1f/%.1f | %.1f/%.1f", R, us[0], us[1], us[2], us[3]);
+        }
+        g_draft_screen_tiles = -1;
+        std::printf("\n");
+        for (void* p : {static_cast<void*>(w[0]), static_cast<void*>(w[1]), static_cast<void*>(c[0]), static_cast<void*>(c[1])}) CK(cudaFree(p));
+    }
     CK(cudaFree(x));
     CK(cudaFree(y));
     CK(cudaFree(yr));
@@ -1475,7 +1704,8 @@ void run_hotsel(Checks& ck) {
     // the same order as the CPU (and as draft_hot_select given the same extras)
     uint32_t* ckd;
     float* xz;
-    int *xid, *xn, *sid2;
+    int *xid, *xn, *sid2, *gon;
+    CK(cudaMalloc(&gon, 3 * 4));
     CK(cudaMalloc(&ckd, size_t(Rmax) * 2048 * 4));
     CK(cudaMalloc(&xz, size_t(Rmax) * kDraftExtra * 4));
     CK(cudaMalloc(&xid, size_t(Rmax) * kDraftExtra * 4));
@@ -1550,14 +1780,28 @@ void run_hotsel(Checks& ck) {
         CK(cudaMemcpyAsync(xn, hxn.data(), R * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(xid, hxid.data(), hxid.size() * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(xz, hxz.data(), hxz.size() * 4, cudaMemcpyHostToDevice, st));
-        for (int ex = 0; ex < 2; ++ex)
+        // the last variant: script groups (README), the rows of slot r / 7 drawing from other chunks each
+        DraftGroups gr{};
+        for (int g = 0; g < kDraftGroups; ++g) gr.end[g] = G * (g + 1) / kDraftGroups;
+        const int on[3] = {1, 1 | 4 | 32, 1 | 2 | 64};
+        CK(cudaMemcpyAsync(gon, on, sizeof on, cudaMemcpyHostToDevice, st));
+        CK(cudaStreamSynchronize(st));
+        gr.on = gon;
+        auto drawn = [&](int r, int i, bool grouped) {
+            if (!grouped || i >= T) return true;
+            int g = 0;
+            while (i / 128 >= gr.end[g]) ++g;
+            return (on[r / 7] >> g & 1) != 0;
+        };
+        for (int ex = 0; ex < 3; ++ex)
             for (int live : {R, R - 2}) {
+                const DraftGroups* gp = ex == 2 ? &gr : nullptr;
                 CK(cudaMemcpyAsync(nr, &live, 4, cudaMemcpyHostToDevice, st));
                 CK(cudaMemsetAsync(sid, 0xFF, Rmax * kDraftScreenK * 4, st));
                 CK(cudaMemsetAsync(sid2, 0xFF, Rmax * kDraftScreenK * 4, st));
                 CK(draft_hot_pick(z, T, ckd, 2048, R, nr, hot, sid, st, true, ex ? xz : nullptr, ex ? xid : nullptr,
-                                  ex ? xn : nullptr));
-                CK(draft_hot_select(z, T, R, nr, hot, sid2, st, true, ex ? xz : nullptr, ex ? xid : nullptr, ex ? xn : nullptr));
+                                  ex ? xn : nullptr, gp));
+                CK(draft_hot_select(z, T, R, nr, hot, sid2, st, true, ex ? xz : nullptr, ex ? xid : nullptr, ex ? xn : nullptr, gp));
                 CK(cudaStreamSynchronize(st));
                 const std::vector<int> got = fix::to_host(sid, size_t(R) * kDraftScreenK);
                 const std::vector<int> old = fix::to_host(sid2, size_t(R) * kDraftScreenK);
@@ -1567,8 +1811,9 @@ void run_hotsel(Checks& ck) {
                     ++pcases;
                     const float* zr = hz.data() + size_t(r) * T;
                     const int nx = ex ? hxn[r] : 0;
-                    idx.resize(size_t(T) + nx);
-                    for (int i = 0; i < T + nx; ++i) idx[i] = i;
+                    idx.clear();
+                    for (int i = 0; i < T + nx; ++i)
+                        if (drawn(r, i, ex == 2)) idx.push_back(i);
                     auto val = [&](int i) { return i < T ? zr[i] : hxz[size_t(r) * kDraftExtra + i - T]; };
                     std::partial_sort(idx.begin(), idx.begin() + kDraftScreenK, idx.end(), [&](int a, int b) {
                         const uint32_t ka = key(val(a)), kb = key(val(b));
@@ -1583,8 +1828,8 @@ void run_hotsel(Checks& ck) {
                 }
             }
     }
-    ck.check(pbad == 0 && pvs == 20, "hot pick from chunk keys: %d of %d rows the same 32 ids in the CPU order (T 65,536 .. "
-             "247,936, ties, +-0, one value per row, n_live, extras 0..512); equal to draft_hot_select in %d of 20 calls",
+    ck.check(pbad == 0 && pvs == 30, "hot pick from chunk keys: %d of %d rows the same 32 ids in the CPU order (T 65,536 .. "
+             "247,936, ties, +-0, one value per row, n_live, extras 0..512, script groups); equal to draft_hot_select in %d of 30 calls",
              pcases - pbad, pcases, pvs);
     ck.check(bad == 0, "hot selection: %d of %d rows the same 32 ids as the CPU order (T 1,024 .. 247,936, ties, +-0, "
              "n_live; %d of them also in its order)", cases - bad, cases, ordered);
@@ -1628,6 +1873,7 @@ void run_hotsel(Checks& ck) {
     CK(cudaFree(xid));
     CK(cudaFree(xn));
     CK(cudaFree(sid2));
+    CK(cudaFree(gon));
     CK(cudaFree(z));
     CK(cudaFree(sid));
     CK(cudaFree(hot));
@@ -1674,7 +1920,7 @@ void run_dump(Gpu& G, const fix::Fixture& fx, const DraftModel& ms, const char* 
     DraftModel mh = G.m;
     CK(draft_screen_build(mh, hbuf, G.st, 131072));
     CK(cudaStreamSynchronize(G.st));
-    G.m.screen = mh.screen, G.m.hot = mh.hot;
+    G.m = mh;
     for (const auto& sl : sets) put(run_round(G, sl));
     std::fclose(f);
     std::printf("dump written: %s\n", path);
@@ -1718,6 +1964,7 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&G.crows, sizeof(DraftCommitRow) * kDraftMaxCommit));
     CK(cudaMalloc(&G.ring_end, 16));
     CK(cudaMalloc(&G.n_live, 4));
+    CK(cudaMalloc(&G.groups_on, 4 * 4));
     CK(cudaMalloc(&G.taps, size_t(kDraftMaxCommit) * kDraftTapWidth * 4));
     CK(cudaMalloc(&G.out.drafts, 4 * 7 * kDraftMaxSlots));
     CK(cudaMalloc(&G.out.q, 4 * 7 * kDraftMaxSlots));
@@ -1789,9 +2036,8 @@ int main(int argc, char** argv) {
             DraftModel mh = full;
             CK(draft_screen_build(mh, hbuf, G.st, n));
             CK(cudaStreamSynchronize(G.st));
-            std::vector<int> ids(size_t(mh.screen.M));
-            CK(cudaMemcpy(ids.data(), mh.hot, ids.size() * 4, cudaMemcpyDeviceToHost));
-            // the extras of run_many: the 300 ids outside the hot set that the full screen scores highest in any row
+            const std::vector<int> ids = core_ids(mh);
+            // the extras of run_many: the 300 ids outside group 0 that the full screen scores highest in any row
             std::vector<std::pair<float, int>> best;
             for (int id = 0; id < kHeadVocab; ++id) {
                 if (std::binary_search(ids.begin(), ids.end(), id)) continue;
@@ -1802,7 +2048,7 @@ int main(int argc, char** argv) {
             std::partial_sort(best.begin(), best.begin() + 300, best.end(), std::greater<>());
             std::vector<int> xs;
             for (int i = 0; i < 300; ++i) xs.push_back(best[size_t(i)].second);
-            G.m.screen = mh.screen, G.m.hot = mh.hot;
+            G.m = mh;
             run_many(G, fx, ck, xs, n == hv);
             G.m = full;
             CK(cudaFree(hbuf));
@@ -1816,10 +2062,10 @@ int main(int argc, char** argv) {
         DraftModel mh = G.m;
         CK(draft_screen_build(mh, hbuf, G.st, hv));
         CK(cudaStreamSynchronize(G.st));
-        std::vector<int> ids(size_t(mh.screen.M));
-        CK(cudaMemcpy(ids.data(), mh.hot, ids.size() * 4, cudaMemcpyDeviceToHost));
+        const std::vector<int> ids = core_ids(mh);
         const DraftModel keep = G.m;
-        G.m.screen = mh.screen, G.m.hot = mh.hot;
+        G.m = mh;
+        set_groups(G, {1, 1, 1, 1});
         const RoundResult hot = run_round(G, real);
         int cand_in = 0, cand_n = 0, same = 0, full_in = 0;
         for (size_t i = 0; i < hot.cand.size(); ++i, ++cand_n)
@@ -1830,14 +2076,14 @@ int main(int argc, char** argv) {
         }
         ck.check(cand_in == cand_n && std::is_sorted(ids.begin(), ids.end()) &&
                      std::adjacent_find(ids.begin(), ids.end()) == ids.end() && ids.back() == kDraftAdded0 + kDraftAdded - 1,
-                 "hot vocabulary %d rows: candidates in the hot set %d/%d, ids ascending and distinct; drafts equal to "
-                 "the full screen's %d/%zu (full drafts in the set %d)", mh.screen.M, cand_in, cand_n, same,
+                 "hot vocabulary, script group 0 (%d ids): candidates in it %d/%d, ids ascending and distinct; drafts equal to "
+                 "the full screen's %d/%zu (full drafts in the group %d)", int(ids.size()), cand_in, cand_n, same,
                  full.drafts.size(), full_in);
         run_wide_checks(G, fx, ck, "hot vocabulary");
         {   // lever 18b: the hot pick (chunk keys, skipped screen values), o and q|k|v at 4 chains per CTA and kp as
             // prod() per 32 rows against the forms before them (hot_select over all of z, one chain per CTA,
-            // draft_prod_rows): whole rounds at 2..8 slots, n_live, without and with extras (ring 0: 300 ids outside the
-            // hot set), every output bit for bit
+            // draft_prod_rows): whole rounds at 1..8 slots, n_live, on every script group, on group 0 alone, and there
+            // with extras (ring 0: 300 ids outside it), every output bit for bit
             const int* rpos = fx.get("real_pos").as<int>();
             const int* ranc = fx.get("real_anchor").as<int>();
             std::vector<DraftSlot> sl(8);
@@ -1846,8 +2092,8 @@ int main(int argc, char** argv) {
             int* dexn = nullptr;
             CK(cudaMalloc(&dex, size_t(G.rings.count) * kDraftExtra * 4));
             CK(cudaMalloc(&dexn, size_t(G.rings.count) * 4));
-            // first the full screen's candidates outside the hot set (they score high: the extras then win places
-            // among the 32 best), then the lowest ids outside it
+            // first the full screen's candidates outside group 0 (they score high: the extras then win places among the
+            // 32 best), then the lowest ids outside it
             std::vector<int> hx(size_t(G.rings.count) * kDraftExtra, 0), hxn(G.rings.count, 0);
             int k = 0;
             for (int c : full.cand)
@@ -1860,10 +2106,13 @@ int main(int argc, char** argv) {
             CK(cudaMemcpyAsync(dex, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice, G.st));
             CK(cudaMemcpyAsync(dexn, hxn.data(), hxn.size() * 4, cudaMemcpyHostToDevice, G.st));
             int same = 0, total = 0, xcand = 0;
-            for (int ex = 0; ex < 2; ++ex) {
+            for (int v = 0; v < 3; ++v) {
+                const bool ex = v == 2;
+                set_groups(G, {v ? 1 : kAllGroups, 1, 1, 1});
                 G.m.extra = ex ? dex : nullptr, G.m.extra_n = ex ? dexn : nullptr;
-                for (int n : {2, 3, 4, 5, 8})
+                for (int n : {1, 2, 3, 4, 5, 8})
                     for (int live : {-1, n - 1}) {
+                        if (!live) continue;
                         const std::vector<DraftSlot> s(sl.begin(), sl.begin() + n);
                         g_draft_hot_pick = 0, g_draft_rows_cl = 0, g_draft_kp_split = 0;
                         const RoundResult a = run_round(G, s, n, live);
@@ -1882,14 +2131,17 @@ int main(int argc, char** argv) {
             }
             G.m.extra = nullptr, G.m.extra_n = nullptr;
             ck.check(same == total, "hot pick, 4-chain and split products vs hot_select and the one-chain forms: %d of %d slots bit "
-                     "for bit (2, 3, 4, 5, 8 slots, n_live, without and with 300 extras; %d candidates from the extras)",
-                     same, total, xcand);
+                     "for bit (1, 2, 3, 4, 5, 8 slots, n_live, all script groups, group 0, group 0 and 300 extras; %d candidates "
+                     "from the extras)", same, total, xcand);
             CK(cudaFree(dex));
             CK(cudaFree(dexn));
         }
+        run_groups(G, fx, ck);
         if (mode == "hot") {
-            std::printf("with the hot vocabulary (%d rows):\n", mh.screen.M);
+            set_groups(G, {1, 1, 1, 1});
+            std::printf("with the hot vocabulary (script group 0, %zu ids):\n", ids.size());
             run_speed(G);
+            run_groups_speed(G);
         }
         G.m = keep;
         CK(cudaFree(hbuf));

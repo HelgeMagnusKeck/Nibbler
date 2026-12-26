@@ -9,15 +9,21 @@
 //   - 6 experts per layer (0, 255, 3 random, plus layer 9 expert 215 and layer 12 expert 97, the subnormal-scale
 //     blocks of S05 3.3): every byte, un-permuted on the CPU
 // The un-permutation is written here from design F1's formula, not from src/load/fragment.h.
+// --ngram-bits 5|4: the same load with the n-gram table converted (LoadOptions::ngram_bits); its rows (every row at a
+// read block's border, the shards' ends, 64 random ones) are decoded here: every code must be the nearest to the file's
+// value, and nearly every block have the best of all 256 scale bytes; everything else must still equal the files.
+// Also the conversion kernel's speed (what the disk could deliver before the load waits for it).
 //
-// usage: load_tensors [--quick]   (--quick: 1 sampled expert per layer, tiles of every 8th matrix)
+// usage: load_tensors [--quick] [--ngram-bits 5|4]   (--quick: 1 sampled expert per layer, tiles of every 8th matrix)
 #include <cstring>
 #include <algorithm>
+#include <cmath>
 #include <format>
 #include <random>
 #include <string_view>
 #include <unordered_map>
 
+#include "src/load/convert.h"
 #include "tests/load/common.h"
 
 using namespace fp4;
@@ -100,12 +106,62 @@ bool check_tiles(const uint8_t* codes, const uint8_t* scales, const uint8_t* fil
     return true;
 }
 
+// The converted n-gram table, written here from its description (src/load/README): what one row decodes to, in units of
+// weight_scale, and the least squared error any scale and sign could give each of its 8 blocks.
+struct NgramCheck {
+    int bits, heads, group;                   // scale bytes of a row, values per scale byte
+    double value[256];                        // of an E4M3 byte
+    std::vector<double> least;                // [scale byte][256]: squared distance to the nearest code
+    double err = 0, energy = 0, best = 0;     // over all rows checked
+    size_t rows = 0, blocks = 0, beaten = 0;  // beaten: blocks for which another scale is nearer (by more than 0.01 %)
+
+    explicit NgramCheck(int bits) : bits(bits), heads(bits == 5 ? 4 : 8), group(128 / heads), least(256 * 256) {
+        for (int b = 0; b < 256; ++b) {
+            const int e = b >> 3 & 15, m = b & 7;
+            value[b] = (b & 128 ? -1 : 1) * (e ? std::ldexp(8 + m, e - 10) : std::ldexp(m, -9));
+        }
+        for (int s = 0; s < 256; ++s)
+            for (int b = 0; b < 256; ++b) {
+                double d = 1e300;
+                for (int n = 0; n < 1 << bits; ++n) d = std::min(d, std::pow(load::ngram_code_value(bits, s, n) - value[b], 2));
+                least[s * 256 + b] = d;
+            }
+    }
+    // false: a code is not the nearest of its scale
+    bool row(const uint8_t* got, const uint8_t* file) {
+        bool ok = true;
+        for (int blk = 0; blk < heads; ++blk) {
+            double d = 0, nearest = 0, any = 1e300;
+            for (int s = 0; s < 256; ++s) {
+                double sum = 0;
+                for (int i = 0; i < group; ++i) sum += least[s * 256 + file[group * blk + i]];
+                any = std::min(any, sum);
+                if (s == got[blk]) nearest = sum;
+            }
+            for (int i = 0; i < group; ++i) {
+                const int k = group * blk + i;
+                const int n = (got[heads + k / 2] >> (4 * (k & 1)) & 15) + (bits == 5 ? (got[heads + 64 + k / 8] >> (k & 7) & 1) * 16 : 0);
+                const double x = value[file[k]];
+                d += std::pow(load::ngram_code_value(bits, got[blk], n) - x, 2), energy += x * x;
+            }
+            ok = ok && d <= nearest * 1.0001 + 1e-9;
+            beaten += d > any * 1.0001;
+            err += d, best += any, ++blocks;
+        }
+        ++rows;
+        return ok;
+    }
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const auto t_start = test::Clock::now();
-    const bool quick = argc > 1 && !std::strcmp(argv[1], "--quick");
+    bool quick = false;
     load::LoadOptions options;
+    for (int i = 1; i < argc; ++i)
+        if (!std::strcmp(argv[i], "--quick")) quick = true;
+        else if (!std::strcmp(argv[i], "--ngram-bits") && i + 1 < argc) options.ngram_bits = std::atoi(argv[++i]);
     auto loaded = test::load_all(options);
     if (!loaded) return test::die(loaded.error());
     const load::Weights& w = *loaded->weights;
@@ -183,10 +239,33 @@ int main(int argc, char** argv) {
     std::mt19937_64 rng(20261208);
     const load::Region& ngram = plan.regions[plan.ngram_region];
     size_t shards = 0;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> borders;   // --ngram-bits: shard offset in the table -> rows where a piece begins
+    const bool coded = options.ngram_bits < 8;
+    const uint64_t row_bytes = options.ngram_bits == 5 ? 84 : 72;   // coded
+    if (coded)
+        for (const load::Piece& pc : plan.pieces)
+            if (pc.layout == load::Layout::ngram_codes) borders[pc.dst_offset].push_back(pc.tofs / 128);
+    NgramCheck codes(options.ngram_bits);
     for (const model::TensorInfo& ti : plan.main.tensors()) {
         const auto pos = ti.name.find("ngram_embedding.shard_");
         if (pos == std::string::npos) continue;
         const int k = std::atoi(ti.name.c_str() + pos + 22);
+        if (coded) {
+            const uint64_t rows = ti.bytes / 128, at = static_cast<uint64_t>(k) * rows * row_bytes;
+            const uint8_t* table = static_cast<const uint8_t*>(ngram.host) + at;
+            const uint8_t* file = file_bytes(ti, false);
+            const load::WeightRef* ref = w.find(ti.name);
+            ck.expect(ref && ref->host == table, "%s: reference does not point to shard %d of the table", ti.name.c_str(), k);
+            std::vector<uint64_t> check = {0, rows - 1};
+            for (uint64_t r : borders[at])
+                if (r) check.push_back(r - 1), check.push_back(r);
+            for (int r = 0; r < 64; ++r) check.push_back(rng() % rows);
+            bool ok = true;
+            for (uint64_t r : check) ok = codes.row(table + r * row_bytes, file + r * 128) && ok;
+            ck.expect(ok, "%s: a converted row of shard %d is not the nearest to the file's", ti.name.c_str(), k);
+            ++shards;
+            continue;
+        }
         const uint8_t* table = static_cast<const uint8_t*>(ngram.host) + static_cast<size_t>(k) * ti.bytes;
         const uint8_t* file = file_bytes(ti, false);
         const load::WeightRef* ref = w.find(ti.name);
@@ -200,7 +279,53 @@ int main(int argc, char** argv) {
         ck.expect(ok, "%s: n-gram shard %d differs from the file", ti.name.c_str(), k);
         ++shards;
     }
-    std::printf("3. n-gram table: %zu shards, ends + 64 random rows each - %.2f s\n", shards, test::since(t));
+    if (coded) {
+        std::printf("3. n-gram table in %d bits: %zu shards, %zu rows (ends, every block border, 64 random each): squared error %.5f of "
+                    "the rows' energy (best of all scales %.5f; %zu of %zu blocks have a nearer one) - %.2f s\n",
+                    options.ngram_bits, shards, codes.rows, codes.err / codes.energy, codes.best / codes.energy, codes.beaten, codes.blocks,
+                    test::since(t));
+        ck.expect(codes.err / codes.energy < (options.ngram_bits == 5 ? 0.0009 : 0.0036) && codes.beaten < codes.blocks / 200, "converted n-gram table: the error is too large");
+        // the kernel alone, on one 4 MiB block of pinned memory (shard 0) into rows of pinned memory, as in a load
+        constexpr uint32_t kBlock = 4u << 20;
+        load::NgramSearch h;
+        load::ngram_search(options.ngram_bits, &h);
+        void *search = nullptr, *pin = nullptr, *out = nullptr;
+        cudaEvent_t a = nullptr, b = nullptr;
+        float ms = 0;
+        const model::TensorInfo* s0 = plan.main.find("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight");
+        const cudaStream_t s = loaded->stream.get();
+        if (ck.expect(s0 && cudaMalloc(&search, sizeof h) == cudaSuccess &&
+                          cudaMemcpyAsync(search, &h, sizeof h, cudaMemcpyHostToDevice, s) == cudaSuccess && cudaStreamSynchronize(s) == cudaSuccess &&
+                          cudaHostAlloc(&pin, kBlock + 4096, cudaHostAllocMapped) == cudaSuccess &&
+                          cudaHostAlloc(&out, kBlock, cudaHostAllocMapped) == cudaSuccess && cudaEventCreate(&a) == cudaSuccess &&
+                          cudaEventCreate(&b) == cudaSuccess,
+                      "conversion speed: no memory")) {
+            std::memcpy(pin, file_bytes(*s0, false), kBlock);
+            auto* piece = reinterpret_cast<load::GpuPiece*>(static_cast<uint8_t*>(pin) + kBlock);
+            *piece = {reinterpret_cast<uint64_t>(out), 0, 0, kBlock, load::kNgramCodes, 0};
+            for (int rep = 0; rep < 2; ++rep) {
+                cudaEventRecord(a, s);
+                for (int i = 0; i < 64; ++i) load::enqueue_ngram_codes(options.ngram_bits, piece, 1, static_cast<uint8_t*>(pin), static_cast<load::NgramSearch*>(search), s);
+                cudaEventRecord(b, s);
+                cudaEventSynchronize(b);
+            }
+            cudaEventElapsedTime(&ms, a, b);
+            size_t differ = 0, first = 0, wrong_load = 0, wrong_here = 0;
+            NgramCheck in_load(options.ngram_bits), here(options.ngram_bits);
+            for (size_t r = kBlock / 128; r-- > 0;) {
+                const uint8_t *x = static_cast<const uint8_t*>(ngram.host) + r * row_bytes, *y = static_cast<uint8_t*>(out) + r * row_bytes;
+                if (!std::memcmp(x, y, row_bytes)) continue;
+                ++differ, first = r;
+                wrong_load += !in_load.row(x, file_bytes(*s0, false) + r * 128), wrong_here += !here.row(y, file_bytes(*s0, false) + r * 128);
+            }
+            ck.expect(ms > 0 && differ == 0, "conversion kernel: %zu of %u rows are not the load's (the first: row %zu; not the nearest codes: %zu in the load, %zu here)",
+                      differ, kBlock / 128, first, wrong_load, wrong_here);
+            std::printf("   conversion kernel: %.0f us per 4 MiB block, %.1f GB/s\n", 1e3 * ms / 64, 64.0 * kBlock / (ms * 1e6));
+        }
+        cudaEventDestroy(a), cudaEventDestroy(b), cudaFree(search), cudaFreeHost(pin), cudaFreeHost(out);
+    } else {
+        std::printf("3. n-gram table: %zu shards, ends + 64 random rows each - %.2f s\n", shards, test::since(t));
+    }
 
     // ---- 4. expert scalars, 5. one tile of every expert matrix, 6. whole sampled experts
     t = test::Clock::now();

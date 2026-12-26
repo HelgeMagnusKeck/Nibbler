@@ -198,7 +198,7 @@ $s -- --ultra 2>&1 | tee ultra-start.log      # the settings.json key "ultra" do
 ```
 
 and in the second terminal `python3 -I spark-check.py` as in [section 5](#5-the-check). `--ultra` also keeps the
-linear attention state in 16 bits (`gdn16`). The report needs `grep -E '^engine: ultra|^memory plan' ultra-start.log`
+linear attention state in 16 bits (`gdn16`) and reads long prompts with one-term experts (`promptK4x1`). The report needs `grep -E '^engine: ultra|^memory plan' ultra-start.log`
 and the check's lines next to those of section 5: the answers should read as well as before, and writing should be
 faster.
 

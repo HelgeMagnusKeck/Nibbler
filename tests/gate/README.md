@@ -178,6 +178,38 @@ the noise; 256 has a positive delta NLL that grows with position, so the group s
 256-value cell). kv8 passes with free routing at 0.41 % safe steps lost (17 of 4,197; bound 0.5 %). `gate_probe
 identity --stage S,kv8`: PASS. kv8 is NOT in `kStageServe` (decision pending).
 
+## The n-gram table in 5 or 4 bits (2026-12-26, `--ngram-bits`, docs/LEVERS.md 49, 92, 93)
+
+`NIBBLER_NGRAM_BITS=5` or `4` for `gate_run`. As A7 defines a single change: stage 1 with it against F (`--stage 1 --ref
+tests\gate\ref`). The null is the table as shipped with its scale 0.2 % larger, over 100 times less error than 5 bits
+(a test build, not in the tree; not run with free routing).
+
+| Table | KLD < 2048 (95 %) | p99 | top-1 decided | delta NLL (95 %) | free: output dNLL (95 %), safe lost | gate |
+| --- | --- | --- | --- | --- | --- | --- |
+| null | 0.0002 (0.0002) | 0.0013 | 1.00000 | -0.0012 (-0.0007) | not run | (forced half: pass) |
+| **5 bits** (84 bytes a row) | 0.0005 (0.0008) | 0.0038 | 0.99979 | -0.0018 (-0.0010) | -0.0040 (+0.0047), 0.357 % | PASS |
+| **4 bits** (72 bytes) | 0.0009 (0.0012) | 0.0109 | 0.99974 | +0.0015 (+0.0026) | +0.0028 (+0.0075), 0.405 % | PASS |
+| 5 bits, first form (88 bytes) | 0.0004 (0.0006) | 0.0038 | 0.99995 | -0.0014 (-0.0006) | +0.0054 (+0.0118), 0.381 % | FAIL (free dNLL) |
+| 4 bits, first form (72 bytes) | 0.0022 (0.0039) | 0.0126 | 0.99974 | -0.0014 (+0.0001) | +0.0023 (+0.0117), 0.357 % | FAIL (free dNLL) |
+
+Both forms pass. The first forms (levers 92 and 93 replaced them the same day, before any release) missed the output
+dNLL's bound by 0.002. That is no proof of a better text: the bound moves by about +-0.01 between equivalent candidates
+("What it says" in the next section), and the two 5-bit forms have the same error. The new forms with the first ones as
+the reference (free, `--foreign-ids`): output dNLL -0.0094 (+0.0023) with 5 bits, +0.0005 (+0.0087) with 4.
+
+**The served set cannot be the reference of a single change any more.** Its products round their activations to 8 bits, and
+any change upstream draws that rounding anew. Forced runs with S (kStageServe and kv8) as the reference (the first forms):
+
+| Table | KLD < 2048 (95 %) | p99 | top-1 decided | delta NLL (95 %) |
+| --- | --- | --- | --- | --- |
+| null | 0.0079 (0.0095) | 0.090 | 0.99911 | +0.0007 (+0.0031) |
+| 5 bits | 0.0079 (0.0094) | 0.099 | 0.99905 | +0.0014 (+0.0039) |
+| 4 bits | 0.0092 (0.0106) | 0.121 | 0.99884 | +0.0004 (+0.0030) |
+| NVFP4 (E2M1, the scale from the largest of 16 values; a test build) | 0.0100 (0.0115) | 0.134 | 0.99868 | +0.0040 (+0.0068) |
+
+The null fails there. S itself against F, forced, cumulative: KLD 0.0321 (0.0366), above the bound of 0.02 (known since
+dense_w4, src/kern/prod README); with the first 5- or 4-bit table 0.0317 (0.0355) or 0.0321 (0.0363).
+
 ## W8A8 / W4A8 emulation (2026-12-09): what 8-bit activations cost
 
 Budgeted loss for prompt-reading speed (the DGX Spark engines pay +0.004 .. +0.012 nats of prompt NLL against

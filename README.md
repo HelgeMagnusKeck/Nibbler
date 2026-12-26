@@ -543,6 +543,9 @@ which ones have so far.
   server 0.4.8, on the user's 64 GB machine (plan `ok`, 0.67 GB to spare, start in 7.7 s). The installer checks for 128 GB; `Install Nibbler.cmd -MinRamGB 60` lets a 64 GB machine through.
   `--ngram-ssd` (settings.json `"ngramSsd": true`) keeps the 19 GB n-gram table on the SSD instead: with `--tables-gpu`
   the same start fits a 32 GB share, for writing about 9 % and long reads about 15 % slower.
+  `--ngram-bits 4` (settings.json `"ngramBits": 4`) keeps that table in 4 bits instead, 8.3 GB
+  smaller, at full speed; the text changes a little (5: 6.6 GB smaller, it changes less). By the plan a 64 GB machine then
+  starts with a 32 GB share without `--tables-gpu` (not tried on one yet).
   What every option costs, and the 64 GB settings: [docs/memory.md](docs/memory.md).
 - **NVIDIA driver 616.41** or newer (on the DGX Spark: 580 or newer, for CUDA 13.0; DGX OS 7 ships it).
 - **50 GB of free disk space**, and the internet for the 45 GB model download.

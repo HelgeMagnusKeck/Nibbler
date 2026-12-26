@@ -44,4 +44,21 @@ void prod_nvfp4_layout(const uint8_t* codes, const uint8_t* scales, int M, int K
     }
 }
 
+bool prod_pack2(const uint8_t* codes_f, int M, int K, uint8_t* out) {
+    const size_t steps = static_cast<size_t>(M / 16) * (K / 64);
+    for (size_t s = 0; s < steps; ++s)
+        for (int l = 0; l < 32; ++l) {
+            uint32_t w[4], o[2] = {0, 0};
+            std::memcpy(w, codes_f + s * 512 + l * 16, 16);
+            for (int q = 0; q < 4; ++q)
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t c = w[q] >> (4 * i) & 15u, m = c & 7u;   // E2M1: 4 = 2, 7 = 6, bit 3 the sign
+                    if (m != 4 && m != 7) return false;
+                    o[q >> 1] |= ((m == 7 ? 1u : 0u) | c >> 3 << 1) << (4 * i + 2 * (q & 1));
+                }
+            std::memcpy(out + (s >> 1) * 512 + l * 16 + (s & 1) * 8, o, 8);
+        }
+    return true;
+}
+
 }  // namespace fp4::kern

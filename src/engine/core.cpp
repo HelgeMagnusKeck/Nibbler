@@ -49,6 +49,7 @@
 #include "src/kern/prod/prod.h"
 #include "src/kern/qsa/qsa.h"
 #include "src/load/loader.h"
+#include "src/load/ngram_codes.h"
 
 namespace fp4::engine {
 namespace {
@@ -212,6 +213,7 @@ struct Control {
     kern::DraftSample dsamp[kWS];   // speculative sampling: per drafted slot, draw the drafts from q (WindowIn::spec)
     int32_t hn[kRows / 32];         // a wide window (more than 32 rows): live rows of each 32-row head slice
     int32_t dcn[kRows / 32];        // ... and of each 32-row DFlash ring commit slice
+    int32_t dgroups[64];            // [slot] the script groups its drafter rounds scan (DraftModel::groups_on)
 };
 static_assert(offsetof(Control, ids) % 16 == 0 && offsetof(Control, gslot) % 16 == 0 && offsetof(Control, prow) % 16 == 0);
 
@@ -332,6 +334,8 @@ constexpr W4Known kW4Known[] = {
     // fast on new code as the private one (src/kern/prod README "W4 side file from public text, v3")
     {"7c48f3905f74ca8b83eb083b028b1a5b640f305d33f3d1b35b853142af11ef3b", "public text v3 2026-12-20"},
 };
+constexpr uint64_t kK4x1Layers = (1ull << kLayers) - 1;   // prompt_k4x1's layers, bit l = layer l
+constexpr float kK4x1TwoMin = 0.17f;   // its pairs with a routing weight from here on keep two terms (src/kern/moe README "k4x1")
 constexpr const char* kW4DefaultSkip = "gdn_out,shared,attn_o@11,attn_o@15,attn_o@19";
 
 // The auto KV pool and the auto snapshot pool: memplan.h (kKvAuto*, kSnapAuto*), sized in configure().
@@ -340,10 +344,11 @@ kern::ProdMatrix bf16_matrix(const void* w, int M, int K) {
     return kern::ProdMatrix{kern::WFmt::bf16, M, K, kern::prod_chains(kern::WFmt::bf16, M, K), w, nullptr, 1.f};
 }
 
-// The drafter screens only this many hot ids (src/kern/draft README "Hot vocabulary"; 2026-12-09: 128K keeps code AL
-// unchanged and covers other languages better than 96K; 2026-12-21, with the order from the model's own output, 96K
-// still showed no round time gain that paid for its lost drafts: src/kern/draft README "Hot ids from the model's own
-// output"). The hot screen also scores the prompt's ids outside the hot set (README "Prompt ids outside the hot set").
+// The drafter's hot ids (src/kern/draft README "Hot vocabulary"; 2026-12-09: 128K keeps code AL unchanged and covers
+// other languages better than 96K; 2026-12-21, with the order from the model's own output, 96K still showed no round time
+// gain that paid for its lost drafts: README "Hot ids from the model's own output"). Since lever 90 every round scans
+// those of them that any text may hold (100K), and of the other ids the groups of the scripts its conversation is in
+// (README "Script groups"); the prompt's ids outside both are scored one by one (README "Prompt ids outside the hot set").
 constexpr int kDraftVocab = 131072;
 constexpr int kHeadApproxDefault = 128;
 // NIBBLER_DRAFT_VOCAB_ORDER=<file>: int32 ids, most wanted first (experiments); unset: src/kern/draft/hot_vocab.inc.
@@ -444,6 +449,8 @@ struct Core::Impl {
     // graph keeps the layers' own form (moe_a8 H4 in the serving set), decode included. On by default since
     // 2026-12-17 (the user's decision): faster long reads and closer to A16 than H4 (src/kern/moe README "k4x2")
     bool k4x2 = true;
+    // prompt_k4x1 (CoreOptions::prompt_k4x1, default off): bit l = layer l's experts on one term in those chunks
+    uint64_t k4x1 = 0;
     // prompt_a16 (CoreOptions::prompt_a16, NIBBLER_PROMPT_A16=1; 2026-12-16, basalt-0.8-attention R2): the K8 prompt
     // chunks' selecting rows attend with q and P rounded once to bf16 and ex2.approx (qsa::Layer::a16, kv8 only);
     // windows, the NVFP4 chunks and score mode's decode form keep the exact form
@@ -622,12 +629,19 @@ struct Core::Impl {
     kern::DraftModel dmodel{};
     kern::DraftRings rings{};
     void* draft_scratch = nullptr;
-    void* draft_screen = nullptr;             // NVFP4 head screen of the fast drafter (src/kern/draft README)
+    void* draft_screen = nullptr;             // the fast drafter's head screen, in script groups (src/kern/draft README)
     int32_t* extra_host = nullptr;            // mapped [slots][kDraftExtra] + [slots]: each slot's prompt ids outside
-    int32_t* extra_dev = nullptr;             // the hot set (DraftModel::extra; null: no prompt chunks)
-    std::vector<char> hot_host;               // [vocab] 1: the drafter's screen holds the id
+    int32_t* extra_dev = nullptr;             // the script groups it scans (DraftModel::extra; null: no prompt chunks)
+    std::vector<int8_t> id_group, id_speaks;  // [vocab] the drafter's script groups (draft_vocab_groups)
+    struct PromptIds {                        // a slot's prompt ids outside script group 0, first come, at most
+        std::vector<int32_t> ids;             // kDraftExtra of a group
+        int count[kern::kDraftGroups + 1]{};
+        int listed = 0;                       // the groups extra_host's list was made for (0: to be made)
+    };
+    std::vector<PromptIds> prompt_ids;        // [slots]
     int head_approx = 0;                      // NIBBLER_HEAD_APPROX=C: the approximate stage-2 head (head2.h Head2::approx)
     void* head_screen = nullptr;              // its NVFP4 copy of the whole head (draft_screen_bytes(0), 286 MB)
+    bool head3 = false;                       // CoreOptions::head3: that copy in 3 bits (kern::kScreen3Bytes, 207 MB)
     float* dtaps = nullptr;                   // [kRows][kTapLd] the window's taps (f16: the NVFP4 drafter reads them)
     // Tree-cut study (tests only: test_hooks and NIBBLER_CUT_TAP=<layer>): `mixed` of that layer's attention read for
     // every row of a window, [N][2048] f32 (Core::cut_taps). Off: no buffer, no launch.
@@ -909,6 +923,7 @@ struct Core::Impl {
                            int snap = -1);
     Result<void> do_prompt_joint(std::span<const JointSeq> seqs);
     void extra_add(int s, std::span<const int32_t> tokens);
+    void script_groups(int s);
     Result<void> job_fill_chunk(int cap);
     int job_part_cap() const;
     void job_end_chunk();
@@ -960,6 +975,10 @@ Result<load::LoadPlan> Core::Impl::configure() {
     // the gather tables in the block (CoreOptions::tables_gpu; README "Tables in the GPU share")
     lo.tables_device = opt.tables_gpu;
     lo.skip_ngram = opt.ngram_ssd;
+    if (const char* e = std::getenv("NIBBLER_NGRAM_BITS"); opt.ngram_bits == 0) opt.ngram_bits = e ? std::atoi(e) : 8;
+    if (opt.ngram_bits != 8 && opt.ngram_bits != 5 && opt.ngram_bits != 4) return fail("the n-gram table is kept in 8, 5 or 4 bits, not {}", opt.ngram_bits);
+    if (opt.ngram_bits != 8 && opt.ngram_ssd) return fail("--ngram-bits {} and --ngram-ssd exclude each other: the table on the SSD is read as it is in the files", opt.ngram_bits);
+    lo.ngram_bits = opt.ngram_bits;
     // 16-bit GDN state (CoreOptions::gdn16, Ultra mode): before anything is sized by gfl (layout, snap_layout)
     gdn16 = opt.gdn16 > 0 ? (opt.gdn16 == 2 ? gdn::kS16F16 : gdn::kS16Bf16) : 0;
     if (opt.gdn16 < 0)
@@ -1040,7 +1059,10 @@ Result<load::LoadPlan> Core::Impl::configure() {
     // NIBBLER_HEAD_APPROX=C (src/kern/head README "Approximate head"): the stage-2 head screens with an NVFP4 copy of the
     // head and takes every result from the exact values of the C best screened ids; default 128 (since 2026-12-09, the
     // user's decision), 0: the exact head. Requests that want logprobs and score mode always use the exact head.
-    head_approx = kHeadApproxDefault;
+    // CoreOptions::head3: a coarser copy, so twice the ids rescored (README "3-bit head screen").
+    head3 = opt.head3;
+    if (const char* e = std::getenv("NIBBLER_HEAD3"); e && *e) head3 = e[0] == '1';
+    head_approx = head3 ? kern::kHead2Approx3 : kHeadApproxDefault;
     if (const char* e = std::getenv("NIBBLER_HEAD_APPROX"); e && *e) {
         head_approx = std::atoi(e);
         if (head_approx < 0 || head_approx > kern::kHead2ApproxMax)
@@ -1073,6 +1095,14 @@ Result<load::LoadPlan> Core::Impl::configure() {
         if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_PROMPT_K4X2: {} (0, 1)", e);
         k4x2 = std::string_view(e) == "1";
     }
+    if (opt.prompt_k4x1 >= 0) k4x1 = opt.prompt_k4x1 ? kK4x1Layers : 0;
+    else if (const char* e = std::getenv("NIBBLER_PROMPT_K4X1"); e && *e) {
+        char* end = nullptr;
+        const uint64_t mask = std::strtoull(e, &end, 0);
+        if (*end || mask >> kLayers) return fail("NIBBLER_PROMPT_K4X1: {} (0, 1 or a mask of layers, 0x...)", e);
+        k4x1 = mask == 1 ? kK4x1Layers : mask;
+    }
+    if (!k4x2 || !prompt_k8) k4x1 = 0;
     if (const char* e = std::getenv("NIBBLER_SCORE_FORM"); e && *e) {
         if (std::string_view(e) != "prompt" && std::string_view(e) != "decode")
             return fail("NIBBLER_SCORE_FORM: {} (prompt, decode)", e);
@@ -1636,6 +1666,9 @@ Result<void> Core::Impl::init() {
                                           "windows and shorter reads keep the layers' form\n",
                                           k8_min, score_k8 ? "too (NIBBLER_SCORE_FORM=prompt)" : "keeps the layers' form")
                             : std::string("prompt_k4x2: off, it runs in the K8 prompt chunks only and prompt_k8 is off\n");
+    if (chunk_cap && k4x1)
+        report += std::format("prompt_k4x1: {} of {} layers' experts run on one term there, two from routing weight {} on (layer "
+                              "mask {:#x}; lossy)\n", std::popcount(k4x1), kLayers, kK4x1TwoMin, k4x1);
     // The kernel forms of 2026-12-21 (docs/LEVERS.md 23, 26, 32; no switches since 2026-12-23): what this start runs.
     // The TMA tiles are off when the driver gives no tensor-map encoder (k8tma.cu), prompt_qfuse without dense_a8.
     {
@@ -1885,7 +1918,8 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
     head_scratch = take(std::max(kern::head_scratch_bytes(), stage2g & kStageHead ? kern::head2_scratch_bytes() : size_t{0}),
                         "engine: scratch");
     if (stage2g & kStageHead) head2_table = static_cast<float2*>(take(kern::head2_table_bytes(), "engine: head table"));
-    if ((stage2g & kStageHead) && head_approx > 0) head_screen = take(kern::draft_screen_bytes(0), "engine: head screen (approx)");
+    if ((stage2g & kStageHead) && head_approx > 0)
+        head_screen = take(head3 ? kern::kScreen3Bytes : kern::draft_screen_bytes(0), "engine: head screen (approx)");
     // wide copy rounds: the approximate head's screen of all rows at once reads f16 rows from here (head2_screen_rows)
     if (wide && (stage2g & kStageHead) && head_approx > 0)
         head_x16w = static_cast<uint16_t*>(take(N * kH * 2, "engine: row buffers"));
@@ -2156,7 +2190,7 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         if (!m9) return std::unexpected(m9.error());
         rctl = static_cast<RingControl*>(m9->host), rctl_dev = static_cast<RingControl*>(m9->dev);
         std::memset(rctl, 0, sizeof(RingControl));
-        // the slots' prompt ids outside the hot set (src/kern/draft README)
+        // the slots' prompt ids outside the script groups they scan (src/kern/draft README)
         const size_t xb = static_cast<size_t>(S) * (kern::kDraftExtra + 1) * 4;
         auto mx = arena->mapped(xb, "mapped: drafter prompt ids");
         if (!mx) return std::unexpected(mx.error());
@@ -2387,8 +2421,17 @@ Result<void> Core::Impl::describe_layers() {
             if (opt.verbose)
                 std::printf("n-gram table on the SSD: %d MiB page cache, %.1f GiB not pinned\n", opt.ngram_cache_mib,
                             ple::kTableRows * ple::kRowBytes / kGiB);
-        } else if (tbl.bytes != ple::kTableRows * ple::kRowBytes) {
+        } else if (tbl.bytes != ple::kTableRows * (opt.ngram_bits < 8 ? ple::code_row_bytes(opt.ngram_bits) : ple::kRowBytes)) {
             return fail("n-gram table has {} bytes", tbl.bytes);
+        }
+        if (opt.ngram_bits < 8) {   // the values of its codes, from the checkpoint's own weight_scale
+            std::vector<uint16_t> values(size_t{256} << opt.ngram_bits);
+            load::ngram_code_values(opt.ngram_bits, cs.scale, values.data());
+            void* dst = w->plan().regions[w->plan().ngram_values].ptr;
+            FP4_CUDA(cudaMemcpyAsync(dst, values.data(), values.size() * 2, cudaMemcpyHostToDevice, stream.get()));
+            FP4_CUDA(cudaStreamSynchronize(stream.get()));   // values ends here
+            ple_gather.values = static_cast<const uint16_t*>(dst);
+            ple_gather.bits = opt.ngram_bits;
         }
         ple_gather.table = static_cast<const uint8_t*>(tbl.ptr);
         ple_gather.c = cs;
@@ -2463,13 +2506,17 @@ Result<void> Core::Impl::describe_layers() {
         const std::vector<int> order = draft_vocab_order();
         FP4_CUDA(kern::draft_screen_build(dmodel, draft_screen, stream.get(), kDraftVocab, order.data(),
                                           static_cast<int>(order.size())));
-        if (dmodel.hot && extra_host) {   // the prompt ids outside the hot set: the host needs the set
+        if (dmodel.hot) {   // fill() chooses each slot's script groups: the host needs every id's
             std::vector<int> ids(static_cast<size_t>(dmodel.screen.M));
             FP4_CUDA(cudaMemcpy(ids.data(), dmodel.hot, ids.size() * 4, cudaMemcpyDeviceToHost));
-            hot_host.assign(kVocab, 0);
-            for (int id : ids) hot_host[static_cast<size_t>(id)] = 1;
-            dmodel.extra = extra_dev;
-            dmodel.extra_n = extra_dev + static_cast<size_t>(rings.count) * kern::kDraftExtra;
+            id_group.resize(kVocab), id_speaks.resize(kVocab);
+            kern::draft_vocab_groups(dmodel, ids.data(), id_group.data(), id_speaks.data());
+            dmodel.groups_on = ctl_gpu->dgroups;
+            prompt_ids.resize(static_cast<size_t>(rings.count));
+            if (extra_host) {
+                dmodel.extra = extra_dev;
+                dmodel.extra_n = extra_dev + static_cast<size_t>(rings.count) * kern::kDraftExtra;
+            }
         }
         FP4_CUDA(kern::draft_compress(dmodel, draft_scratch, stream.get()));
     }
@@ -3249,7 +3296,9 @@ Result<void> Core::Impl::convert_stage2() {
     if (stage2g & kStageHead) {   // two int16 planes in the BF16 head's bytes (src/kern/head head2.h), after the
                                   // drafter's screen was built from the BF16 head (load)
         kern::ProdMatrix screen{};
-        if (head_approx > 0 && (stage2g & kStageHead) && head_screen) {   // the approximate head's NVFP4 copy, from BF16
+        if (head_approx > 0 && head_screen && head3) {   // the approximate head's 3-bit copy, from BF16
+            FP4_CUDA(kern::head2_screen3_build(lm_head, head_screen, cs, &screen));
+        } else if (head_approx > 0 && (stage2g & kStageHead) && head_screen) {   // its NVFP4 copy, from BF16
             kern::DraftModel tmp{};
             tmp.w.lm_head = static_cast<const uint16_t*>(lm_head);
             FP4_CUDA(kern::draft_screen_build(tmp, head_screen, cs, 0));
@@ -3261,9 +3310,10 @@ Result<void> Core::Impl::convert_stage2() {
         fam_bytes[5] = static_cast<double>(kVocab) * kH + kern::head2_table_bytes();   // pass 1: the high plane
         if (screen.M) {
             head2m.screen = screen, head2m.approx = head_approx, head2m.exact_full = true;
-            fam_bytes[5] = static_cast<double>(kern::draft_screen_bytes(0)) + kern::head2_table_bytes();
-            std::fprintf(stderr, "head approx: C = %d (NVFP4 screen %.1f MB, the C best ids rescored exactly)\n", head_approx,
-                         kern::draft_screen_bytes(0) / 1e6);
+            const double sb = static_cast<double>(head3 ? kern::kScreen3Bytes : kern::draft_screen_bytes(0));
+            fam_bytes[5] = sb + kern::head2_table_bytes();
+            std::fprintf(stderr, "head approx: C = %d (%s screen %.1f MB, the C best ids rescored exactly)\n", head_approx,
+                         head3 ? "3-bit" : "NVFP4", sb / 1e6);
         }
     }
     FP4_TRY(stream.sync());
@@ -3279,6 +3329,7 @@ Result<void> Core::Impl::convert_stage2() {
                      "K8, BF16 %.1f MB)%s\n", w4_count, w4_file_count, w4_bytes / 1e6, w4_k8 / 1e6, w4_bf16 / 1e6,
                      w4_skip_note().c_str());
     prompt_k8 = prompt_k8 && pk8_count > 0;
+    if (!prompt_k8) k4x1 = 0;
     score_k8 = score_k8 && prompt_k8;
     if (!prompt_k8) k8_min = 0;
     prompt_r16 = prompt_r16 && prompt_k8;
@@ -3295,6 +3346,8 @@ Result<void> Core::Impl::convert_stage2() {
     if (k4x2)
         std::fprintf(stderr, "prompt_k4x2: %s\n", prompt_k8 ? "K8 prompt chunks run the routed experts as k4x2 (two NVFP4 terms)"
                                                           : "off (it needs prompt_k8, which is off)");
+    if (k4x1) std::fprintf(stderr, "prompt_k4x1: one term in %d layers (mask %#llx), two from routing weight %g on\n",
+                           std::popcount(k4x1), static_cast<unsigned long long>(k4x1), static_cast<double>(kK4x1TwoMin));
     if (w4_count || w4_kept)
         std::fprintf(stderr, "prompt_k8: %s\n",
                      prompt_k8 ? std::format("{} matrices also K8 for prompt chunks ({:.1f} MB in place), score mode {}", pk8_count,
@@ -3916,15 +3969,14 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         }
         FP4_TRY(hc_read(hc_mlp[l], hc::Source::kFold, false, moe_ps.xb, moe_ps.xh));
         FP4_TRY(hacc(l, 2, kH, moe_ps.xb));
+        kern::MoeLayer M = moe[l];
+        // prompt_k4x2 / k4x1: the K8 chunks only (src/kern/moe README "k4x2 routed experts in K8 prompt chunks", "k4x1")
+        M.a4 = !(k4x2 && pk8) ? 0 : (k4x1 >> l & 1) ? 2 : 1, M.two_min = kK4x1TwoMin;
         if (score) {   // score mode (A7): routing given per row (or its own), the experts used recorded
-            kern::MoeLayer M = moe[l];
             M.force = sio_dev.force + static_cast<size_t>(l) * chunk_cap * 8;
-            M.a4 = k4x2 && pk8;
             FP4_CUDA(kern::moe_prompt(M, moe_ps.xb, moe_ps.xh, kH, cY, kH, rows, nlive, moe_ps, s));
             FP4_CUDA(copy_words(moe_ps.idx, sio_dev.experts + static_cast<size_t>(l) * chunk_cap * 8, rows * 8, s));
         } else {
-            kern::MoeLayer M = moe[l];
-            M.a4 = k4x2 && pk8;   // prompt_k4x2: the K8 chunks only (README "k4x2 routed experts in K8 prompt chunks")
             FP4_CUDA(kern::moe_prompt(M, moe_ps.xb, moe_ps.xh, kH, cY, kH, rows, nlive, moe_ps, s));
         }
         FP4_TRY(hacc(l, 3, kern::kMoeInner, moe_ps.hs));   // the shared expert's hs (bf16 for the K8 one)
@@ -4238,6 +4290,7 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
     if (nd > 1 && !have_multi) return fail("{} drafted slots in one window need CoreOptions::multi_draft", nd);
     const int nd_max = n > kMaxWindow && multi_two ? kDraftSlotsMany : kDraftSlotsPerCall;
     if (nd > nd_max) return fail("{} drafted slots in a {}-row window: at most {}", nd, n, nd_max);
+    for (int i = 0; i < nd; ++i) script_groups(in[static_cast<size_t>(i)].slot);
     if (ngram) FP4_TRY(ngram->prepare(c.prow, c.nrows, stage_w));   // --ngram-ssd: the window's table rows, staged
     return n;
 }
@@ -4588,21 +4641,38 @@ Result<void> Core::Impl::job_start(int s, std::span<const int32_t> tokens, int n
     return {};
 }
 
-// The slot's prompt ids outside the drafter's hot set, first come, at most kDraftExtra (mapped; the slot's draft
-// rounds read them; none is in flight for a slot whose prompt is read or reset).
+// The slot's prompt ids that its drafter rounds may have to score one by one (script_groups).
 void Core::Impl::extra_add(int s, std::span<const int32_t> tokens) {
     if (!dmodel.extra) return;
-    int32_t* ids = extra_host + static_cast<size_t>(s) * kern::kDraftExtra;
-    int32_t& n = extra_host[static_cast<size_t>(rings.count) * kern::kDraftExtra + s];
+    PromptIds& p = prompt_ids[static_cast<size_t>(s)];
+    p.listed = 0;
     for (int32_t t : tokens) {
-        if (n >= kern::kDraftExtra) break;
-        if (t < 0 || t >= kVocab || t == kImagePad || t == kVideoPad || hot_host[static_cast<size_t>(t)] ||
-            std::find(ids, ids + n, t) != ids + n)
-            continue;
-        ids[n] = t;
-        std::atomic_thread_fence(std::memory_order_release);   // the id before the count
-        ++n;
+        if (t < 0 || t >= kVocab || t == kImagePad || t == kVideoPad) continue;
+        const int g = id_group[static_cast<size_t>(t)];
+        if (g == 0 || p.count[g] >= kern::kDraftExtra || std::find(p.ids.begin(), p.ids.end(), t) != p.ids.end()) continue;
+        p.ids.push_back(t);
+        ++p.count[g];
     }
+}
+
+// Before a window that drafts for slot s (fill has written its first token): the script groups the slot's rows scan,
+// from its last tokens, and the prompt ids outside them, first come, at most kDraftExtra, in the mapped list the pass
+// reads (no pass is in flight here). An id is in one of the two at most: twice among the candidates would count twice in
+// the drafts' distribution.
+void Core::Impl::script_groups(int s) {
+    if (!dmodel.hot) return;
+    const int32_t* h = history_host + static_cast<size_t>(s) * opt.max_context;
+    const int end = slot[static_cast<size_t>(s)].pos + 1, n = std::min(end, kern::kDraftTextWindow);
+    const int on = kern::draft_text_groups(id_speaks.data(), h + end - n, n);
+    ctl->dgroups[s] = on;
+    PromptIds& p = prompt_ids[static_cast<size_t>(s)];
+    if (!dmodel.extra || p.listed == on) return;
+    int32_t* ids = extra_host + static_cast<size_t>(s) * kern::kDraftExtra;
+    int m = 0;
+    for (size_t i = 0; i < p.ids.size() && m < kern::kDraftExtra; ++i)
+        if (!(on >> id_group[static_cast<size_t>(p.ids[i])] & 1)) ids[m++] = p.ids[i];
+    extra_host[static_cast<size_t>(rings.count) * kern::kDraftExtra + s] = m;
+    p.listed = on;
 }
 
 // The control block of the job's next chunk (rows i .. i + c - 1 of its tokens at the slot's position, c <= cap).
@@ -5153,7 +5223,7 @@ Result<void> Core::Impl::do_reset(int s) {
     FP4_CUDA(cudaMemsetAsync(gdn_state + static_cast<size_t>(s) * 30 * gfl, 0, 30 * (gfl * 4),
                              stream.get()));
     if (drafter) FP4_CUDA(kern::draft_rings_clear(rings, s, stream.get()));
-    if (dmodel.extra) extra_host[static_cast<size_t>(rings.count) * kern::kDraftExtra + s] = 0;
+    if (dmodel.hot) prompt_ids[static_cast<size_t>(s)] = PromptIds{};
     return {};
 }
 
@@ -5749,9 +5819,13 @@ std::string Core::cache_fingerprint() const {
                                 m.prompt_r16 ? 1 : 0, m.hc2, m.gdnc ? 1 : 0, m.a16 ? 1 : 0, m.k4x2 ? 1 : 0, m.qfuse ? 1 : 0,
                                 m.opt.prompt_chunk, m.gdn16);
     s += m.w4 ? std::format("{} skip {}", m.w4_hash_got, m.w4_skip_list) : std::string("off");
+    if (m.k4x1) s += std::format("; k4x1 {:#x} two {}", m.k4x1, kK4x1TwoMin);   // only when on: stores written before the option stay valid
     s += std::format("; page {} k16 {}; snapshot {} tail {} ple {} dkv {} dtag {} ring {} gdn {} drafter {}", m.page_b,
                      m.host_k16 ? qsa::kK16Page : 0, m.snap_bytes, m.snap_off_tail, m.snap_off_ple, m.snap_off_dkv,
                      m.snap_off_dtag, m.ring_rows, m.gfl, m.drafter ? 1 : 0);
+    // The bytes of a row name the form (the first ones, never released, were "ngram5" and "ngram4"). Only with the option:
+    // files written without it stay valid.
+    if (m.opt.ngram_bits < 8) s += std::format("; ngram{}", ple::code_row_bytes(m.opt.ngram_bits));
     return s;
 }
 

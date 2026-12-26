@@ -287,7 +287,9 @@ function Get-PlanArguments($Settings, [string]$Models) {
         $a += ' --ngram-ssd'
         if ("$($Settings['ngramCacheMib'])".Trim() -ne '' -and [int]$Settings['ngramCacheMib'] -gt 0) { $a += ' --ngram-cache-mib ' + [int]$Settings['ngramCacheMib'] }
     }
+    if ("$($Settings['ngramBits'])".Trim() -ne '' -and [int]$Settings['ngramBits'] -gt 0) { $a += ' --ngram-bits ' + [int]$Settings['ngramBits'] }
     if ($Settings['gdn16'] -eq $true) { $a += ' --gdn16' } elseif ($Settings['gdn16'] -eq $false) { $a += ' --no-gdn16' }   # Ultra mode lever U10 (lossy)
+    if ($Settings['head3'] -eq $true) { $a += ' --head3' }   # the output head's screen in 3 bits: 80 MB less
     if ($Settings['ultra'] -eq $true) { $a += ' --ultra' }   # Ultra mode turns on the 16-bit GDN state: smaller slots and snapshots
     if ("$($Settings['snapshots'])".Trim() -ne '' -and [int]$Settings['snapshots'] -ge 0) { $a += ' --snapshots ' + [int]$Settings['snapshots'] }
     if ($Settings['images'] -eq $false) { $a += ' --no-vision' }
