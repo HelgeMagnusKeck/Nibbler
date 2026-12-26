@@ -3,6 +3,8 @@
 // family) and o_proj (prod again). One arithmetic for every path: a row's bits depend on its own inputs and position.
 #pragma once
 
+#include "src/gpu/chip.h"
+
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -269,7 +271,7 @@ inline constexpr int kPickWaveMin = 8192;
 // (the engine keeps the policy): n partitions per row for every launch that follows (prompt tiles too), 0 or 1 none; -1
 // the default policy again. NIBBLER_PICK_PARTS_MIN=<groups> (read once) instead of kPickPartsMin.
 void set_pick_parts(int parts);
-inline constexpr int kPickPartsCtas = 96;
+inline constexpr int kPickPartsCtas = 2 * gpu::kSMs;
 inline constexpr int kPickPartsMin = 65536;
 // The partitions the next launches take (the engine's start report): -1 the default policy, 0 off, n > 1 partitions
 // per row for every launch.

@@ -2,7 +2,8 @@
 // Placement rules, in order:
 //   model.visual.*, mtp.*                         skipped (design 16: no vision, no MTP)
 //   embed_tokens                                  mapped host (one row per token)
-//   ngram_embedding.shard_k                       mapped host, joined in numeric shard order (S05 4.6 T1)
+//   ngram_embedding.shard_k                       mapped host, joined in numeric shard order (S05 4.6 T1); with
+//                                                 LoadOptions::ngram_bits 5 or 4 converted row by row
 //   layers.L.mlp.experts.E.{gate,up,down}_proj.*  device: codes and scales in fragment order, scalars gathered
 //   drafter candidate_selector.*_codebook         mapped host
 //   everything else                               device, as stored, 256-byte aligned
@@ -13,6 +14,7 @@
 #include <format>
 
 #include "src/load/loader.h"
+#include "src/load/ngram_codes.h"
 
 namespace fp4::load {
 
@@ -135,6 +137,10 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
     p.embedding_region = add_region(p, tt + "embedding", tw, 0);
     p.ngram_region = add_region(p, tt + "n-gram table", tw, 0);
     p.regions[p.embedding_region].table = p.regions[p.ngram_region].table = true;
+    const bool coded = options.ngram_bits < 8 && !options.skip_ngram;
+    const uint64_t coded_row = ngram_code_row_bytes(options.ngram_bits);
+    p.ngram_bits = options.ngram_bits;
+    if (coded) p.ngram_values = add_region(p, "weights: n-gram code values", Where::device, (256ull << options.ngram_bits) * 2);
 
     // ---- main tensors
     std::vector<uint8_t> filled(static_cast<size_t>(L * E * 12), 0);
@@ -160,7 +166,12 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
             if (shard_bytes < 0) shard_bytes = static_cast<int64_t>(t.bytes);
             if (static_cast<int64_t>(t.bytes) != shard_bytes) return fail("n-gram shards differ in size ({})", n);
             // --ngram-ssd: the table stays in the files (src/engine/ngram_ssd.h reads its rows); nothing is placed
-            if (!options.skip_ngram) pl = {p.ngram_region, static_cast<uint64_t>(k) * t.bytes, tw, Layout::as_stored, 0};
+            if (coded) {
+                if (t.shape[1] != static_cast<int64_t>(kNgramRowBytes)) return fail("{} is {}, not rows of {}", n, t.shape_text(), kNgramRowBytes);
+                pl = {p.ngram_region, static_cast<uint64_t>(k) * t.bytes / kNgramRowBytes * coded_row, tw, Layout::ngram_codes, 0};
+            } else if (!options.skip_ngram) {
+                pl = {p.ngram_region, static_cast<uint64_t>(k) * t.bytes, tw, Layout::as_stored, 0};
+            }
             ++shards;
         } else if (parse_expert(n, layer, expert, proj, kind)) {
             if (layer < 0 || layer >= L || expert < 0 || expert >= E) return fail("expert tensor out of range: {}", n);
@@ -191,6 +202,7 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
     if (p.regions[p.embedding_region].bytes == 0) return fail("the checkpoint has no embed_tokens");
     if (shards != c.split_ngram_parts) return fail("{} n-gram shards found, config says {}", shards, c.split_ngram_parts);
     if (!options.skip_ngram) p.regions[p.ngram_region].bytes = static_cast<uint64_t>(shards) * static_cast<uint64_t>(shard_bytes);
+    if (coded) p.regions[p.ngram_region].bytes = p.regions[p.ngram_region].bytes / kNgramRowBytes * coded_row;
     for (size_t i = 0; i < filled.size(); ++i)
         if (!filled[i]) return fail("expert tensor missing: layer {} expert {} matrix {} kind {}", i / 12 / E, i / 12 % E, i / 4 % 3, i % 4);
 
@@ -235,7 +247,9 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
     if (with_drafter) collect(p.drafter, p.drafter_placed, nmain);
 
     // ---- read blocks and pieces. Needed tensors closer than 1 MiB are read in one span (skipping a gap costs a
-    // request; reading it costs little); spans are cut into aligned blocks.
+    // request; reading it costs little); spans are cut into aligned blocks. A row of a converted n-gram table is converted
+    // whole: where a block would end inside one, its pieces end before the row and the next block starts at that row's
+    // 4 KiB page (read twice).
     const uint64_t B = options.block_bytes;
     for (uint32_t f = 0; f < per_file.size(); ++f) {
         auto& items = per_file[f];
@@ -247,17 +261,22 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
             while (j < items.size() && items[j].offset <= end + (1u << 20)) end = std::max(end, items[j].offset + items[j].bytes), ++j;
             const uint64_t span_start = items[i].offset & ~4095ull, span_end = align_up(end, 4096);
             size_t k = i;   // first item that may overlap the current block
-            for (uint64_t off = span_start; off < span_end; off += B) {
+            uint64_t from = span_start;   // everything before it is in a piece
+            for (uint64_t off = span_start; off < span_end;) {
                 Chunk ch;
                 ch.file = f;
                 ch.offset = off;
                 ch.bytes = static_cast<uint32_t>(std::min(B, span_end - off));
                 ch.need = static_cast<uint32_t>(std::min(off + ch.bytes, end) - off);
+                uint64_t to = off + ch.bytes;
                 ch.first_piece = static_cast<uint32_t>(p.pieces.size());
-                while (k < j && items[k].offset + items[k].bytes <= off) ++k;
+                while (k < j && items[k].offset + items[k].bytes <= from) ++k;
                 for (size_t m = k; m < j && items[m].offset < off + ch.bytes; ++m) {
                     const Item& it = items[m];
-                    const uint64_t s = std::max(it.offset, off), e = std::min(it.offset + it.bytes, off + ch.bytes);
+                    const uint64_t s = std::max(it.offset, from);
+                    uint64_t e = std::min(it.offset + it.bytes, off + ch.bytes);
+                    if (it.placed->layout == Layout::ngram_codes && e < it.offset + it.bytes)   // whole rows (it is the last piece)
+                        to = e = it.offset + (e - it.offset) / kNgramRowBytes * kNgramRowBytes;
                     if (e <= s) continue;
                     p.pieces.push_back(Piece{it.placed->region, it.placed->offset, s - it.offset, static_cast<uint32_t>(s - off),
                                              static_cast<uint32_t>(e - s), it.placed->layout, it.placed->cols});
@@ -265,6 +284,7 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
                 ch.pieces = static_cast<uint32_t>(p.pieces.size()) - ch.first_piece;
                 p.max_pieces = std::max(p.max_pieces, ch.pieces);
                 p.chunks.push_back(ch);
+                off = to & ~4095ull, from = to;
             }
             i = j;
         }

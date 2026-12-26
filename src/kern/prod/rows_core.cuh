@@ -82,7 +82,10 @@ struct StoreY {
 // 0 < TC < C (partial(): 4 of 8 chains; lever 18b): a CTA takes TC consecutive chains of its 8 tiles as above (their
 // part of the tree in registers), P = C / TC CTAs per group write partial sums, and the last of them adds those in the
 // rest of the tree: the tree's lower levels in registers, TC times fewer partial sums than the one-chain form.
-template <int NT, int SS, int NS, int TC, class E>
+// BITS: the matrix's code width (ProdMatrix::code_bits; 4 = NVFP4 as stored), a unit's codes in BITS vectors.
+// An epilogue with `const int* late(int tile group) const` names tile groups that only some calls need: such a CTA
+// reads the int first and ends when it is 0, before it has loaded any weight (the drafter's script groups).
+template <int NT, int SS, int NS, int TC, int BITS, class E>
 __global__ void __launch_bounds__(kThreads) kernel(const Args a, const E epi) {
     extern __shared__ __align__(16) uint8_t sm[];
     __shared__ int last;
@@ -95,17 +98,25 @@ __global__ void __launch_bounds__(kThreads) kernel(const Args a, const E epi) {
     const int S = (a.K >> 6) / C, s0 = c * TN * S;   // steps of a chain; first step of this CTA's work
     const int W = TN * S;                            // steps this CTA runs
     const int U = W >> 2, stages = W / SS, UC = S >> 2;
-    const uint8_t* wc = a.w + static_cast<size_t>(has ? tile : 0) * (a.K >> 6) * 512 + static_cast<size_t>(lane) * 16;
-    const uint8_t* wsc = a.s + static_cast<size_t>(has ? tile : 0) * (a.K >> 8) * 256 + static_cast<size_t>(g * 2 + (t >> 1)) * 16;
+    const uint8_t* wc = a.w + static_cast<size_t>(has ? tile : 0) * (a.K >> 6) * (128 * BITS) + static_cast<size_t>(lane) * 16;
+    constexpr int SB = prodcore::nv_scale_bytes(BITS);
+    const uint8_t* wsc = a.s + static_cast<size_t>(has ? tile : 0) * (a.K >> 8) * SB +
+                         static_cast<size_t>(prodcore::nv_scale_slot(BITS, g, t)) * 16;
 
     ptx::pdl_trigger();
-    // A unit: the codes of 4 steps (one 16-byte word per lane and step) and their scale word (prod_core's Unit<.., 4>).
-    uint4 ua[5], ub[5];
-    auto load = [&](uint4 (&u)[5], int k) {
+    if constexpr (requires { epi.late(grp); }) {
+        if (const int* gate = epi.late(grp)) {
+            ptx::pdl_wait();
+            if (__ldcg(gate) <= 0) return;
+        }
+    }
+    // A unit: the codes of 4 steps (BITS 16-byte vectors per lane) and their scale word (prod_core's Unit<.., 4>).
+    uint4 ua[BITS + 1], ub[BITS + 1];
+    auto load = [&](uint4 (&u)[BITS + 1], int k) {
         const int s = s0 + 4 * k;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) u[j] = ptx::ldw(wc + static_cast<size_t>(s + j) * 512);
-        u[4] = ptx::ldw(wsc + static_cast<size_t>(s >> 2) * 256);
+        for (int j = 0; j < BITS; ++j) u[j] = ptx::ldw(wc + static_cast<size_t>(s) * (128 * BITS) + j * 512);
+        u[BITS] = ptx::ldw(wsc + static_cast<size_t>(s >> 2) * SB);
     };
     if (has) {   // static weights: the first two units before the wait
         load(ua, 0);
@@ -136,7 +147,7 @@ __global__ void __launch_bounds__(kThreads) kernel(const Args a, const E epi) {
 
     // The 4 steps of unit k: decode as prod_core (lane (g, t): rows g / g + 8, values 8t.. and 32 + 8t.. of the step,
     // scale word {g blk t/2, g blk 2+t/2, g+8 blk t/2, g+8 blk 2+t/2}), B words from the stage, the same 4 mma.
-    auto unit = [&](const uint4 (&u)[5], int k) {
+    auto unit = [&](const uint4 (&u)[BITS + 1], int k) {
         prodcore::sfor<4>([&](auto J) {
             constexpr int jj = decltype(J)::value;
             const int step = 4 * k + jj;
@@ -147,11 +158,12 @@ __global__ void __launch_bounds__(kThreads) kernel(const Args a, const E epi) {
             }
             if (!has) return;
             const uint8_t* xs = sm + ((step / SS) % NS) * STAGE + (jj % SS) * 128 + 16 * t;
-            const uint32_t s4 = prodcore::comp<jj>(u[4]);
+            const uint32_t s4 = prodcore::comp<jj>(u[BITS]);
             const uint32_t c01 = ptx::e4m3x2_to_f16x2(s4), c23 = ptx::e4m3x2_to_f16x2(s4 >> 16);
             const uint32_t sc[4] = {__byte_perm(c01, 0, 0x1010), __byte_perm(c23, 0, 0x1010), __byte_perm(c01, 0, 0x3232),
                                     __byte_perm(c23, 0, 0x3232)};
-            const uint32_t wv[4] = {u[jj].x, u[jj].y, u[jj].z, u[jj].w};
+            const uint4 q = prodcore::code_words<BITS, jj>(u);
+            const uint32_t wv[4] = {q.x, q.y, q.z, q.w};
             uint32_t h[4][4];
 #pragma unroll
             for (int r = 0; r < 4; ++r)
@@ -253,17 +265,17 @@ __global__ void __launch_bounds__(kThreads) kernel(const Args a, const E epi) {
     if (tid == 0) a.ctr[grp] = 0;
 }
 
-template <int NT, int SS, int NS, int TC, class E>
+template <int NT, int SS, int NS, int TC, int BITS = 4, class E>
 cudaError_t go(const Args& a, const E& epi, cudaStream_t st, bool pdl) {
     static bool attr = false;
     if (!attr) {
-        const cudaError_t e = cudaFuncSetAttribute(kernel<NT, SS, NS, TC, E>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        const cudaError_t e = cudaFuncSetAttribute(kernel<NT, SS, NS, TC, BITS, E>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                    smem_bytes<NT, SS, NS>());
         if (e != cudaSuccess) return e;
         attr = true;
     }
     const int groups = ((a.M >> 4) + kWarps - 1) / kWarps;
-    return prodcore::launch(kernel<NT, SS, NS, TC, E>, groups * (a.C / (TC > 0 ? TC : 1)), kThreads, smem_bytes<NT, SS, NS>(),
+    return prodcore::launch(kernel<NT, SS, NS, TC, BITS, E>, groups * (a.C / (TC > 0 ? TC : 1)), kThreads, smem_bytes<NT, SS, NS>(),
                             st, pdl, a, epi);
 }
 
@@ -272,28 +284,28 @@ cudaError_t go(const Args& a, const E& epi, cudaStream_t st, bool pdl) {
 // Tried at 16..64 rows: 2 stages of 4 steps, 4 of 1, 3 of 1 and 3 of 4 - none faster.
 // The all-chains form holds 164-215 registers per thread (1 CTA per SM, no second CTA to run while one waits for its
 // rows): 4 stages of 2 steps, two in flight while the third is multiplied.
-template <int NT, int TC, class E>
+template <int NT, int TC, int BITS = 4, class E>
 cudaError_t go_nt(const Args& a, const E& epi, cudaStream_t st, bool pdl) {
-    if constexpr (TC > 0) return go<NT, 2, 4, TC>(a, epi, st, pdl);
-    else if constexpr (NT <= 7) return go<NT, 2, 3, TC>(a, epi, st, pdl);
-    else if constexpr (NT == 8) return go<NT, 2, 2, TC>(a, epi, st, pdl);
-    else return go<NT, 1, 3, TC>(a, epi, st, pdl);
+    if constexpr (TC > 0) return go<NT, 2, 4, TC, BITS>(a, epi, st, pdl);
+    else if constexpr (NT <= 7) return go<NT, 2, 3, TC, BITS>(a, epi, st, pdl);
+    else if constexpr (NT == 8) return go<NT, 2, 2, TC, BITS>(a, epi, st, pdl);
+    else return go<NT, 1, 3, TC, BITS>(a, epi, st, pdl);
 }
 
 // The one-chain form of the product for any NT (16 slots of the drafter: up to 128 rows).
-template <class E>
+template <int BITS = 4, class E>
 cudaError_t chains(const Args& a, const E& epi, cudaStream_t st, bool pdl) {
     switch ((a.ncap + 7) / 8) {
-    case 1: return go_nt<1, 0>(a, epi, st, pdl);
-    case 2: return go_nt<2, 0>(a, epi, st, pdl);
-    case 3: return go_nt<3, 0>(a, epi, st, pdl);
-    case 4: return go_nt<4, 0>(a, epi, st, pdl);
-    case 5: return go_nt<5, 0>(a, epi, st, pdl);
-    case 6: return go_nt<6, 0>(a, epi, st, pdl);
-    case 7: return go_nt<7, 0>(a, epi, st, pdl);
-    case 8: return go_nt<8, 0>(a, epi, st, pdl);
-    case 9: case 10: case 11: case 12: return go_nt<12, 0>(a, epi, st, pdl);
-    default: return go_nt<16, 0>(a, epi, st, pdl);
+    case 1: return go_nt<1, 0, BITS>(a, epi, st, pdl);
+    case 2: return go_nt<2, 0, BITS>(a, epi, st, pdl);
+    case 3: return go_nt<3, 0, BITS>(a, epi, st, pdl);
+    case 4: return go_nt<4, 0, BITS>(a, epi, st, pdl);
+    case 5: return go_nt<5, 0, BITS>(a, epi, st, pdl);
+    case 6: return go_nt<6, 0, BITS>(a, epi, st, pdl);
+    case 7: return go_nt<7, 0, BITS>(a, epi, st, pdl);
+    case 8: return go_nt<8, 0, BITS>(a, epi, st, pdl);
+    case 9: case 10: case 11: case 12: return go_nt<12, 0, BITS>(a, epi, st, pdl);
+    default: return go_nt<16, 0, BITS>(a, epi, st, pdl);
     }
 }
 

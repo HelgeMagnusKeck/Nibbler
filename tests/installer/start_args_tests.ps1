@@ -109,9 +109,9 @@ try {
  "promptHc2": true, "promptGdnc": true, "promptK4x2": true, "promptA16": true, "promptK8Min": 0, "copyWide": 128,
  "snapStride": 8192, "promptSliceMs": 600, "agentSliceMs": 900, "hostCacheGib": 8, "qsaKey16": true, "tablesGpu": true,
  "snapshots": 8, "w4File": "/nowhere/dense.safetensors", "w4": true, "k8Tma": true, "qfuse": true, "hc2Level": 3, "sel8": "v3",
- "pickParts": true, "ultra": true, "ngramSsd": true, "ngramCacheMib": 512, "gdn16": true, "blockVerify": true,
- "copyCorpusMib": 64, "sc5": true, "ultraAccept": "4,0.2", "ultraAcceptSampled": "0", "kvOnDemand": true}
-'@ @('--ultra --ultra-accept 4,0.2 --ultra-accept-sampled 0', '--copy-corpus 64', '--gdn16', '--kv-on-demand', '--kv8', '--qsa-key16', '--image-fetch-private', '--unknown-calls-as-text', '--agent-slice-ms 900') @('--w4-file')
+ "pickParts": true, "ultra": true, "ngramSsd": true, "ngramCacheMib": 512, "ngramBits": 5, "gdn16": true, "promptK4x1": true, "blockVerify": true,
+ "copyCorpusMib": 64, "sc5": true, "ultraAccept": "4,0.2", "ultraAcceptSampled": "0", "kvOnDemand": true, "head3": true}
+'@ @('--head3', '--ultra --ultra-accept 4,0.2 --ultra-accept-sampled 0', '--copy-corpus 64', '--ngram-bits 5', '--gdn16', '--prompt-k4x1', '--kv-on-demand', '--kv8', '--qsa-key16', '--image-fetch-private', '--unknown-calls-as-text', '--agent-slice-ms 900') @('--w4-file')
     # Every key, set to off (0, false, empty), with the keys of removed options
     Test-Same 'all off' @'
 {"port": 8123, "ctx": 196608, "slots": 8, "listen": "127.0.0.1", "apiKey": "", "kvGib": 0, "alias": "",
@@ -120,9 +120,9 @@ try {
  "promptHc2": false, "promptGdnc": false, "promptK4x2": false, "promptA16": false, "copyWide": 0, "snapStride": 0,
  "promptSliceMs": 0, "agentSliceMs": 0, "hostCacheGib": 0, "qsaKey16": false, "tablesGpu": false, "snapshots": 0, "w4": false,
  "k8Tma": false, "qfuse": false, "hc2Level": 2, "sel8": "v1", "pickParts": false, "ultra": false, "ngramSsd": false,
- "ngramCacheMib": 512, "gdn16": false, "blockVerify": false, "copyCorpusMib": 0, "sc5": false, "ultraAccept": "4,0.2",
- "ultraAcceptSampled": "", "kvOnDemand": false}
-'@ @('--no-gdn16', '--no-w4', '--no-kv8', '--no-qsa-key16', '--agent-slice-ms 0') @('--copy-corpus', '--ultra', '--ngram-cache-mib', '--kv-on-demand', '--image-fetch-private', '--unknown-calls-as-text')
+ "ngramCacheMib": 512, "ngramBits": 0, "gdn16": false, "promptK4x1": false, "blockVerify": false, "copyCorpusMib": 0, "sc5": false, "ultraAccept": "4,0.2",
+ "ultraAcceptSampled": "", "kvOnDemand": false, "head3": false}
+'@ @('--no-gdn16', '--no-prompt-k4x1', '--no-w4', '--no-kv8', '--no-qsa-key16', '--agent-slice-ms 0') @('--copy-corpus', '--ultra', '--ngram-cache-mib', '--ngram-bits', '--kv-on-demand', '--head3', '--image-fetch-private', '--unknown-calls-as-text')
     # Only the keys of removed options: the defaults' command line, as with no keys
     Test-Same 'removed keys only' @'
 {"lateSystemAsUser": true, "buildInfo": "x y", "promptR16": false, "promptHc2": false, "promptGdnc": false,

@@ -11,6 +11,8 @@
 //   kern_prod_tests occ [N,..] [rounds] [tags]   1..32 rows: launch shapes and CTAs per SM against one CTA per SM
 //   kern_prod_tests mid [N,..] [rounds] [shape]   33..64 rows (prod_rows_mid): every form equal to prod() per 32-row
 //                                                 slice, then us per call of each form; midspeed: the times only
+//   kern_prod_tests packed [N,..] [rounds]   2-bit codes (ProdMatrix::code_bits): prod() at 1..32 rows equal to the same
+//                                        values in NVFP4 codes, bit for bit, then us per call of both; packedcheck: no times
 #include "src/kern/prod/prod.h"
 #include "tests/kern/prod/kt.h"
 
@@ -902,8 +904,131 @@ void mid(const std::vector<int>& Ns, int rounds, const char* only, bool check) {
     CK(cudaFree(sn));
 }
 
+// 2-bit codes (prod.h ProdMatrix::code_bits): values of +-2 and +-6 times the scale, once in NVFP4 codes and once packed.
+void packed_mode(const std::vector<int>& ns, int rounds, bool check, bool speed) {
+    struct Sh {
+        int M, K;
+        const char* what;
+    };
+    const Sh shapes[] = {{131072, 2048, "hot screen"}, {2048, 4096, "o_proj"}};   // one chain and four
+    constexpr int kMany = 32;
+    cudaStream_t st;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    for (const Sh& sh : shapes) {
+        const int M = sh.M, K = sh.K, kCopies = M > 100000 ? 2 : 8;
+        const size_t cb = static_cast<size_t>(M) * K / 2, sb = static_cast<size_t>(M) * K / 16, eb = cb / 2;
+        kt::Rng r{static_cast<uint64_t>(M) * 31 + K};
+        std::vector<uint8_t> codes(cb), scales(sb), cf(cb), sf(sb), pk(eb);
+        for (auto& s : scales) s = static_cast<uint8_t>(1 + (r.next() >> 33) % 126);
+        for (size_t b = 0; b < sb; ++b) {
+            const uint64_t v = r.next() >> 20;
+            auto code = [&](int j) { return (v >> (2 * j) & 1 ? 7u : 4u) | static_cast<uint32_t>(v >> (2 * j + 1) & 1) << 3; };
+            for (int i = 0; i < 8; ++i) codes[b * 8 + i] = static_cast<uint8_t>(code(2 * i) | code(2 * i + 1) << 4);
+        }
+        prod_nvfp4_layout(codes.data(), scales.data(), M, K, cf.data(), sf.data());
+        if (!prod_pack2(cf.data(), M, K, pk.data())) {
+            std::printf("FAIL %s: does not pack\n", sh.what);
+            g_fail = 1;
+            continue;
+        }
+        uint8_t* dn;
+        uint8_t* de;
+        CK(cudaMalloc(&dn, (cb + sb) * kCopies));
+        CK(cudaMalloc(&de, (eb + sb) * kCopies));
+        for (int c = 0; c < kCopies; ++c) {
+            CK(cudaMemcpy(dn + (cb + sb) * c, cf.data(), cb, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dn + (cb + sb) * c + cb, sf.data(), sb, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(de + (eb + sb) * c, pk.data(), eb, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(de + (eb + sb) * c + eb, sf.data(), sb, cudaMemcpyHostToDevice));
+        }
+        auto mat = [&](int c, bool e, int chains) {
+            ProdMatrix m{WFmt::nvfp4, M, K, chains, e ? de + (eb + sb) * c : dn + (cb + sb) * c, nullptr, 1.7e-3f};
+            m.s = static_cast<const uint8_t*>(m.w) + (e ? eb : cb), m.code_bits = e ? 2 : 4;
+            return m;
+        };
+        std::vector<float> hx(static_cast<size_t>(kMany) * K);
+        std::vector<uint16_t> hh(hx.size());
+        for (size_t i = 0; i < hx.size(); ++i) hx[i] = static_cast<float>(r.gauss()), hh[i] = kt::f_to_f16(hx[i]);
+        void* x = kt::dev_upload(hx);
+        void* xh = kt::dev_upload(hh);
+        float *y0, *y1;
+        const size_t ysz = static_cast<size_t>(kMany) * M;
+        CK(cudaMalloc(&y0, ysz * 4));
+        CK(cudaMalloc(&y1, ysz * 4));
+        const int C0 = prod_chains(WFmt::nvfp4, M, K);
+        if (check) {
+            int bad = 0, runs = 0;
+            auto same = [&](const char* what, int n, int C) {
+                CK(cudaStreamSynchronize(st));
+                const std::vector<float> a = kt::dev_download(y0, static_cast<size_t>(n) * M), b = kt::dev_download(y1, static_cast<size_t>(n) * M);
+                ++runs;
+                if (!same_bits(a.data(), b.data(), a.size())) std::printf("FAIL %s %s n=%d C=%d differs\n", sh.what, what, n, C), ++bad;
+            };
+            for (int C : {C0, 8}) {
+                for (int n : {1, 2, 5, 7, 8, 11, 14, 16, 21, 32}) {
+                    CK(prod(mat(0, false, C), XFmt::f32, x, K, y0, M, n, nullptr, st));
+                    CK(prod(mat(0, true, C), XFmt::f32, x, K, y1, M, n, nullptr, st));
+                    same("prod f32", n, C);
+                    CK(cudaMemsetAsync(y1, 0, static_cast<size_t>(n) * M * 4, st));
+                    CK(prod(mat(1, true, C), XFmt::x16, xh, K, y1, M, n, nullptr, st));
+                    same("prod x16", n, C);
+                }
+                if (C == C0 && C == 8) break;
+            }
+            std::printf("%s %dx%d: %d runs of the 2-bit codes equal to NVFP4: %s\n", sh.what, M, K, runs, bad ? "NO" : "yes");
+            g_fail |= bad != 0;
+        }
+        if (speed) {   // us per call in a PDL chain of kCopies calls with distinct weights, rounds interleaved
+            for (int n : ns) {
+                struct F {
+                    bool e;
+                    int C, G;
+                    std::vector<double> t;
+                };
+                std::vector<F> fs;
+                for (int C : {C0, 8})
+                    if (C == C0 ? fs.empty() : M < 100000) {
+                        fs.push_back({false, C, 0, {}});
+                        for (int G : {4, 8})
+                            if (K / 64 / C % G == 0) fs.push_back({true, C, G, {}});
+                    }
+                cudaEvent_t e0, e1;
+                CK(cudaEventCreate(&e0));
+                CK(cudaEventCreate(&e1));
+                for (int r2 = 0; r2 < rounds; ++r2)
+                    for (F& f : fs) {
+                        CK(cudaEventRecord(e0, st));
+                        for (int i = 0; i < 3 * kCopies; ++i)
+                            CK(prod(mat(i % kCopies, f.e, f.C), n >= 16 ? XFmt::x16 : XFmt::f32, n >= 16 ? xh : x, K, y0, M, n, nullptr, st, true, f.e ? ProdLaunch{.G = f.G} : ProdLaunch{}));
+                        CK(cudaEventRecord(e1, st));
+                        CK(cudaEventSynchronize(e1));
+                        float ms;
+                        CK(cudaEventElapsedTime(&ms, e0, e1));
+                        f.t.push_back(ms * 1000.0 / (3 * kCopies));
+                    }
+                std::printf("  %-12s n=%2d:", sh.what, n);
+                for (F& f : fs) {
+                    std::sort(f.t.begin(), f.t.end());
+                    const double us = f.t[f.t.size() / 2];
+                    std::printf("  %s C%d G%d %6.1f us (%3.0f GB/s)", f.e ? "2-bit" : "NVFP4", f.C, f.G, us, static_cast<double>(M) * K * ((f.e ? 2 : 4) * 2 + 1) / 16 / us / 1e3);
+                }
+                std::printf("\n");
+                CK(cudaEventDestroy(e0));
+                CK(cudaEventDestroy(e1));
+            }
+        }
+        for (void* p : {static_cast<void*>(dn), static_cast<void*>(de), x, xh, static_cast<void*>(y0), static_cast<void*>(y1)}) CK(cudaFree(p));
+    }
+    CK(cudaStreamDestroy(st));
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "all";
+    if (mode == "packed" || mode == "packedcheck") {
+        packed_mode(argc > 2 ? parse_list(argv[2]) : std::vector<int>{1, 4, 8, 16, 32}, argc > 3 ? std::atoi(argv[3]) : 9, true, mode == "packed");
+        std::printf("%s\n", g_fail ? "FAILED" : "all checks ok");
+        return g_fail;
+    }
     if (mode == "mid" || mode == "midspeed") {   // mid|midspeed [N,N,..] [rounds] [shape name part]
         mid(argc > 2 ? parse_list(argv[2]) : std::vector<int>{40, 48, 56, 64}, argc > 3 ? std::atoi(argv[3]) : 3,
             argc > 4 ? argv[4] : nullptr, mode == "mid");

@@ -80,10 +80,12 @@ snapshot stride on by default, **34.53 GiB in the share** (the KV pool 8.00 of i
 | `--host-cache-gib G` (`hostCacheGib`; Keep evicted conversations in RAM) | conversations the GPU pool evicts kept in RAM | 0 | exactly G (8: +8.00) |
 | `--tables-gpu` (`tablesGpu`), **experimental** | the gather tables in the GPU share instead of pinned RAM | +20.26 GiB | -20.26 GiB |
 | `--ngram-ssd` (`ngramSsd`; `--ngram-cache-mib N`, `ngramCacheMib`) | the 19.07 GiB n-gram table stays in the checkpoint files, read through a page cache; writing about 9 %, long reads about 15 % slower | -19.07 GiB with `--tables-gpu`, else 0 | -19.07 GiB pinned without `--tables-gpu`; +N MiB of plain RAM (1,024 by default) |
+| `--ngram-bits 5` or `4` (`ngramBits`); 8 by default, since fewer bits change the text a little | the n-gram table in 5 or 4 bits, 12.52 or 10.73 instead of 19.07 GiB; the same speed; not with `--ngram-ssd` | -6.56 / -8.34 GiB with `--tables-gpu`, else 0 | -6.56 / -8.34 GiB pinned without `--tables-gpu` |
 | `--snap-stride N` (`snapStride`; Fast follow-up questions on long documents); 8192 by default since 2026-12-20, 0 off | more snapshots along long reads | 0 | 0 with a set `--snapshots`; the auto pool takes half as many entries again, 96 instead of 64, when the room allows: +2.4 GiB |
 | `--prompt-slice-ms N` (`promptSliceMs`) | how long a prompt read goes on between two rounds of the writers | 0 | 0 |
 | `--agent-slice-ms N` (`agentSliceMs`); off by default, 600 recommended for coding agents | the same while no writer is watched (agents, answers sent whole) | 0 | 0 |
 | `--prompt-k8-min N`, `NIBBLER_PROMPT_K8` (the 8-bit prompt path's gated forms are always on) | how prompts are read | 0 | 0 |
+| `--head3` (`head3`); off by default | the output head's first pass over all tokens in 3 bits instead of 4 (src/engine/README "3-bit head screen") | -0.07 GiB (206.6 instead of 286.1 MB) | 0 |
 | `--no-w4` (`w4: false`; the setup's dense W4 side file switch, `install.ps1 -NoW4`) | dense_w4 off: the side file is not read, the dense matrices stay K8 / BF16 (slower writing) | -0.5 MiB (a row buffer); `deviceGraphs` -0.07 GiB (fewer chunk graphs; 192K, 8 slots: 0.27 instead of 0.34 GiB); the weights the same (the K8 copy lives inside the BF16 tensors either way) | 0 |
 
 The environment variables with an option of the same meaning cost what the option costs: `NIBBLER_SNAPSHOTS`
@@ -118,7 +120,7 @@ what each setting costs:
 | Field | What | Changed by |
 | --- | --- | --- |
 | `device` | all of it in the GPU share: the block and the vision tower | everything below |
-| `deviceWeights` | the weights in the block (with `deviceTables`) | `--tables-gpu` (+20.26 GiB) |
+| `deviceWeights` | the weights in the block (with `deviceTables`) | `--tables-gpu` (+20.26 GiB; +13.70 / +11.91 with `--ngram-bits 5` / `4`) |
 | `deviceTables` | of `deviceWeights`: the gather tables (0 unless `--tables-gpu`) | `--tables-gpu` |
 | `deviceEngine` | the block less the weights: the `engine*` fields + 16 MiB | the options below |
 | `engineRows` | row buffers and scratch of the decode rounds | `--copy-wide` |
@@ -130,7 +132,7 @@ what each setting costs:
 | `engineOther` | the rest (0 today) | - |
 | `deviceVision` | the vision tower and its picture cache | `--no-vision`, `--image-max-pixels`, `--image-cache-mib` |
 | `pinned` | all pinned memory | everything below |
-| `pinnedTables` | the gather tables (0 with `--tables-gpu`) | `--tables-gpu` |
+| `pinnedTables` | the gather tables (0 with `--tables-gpu`) | `--tables-gpu`, `--ngram-bits` |
 | `pinnedSnapshots` | the snapshot pool | `--snapshots`, the auto rule, `--copy-wide` (entry size) |
 | `pinnedHostTier` | the host tier | `--host-cache-gib` |
 | `pinnedBuffers` | read ring, token history, small buffers | `--ctx` x `--slots` |
@@ -320,6 +322,20 @@ nothing spilled), read a 143,079-token prompt at 3,388 tok/s and wrote 201.3 tok
 laptop, writing about 13 % and reads 34-48 % slower than with the table in memory (2026-12-20, the older defaults);
 with the defaults of 2026-12-20, writing about 9 % and a 97K-token read about 15 % slower (2026-12-21, two runs each).
 settings.json: `"ngramSsd": true`, the page cache `"ngramCacheMib"` (MiB, default 1024).
+
+**With the n-gram table in 5 or 4 bits** (`--ngram-bits`, 8 by default, 2026-12-26; src/engine/README "N-gram table
+in 5 or 4 bits": the text changes a little, the speed does not). Computed with `--plan`, not started on a 64 GB machine
+or with a simulated share:
+
+- *A 48 GB share with `--tables-gpu`*: the 81,920-token start above takes 40.0 (5 bits) or 38.2 GiB (4) of the share,
+  tower, graphs and headroom included, instead of 46.6; or a longer context: `--ctx 393216 --kv-gib 4.3 --snapshots 32`
+  43.4 or 41.6 GiB.
+- *A 32 GB share, the tables pinned* (the same start without `--tables-gpu`): 26.8 GiB of the share, and 12.7 GiB pinned
+  with 4 bits, where such a machine lets the GPU map 15.4 (14.5 with 5 bits, close; 21.0 with the table as shipped).
+  Windows keeps about 16 GB more RAM than with a 48 GB share. `--ctx 262144 --kv-gib 3 --snapshots 16`: 28.9 GiB of the
+  share, 13.3 pinned with 4 bits.
+
+settings.json: `"ngramBits": 4`.
 
 What one gives up against a 128 GB machine: 80K (or 128K) tokens of context instead of 512K, one request at a time
 instead of 8, a small picture cache or none, a conversation cache of 92K (138K) tokens and 8 resume points instead of

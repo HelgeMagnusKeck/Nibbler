@@ -390,10 +390,15 @@ struct Settings {
                                     // default (a program that fills the GPU later can leave the pool short)
     bool ngram_ssd = false;         // the PLE n-gram table stays on the SSD (engine::CoreOptions::ngram_ssd)
     int32_t ngram_cache_mib = 1024; // its page cache
+    int32_t ngram_bits = 0;         // the PLE n-gram table in 5 or 4 bits (engine::CoreOptions::ngram_bits, docs/LEVERS.md
+                                    // 49): 6.6 / 8.3 GiB less, lossy, not with ngram_ssd; 8 as stored; 0: NIBBLER_NGRAM_BITS, else 8
     int32_t gdn16 = -1;             // 16-bit GDN state (engine::CoreOptions::gdn16; Ultra mode, lossy): 1 bf16, 2 f16,
                                     // 0 off, -1: NIBBLER_GDN16, else off
+    int32_t prompt_k4x1 = -1;       // long reads' experts with one-term activations (engine::CoreOptions::prompt_k4x1;
+                                    // Ultra mode, lossy): 1 on, 0 off, -1: NIBBLER_PROMPT_K4X1, else off
+    bool head3 = false;             // the output head's screen in 3 bits (engine::CoreOptions::head3); off by default
     // Ultra mode (src/engine/README.md "Ultra mode", docs/LEVERS.md U1, U10): lossy speed levers behind one master
-    // switch, off by default (it also turns on gdn16 above). The tuning below acts only with ultra on (-1: Ultra's defaults, 0: that lever off).
+    // switch, off by default (it also turns on gdn16 and prompt_k4x1 above). The tuning below acts only with ultra on (-1: Ultra's defaults, 0: that lever off).
     bool ultra = false;             // --ultra / settings.json "ultra"
     int32_t ultra_accept_k = -1;    // lossy acceptance (CoreOptions::ultra_accept_k): top k, default 3
     double ultra_accept_alpha = -1; // ... and the probability ratio to the best, default 0.1

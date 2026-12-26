@@ -86,16 +86,19 @@ Settings
   ("on"/"off"), alias, thinkingLoop, answerRoom, allowedHosts and trustedOrigins (lists),
   snapshots (resume points of the conversation cache, 74.4 MiB each; absent: automatic), ngramSsd (true: the 19 GB n-gram
   table stays on the SSD behind a page cache of ngramCacheMib MiB, default 1024; writing about 9 % and long reads about
-  15 % slower); the comment at the top of start-nibbler.sh lists all of them. They apply at the next start.
+  15 % slower), ngramBits (5 or 4: that table in 5 or 4 bits, 7 or 8 GB less memory at full speed,
+  the text changes a little; not with ngramSsd); the comment at the top of start-nibbler.sh lists all of them. They apply at the next start.
   Off by default: "ultra": true (Ultra mode: faster writing, the text changes a little; it also keeps the linear
-  attention state in 16 bits, "gdn16", which "gdn16": false turns off; "ultraAccept" and "ultraAcceptSampled",
+  attention state in 16 bits, "gdn16", which "gdn16": false turns off, and
+  reads long prompts faster and more coarsely, "promptK4x1", which "promptK4x1": false turns off; "ultraAccept" and "ultraAcceptSampled",
   "K,A" or "0" for off, set its acceptance for greedy and sampled requests, the server's 3,0.1 if absent) and "copyCorpusMib": 64 (MiB of RAM, at most 4096, that keep
   earlier requests' text as drafts for later ones: a retried request or a file written again comes faster, the
   same tokens; a request's speed then shows whether another user's text was alike, so leave it off on a server
   that others use), "kvDiskDir": a folder (keeps the cached conversations across a restart, at most "kvDiskGib"
-  GiB, default 8; it stores what users wrote, so use a folder in your own home: it is made with mode 0700) and
+  GiB, default 8; it stores what users wrote, so use a folder in your own home: it is made with mode 0700),
   "kvOnDemand": true (the conversation cache takes GPU memory as conversations need it, 16 GiB less at the start
-  with the automatic cache). Keys of options the server no longer has (lateSystemAsUser, buildInfo, promptR16, promptHc2,
+  with the automatic cache) and "head3": true (the output head's first pass in 3 bits: new text about
+  1 % faster, 80 MB less GPU memory; in rare cases it could change a word). Keys of options the server no longer has (lateSystemAsUser, buildInfo, promptR16, promptHc2,
   promptGdnc, promptK4x2, promptA16, hc2Level, sel8, blockVerify, k8Tma, qfuse, pickParts, sc5) are ignored.
   docs/linux.md on the GitHub page
   above says more.

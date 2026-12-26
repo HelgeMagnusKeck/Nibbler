@@ -236,6 +236,9 @@ struct CoreOptions {
                                     // instead of moe_a8's W4A8 H4. 1 on, 0 off, -1: off with NIBBLER_PROMPT_K4X2=0, else
                                     // on (the default since 2026-12-17). Decode, windows and the NVFP4 chunks unchanged; score mode follows it only
                                     // with NIBBLER_SCORE_FORM=prompt (gate)
+    int prompt_k4x1 = -1;           // with prompt_k4x2 (lossy, Ultra mode): those experts on ONE NVFP4 term instead of two, but
+                                    // for a token's weightiest ones (MoeLayer::a4 = 2, src/kern/moe README "k4x1"). 1 on, 0 off, -1:
+                                    // NIBBLER_PROMPT_K4X1 (0, 1 or a mask of layers, 0x...), else off
     // Always on since 2026-12-23 (their switches are gone; the same bits as the forms before them): the K8 prompt tiles
     // on TMA (docs/LEVERS.md 23), the GDN scan and the attention writing out_proj's / o_proj's int8 rows in dense_a8
     // prompt chunks (prompt_qfuse, 26; NIBBLER_QFUSE=0 / gdn / attn only for forward_tests prompt qfuse), pick's
@@ -277,11 +280,20 @@ struct CoreOptions {
     // gather. The same bytes reach the GPU, so the results are bit-identical. Off: the table is pinned as before.
     bool ngram_ssd = false;
     int ngram_cache_mib = 1024;     // the page cache, 64..65536 MiB (plain host memory, not pinned)
+    // The PLE n-gram table in 5 or 4 bits (src/engine/README "N-gram table in 5 or 4 bits", docs/LEVERS.md 49): converted
+    // while it is read, 84 or 72 instead of 128 bytes per row (12.52 or 10.73 instead of 19.07 GiB), where the tables are
+    // (pinned RAM, or the block with tables_gpu). Lossy, an option of its own (off by default). Not with ngram_ssd.
+    // 8: as stored; 0: NIBBLER_NGRAM_BITS, else 8.
+    int ngram_bits = 0;
     // 16-bit GDN state (Ultra mode, docs/LEVERS.md U10; src/engine/README "16-bit GDN state"): S of the 30 linear
     // attention layers kept in 16 bits in the slots, the snapshots and the staging (the step still runs in f32):
     // -31.5 MB per slot and per snapshot. Lossy (S is rounded once per store). 1 bf16, 2 f16, 0 off, -1:
     // NIBBLER_GDN16 (1 / b bf16, h f16), else off
     int gdn16 = -1;
+    // The output head's screen in 3 bits instead of 4 (src/engine/README "3-bit head screen", docs/LEVERS.md 74): 79.5 MB
+    // fewer bytes per round and in memory, 256 ids per row rescored exactly instead of 128. Off by default;
+    // NIBBLER_HEAD3=1 turns it on too (the tests)
+    bool head3 = false;
 };
 
 // A conversation's non-positional state saved from a slot (design A17): GDN states + conv history, QSA TAIL, the

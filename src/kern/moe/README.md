@@ -831,6 +831,133 @@ Gate (`NIBBLER_SCORE_FORM=prompt`, serving set without kv8, against F, cumulativ
 
 k4x2 moves the K8 prompt form towards F (KLD -38 %, dNLL nearer 0), as the M-A measurement predicted.
 
+## k4x1: one NVFP4 term in long reads (`MoeLayer::a4 = 2`, engine `prompt_k4x1`, docs/LEVERS.md U27 and U29, 2026-12-26; lossy, Ultra mode, off by default)
+
+k4x2 above with one term for x and h instead of two: half the products, the form most engines run NVFP4 in. The
+(row, expert) pairs with a routing weight of 0.17 or more keep their two terms (`MoeLayer::two_min`, engine
+`kK4x1TwoMin`; 12.6 % of the pairs of real text): that halves the loss for about a quarter of the gain. It still fails
+the quality gate (below), so it is an Ultra mode lever: `--ultra` turns it on, `--prompt-k4x1` alone too.
+
+- **Kernel** (`expert_kernel` form `kK1`). A column's K step is 32 code bytes, 4 scale bytes and one mma instead of 64,
+  8 and two, so a tile holds 128 columns in the stages, copies and products of k4x2's 64: half the tiles, half the
+  weight copies per column. Still 4 warps x 32 rows and two CTAs per SM (the 128-column form of k4x2, lever 25, had
+  to give up the second CTA). 252 registers, no stack; with the pair indices read before the K loop, as k4x2 does, it
+  spilled 72 bytes and was no faster, so k4x1 reads them in the epilogue.
+- **Rows.** Term 0's halves of the k4x2 row (`moe_a4_row_bytes(K, 1)`: x 1,152 B, h 288 B), in the same buffers.
+- **x's block scale** is searched: of the block's largest magnitude times 1, 15/16, 17/16 and 23/16, the one with the
+  least squared error (`k1_try`). E2M1's steps are coarse, so the grid that fits the largest value is rarely the best
+  for the other 15. Error energy of x -20 % against the largest value alone (numpy, captured x of layers 14 and 33),
+  block output against A16 0.140 -> 0.129 (layer 0) and 0.131 -> 0.120 (layer 20). h keeps the largest value: with
+  a search there too the KLD did not fall (0.0849 against 0.0807).
+- **Two terms for the weightiest pairs (U29).** Such a pair takes two neighbouring columns of a one-term tile, 2 i and
+  2 i + 1: term 0's row and the row of term 1 (the same quantiser on term 0's error; x's term 0 is the searched one).
+  The mma gives both columns to the same lane, so the epilogue adds the two sums without a shuffle; gate+up then
+  writes h's term 0 to the first column's slot and h's error to the second's, down stores y once. So there is one kind
+  of tile, no second kernel and no half-empty tiles of a second kind. The route kernel counts pairs and two-term pairs
+  of an expert in one word, the plan kernel lays out a slot per column (two-term pairs first), the scatter kernel
+  fills a column list (`k1_columns`: behind h's rows in the same buffer, no more memory). 252 registers, no stack.
+  With `two_min` > 1 the bits are those of the plain one-term form.
+- A pair's form depends on its own weight and each row's codes on that row alone, so reads do not depend on where
+  chunks are cut. (Giving a second term to whatever pairs fit into the free columns of the last tiles, 15 % of the
+  pairs at 8,192 rows, would cost no tile but break this.)
+
+Tests: `kern_moe_tests promptk1` (layers 0 and 20, all pairs on one term and two terms from 0.17: y of 128 pairs
+against a host emulation of the same arithmetic, rel. rms 2.07e-4 / 2.08e-4, a second call and the rows cut into three
+chunks give the same bits), `sc5prompt` (codes == K3 scales with it).
+
+Speed (`kern_moe_tests speedk4`, layer 0, y f16, sc5 codes, A B B A twice, best of each; GPU clock steps between the
+runs at 4,096 rows):
+
+| Rows | routed stage k4x2 | k4x1 | block k4x2 | k4x1 |
+| --- | --- | --- | --- | --- |
+| 4,096 | 2,877 us | 2,649 (-8 %) | 4,547 us | 4,196 (-8 %) |
+| 8,192 (the server's chunk) | 6,403 | 4,665 (-27 %) | 10,009 | 7,955 (-20.5 %) |
+| 16,384 | 11,809 | 8,003 (-32 %) | 18,445 | 14,685 (-20.4 %) |
+
+That was with every pair on one term. With two terms for 12.6 % of the pairs (0.17) and for 19 % (0.15; `speedk4`'s
+rows, six runs of each in turn, medians, in brackets the best runs; the GPU warm and shared, so only the ratios count):
+
+| Rows | tiles k4x2 / k4x1 / 0.17 / 0.15 | routed stage k4x2 | k4x1 | 0.17 | 0.15 | block k4x2 | k4x1 | 0.17 | 0.15 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 8,192 | 1,145 / 646 / 710 / 743 | 6,402 us | -27 % (-28) | -21 % (-19) | -18 % (-16) | 9,929 us | -18 % (-16) | -15 % (-11) | -12 % (-10) |
+| 16,384 | 2,176 / 1,147 / 1,276 / 1,344 | 12,021 | -30 % (-30) | -24 % (-24) | -20 % (-20) | 18,621 | -17 % (-17) | -13 % (-13) | -11 % (-10) |
+
+A second run of the kept test (k4x2, k4x1, 0.17; medians): block -17 / -12 % at 8,192 rows, -18 / -15 % at 16,384; so
+0.17 keeps 73-84 % of the block's gain. A chunk of 4,096 rows depends on the GPU's clock (block -8 / -6 % and
+-17 / -13 %). On a cool GPU at full clock k4x2 is less bound by its products and every one-term form gains less (block
+at 8,192 rows: k4x1 -10 %, 0.17 -7 %). The tile count alone would keep 87 % of the gain at 0.17; it is less because a
+two-term pair also takes a second column's epilogue (with every pair on two terms this kernel needs 25 % more than
+k4x2's).
+
+Quality (2026-12-26, `gate_run` in the served prompt form: `NIBBLER_SCORE_FORM=prompt`, R16, GDNC, HC2, A16, kv8;
+the whole gate set, 30,112 positions; forced routing; S = that form with k4x2, F = stage 1):
+
+| | k4x2 against F | k4x1 against F | bound, all together | k4x1 against S | bound, one change |
+| --- | --- | --- | --- | --- | --- |
+| mean KLD, positions < 2048 (95 %) | 0.0109 (0.0134) | 0.0605 (0.0671) | 0.02 | 0.0571 (0.0632) | 0.005 |
+| p99 KLD | 0.102 | 0.793 | 0.2 | 0.776 | 0.05 |
+| top-1 where F is decided | 99.83 % | 99.08 % | 99.5 % | 99.11 % | 99.9 % |
+| delta NLL (95 %) | -0.0121 (-0.0084) | -0.0234 (-0.0172) | +0.01 | -0.0114 (-0.0053) | +0.003 |
+| free routing: output delta NLL (95 %) | -0.0039 (+0.0024) | +0.0003 (+0.0143) | +0.02 | - | |
+| free routing: safe steps lost, of 4,200 | 14 (0.33 %) | 42 (1.00 %, at the bound) | 1 % | - | |
+
+Against Qwen's original BF16 model (`tools/kld`, 16,376 positions each, paired with k4x2):
+
+| | k4x2 | k4x1, all layers | k4x1, layers 28-35 only |
+| --- | --- | --- | --- |
+| prose: mean KLD | 0.0519 | 0.0776 (+0.0257 +- 0.0016) | 0.0579 (+0.0060 +- 0.0007) |
+| prose: same top token / perplexity (BF16 6.509) | 90.9 % / 6.544 | 88.6 % / 6.565 | 90.4 % / 6.552 |
+| code: mean KLD | 0.0235 | 0.0324 (+0.0089 +- 0.0007) | 0.0243 (+0.0008 +- 0.0002) |
+| code: same top token / perplexity (BF16 1.985) | 96.0 % / 1.993 | 95.5 % / 2.002 | 96.1 % / 1.994 |
+
+With every pair on one term the text is read more coarsely: perplexity +0.3 % on prose and +0.5 % on code, and a
+distance to BF16 about that of llama.cpp with NVIDIA's NVFP4 GGUF (0.0764 / 0.0299, AGENTS.md, 2026-12-17). All 40 layers
+are on because the gain is even over the layers; `NIBBLER_PROMPT_K4X1=0xFF0000000` runs the eight cheapest only (a
+fifth of the gain).
+
+**The threshold (U29).** The same two measurements with two terms from a routing weight on (what is lost on top of k4x2;
+tiles saved: of what k4x1 saves, counted on the experts of 32,768 tokens each of prose and code with captured weights):
+
+| two terms from | pairs | tiles saved | KLD against S (p99) | decided top-1 against S | prose: KLD to BF16 | code | same top token, prose / code |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| never (k4x1) | 0 | 100 % | 0.0571 (0.78) | 99.11 % | +0.0257 | +0.0089 | 88.6 / 95.5 % |
+| 0.20 | 7 % | 93 % | 0.0357 (0.45) | 99.50 % | +0.0150 | +0.0060 | 89.5 / 95.6 % |
+| **0.17 (served)** | 13 % | 87 % | 0.0297 (0.37) | 99.55 % | +0.0110 | +0.0055 | 89.8 / 95.5 % |
+| 0.15 | 19 % | 81 % | 0.0256 (0.34) | 99.63 % | +0.0086 | +0.0032 | 89.9 / 95.9 % |
+| 0.13 | 31 % | 69 % | 0.0175 (0.24) | 99.70 % | +0.0061 | +0.0023 | 90.2 / 95.8 % |
+| always (k4x2) | 100 % | 0 | 0 | 100 % | 0 | 0 | 90.9 / 96.0 % |
+
+Against stage 1 (F) with forced routing, the bounds for all changes together (0.02 / 0.2 / 99.5 % / +0.01), 0.17: mean KLD
+0.0355 (95 % 0.0400), p99 0.44, decided top-1 99.43 %, delta NLL -0.0332; k4x1 above has 0.0605, 0.79 and 99.08 %; 0.15:
+0.0315, 0.37, 99.54 %. With free routing 0.17 passes: output delta NLL +0.0035 (+0.0114), 37 of 4,200 safe steps lost (0.88 %;
+k4x1 42, k4x2 14). With the option off the scores are S's bit for bit, with 2 as threshold those of the k4x1 above.
+
+0.17 is where the loss has halved (prose -57 %, code -38 %) and about three quarters of the block's gain are left; 0.15 keeps
+two thirds of the gain. No threshold passes the gate with a gain: a single change may cost 0.005, and with 2 % of the
+pairs on one term (0.06) it is already 0.0057; at 0.10 (30 % of the pairs, by the tiles about 2 % of a read) it is
+0.0123 (five documents). What was weighed for U29 before it was built:
+
+- Two sets of tiles, one-term and two-term (the lever as written): at 0.17 they keep only 65-68 % of the saved tiles at
+  8,192 rows and 75-77 % at 16,384 (one-term pairs filling the two-term tiles' free columns: 77-78 % and 81-82 %), at 0.13
+  41-46 %, for every expert then has two half-empty tiles. The column pairs above keep 87 % and 69 % at both sizes.
+- Another key than the weight: times the norm of the expert's weights no better (error energy left at 13 % of the pairs
+  0.51 of all against 0.51, layer 14), times the size of the expert's output 0.44, but that is known only afterwards.
+- A threshold per layer after the layers' sensitivity: 4-5 % less KLD at the same share (estimate). One number is enough.
+
+What else was tried for U27 (one term in fewer places; none passes the gate with a gain worth having):
+
+| Form | Finding |
+| --- | --- |
+| The layer's largest input scale for all its experts, +5 % | already so: the checkpoint has one input_scale per layer, and the block scale follows the block; +5 % only shifts the E4M3 grid |
+| Leaving out tokens with outlier activations, removing the mean, a Hadamard rotation of x | nothing to gain: x is close to Gaussian (no massive channels, mean energy 4 %), the error lies evenly over the 32 K steps |
+| Noise shaping against the expert weights | their Gram spectra are nearly flat: 0.55-0.8 dB |
+| One term only for (row, expert) pairs with routing weight below t, the others k4x2, to pass the gate | the weights are flat (sum of squares 0.14 per row, 0.125 is uniform): t = 0.08 takes 9 % of the pairs, t = 0.10 30 %. In k4x2's kernel (64-column tiles of one kind each) the bookkeeping cost 3 % of the routed stage and all pairs on one term saved 19 %, so t = 0.08 saved nothing. (In k4x1's kernel, over the gate: U29 above) |
+| One term only in some layers | layers 28-35 are the cheapest (each KLD 0.0015-0.002 against the served form; 12-19 cost the most), but the eight together already give 0.0103 (p99 0.15), twice the bound, for a fifth of the gain |
+
+The bound itself: the served prompt form amplifies any change. With 2 % of the pairs on one term (t = 0.06, about 1/400 of
+the error energy of all pairs by estimate) the KLD against it is already 0.0057 (p99 0.065) on the whole of G, over the 0.005 a
+single change may have. No form in the early or middle layers can pass that.
+
 ## Router in 8 bits (`router8`, docs/LEVERS.md 8, 2026-12-21, branch pr-lv8): dropped
 
 The router (256 x 2048 BF16) and the gate vector are read in every layer: 40 x 1 MiB per pass, inside `start_kernel`.

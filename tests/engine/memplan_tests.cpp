@@ -12,6 +12,7 @@
 // And issue #4: the 64 GB machine with a 48 GiB share as its --plan reported it, where the plan now keeps the CUDA
 // graphs and the driver's headroom free above the block, also for a pool of a set size.
 // And --ngram-ssd: its page cache counted as plain RAM (PoolAsk::host_plain).
+// And --ngram-bits: with the table's smaller forms a 64 GB machine starts with the tables pinned, too.
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -710,6 +711,26 @@ void test_ngram_ssd() {
            "unified: the block's free figure is 1 GiB less with the page cache");
 }
 
+// --ngram-bits: the n-gram table takes 84 (5 bits) or 72 bytes (4) a row instead of 128, 6.56 or 8.34 GiB less, wherever
+// it lies. Either is enough for a 64 GB machine with a 32 GiB share to pin the tables (13.9 or 12.1 of the 15.4 GiB the
+// GPU can map there).
+void test_ngram_bits(int bits) {
+    std::printf("64 GB machine, the n-gram table in %d bits (--ngram-bits %d)\n", bits, bits);
+    const double saved = 160003584.0 * (bits == 5 ? 128 - 84 : 128 - 72);
+    PoolAsk pinned = small_start(false);
+    pinned.pinned_tables -= saved, pinned.tables_movable -= saved;
+    PoolPlan p = plan_pool(laptop64(32), pinned);
+    std::printf("  32 GiB share, tables pinned: %s\n", p.ok ? p.why.c_str() : p.error.c_str());
+    expect(p.ok && p.pinned_bytes < (bits == 5 ? 14.0 : 12.2) * kGiB && p.device_bytes < 24 * kGiB, "32 GiB share: fits with the tables pinned");
+    expect(!plan_pool(laptop64(48), pinned).ok, "48 GiB share, tables pinned: still more than the GPU can map");
+    PoolAsk moved = small_start(true);
+    moved.device_fixed -= saved;
+    p = plan_pool(laptop64(40), moved);
+    std::printf("  40 GiB share, --tables-gpu: %s\n", p.ok ? p.why.c_str() : p.error.c_str());
+    if (bits == 4) expect(p.ok && p.advice.min_gb == 40, "4 bits, --tables-gpu: a 40 GiB share is enough (48 with the table in 8 bits)");
+    else expect(p.ok && p.advice.min_gb == 48, "5 bits, --tables-gpu: a 40 GiB share fits by 0.1 GiB, the advice stays 48");
+}
+
 int main() {
     const auto t0 = std::chrono::steady_clock::now();
     test_this_machine();
@@ -727,6 +748,8 @@ int main() {
     test_running_server();
     test_issue4();
     test_ngram_ssd();
+    test_ngram_bits(5);
+    test_ngram_bits(4);
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("engine_memplan_tests: %lld checks, %lld failed (%.2f s)\n", g_checks, g_fails, s);
     return g_fails == 0 ? 0 : 1;

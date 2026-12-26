@@ -22,6 +22,17 @@ constexpr int kInt8 = 2;    // K8 (k8.h): int8 rows in 8-bit fragment order, dec
 constexpr int kI8G = 4;     // K8 W8A8 with a power-of-two scale per 32 activation values (k8.h prod8g): one int8 mma
                             // per group (exact s32 sum), float(sum) 2^e added into an f32 accumulator in k order
                             // (3 was kI8A8, the W8A8 row form, removed 2026-12-22)
+// NVFP4 matrices whose codes take fewer bits in memory (prod.h ProdMatrix::code_bits). They differ from kNVFP4 only in
+// where a unit's codes and scales lie (nv_bits, nv_scale_bytes, nv_scale_slot) and in how its code words are made
+// (code_words): the mma sees the f16 values of the matrix written out as NVFP4, so the sums are its bits.
+constexpr int kNV2 = 5;     // 2 bits: +-2 and +-6 times the scale
+constexpr int kNV3 = 6;     // 3 bits: +-.5, 1.5, 3, 6 times the scale, one scale per 32 values
+__host__ __device__ constexpr bool nv_fmt(int f) { return f == kNVFP4 || f == kNV2 || f == kNV3; }
+__host__ __device__ constexpr int nv_bits(int f) { return f == kNV2 ? 2 : f == kNV3 ? 3 : 4; }   // bits per code
+// The scales of 4 steps of a tile, and the place of lane (g, t)'s 16-byte word among them. With a scale per 32 values the
+// four t of a g share one (NVFP4's word: the same byte for both blocks of 16).
+__host__ __device__ constexpr int nv_scale_bytes(int bits) { return bits == 3 ? 128 : 256; }
+__host__ __device__ constexpr int nv_scale_slot(int bits, int g, int t) { return bits == 3 ? g : 2 * g + (t >> 1); }
 constexpr int kMaxRows = 32;    // activation rows per product: 4 n8 tiles of the mma
 constexpr int kMaxChains = 8;   // K-chains per tile
 constexpr int kMaxWarps = 8;    // per CTA (__launch_bounds__(256))
@@ -46,6 +57,24 @@ __device__ __forceinline__ TileRef tile_nvfp4(const void* codes, const void* sca
             static_cast<const uint8_t*>(scales) + static_cast<size_t>(tile) * (K >> 8) * 256, 16};
 }
 
+// The same for any code width: 16 BITS bytes per lane and 4 steps.
+template <int BITS>
+__device__ __forceinline__ TileRef tile_nv(const void* codes, const void* scales, int K, int tile) {
+    return {static_cast<const uint8_t*>(codes) + static_cast<size_t>(tile) * (K >> 6) * (128 * BITS),
+            static_cast<const uint8_t*>(scales) + static_cast<size_t>(tile) * (K >> 8) * nv_scale_bytes(BITS), 16};
+}
+// The four NVFP4 code words of step J (0..3) of a lane's group of 4 steps, from its BITS code vectors. 3 bits: every code
+// is odd, so steps 0-2 are their vectors with bit 0 of every nibble set, and that bit of the three vectors as stored holds
+// step 3's bits 1, 2 and 3.
+template <int BITS, int J>
+__device__ __forceinline__ uint4 code_words(const uint4* q) {
+    if constexpr (BITS == 4) return q[J];
+    else if constexpr (BITS == 3 && J < 3) return ptx::code3_words(q[J]);
+    else if constexpr (BITS == 3) return ptx::code3_words(q[0], q[1], q[2]);
+    else if constexpr (J & 1) return ptx::code2_words(q[J >> 1].z, q[J >> 1].w);
+    else return ptx::code2_words(q[J >> 1].x, q[J >> 1].y);
+}
+
 // Policies with kSc5 keep the NVFP4 scales as sc5 codes (TileRef).
 template <class P>
 __host__ __device__ constexpr bool policy_sc5() {
@@ -53,10 +82,12 @@ __host__ __device__ constexpr bool policy_sc5() {
     else return false;
 }
 
-// A unit is what one warp loads at once: G steps (64 values of K each) of one tile, for its rows g and g+8.
+// A unit is what one warp loads at once: G steps (64 values of K each) of one tile, for its rows g and g+8. NVFP4: CW
+// code vectors (as many per 4 steps as a code has bits), then G / 4 scale vectors.
 template <int FMT, int G>
 struct Unit {
-    static constexpr int NW = FMT == kBF16 ? 4 * G : G + G / 4;
+    static constexpr int CW = G * nv_bits(FMT) / 4;
+    static constexpr int NW = FMT == kBF16 ? 4 * G : CW + G / 4;
     uint4 w[NW];
 };
 
@@ -190,16 +221,17 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
                 u.w[4 * jj + 3] = ob ? ptx::ldw(rb + 128 * jj + 16) : z;
             }
         } else {
-            const uint8_t* c = tr.w + (static_cast<size_t>(s) * 32 + lane) * 16;
+            constexpr int CW = Unit<FMT, G>::CW, SB = nv_scale_bytes(nv_bits(FMT));
+            const uint8_t* c = tr.w + static_cast<size_t>(s) * (128 * nv_bits(FMT)) + lane * 16;
 #pragma unroll
-            for (int jj = 0; jj < G; ++jj) u.w[jj] = ptx::ldw(c + 512 * jj);
+            for (int jj = 0; jj < CW; ++jj) u.w[jj] = ptx::ldw(c + 512 * jj);
             if constexpr (SC5) {   // the coded quads; expanded in work(), once they have arrived
 #pragma unroll
                 for (int h = 0; h < G / 4; ++h) u.w[G + h] = sc5::load(tr.s, K, (s >> 2) + h, g, t);
             } else {
-                const uint8_t* sc = tr.s + (static_cast<size_t>(s >> 2) * 16 + g * 2 + (t >> 1)) * 16;
+                const uint8_t* sc = tr.s + (static_cast<size_t>(s >> 2) * (SB / 16) + nv_scale_slot(nv_bits(FMT), g, t)) * 16;
 #pragma unroll
-                for (int h = 0; h < G / 4; ++h) u.w[G + h] = ptx::ldw(sc + 256 * h);
+                for (int h = 0; h < G / 4; ++h) u.w[CW + h] = ptx::ldw(sc + SB * h);
             }
         }
     };
@@ -218,7 +250,7 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
     // reads no extra byte.
     bool nraw = false;
     auto scales = [&](const Unit<FMT, G>& u, Unit<FMT, G>& nxt, const TileRef& tr, int j,
-                      uint4 (&sq)[FMT == kNVFP4 ? G / 4 : 1]) {
+                      uint4 (&sq)[nv_fmt(FMT) ? G / 4 : 1]) {
         const bool raw = nraw;
         nraw = false;
 #pragma unroll
@@ -242,25 +274,26 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) xp[nt] = pol.xrow(item, 8 * nt + g);
         }
-        uint4 sq[FMT == kNVFP4 ? G / 4 : 1];
+        uint4 sq[nv_fmt(FMT) ? G / 4 : 1];
         if constexpr (SC5) {
             scales(u, nxt, tr, j, sq);
-        } else if constexpr (FMT == kNVFP4) {
+        } else if constexpr (nv_fmt(FMT)) {
 #pragma unroll
-            for (int h = 0; h < G / 4; ++h) sq[h] = u.w[G + h];
+            for (int h = 0; h < G / 4; ++h) sq[h] = u.w[Unit<FMT, G>::CW + h];
         }
         (void)tr, (void)nxt, (void)scales;
         sfor<G>([&](auto J) {
             constexpr int jj = decltype(J)::value;
             const size_t k0 = static_cast<size_t>(s0 + j * G + jj) * 64;
-            if constexpr (FMT == kNVFP4) {
+            if constexpr (nv_fmt(FMT)) {
                 // lane (g, t): a0/a1 = rows g/g+8, values 8t..8t+7 of the step (block t/2); a2/a3 = values
                 // 32+8t..32+8t+7 (block 2+t/2). The scale word is {g blk t/2, g blk 2+t/2, g+8 blk t/2, g+8 blk 2+t/2}.
                 const uint32_t s4 = comp<jj % 4>(sq[jj / 4]);
                 const uint32_t c01 = ptx::e4m3x2_to_f16x2(s4), c23 = ptx::e4m3x2_to_f16x2(s4 >> 16);
                 const uint32_t sc[4] = {__byte_perm(c01, 0, 0x1010), __byte_perm(c23, 0, 0x1010),
                                         __byte_perm(c01, 0, 0x3232), __byte_perm(c23, 0, 0x3232)};
-                const uint32_t wv[4] = {u.w[jj].x, u.w[jj].y, u.w[jj].z, u.w[jj].w};
+                const uint4 q = code_words<nv_bits(FMT), jj % 4>(u.w + nv_bits(FMT) * (jj / 4));
+                const uint32_t wv[4] = {q.x, q.y, q.z, q.w};
                 uint32_t h[4][4];
 #pragma unroll
                 for (int r = 0; r < 4; ++r)

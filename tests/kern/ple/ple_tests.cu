@@ -13,12 +13,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <thread>
+#include <vector>
 #ifndef _WIN32
 #include <sys/mman.h>
 
 #include <string_view>
-#include <thread>
-#include <vector>
 #endif
 
 #include "src/kern/ple/ple.h"
@@ -315,6 +315,51 @@ int main(int argc, char** argv) {
         ck.check(bad == 0, "prompt chunks of 33 rows (ring rows 41, 19; and 33 live of 40 with 14) equal token by token, "
                  "bit for bit (%d of 99 rows differ)", bad);
     }
+    // The persistent grid (gather_grid) and the 5- and 4-bit tables (Gather::values), all against the fixture's hash rows.
+    // Their rows reuse the table's memory: the timing below fills it anew.
+    std::vector<uint16_t> hv(256 * 32);   // any values do: the kernel only looks them up
+    std::mt19937 vr(11);
+    for (auto& v : hv) v = static_cast<uint16_t>(vr());
+    const uint16_t* values = fix::to_device(hv);
+    {
+        std::vector<ple::Row> hr(n);
+        for (int i = 0; i < n; ++i) {
+            const int32_t* r = rows.as<int32_t>() + 5 * i;
+            hr[i] = {r[0], r[1], r[2], r[3], r[4]};
+        }
+        CK(cudaMemcpy(d.rows, hr.data(), n * sizeof(ple::Row), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d.nrows, &n, 4, cudaMemcpyHostToDevice));
+        auto gathered = [&](const ple::Gather& a, bool grid) {
+            CK(cudaMemset(d.e, 0xFF, (size_t)n * ple::kHidden * 2));
+            if (grid) CK(ple::gather_grid(a, kCap, 3, s, false));
+            else CK(ple::gather_rows(a, kCap, s, true));
+            CK(cudaStreamSynchronize(s));
+            return fix::to_host(d.e, (size_t)n * ple::kHidden);
+        };
+        ple::Gather a{d.table, d.c, d.rows, d.nrows, d.e, d.g};
+        const std::vector<uint16_t> e8 = gathered(a, false);
+        ck.check(gathered(a, true) == e8, "gather_grid of %d rows equals gather_rows, bit for bit", n);
+        a.values = values;
+        for (int bits : {5, 4}) {
+            const int row = ple::code_row_bytes(bits), heads = bits == 5 ? 4 : 8;
+            for (int i = 0; i < n * ple::kHeads; ++i)
+                for (int b = 0; b < row; ++b) host_table[(size_t)G[i] * row + b] = static_cast<uint8_t>((G[i] * 2654435761u + b * 40503u) >> 13);
+            std::vector<uint16_t> want((size_t)n * ple::kHidden);
+            for (int i = 0; i < n * ple::kHeads; ++i) {
+                const uint8_t* r = host_table + (size_t)G[i] * row;
+                for (int k = 0; k < 128; ++k) {
+                    const int fifth = bits == 5 ? r[heads + 64 + k / 8] >> (k & 7) & 1 : 0;
+                    want[(size_t)i * 128 + k] = hv[((size_t)r[k * heads / 128] << bits) + 16 * fifth + (r[heads + k / 2] >> (4 * (k & 1)) & 15)];
+                }
+            }
+            a.bits = bits;
+            CK(cudaMemset(d.g, 0xFF, (size_t)n * 16 * 4));
+            const bool rows_ok = gathered(a, false) == want, grid_ok = gathered(a, true) == want;
+            const std::vector<int32_t> gc = fix::to_host(d.g, (size_t)n * 16);
+            ck.check(rows_ok && grid_ok && std::memcmp(gc.data(), G, gc.size() * 4) == 0,
+                     "%d-bit table: e of %d rows equals the host's look-up, gather_rows and gather_grid, and the hash rows match", bits, n);
+        }
+    }
     // nrows = 0: nothing written.
     {
         std::vector<float> before = fix::to_host(d.R, (size_t)kCap * ple::kWidth);
@@ -389,6 +434,62 @@ int main(int argc, char** argv) {
         }
         CK(cudaFree(drows));
         CK(cudaFree(dn));
+    }
+    // ---- The gather by table form: windows as in a decode round, and the 8,192-row grid of a prompt chunk. ---------
+    {
+        std::vector<std::thread> th;   // any bytes, so that scales and codes differ from row to row
+        for (size_t i = 0; i < 8; ++i)
+            th.emplace_back([=] {
+                uint64_t x = 0x9E3779B97F4A7C15ull * (i + 1);
+                auto* p = reinterpret_cast<uint64_t*>(host_table);
+                const size_t words = table_bytes / 8;
+                for (size_t o = words / 8 * i; o < (i == 7 ? words : words / 8 * (i + 1)); ++o)
+                    x ^= x << 13, x ^= x >> 7, x ^= x << 17, p[o] = x & 0x7E7E7E7E7E7E7E7Eull;
+            });
+        for (auto& t : th) t.join();
+        constexpr int kChunk = 8192;
+        uint16_t* e_big = nullptr;
+        ple::Row* drows = nullptr;
+        CK(cudaMalloc(&e_big, (size_t)kChunk * ple::kHidden * 2));
+        CK(cudaMalloc(&drows, (size_t)kChunk * sizeof(ple::Row)));
+        std::vector<ple::Row> hr(kChunk);
+        cudaEvent_t ea, eb;
+        CK(cudaEventCreate(&ea));
+        CK(cudaEventCreate(&eb));
+        for (int W : {1, 8, 32, kChunk})
+            for (int bits : {8, 5, 4}) {
+                const int calls = W == kChunk ? 1 : 32;   // each call its own rows
+                CK(cudaMemcpy(d.nrows, &W, 4, cudaMemcpyHostToDevice));
+                ple::Gather a{d.table, d.c, drows, d.nrows, e_big, nullptr};
+                a.values = bits < 8 ? values : nullptr, a.bits = bits;
+                std::vector<double> us;
+                for (int rep = 0; rep < 14; ++rep) {
+                    for (auto& r : hr) r = {(int32_t)(rng() % 248320), (int32_t)(rng() % 248320), (int32_t)(rng() % 248320), 0, 0};
+                    CK(cudaMemcpy(drows, hr.data(), hr.size() * sizeof(ple::Row), cudaMemcpyHostToDevice));
+                    cudaGraph_t gr;
+                    cudaGraphExec_t ge;
+                    CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+                    for (int k = 0; k < calls; ++k) {
+                        a.rows = drows + (size_t)k * W;
+                        if (W == kChunk) CK(ple::gather_grid(a, W, 32, s, false));
+                        else CK(ple::gather_rows(a, W, s, true));
+                    }
+                    CK(cudaStreamEndCapture(s, &gr));
+                    CK(cudaGraphInstantiate(&ge, gr, 0));
+                    CK(cudaEventRecord(ea, s));
+                    CK(cudaGraphLaunch(ge, s));
+                    CK(cudaEventRecord(eb, s));
+                    CK(cudaEventSynchronize(eb));
+                    float f = 0;
+                    CK(cudaEventElapsedTime(&f, ea, eb));
+                    if (rep >= 2) us.push_back(1e3 * f / calls);
+                    CK(cudaGraphExecDestroy(ge));
+                    CK(cudaGraphDestroy(gr));
+                }
+                std::sort(us.begin(), us.end());
+                std::printf("RESULT gather %-7s %4d rows%s  best %8.2f us  median %8.2f us\n", bits == 8 ? "as E4M3" : bits == 5 ? "5-bit" : "4-bit", W,
+                            W == kChunk ? " (grid of 32 CTAs)" : "", us.front(), us[us.size() / 2]);
+            }
     }
 #ifndef _WIN32
     if (registered) {

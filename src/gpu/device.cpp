@@ -16,6 +16,7 @@
 #include <format>
 #include <vector>
 
+#include "src/gpu/chip.h"
 #include "src/gpu/gpu.h"
 
 namespace fp4::gpu {
@@ -178,6 +179,10 @@ Result<DeviceInfo> start(const StartOptions& options) {
     if (d.cc_major != 12 || d.cc_minor != 1 || !integrated || !can_map)
         return fail("{}; this computer's GPU is '{}' (compute capability {}.{}, integrated {}, can map host memory {})",
                     kNotN1X, d.name, d.cc_major, d.cc_minor, integrated, can_map);
+    if constexpr (kSMs > 48)   // a port's build: on a smaller GPU a prompt kernel whose CTAs wait for each other would hang
+        if (d.sms < kSMs)
+            return fail("this build sizes its kernels for {} SMs, but the GPU '{}' has {}: set NIBBLER_SMS (src/gpu/chip.h)",
+                        kSMs, d.name, d.sms);
     d.driver_version = driver;
     d.runtime_version = runtime;
     FP4_CUDA(cudaMemGetInfo(&d.cuda_free, &d.cuda_total));

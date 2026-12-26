@@ -50,9 +50,16 @@
 #   start-nibbler.ps1 -NgramSsd        for 64 GB machines: the 19 GiB n-gram table stays in the checkpoint files on the
 #                                      SSD behind a page cache (--ngram-ssd; -NgramCacheMib N, default 1024): about 18 GB
 #                                      less Windows RAM, writing about 9 % and long reads about 15 % slower, the same tokens
+#   start-nibbler.ps1 -NgramBits 4     the n-gram table in 5 or 4 bits (--ngram-bits; default 8, as stored): 12.5 or
+#                                      10.7 instead of 19.1 GiB of Windows RAM (with -TablesGpu: of the GPU share), the same
+#                                      speed, the text changes slightly; not with -NgramSsd; installed:
+#                                      settings.json "ngramBits": 4
 #   start-nibbler.ps1 -KvOnDemand      the conversation cache takes GPU memory as conversations need it instead of its
 #                                      whole size at start (--kv-on-demand; default off): ~16 GiB less at start with
 #                                      the automatic cache, the same tokens; installed: settings.json "kvOnDemand": true
+#   start-nibbler.ps1 -Head3           the output head's first pass over all tokens in 3 bits instead of 4 (--head3;
+#                                      default off): ~80 MB less GPU memory, ~0.25 ms less per written round (new
+#                                      text about 1.5 % faster); installed: settings.json "head3": true
 #   start-nibbler.ps1 -Snapshots 8     the snapshot pool's entries (--snapshots; resume points of the conversation
 #                                      cache, 74.4 MiB of pinned RAM each; 0 none); -1: auto (the default)
 #   start-nibbler.ps1 -Ultra           Ultra mode (--ultra): speed levers that change the written text a little (lossy
@@ -85,12 +92,13 @@
 # --snap-stride; 0 off; absent: the server's 8,192), promptSliceMs (ms, --prompt-slice-ms; absent or 0: the server's default), agentSliceMs (ms, --agent-slice-ms; 600
 # recommended for coding agents; absent or 0: off), hostCacheGib (GiB of Windows RAM, --host-cache-gib; absent or 0: off),
 # qsaKey16 (false: --no-qsa-key16), tablesGpu (true: --tables-gpu, experimental, for 64 GB machines), ngramSsd (true:
-# --ngram-ssd) and ngramCacheMib (MiB, --ngram-cache-mib; with ngramSsd only), gdn16 (true: --gdn16, Ultra mode),
+# --ngram-ssd) and ngramCacheMib (MiB, --ngram-cache-mib; with ngramSsd only), ngramBits (5 or 4: --ngram-bits; not with ngramSsd), gdn16 (true: --gdn16, Ultra mode),
+# promptK4x1 (true: --prompt-k4x1, Ultra mode; false: --no-prompt-k4x1),
 # snapshots (entries, --snapshots; absent: auto); ultra (true: --ultra, Ultra mode; absent or false: off), ultraAccept
 # and ultraAcceptSampled ("K,A" or "0", with ultra only: --ultra-accept, --ultra-accept-sampled; absent: the server's
 # 3,0.1); copyCorpusMib (MiB, --copy-corpus; absent or 0: off); kvDiskDir (a folder, --kv-disk-dir; absent or empty:
 # off) and kvDiskGib (GiB, --kv-disk-gib; absent: the server's 8); kvOnDemand (true: --kv-on-demand; absent or false:
-# off); a key that is absent leaves the server default. Keys of
+# off); head3 (true: --head3; absent or false: off); a key that is absent leaves the server default. Keys of
 # options the server no longer has are ignored: promptR16, promptHc2, promptGdnc, promptK4x2, promptA16, k8Tma, qfuse,
 # pickParts and sc5 (those forms are always on), lateSystemAsUser, buildInfo, hc2Level, sel8 and blockVerify.
 param(
@@ -139,8 +147,13 @@ param(
     [switch]$NgramSsd,          # the n-gram table on the SSD behind a page cache (--ngram-ssd); installed: settings.json
                                 # "ngramSsd": true
     [int]$NgramCacheMib = 0,    # its page cache in MiB (--ngram-cache-mib, 64..65536); 0: the server's 1024
+    [int]$NgramBits = 0,        # the n-gram table in 5 or 4 bits (--ngram-bits; lossy); 0: the server's 8;
+                                # installed: settings.json "ngramBits": 4
     [switch]$Gdn16,             # the GDN state in 16 bits (--gdn16; Ultra mode, lossy); installed: settings.json "gdn16": true
     [switch]$NoGdn16,           # the 32-bit GDN state also under Ultra mode (--no-gdn16); settings.json "gdn16": false
+    [switch]$PromptK4x1,        # long reads with one-term expert activations (--prompt-k4x1; Ultra mode, lossy); settings.json "promptK4x1": true
+    [switch]$NoPromptK4x1,      # off also under Ultra mode (--no-prompt-k4x1); settings.json "promptK4x1": false
+    [switch]$Head3,             # the output head's first pass in 3 bits (--head3; default off); settings.json "head3": true
     [switch]$Ultra,             # Ultra mode (--ultra; lossy speed levers, default off); installed: settings.json "ultra": true
     [switch]$NoUltra,           # Ultra mode off (--no-ultra), over settings.json
     [string]$UltraAccept = '',  # with Ultra mode: its acceptance's top K and ratio A as "K,A", "0" off (--ultra-accept);
@@ -206,12 +219,15 @@ if ($Installed) {
         if (-not $PSBoundParameters.ContainsKey('TablesGpu') -and $s.tablesGpu -eq $true) { $TablesGpu = $true }
         if (-not $PSBoundParameters.ContainsKey('NgramSsd') -and $s.ngramSsd -eq $true) { $NgramSsd = $true }
         if (-not $PSBoundParameters.ContainsKey('KvOnDemand') -and $s.kvOnDemand -eq $true) { $KvOnDemand = $true }
+        if (-not (& $given 'PromptK4x1' 'NoPromptK4x1')) { if ($s.promptK4x1 -eq $true) { $PromptK4x1 = $true } elseif ($s.promptK4x1 -eq $false) { $NoPromptK4x1 = $true } }
+        if (-not $PSBoundParameters.ContainsKey('Head3') -and $s.head3 -eq $true) { $Head3 = $true }
         if (-not (& $given 'Gdn16' 'NoGdn16')) { if ($s.gdn16 -eq $true) { $Gdn16 = $true } elseif ($s.gdn16 -eq $false) { $NoGdn16 = $true } }
         if (-not $PSBoundParameters.ContainsKey('NgramCacheMib') -and "$($s.ngramCacheMib)".Trim() -ne '') { $NgramCacheMib = [int]$s.ngramCacheMib }
         if (-not $PSBoundParameters.ContainsKey('Snapshots') -and "$($s.snapshots)".Trim() -ne '') { $Snapshots = [int]$s.snapshots }
         if (-not $PSBoundParameters.ContainsKey('PromptK8Min') -and "$($s.promptK8Min)".Trim() -ne '') { $PromptK8Min = [int]$s.promptK8Min }
         if (-not $PSBoundParameters.ContainsKey('HostCacheGib') -and "$($s.hostCacheGib)".Trim() -ne '') { $HostCacheGib = [double]$s.hostCacheGib }
         if (-not (& $given 'Ultra' 'NoUltra') -and $s.ultra -eq $true) { $Ultra = $true }
+        if (-not $PSBoundParameters.ContainsKey('NgramBits') -and "$($s.ngramBits)".Trim() -ne '') { $NgramBits = [int]$s.ngramBits }
         if (-not $PSBoundParameters.ContainsKey('UltraAccept') -and "$($s.ultraAccept)".Trim() -ne '') { $UltraAccept = "$($s.ultraAccept)".Trim() }
         if (-not $PSBoundParameters.ContainsKey('UltraAcceptSampled') -and "$($s.ultraAcceptSampled)".Trim() -ne '') { $UltraAcceptSampled = "$($s.ultraAcceptSampled)".Trim() }
         if (-not $PSBoundParameters.ContainsKey('CopyCorpusMib') -and "$($s.copyCorpusMib)".Trim() -ne '') { $CopyCorpusMib = [int]$s.copyCorpusMib }
@@ -283,8 +299,11 @@ if ($AgentSliceMs -ge 0) { $serverArgs += ' --agent-slice-ms ' + $AgentSliceMs.T
 if ($NoQsaKey16) { $serverArgs += ' --no-qsa-key16' } elseif ($QsaKey16) { $serverArgs += ' --qsa-key16' }
 if ($TablesGpu) { $serverArgs += ' --tables-gpu' }
 if ($NgramSsd) { $serverArgs += ' --ngram-ssd'; if ($NgramCacheMib -gt 0) { $serverArgs += ' --ngram-cache-mib ' + $NgramCacheMib } }
+if ($NgramBits -gt 0) { $serverArgs += ' --ngram-bits ' + $NgramBits }
 if ($NoGdn16) { $serverArgs += ' --no-gdn16' } elseif ($Gdn16) { $serverArgs += ' --gdn16' }
+if ($NoPromptK4x1) { $serverArgs += ' --no-prompt-k4x1' } elseif ($PromptK4x1) { $serverArgs += ' --prompt-k4x1' }
 if ($KvOnDemand) { $serverArgs += ' --kv-on-demand' }
+if ($Head3) { $serverArgs += ' --head3' }
 if ($Snapshots -ge 0) { $serverArgs += ' --snapshots ' + $Snapshots }
 if ($PromptK8Min -ge 0) { $serverArgs += ' --prompt-k8-min ' + $PromptK8Min }
 if ($HostCacheGib -gt 0) { $serverArgs += ' --host-cache-gib ' + $HostCacheGib.ToString([Globalization.CultureInfo]::InvariantCulture) }

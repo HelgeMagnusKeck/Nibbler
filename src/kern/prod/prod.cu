@@ -1,5 +1,6 @@
 // prod.cu - dense products on top of prod_core.cuh: one matrix, 1..32 contiguous activation rows, f32 output rows.
 // The launch shapes here were chosen by the sweep of tests/kern/prod (README "Speed").
+#include "src/gpu/chip.h"
 #include "src/kern/prod/prod.h"
 #include "src/kern/prod/prod_core.cuh"
 #include "src/kern/prod/rows_core.cuh"
@@ -36,12 +37,13 @@ struct Dense {
     __device__ int ncols(int) const { return n; }
     __device__ TileRef tile(int i) const {
         if constexpr (FMT == kBF16) return tile_bf16(w, M, K, i);
+        else if constexpr (FMT != kNVFP4) return tile_nv<nv_bits(FMT)>(w, s, K, i);
         else return tile_nvfp4(w, s, K, i);
     }
     __device__ const XT* xrow(int, int col) const { return col < n ? x + static_cast<size_t>(col) * ldx : nullptr; }
     __device__ void store(int i, int col, int r, float a, float b) const {
         if (col >= n) return;
-        if constexpr (FMT == kNVFP4) a *= scale2, b *= scale2;
+        if constexpr (nv_fmt(FMT)) a *= scale2, b *= scale2;
         float* yc = y + static_cast<size_t>(col) * ldy;
         const int row = i * 16 + r;
         if (row < M) yc[row] = a;
@@ -65,10 +67,12 @@ cudaError_t go(const ProdMatrix& m, const void* x, int ldx, float* y, int ldy, i
     const int warps = m.chains * L.groups, items = (m.M + 15) / 16;
     int grid = (items + L.groups - 1) / L.groups;
     if (L.ctas > 0 && grid > L.ctas) grid = L.ctas;
-    return with_rb(m.chains, L.groups, L.sm == 1, [&](auto rb) {
+    auto with = [&](auto rb) {
         return launch(dense_kernel<FMT, NT, G, XT, decltype(rb)::value>, grid, 32 * warps,
                       smem_bytes(NT, m.chains, warps), st, pdl, p, m.chains);
-    });
+    };
+    if constexpr (FMT == kNV3) return with(std::integral_constant<int, 0>{});   // always one chain (valid())
+    else return with_rb(m.chains, L.groups, L.sm == 1, with);
 }
 
 template <int FMT, int NT, class XT>
@@ -365,7 +369,7 @@ bool valid(const ProdMatrix& m) {
     if (m.chains != 1 && m.chains != 2 && m.chains != 4 && m.chains != 8) return false;
     const int steps = m.K / 64;
     if (m.K % 64 || steps % m.chains) return false;
-    if (m.fmt == WFmt::nvfp4) return m.s && m.M % 16 == 0 && m.K % 256 == 0 && (steps / m.chains) % 4 == 0;
+    if (m.fmt == WFmt::nvfp4) return m.s && (m.code_bits == 4 || m.code_bits == 2 || (m.code_bits == 3 && m.chains == 1)) && m.M % 16 == 0 && m.K % 256 == 0 && (steps / m.chains) % 4 == 0;
     return true;
 }
 
@@ -430,7 +434,7 @@ struct DenseTileG : DenseTile<FMT> {
     __device__ void gate_exit() const { gate.exit(); }
 };
 
-constexpr int kSMs = 48;
+using gpu::kSMs;
 
 template <int FMT, int C, int WM, int WN, int MI, int NI, int ST>
 cudaError_t gated_tiles(const ProdMatrix& m, const uint16_t* x, int ldx, float* y, int ldy, int ncap, const int* n_live,
@@ -560,7 +564,7 @@ cudaError_t prod_round_rows_bh(XFmt xf, const void* x, int ldx, uint16_t* x16, i
     if (!x || !x16 || ncap < 1 || cols < 8 || cols % 8 || ldx < cols || ldx % 8 || ldx16 < cols || ldx16 % 8)
         return cudaErrorInvalidValue;
     const long long work = static_cast<long long>(ncap) * (cols / 8);
-    const int grid = static_cast<int>(std::min<long long>((work + 255) / 256, 48 * 16));
+    const int grid = static_cast<int>(std::min<long long>((work + 255) / 256, kSMs * 16));
     if (xf == XFmt::f32) return launch(round_bh_kernel<true>, grid, 256, 0, stream, pdl, x, ldx, x16, ldx16, cols, ncap, n_live);
     return launch(round_bh_kernel<false>, grid, 256, 0, stream, pdl, x, ldx, x16, ldx16, cols, ncap, n_live);
 }
@@ -596,7 +600,7 @@ ProdLaunch prod_default_launch(const ProdMatrix& m, int ncap) {
     if (!big && ncap > 16) L.groups = 1;
     // NVFP4 from 16 rows: the activations staged once per CTA (stg above; 16-bit rows only, prod() keeps the loop for
     // f32 rows). Matrices below 2,048 rows (k_proj, v_proj, the index q/k: 32-40 tiles) are faster on the loop.
-    L.staged = m.fmt == WFmt::nvfp4 && ncap >= 16 && m.M >= 2048 && stg::fits(m, ncap) ? 1 : -1;
+    L.staged = m.fmt == WFmt::nvfp4 && m.code_bits == 4 && ncap >= 16 && m.M >= 2048 && stg::fits(m, ncap) ? 1 : -1;
     return L;
 }
 
@@ -612,12 +616,17 @@ cudaError_t prod(const ProdMatrix& m, XFmt xf, const void* x, int ldx, float* y,
     const int S = m.K / 64 / m.chains;
     const bool gok = m.fmt == WFmt::bf16 ? (L.G == 1 || L.G == 2) : (L.G == 4 || L.G == 8);
     if (!gok || S % L.G || L.groups < 1 || m.chains * L.groups > kMaxWarps) return cudaErrorInvalidValue;
-    if (L.staged > 0 && (m.fmt != WFmt::nvfp4 || xf != XFmt::x16)) return cudaErrorInvalidValue;
+    if (L.staged > 0 && (m.fmt != WFmt::nvfp4 || m.code_bits != 4 || xf != XFmt::x16)) return cudaErrorInvalidValue;
     if (L.staged > 0 && stg::fits(m, ncap))
         return stg::run(m, static_cast<const uint16_t*>(x), ldx, y, ldy, ncap, n_live, stream, pdl, L.ctas);
     if (m.fmt == WFmt::bf16)
         return xf == XFmt::f32 ? go_nt<kBF16, float>(m, x, ldx, y, ldy, ncap, n_live, stream, pdl, L)
                                : go_nt<kBF16, uint16_t>(m, x, ldx, y, ldy, ncap, n_live, stream, pdl, L);
+    if (m.code_bits == 3)
+        return xf == XFmt::x16 ? go_nt<kNV3, uint16_t>(m, x, ldx, y, ldy, ncap, n_live, stream, pdl, L) : cudaErrorInvalidValue;
+    if (m.code_bits == 2)
+        return xf == XFmt::f32 ? go_nt<kNV2, float>(m, x, ldx, y, ldy, ncap, n_live, stream, pdl, L)
+                               : go_nt<kNV2, uint16_t>(m, x, ldx, y, ldy, ncap, n_live, stream, pdl, L);
     return xf == XFmt::f32 ? go_nt<kNVFP4, float>(m, x, ldx, y, ldy, ncap, n_live, stream, pdl, L)
                            : go_nt<kNVFP4, uint16_t>(m, x, ldx, y, ldy, ncap, n_live, stream, pdl, L);
 }
@@ -628,21 +637,21 @@ cudaError_t prod_round_rows(WFmt fmt, const float* x, int ldx, uint16_t* x16, in
     if (!x || !x16 || ncap < 1 || cols < 8 || cols % 8 || ldx < cols || ldx % 4 || ldx16 < cols || ldx16 % 8)
         return cudaErrorInvalidValue;
     const long long work = static_cast<long long>(ncap) * (cols / 8);
-    const int grid = static_cast<int>(std::min<long long>((work + 255) / 256, 48 * 16));
+    const int grid = static_cast<int>(std::min<long long>((work + 255) / 256, kSMs * 16));
     if (fmt == WFmt::bf16) return launch(round_kernel<kBF16>, grid, 256, 0, stream, pdl, x, ldx, x16, ldx16, cols, ncap, n_live);
     return launch(round_kernel<kNVFP4>, grid, 256, 0, stream, pdl, x, ldx, x16, ldx16, cols, ncap, n_live);
 }
 
 cudaError_t prod_rows_tiles(const ProdMatrix& m, const uint16_t* x16, int ldx, float* y, int ldy, int ncap,
                             const int* n_live, cudaStream_t stream, bool pdl, ProdTileLaunch L) {
-    if (!valid(m) || !x16 || !y || ncap < 1 || ldx < m.K || ldx % 8 || ldy < m.M) return cudaErrorInvalidValue;
+    if (!valid(m) || m.code_bits != 4 || !x16 || !y || ncap < 1 || ldx < m.K || ldx % 8 || ldy < m.M) return cudaErrorInvalidValue;
     if (m.fmt == WFmt::bf16) return dense_tiles_f<kBF16>(m, x16, ldx, y, ldy, ncap, n_live, stream, pdl, L.shape);
     return dense_tiles_f<kNVFP4>(m, x16, ldx, y, ldy, ncap, n_live, stream, pdl, L.shape);
 }
 
 cudaError_t prod_rows_gated(const ProdMatrix& m, const uint16_t* x16, int ldx, float* y, int ldy, int ncap,
                             const int* n_live, cudaStream_t stream, bool pdl, const RowGate& gate) {
-    if (!valid(m) || !x16 || !y || ncap <= kMaxRows || ldx < m.K || ldx % 8 || ldy < m.M) return cudaErrorInvalidValue;
+    if (!valid(m) || m.code_bits != 4 || !x16 || !y || ncap <= kMaxRows || ldx < m.K || ldx % 8 || ldy < m.M) return cudaErrorInvalidValue;
     if (!gate.done || !gate.exits || gate.nwords < 1) return cudaErrorInvalidValue;
     if (m.fmt == WFmt::nvfp4) switch (m.chains) {   // dense_w4's out_proj (the default NVFP4 tile shape, 64 x 128)
         case 1: return gated_tiles_c<kNVFP4, 1>(m, x16, ldx, y, ldy, ncap, n_live, stream, pdl, gate);
@@ -704,7 +713,7 @@ int prod_rows_mid_counters(const ProdMatrix& m, int form) {
 cudaError_t prod_rows_mid(const ProdMatrix& m, const uint16_t* x16, int ldx, float* y, int ldy, int ncap,
                           const int* n_live, const int* slice_n, float* part, int* ctr, cudaStream_t stream, bool pdl,
                           int form) {
-    if (!valid(m) || m.fmt != WFmt::nvfp4 || !x16 || !y || ncap <= kMaxRows || ncap > 2 * kMaxRows || ldx < m.K ||
+    if (!valid(m) || m.fmt != WFmt::nvfp4 || m.code_bits != 4 || !x16 || !y || ncap <= kMaxRows || ncap > 2 * kMaxRows || ldx < m.K ||
         ldx % 8 || ldy < m.M)
         return cudaErrorInvalidValue;
     if (form == 0) form = mid_default(m);

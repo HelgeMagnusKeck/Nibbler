@@ -1,6 +1,7 @@
 // moe.cu - the MoE block as six PDL kernels on prod_core.cuh: router (+ shared gate), top-8 and grouping, shared
 // gate+up, routed gate+up, routed down, shared down + combine. Per-row arithmetic is fixed (design A4): every
 // product is canonical (A1), the activations are rounded once at the mma input, the combine is in rank order.
+#include "src/gpu/chip.h"
 #include "src/kern/moe/moe.h"
 #include "src/kern/prod/k8.h"
 #include "src/kern/prod/k8_core.cuh"
@@ -723,7 +724,7 @@ using TileCfg = tilecore::Cfg<FMT, C, 2, 4, 2, 4, 4>;
 // step per barrier (5 stages: 8.8-8.9 either way).
 using ExpCfg = tilecore::Cfg<kNVFP4, 4, 8, 1, 1, 4, 4, 2, 2, 2>;
 constexpr int kExpBN = ExpCfg::BN;
-constexpr int kSMs = 48;
+using gpu::kSMs;
 
 // Dense jobs: groups of gm m-tiles, m-tile fastest inside a group (as prod.cu).
 struct DenseJobs {
@@ -972,9 +973,11 @@ __global__ void __launch_bounds__(256) p_round_kernel(const float* x, int ldx, i
     }
 }
 
-// Routing of every row (one warp per row, route_row as in decode) and the expert counts.
+// Routing of every row (one warp per row, route_row as in decode) and the expert counts. TWO (k4x1, here and in the next
+// two kernels): the pairs with weight two_min or more take two columns; a count holds their number in its high half.
+template <bool TWO>
 __global__ void __launch_bounds__(256) p_route_kernel(const float* lg, int ncap, const int* n_live, const int* force,
-                                                      int* idx, float* wts, int* cnt) {
+                                                      int* idx, float* wts, int* cnt, float two_min) {
     ptx::pdl_trigger();
     ptx::pdl_wait();
     const int n = n_live ? min(ncap, *n_live) : ncap;
@@ -986,17 +989,19 @@ __global__ void __launch_bounds__(256) p_route_kernel(const float* lg, int ncap,
     if (lane < kMoeTopK) {
         idx[r * kMoeTopK + lane] = e;
         wts[r * kMoeTopK + lane] = w;
-        atomicAdd(cnt + e, 1);
+        atomicAdd(cnt + e, TWO && w >= two_min ? 0x10001 : 1);
     }
 }
 
-// One CTA, thread e = expert: slot ranges (experts ascending), the column tiles of every expert, the scatter cursors.
+// One CTA, thread e = expert: slot ranges (experts ascending), the column tiles of every expert, the scatter cursors
+// (TWO: a slot per column, the two-term pairs first; cursor1 starts at the others).
+template <bool TWO>
 __global__ void __launch_bounds__(256) p_plan_kernel(const int* cnt, int* cursor, ExpertTile* qt, int* nq, int* qdone,
-                                                     int bn) {
+                                                     int bn, int* cursor1) {
     ptx::pdl_trigger();
     ptx::pdl_wait();
     __shared__ int sc[256], st[256];
-    const int e = threadIdx.x, c = cnt[e], tiles = (c + bn - 1) / bn;
+    const int e = threadIdx.x, n2 = TWO ? cnt[e] >> 16 : 0, c = TWO ? (cnt[e] & 0xffff) + n2 : cnt[e], tiles = (c + bn - 1) / bn;
     sc[e] = c, st[e] = tiles;
     __syncthreads();
     for (int o = 1; o < 256; o <<= 1) {   // inclusive scans (Hillis-Steele)
@@ -1007,6 +1012,7 @@ __global__ void __launch_bounds__(256) p_plan_kernel(const int* cnt, int* cursor
     }
     const int base = sc[e] - c, q0 = st[e] - tiles;
     cursor[e] = base;
+    if constexpr (TWO) cursor1[e] = base + 2 * n2;
     for (int k = 0; k < tiles; ++k) qt[q0 + k] = {e, k * bn, c, base}, qdone[q0 + k] = 0;
     if (e == 255) *nq = st[255];
 }
@@ -1014,15 +1020,32 @@ __global__ void __launch_bounds__(256) p_plan_kernel(const int* cnt, int* cursor
 // Every (row, rank) pair gets a slot inside its expert's range. The order inside a range does not matter: columns
 // of a product are independent (A1), and y is stored by pair. The plan kernel has read the expert counters: they are
 // cleared here for the next call (the x16 form has no rounding kernel that could clear them first).
+template <bool TWO>
 __global__ void __launch_bounds__(256) p_scatter_kernel(const int* idx, int ncap, const int* n_live, int* cursor, int* spair,
-                                                        int* cnt) {
+                                                        int* cnt, const float* wts, float two_min, int* cursor1) {
     ptx::pdl_trigger();
     ptx::pdl_wait();
     const int n = n_live ? min(ncap, *n_live) : ncap;
     const int p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p < kMoeExperts) cnt[p] = 0;
-    if (p < n * kMoeTopK) spair[atomicAdd(cursor + idx[p], 1)] = p;
+    if (p >= n * kMoeTopK) return;
+    if constexpr (TWO) {
+        if (wts[p] >= two_min) {
+            const int s = atomicAdd(cursor + idx[p], 2);
+            spair[s] = spair[s + 1] = p | a8::kTwo;
+        } else {
+            spair[atomicAdd(cursor1 + idx[p], 1)] = p;
+        }
+    } else {
+        spair[atomicAdd(cursor + idx[p], 1)] = p;
+    }
 }
+
+// k4x1's column list and second cursors lie in h behind its rows: up to two columns per pair, 288 of h's 1,024 bytes each.
+int* k1_columns(const MoePromptScratch& s) {
+    return reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(s.h) + static_cast<size_t>(s.nmax) * kMoeTopK * 2 * a8::kA1H);
+}
+static_assert(kMoeTopK * (kMoeInner * 2 - 2 * (a8::kA1H + 4)) >= kMoeExperts * 4);
 
 size_t align256(size_t v) { return (v + 255) & ~static_cast<size_t>(255); }
 
@@ -1294,33 +1317,38 @@ cudaError_t routed_a8(const MoeLayer& L, const uint16_t* xh, int ld16, int ncap,
 
 // prompt_k4x2 (MoeLayer::a4): x (f16 rows) to k4x2 rows in s.xq, then the routed kernel of moe_a8_prompt.cuh in form
 // kK4 (4 warps x 32 rows, as moe_a8's served shape) on the plan of a8::kBN-column tiles; h as k4x2 rows in s.h.
+// a4 = 2: one term per column, form kK1 on tiles of a8::kBN1 columns, the pairs with weight two_min or more on two.
 cudaError_t routed_a4(const MoeLayer& L, const uint16_t* xh, int ld16, int ncap, const int* n_live,
                       const MoePromptScratch& s, cudaStream_t st, bool pdl) {
     if (!(L.sx > 0.f) || !(L.sh > 0.f)) return cudaErrorInvalidValue;
     const auto u8 = [](const void* p) { return static_cast<const uint8_t*>(p); };
     const float r6x = 1.0f / (6.0f * L.sx), r6h = 1.0f / (6.0f * L.sh);   // RN f32 on the host (tests mirror it)
-    cudaError_t e = launch(a8::xq4_kernel, ncap, 256, 0, st, pdl, xh, ld16, ncap, n_live, L.sx, r6x, s.xq);
+    cudaError_t e = launch(L.a4 == 2 ? a8::xq4_kernel<true> : a8::xq4_kernel<false>, ncap, 256, 0, st, pdl, xh, ld16, ncap, n_live, L.sx, r6x, s.xq);
     if (e != cudaSuccess) return e;
     a8::Params p{};
     p.qt = static_cast<const ExpertTile*>(s.qt), p.nq = s.nq, p.qdone = s.qdone;
     p.gc = u8(L.gu_codes), p.gs = u8(L.gu_scales), p.g2 = L.gu_scale2;
     p.dc = u8(L.dn_codes), p.ds = u8(L.dn_scales), p.d2 = L.dn_scale2;
     p.gov = u8(L.gu_ovf), p.dov = u8(L.dn_ovf);
-    p.xq = s.xq, p.spair = s.spair, p.hq = reinterpret_cast<uint8_t*>(s.h), p.y = s.y;
+    p.xq = s.xq, p.spair = L.a4 == 2 ? k1_columns(s) : s.spair, p.hq = reinterpret_cast<uint8_t*>(s.h), p.y = s.y;
     p.sx = L.sx, p.sh = L.sh, p.r6h = r6h;
-    auto go1 = [&](auto yf, auto c5) {
-        auto* k = a8::expert_kernel<decltype(yf)::value, 4, 2, 2, a8::kK4, 0, decltype(c5)::value>;
+    auto go2 = [&](auto yf, auto c5, auto form) {
+        auto* k = a8::expert_kernel<decltype(yf)::value, 4, 2, 2, decltype(form)::value, 0, decltype(c5)::value>;
+        constexpr int smem = decltype(form)::value == a8::kK1 ? a8::kSmem1 : a8::kSmem4;
         static int grid = 0;
         if (grid == 0) {
-            cudaError_t r = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, a8::kSmem4);
+            cudaError_t r = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
             int per = 0;
-            if (r == cudaSuccess) r = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, k, 128, a8::kSmem4);
+            if (r == cudaSuccess) r = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, k, 128, smem);
             if (r != cudaSuccess) return r;
             if (per < 1) return cudaErrorInvalidConfiguration;
             grid = kSMs * std::min(per, 2);
         }
         p.L = 3 * grid / 8 + 2;
-        return launch(k, grid, 128, a8::kSmem4, st, pdl, p);
+        return launch(k, grid, 128, smem, st, pdl, p);
+    };
+    auto go1 = [&](auto yf, auto c5) {
+        return L.a4 == 2 ? go2(yf, c5, std::integral_constant<int, a8::kK1>{}) : go2(yf, c5, std::integral_constant<int, a8::kK4>{});
     };
     auto go = [&](auto yf) { return L.sc5 ? go1(yf, std::true_type{}) : go1(yf, std::false_type{}); };
     return L.yfmt == kMoeYf16 ? go(std::integral_constant<int, kMoeYf16>{}) : go(std::integral_constant<int, kMoeYf32>{});
@@ -1420,14 +1448,19 @@ cudaError_t moe_prompt_impl(const MoeLayer& L, const float* x, int ldx, const ui
         p.wr = u8(L.router), p.wg = u8(L.gate_vec), p.xb = xb, p.ldx = ld16, p.lg = s.logits;
         if ((e = tilecore::launch<TileCfg<kBF16, 8>>(p, kMoeHidden, grid, st, pdl)) != cudaSuccess) return e;
     }
-    if ((e = launch(p_route_kernel, (ncap + 7) / 8, 256, 0, st, pdl, static_cast<const float*>(s.logits), ncap, n_live,
-                    L.force, s.idx, s.w, s.cnt)) != cudaSuccess)
+    const bool two = L.a4 == 2;   // k4x1: a column list instead of spair (the counts have 16 bits there)
+    if (two && ncap > 0xffff) return cudaErrorInvalidValue;
+    int* const cols = two ? k1_columns(s) : s.spair;
+    int* const cursor1 = two ? cols + 2 * static_cast<size_t>(s.nmax) * kMoeTopK : nullptr;
+    if ((e = launch(two ? p_route_kernel<true> : p_route_kernel<false>, (ncap + 7) / 8, 256, 0, st, pdl,
+                    static_cast<const float*>(s.logits), ncap, n_live, L.force, s.idx, s.w, s.cnt, L.two_min)) != cudaSuccess)
         return e;
-    if ((e = launch(p_plan_kernel, 1, 256, 0, st, pdl, static_cast<const int*>(s.cnt), s.cursor, qt, s.nq, s.qdone,
-                    L.a8 || L.a4 ? a8::kBN : kExpBN)) != cudaSuccess)
+    if ((e = launch(two ? p_plan_kernel<true> : p_plan_kernel<false>, 1, 256, 0, st, pdl, static_cast<const int*>(s.cnt), s.cursor,
+                    qt, s.nq, s.qdone, two ? a8::kBN1 : L.a8 || L.a4 ? a8::kBN : kExpBN, cursor1)) != cudaSuccess)
         return e;
-    if ((e = launch(p_scatter_kernel, (P + 255) / 256, 256, 0, st, pdl, static_cast<const int*>(s.idx), ncap, n_live,
-                    s.cursor, s.spair, s.cnt)) != cudaSuccess)
+    if ((e = launch(two ? p_scatter_kernel<true> : p_scatter_kernel<false>, (P + 255) / 256, 256, 0, st, pdl,
+                    static_cast<const int*>(s.idx), ncap, n_live, s.cursor, cols, s.cnt, static_cast<const float*>(s.w), L.two_min,
+                    cursor1)) != cudaSuccess)
         return e;
     if (!side && (e = shared_gu(st, pdl)) != cudaSuccess) return e;
     if ((e = L.a4   ? routed_a4(L, xh, ld16, ncap, n_live, s, st, pdl)

@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 
+#include "src/gpu/chip.h"
 #include "src/kern/prod/k8.h"
 #include "src/kern/prod/k8_core.cuh"
 #include "src/kern/prod/prod_core.cuh"
@@ -18,7 +19,7 @@
 namespace fp4::kern {
 namespace {
 
-constexpr int kSMs = 48;
+using gpu::kSMs;
 constexpr int kST = 2;                               // stages; each holds one K step of both chains
 constexpr int kBM = 128, kBN = 128;                  // weight rows x activation rows per job
 constexpr int kMI = 4, kNI = 8;                      // a warp's m16 x n8 tiles (64 x 64)

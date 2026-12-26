@@ -3,6 +3,7 @@
 // K-plan, design A1); the kernels here are the small per-row steps between them. Every sum has a fixed order that
 // depends only on the row (or the slot's own positions), never on how many slots share the pass. README.md lists the
 // rounding points; tools/ref/drafter_ref.py --engine computes the same steps in float64.
+#include "src/gpu/chip.h"
 #include "src/kern/draft/draft.h"
 
 #include "src/kern/prod/prod_core.cuh"
@@ -43,7 +44,7 @@ constexpr int kPickBound = kDraftMaxSlots * kDraftDrafts * 32;   // hot screen f
 struct Layout {
     size_t cnt, r, a, dA, a1, q, kraw, vraw, Q, kvb, part, att, o, m, dM, m1, gt, up, sg, f, h, h7, g, logits, argmax,
         mx, lse, tid, tlogit, tlogprob, sid, sval, slp, qkv, head, lattice, path, ce, cc, ckv, a16, a1_16, att16, m16, m1_16, sg16, h7_16, c16,
-        h7h, xid, xn, xz, rope, ck, total;
+        h7h, xid, xn, xz, rope, ck, gate, total;
     int slots, rows;          // capacity: slots of a pass and their 8 rows each
 };
 constexpr size_t al(size_t x) { return (x + 255) & ~size_t(255); }
@@ -109,7 +110,8 @@ Layout layout(int slots) {
     put(L.xn, size_t(kMaxRows7) * 4);
     put(L.xz, size_t(kMaxRows7) * kDraftExtra * 4);
     put(L.rope, size_t(kMaxRows) * 128 * 4);         // RoPE (cos | sin) of each block row's position: embed_norm_kernel
-    put(L.ck, size_t(kMaxRows7) * 2048 * 4);         // hot screen from 9 rows: the largest key of each 128 ids (draft_hot_pick)
+    put(L.ck, size_t(kMaxRows7) * 2048 * 4);         // hot screen: the largest key of each 128 ids (draft_hot_pick)
+    put(L.gate, size_t(kDraftGroups + kDraftMaxSlots) * 4);   // hot screen: DraftGroups' gate, then its on per slot
     L.total = o;
     return L;
 }
@@ -121,7 +123,8 @@ T* at(void* s, size_t off) { return reinterpret_cast<T*>(static_cast<uint8_t*>(s
 // rows 1..7 (rows 32 g .. 32 g + 31; the head selection and rescoring take 32 rows per call), cnt[8 + g] = live rows of
 // group g of the pass's rows (the block's 512-row products per 32 rows). Written by the pass's first kernel, which
 // also zeroes cnt[16 ..] (kRowsCounters, draft_prod_rows' tile-group counters; every product leaves them zero, so this
-// only matters for a fresh scratch) and the hot screen's running maxima after them (kPickBound; draft_screen_rows).
+// only matters for a fresh scratch) and the hot screen's running maxima after them (kPickBound; draft_screen_rows), and
+// from the rings' masks (DraftModel::groups_on) each slot's script groups and which of them any slot draws from (L.gate).
 
 // ---------------------------------------------------------------------------------------------- device helpers
 __device__ __forceinline__ float bf(uint16_t b) { return __uint_as_float(uint32_t(b) << 16); }
@@ -299,8 +302,10 @@ __global__ void __launch_bounds__(320) commit_store_kernel(const CommitStore a) 
 // live counts, and the RoPE table of the row's position for all 5 layers (rope[row][cos 64 | sin 64]). One CTA per row.
 __global__ void __launch_bounds__(256) embed_norm_kernel(const DraftSlot* slots, int ncap, const int* n_live,
                                                          const uint16_t* embed, const uint16_t* w, float* r, float* a,
-                                                         uint16_t* a16, int* cnt, bool f16, float* rope, const Theta th) {
+                                                         uint16_t* a16, int* cnt, bool f16, float* rope, const Theta th,
+                                                         const int* groups_on, int* gate) {
     __shared__ float red[8];
+    __shared__ int any;
     pdl_trigger();
     float wv[8];
     ld8bf(w + threadIdx.x * 8, wv);
@@ -313,6 +318,18 @@ __global__ void __launch_bounds__(256) embed_norm_kernel(const DraftSlot* slots,
     }
     if (blockIdx.x == 0)
         for (int i = threadIdx.x; i < kRowsCounters + kPickBound; i += blockDim.x) cnt[16 + i] = 0;
+    if (blockIdx.x == 0) {
+        const int t = threadIdx.x;
+        if (t == 0) any = 0;
+        __syncthreads();
+        if (t < n) {
+            const int on = groups_on ? groups_on[slots[t].ring] : -1;
+            gate[kDraftGroups + t] = on;
+            atomicOr(&any, on);
+        }
+        __syncthreads();
+        if (t < kDraftGroups) gate[t] = any >> t & 1;
+    }
     const int row = blockIdx.x, s = row / B, i = row % B;
     if (s >= n) return;
     const DraftSlot sl = slots[s];
@@ -1224,6 +1241,16 @@ __global__ void __launch_bounds__(32) walk_kernel(const Lattice a) {
 constexpr int kHotOrder[] = {
 #include "src/kern/draft/hot_vocab.inc"
 };
+// The script of every id (tools/hot_vocab.py scripts): 0 none, 1 Latin beyond ASCII, 2 Cyrillic, 3 kana, 4 CJK, 5 Hangul,
+// 6 other. Two ids per character (first + 7 * second from '#' on, '?' left out: no trigraphs), 224 per string.
+constexpr const char* kScripts[] = {
+#include "src/kern/draft/vocab_scripts.inc"
+};
+int script_of(int id) {
+    int c = kScripts[id / 224][id % 224 / 2] - 35;
+    c -= c > 28;
+    return id & 1 ? c / 7 : c % 7;
+}
 
 // NVFP4 copy of lm_head (draft_screen_build): per 16 values one E4M3 scale s = e4m3(amax / 6 / scale2), codes
 // e2m1(w / (s scale2)) to the nearest of 0, .5, 1, 1.5, 2, 3, 4, 6 (larger magnitude on a tie), in the fragment order
@@ -1256,6 +1283,13 @@ __device__ __forceinline__ float e2m1_value(uint32_t code) {
 // the one with the smallest squared error of the 16 decoded values (the lower byte on a tie). The code and the scale
 // kernels both call this, so they agree.
 // search = false (dense_w4's plain recipe): e4m3(amax / 6 / scale2) as it is.
+// E2 (the hot screen's 2-bit codes, README "The hot screen in 2 bits"): only the values +-2 and +-6 times the scale, whose
+// best scale lies well below the maximum's: the 12 bytes from 10 below to 1 above are tried.
+template <bool E2>
+__device__ __forceinline__ uint32_t screen_code(float x) {
+    return E2 ? (x < 0.f ? 8u : 0u) | (fabsf(x) < 4.f ? 4u : 7u) : e2m1_code(x);
+}
+template <bool E2>
 __device__ __forceinline__ uint8_t screen_scale(const uint16_t* p, float scale2, bool search = true) {
     float x[16];
     {
@@ -1272,12 +1306,12 @@ __device__ __forceinline__ uint8_t screen_scale(const uint16_t* p, float scale2,
     if (b0 == 0 || !search) return uint8_t(b0);
     int best = b0;
     float best_err = INFINITY;
-    for (int b = max(b0 - 1, 1); b <= min(b0 + 1, 0x7E); ++b) {
+    for (int b = max(b0 - (E2 ? 10 : 1), 1); b <= min(b0 + 1, 0x7E); ++b) {
         const float sv = __fmul_rn(e4m3_value(uint8_t(b)), scale2);
         float err = 0.f;
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
-            const float d = __fsub_rn(x[j], __fmul_rn(e2m1_value(e2m1_code(__fdiv_rn(x[j], sv))), sv));
+            const float d = __fsub_rn(x[j], __fmul_rn(e2m1_value(screen_code<E2>(__fdiv_rn(x[j], sv))), sv));
             err = __fmaf_rn(d, d, err);
         }
         if (err < best_err) best_err = err, best = b;
@@ -1286,6 +1320,8 @@ __device__ __forceinline__ uint8_t screen_scale(const uint16_t* p, float scale2,
 }
 // Thread = (tile, step, lane): its 16 code bytes {row g, row g + 8} x {bytes 32 s + 4 t, 32 s + 16 + 4 t} (4 each).
 // rowmap (hot screen): row r of the output is row rowmap[r] of W; nullptr: row r.
+// E2: the thread's 8 bytes of prod_pack2's form (prod.h) instead.
+template <bool E2>
 __global__ void __launch_bounds__(256) nvfp4_codes_kernel(const uint16_t* W, int M, int K, float scale2, uint8_t* codes,
                                                           const int* rowmap, bool search = true) {
     const int steps = K / 64;
@@ -1300,18 +1336,25 @@ __global__ void __launch_bounds__(256) nvfp4_codes_kernel(const uint16_t* W, int
         const size_t r = tile * 16 + g + (p & 1) * 8, row = rowmap ? size_t(rowmap[r]) : r;
         const int c0 = 64 * s + (p >> 1) * 32 + 8 * t;
         const uint16_t* wr = W + row * K;
-        const float sv = __fmul_rn(e4m3_value(screen_scale(wr + (c0 & ~15), scale2, search)), scale2);
+        const float sv = __fmul_rn(e4m3_value(screen_scale<E2>(wr + (c0 & ~15), scale2, search)), scale2);
         float x[8];
         ld8bf(wr + c0, x);
         uint32_t v = 0;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) v |= (sv > 0.f ? e2m1_code(__fdiv_rn(x[j], sv)) : 0u) << (4 * j);
+        for (int j = 0; j < 8; ++j) v |= (sv > 0.f ? screen_code<E2>(__fdiv_rn(x[j], sv)) : 0u) << (4 * j);
         out[p] = v;
     }
-    *reinterpret_cast<uint4*>(codes + id * 16) = make_uint4(out[0], out[1], out[2], out[3]);
+    if constexpr (E2) {   // nibbles s100 / s111 of two words -> {sign, high} pairs: the first word's in bits 0-1
+        auto two = [](uint32_t v) { return (v & 0x11111111u) | (v >> 2 & 0x22222222u); };
+        *reinterpret_cast<uint2*>(codes + (tile * steps + (s & ~1)) * 256 + l * 16 + (s & 1) * 8) =
+            make_uint2(two(out[0]) | two(out[1]) << 2, two(out[2]) | two(out[3]) << 2);
+    } else {
+        *reinterpret_cast<uint4*>(codes + id * 16) = make_uint4(out[0], out[1], out[2], out[3]);
+    }
 }
 // Thread = (tile, group q of 4 steps, entry e = 2 g + lo): for steps s = 4 q + j the word {row g block 4s+lo,
 // row g block 4s+lo+2, row g+8 block 4s+lo, row g+8 block 4s+lo+2}.
+template <bool E2>
 __global__ void __launch_bounds__(256) nvfp4_scales_kernel(const uint16_t* W, int M, int K, float scale2, uint8_t* scales,
                                                            const int* rowmap, bool search = true) {
     const int quads = K / 256;
@@ -1327,10 +1370,10 @@ __global__ void __launch_bounds__(256) nvfp4_scales_kernel(const uint16_t* W, in
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int s = 4 * q + j;
-        w[j] = uint32_t(screen_scale(ra + 16 * (4 * s + lo), scale2, search)) |
-               uint32_t(screen_scale(ra + 16 * (4 * s + lo + 2), scale2, search)) << 8 |
-               uint32_t(screen_scale(rb + 16 * (4 * s + lo), scale2, search)) << 16 |
-               uint32_t(screen_scale(rb + 16 * (4 * s + lo + 2), scale2, search)) << 24;
+        w[j] = uint32_t(screen_scale<E2>(ra + 16 * (4 * s + lo), scale2, search)) |
+               uint32_t(screen_scale<E2>(ra + 16 * (4 * s + lo + 2), scale2, search)) << 8 |
+               uint32_t(screen_scale<E2>(rb + 16 * (4 * s + lo), scale2, search)) << 16 |
+               uint32_t(screen_scale<E2>(rb + 16 * (4 * s + lo + 2), scale2, search)) << 24;
     }
     *reinterpret_cast<uint4*>(scales + id * 16) = make_uint4(w[0], w[1], w[2], w[3]);
 }
@@ -1398,6 +1441,18 @@ __global__ void __launch_bounds__(kDraftScreenK) rank_kernel(const int* sid, con
 // order the row's 32 best lie among the 8 x 32 local ones; CTA 0 gathers them through distributed shared memory and
 // ranks them (count of better ones), so the result is exact for any values and any number of ties.
 constexpr int kHotThreads = 512, kHotCluster = 8;
+// The chunks of 128 rows that row `row` of rows 1..7 draws from: those of its slot's script groups.
+struct RowGroups {
+    unsigned on;
+    __device__ __forceinline__ RowGroups(const DraftGroups& g, int row) : on(g.on ? unsigned(g.on[row / kDraftDrafts]) : ~0u) {}
+    __device__ __forceinline__ bool operator()(const DraftGroups& g, int chunk) const {
+        if (chunk < g.end[0]) return true;
+        bool ok = false;
+#pragma unroll
+        for (int q = 1; q < kDraftGroups; ++q) ok = ok || (chunk >= g.end[q - 1] && chunk < g.end[q] && (on >> q & 1u));
+        return ok;
+    }
+};
 __device__ __forceinline__ uint32_t hot_key(float f) {   // ascending keys for ascending floats
     const uint32_t b = __float_as_uint(f);
     return b & 0x80000000u ? ~b : b | 0x80000000u;
@@ -1482,10 +1537,12 @@ __device__ __forceinline__ uint32_t ld_cluster_u32(const void* local, int rank) 
     return v;
 }
 // Extras (DraftModel::extra, may be null): the row's xn[row] ids xid with exact scores xz join CTA 0's final ranking
-// as columns T .. T + xn - 1 (so a tie goes to the screen's id, as with the old single-CTA kernel).
+// as columns T .. T + xn - 1 (so a tie goes to the screen's id, as with the old single-CTA kernel). An id outside the
+// row's script groups takes key 0, below every number's, and group 0 alone has more than 32 ids: it is never taken.
 template <int E>
 __global__ void __launch_bounds__(kHotThreads) hot_select_kernel(const float* z, int T, const int* hot, const int* nrows,
-                                                                 int* sid, const float* xz, const int* xid, const int* xn) {
+                                                                 int* sid, const float* xz, const int* xid, const int* xn,
+                                                                 const DraftGroups gr) {
     __shared__ HotShared sh;
     pdl_trigger();
     pdl_wait();
@@ -1495,11 +1552,12 @@ __global__ void __launch_bounds__(kHotThreads) hot_select_kernel(const float* z,
     asm("mov.u32 %0, %%cluster_ctarank;" : "=r"(crank));
     const int c = int(crank), S = T / kHotCluster, b0 = c * S, n = min(kDraftScreenK, S);
     const float* zr = z + size_t(row) * T + b0;
+    const RowGroups mine(gr, row);
     uint32_t key[E];
 #pragma unroll
     for (int k = 0; k < E; ++k) {
         const int j = t + kHotThreads * k;
-        key[k] = j < S ? hot_key(zr[j]) : 0u;
+        key[k] = j < S && mine(gr, (b0 + j) / 128) ? hot_key(zr[j]) : 0u;
     }
     // taken: (key & m1) > p1, or == p1 and (all of those, or the need1 lowest rows: (~row & m2) >= p2)
     uint32_t p1, m1, eq1, p2 = 0, m2 = 0, eq2;
@@ -1592,7 +1650,7 @@ __global__ void __launch_bounds__(256) extra_bf16_kernel(const uint16_t* lm, con
 
 // Grid (kHotCluster, rows) in clusters of kHotCluster; E = keys per thread (S <= 512 E).
 cudaError_t hot_select(const float* z, int T, int rows, const int* nrows, const int* hot, int* sid, cudaStream_t st,
-                       bool pdl, const float* xz = nullptr, const int* xid = nullptr, const int* xn = nullptr) {
+                       bool pdl, const float* xz, const int* xid, const int* xn, const DraftGroups& gr) {
     if (T < kHotCluster * kDraftScreenK || T % kHotCluster || T / kHotCluster > kHotThreads * 64 || rows < 1)
         return cudaErrorInvalidValue;
     cudaLaunchAttribute attr[2];
@@ -1609,18 +1667,19 @@ cudaError_t hot_select(const float* z, int T, int rows, const int* nrows, const 
     cfg.attrs = attr;
     cfg.numAttrs = pdl ? 2 : 1;
     const int S = T / kHotCluster;
-    if (S <= kHotThreads * 16) return cudaLaunchKernelEx(&cfg, hot_select_kernel<16>, z, T, hot, nrows, sid, xz, xid, xn);
-    if (S <= kHotThreads * 32) return cudaLaunchKernelEx(&cfg, hot_select_kernel<32>, z, T, hot, nrows, sid, xz, xid, xn);
-    return cudaLaunchKernelEx(&cfg, hot_select_kernel<64>, z, T, hot, nrows, sid, xz, xid, xn);
+    if (S <= kHotThreads * 16) return cudaLaunchKernelEx(&cfg, hot_select_kernel<16>, z, T, hot, nrows, sid, xz, xid, xn, gr);
+    if (S <= kHotThreads * 32) return cudaLaunchKernelEx(&cfg, hot_select_kernel<32>, z, T, hot, nrows, sid, xz, xid, xn, gr);
+    return cudaLaunchKernelEx(&cfg, hot_select_kernel<64>, z, T, hot, nrows, sid, xz, xid, xn, gr);
 }
 
-// The hot screen's selection from its chunk keys (lever 18b): at 9..64 rows the screen (draft_screen_rows) also writes
-// per row the largest key of every 128 ids. kappa = the 32nd largest of these: the 32 chunks with keys >= kappa hold 32
-// ids with keys >= kappa, so an id of a chunk whose key is below kappa has 32 better ones and is not among the row's 32
+// The hot screen's selection from its chunk keys (lever 18b; at every slot count since lever 89): the screen
+// (draft_screen_rows) also writes per row the largest key of every 128 ids. kappa = the 32nd largest of these: the 32
+// chunks with keys >= kappa hold 32 ids with keys >= kappa, so an id of a chunk whose key is below kappa has 32 better ones and is not among the row's 32
 // best (nor among the 32 best of the row and its extras). So the kernel reads only the chunks with keys >= kappa (32 of
 // 1,024 at 131,072 ids; more only when chunk maxima tie at kappa) and the extras, in passes of 32 chunks that carry the
 // best 32 so far, each pass a radix select as in hot_select_kernel (the 32nd largest key, then the lowest columns of
 // its ties). The order (key desc, column asc) is strict, so the 32 ids, ranked, are hot_select_kernel's for any values.
+// Only the chunks of the row's script groups count, for kappa as for the reads (group 0 has at least 32 of them).
 // One CTA of 512 threads per row.
 constexpr int kPickChunk = 128, kPickMaxChunks = 2048;   // ids per chunk key (a CTA of the screen); T <= 262,144
 constexpr int kPickE = 9;   // per thread: 8 of a pass's 4,096 ids, and one extra (first pass) or carried id
@@ -1688,7 +1747,7 @@ __device__ __forceinline__ void pick_nth(const uint32_t (&v)[E], const bool (&ok
 }
 __global__ void __launch_bounds__(kHotThreads) hot_pick_kernel(const float* z, int T, const uint32_t* ck, int ldc,
                                                                const int* hot, const int* nrows, int* sid, const float* xz,
-                                                               const int* xid, const int* xn) {
+                                                               const int* xid, const int* xn, const DraftGroups gr) {
     __shared__ PickShared sh;
     pdl_trigger();
     pdl_wait();
@@ -1700,10 +1759,11 @@ __global__ void __launch_bounds__(kHotThreads) hot_pick_kernel(const float* z, i
         constexpr int EC = kPickMaxChunks / kHotThreads;
         uint32_t kc[EC];
         bool okc[EC];
+        const RowGroups mine(gr, row);
 #pragma unroll
         for (int k = 0; k < EC; ++k) {
             const int j = t + kHotThreads * k;
-            okc[k] = j < G;
+            okc[k] = j < G && mine(gr, j);
             kc[k] = okc[k] ? ck[size_t(row) * ldc + j] : 0u;
         }
         uint32_t p, m, e;
@@ -1773,12 +1833,12 @@ __global__ void __launch_bounds__(kHotThreads) hot_pick_kernel(const float* z, i
     }
 }
 cudaError_t hot_pick(const float* z, int T, const uint32_t* ck, int ldc, int rows, const int* nrows, const int* hot,
-                     int* sid, cudaStream_t st, bool pdl, const float* xz = nullptr, const int* xid = nullptr,
-                     const int* xn = nullptr) {
+                     int* sid, cudaStream_t st, bool pdl, const float* xz, const int* xid, const int* xn,
+                     const DraftGroups& gr) {
     if (T % kPickChunk || T / kPickChunk < kDraftScreenK || T / kPickChunk > kPickMaxChunks || ldc < T / kPickChunk ||
-        rows < 1 || !z || !ck || !nrows || !sid)
+        gr.end[0] < kDraftScreenK || rows < 1 || !z || !ck || !nrows || !sid)
         return cudaErrorInvalidValue;
-    return launch(hot_pick_kernel, rows, kHotThreads, 0, st, pdl, z, T, ck, ldc, hot, nrows, sid, xz, xid, xn);
+    return launch(hot_pick_kernel, rows, kHotThreads, 0, st, pdl, z, T, ck, ldc, hot, nrows, sid, xz, xid, xn, gr);
 }
 
 Theta theta_of(const DraftModel& m) {
@@ -1818,12 +1878,14 @@ DraftModel draft_model(const DraftWeights& w) {
 size_t draft_scratch_bytes(int slots) { return slots >= 1 && slots <= kDraftMaxSlots ? layout(slots).total : 0; }
 
 cudaError_t draft_hot_select(const float* z, int T, int rows, const int* nrows, const int* hot, int* sid,
-                             cudaStream_t st, bool pdl, const float* xz, const int* xid, const int* xn) {
-    return hot_select(z, T, rows, nrows, hot, sid, st, pdl, xz, xid, xn);
+                             cudaStream_t st, bool pdl, const float* xz, const int* xid, const int* xn,
+                             const DraftGroups* groups) {
+    return hot_select(z, T, rows, nrows, hot, sid, st, pdl, xz, xid, xn, groups ? *groups : draft_one_group(T));
 }
 cudaError_t draft_hot_pick(const float* z, int T, const uint32_t* ck, int ldc, int rows, const int* nrows, const int* hot,
-                           int* sid, cudaStream_t st, bool pdl, const float* xz, const int* xid, const int* xn) {
-    return hot_pick(z, T, ck, ldc, rows, nrows, hot, sid, st, pdl, xz, xid, xn);
+                           int* sid, cudaStream_t st, bool pdl, const float* xz, const int* xid, const int* xn,
+                           const DraftGroups* groups) {
+    return hot_pick(z, T, ck, ldc, rows, nrows, hot, sid, st, pdl, xz, xid, xn, groups ? *groups : draft_one_group(T));
 }
 int g_draft_hot_pick = -1;
 int g_draft_kp_split = -1;
@@ -1835,10 +1897,39 @@ int draft_hot_rows(int hot) {
     return T + kDraftAdded >= kDraftAdded0 ? 0 : T;
 }
 
+// The screen in script groups: every id but the few that do not fill a chunk.
+constexpr int kGroupRows = (kDraftAdded0 + kDraftAdded) / 128 * 128;
+
 size_t draft_screen_bytes(int hot) {
-    const size_t T = size_t(draft_hot_rows(hot));
-    if (!T) return kScreenCodeBytes + kScreenScaleBytes;
-    return (T * kDraftHidden / 2 + T * kDraftHidden / 16 + T * 4 + 255) / 256 * 256;
+    if (!draft_hot_rows(hot)) return kScreenCodeBytes + kScreenScaleBytes;
+    constexpr size_t T = kGroupRows;
+    return (T * kDraftHidden / 4 + T * kDraftHidden / 16 + T * 4 + 255) / 256 * 256;   // 2-bit codes, scales, ids
+}
+
+void draft_vocab_groups(const DraftModel& m, const int* ids, int8_t* group, int8_t* speaks) {
+    std::fill_n(group, kVocab, int8_t(kDraftGroups));
+    for (int g = 0, r = 0; g < kDraftGroups; ++g)
+        for (; r < m.group_end[g] * 128; ++r) group[ids[r]] = int8_t(g);
+    // A kana letter wants the kana, a Hangul letter Hangul and so on; of the scripts without a group of their own only the
+    // ids outside the hot set say anything (Greek letters and the like stand in any text), and a Latin id outside it does
+    // as a letter beyond ASCII does.
+    constexpr int8_t kOf[7] = {0, 1, 2, 4, 3, 5, 0};
+    std::fill_n(speaks, kVocab, int8_t(0));
+    for (int id = 0; id < kDraftAdded0; ++id) {
+        const int8_t s = kOf[script_of(id)];
+        speaks[id] = s ? s : group[id] == 1 || group[id] == 6 ? group[id] : int8_t(0);
+    }
+}
+
+int draft_text_groups(const int8_t* speaks, const int* tokens, int n) {
+    int c[kDraftGroups]{};
+    for (int i = 0; i < n; ++i)
+        if (tokens[i] >= 0 && tokens[i] < kVocab) ++c[speaks[tokens[i]]];
+    // One accent may be a name in an English text, so the other Latin ids (the largest group) ask for two; Japanese also
+    // writes with the frequent CJK ids.
+    int on = 1;
+    for (int g = 1; g < kDraftGroups; ++g) on |= int(c[g] >= (g == 1 ? 2 : 1)) << g;
+    return on >> 4 & 1 ? on | 1 << 3 : on;
 }
 
 // BF16 matrices of K columns stacked [M_0 + M_1 + ..][K] -> one NVFP4 matrix: codes (M K / 2 bytes) and scales
@@ -1850,7 +1941,7 @@ static cudaError_t nvfp4_build(std::initializer_list<std::pair<const uint16_t*, 
     if ((e = cudaMemsetAsync(word, 0, 4, st)) != cudaSuccess) return e;
     int M = 0;
     for (const auto& [W, m] : src) {
-        screen_amax_kernel<<<48 * 8, 256, 0, st>>>(W, size_t(m) * K, word);
+        screen_amax_kernel<<<gpu::kSMs * 8, 256, 0, st>>>(W, size_t(m) * K, word);
         M += m;
     }
     unsigned bits = 0;
@@ -1864,8 +1955,8 @@ static cudaError_t nvfp4_build(std::initializer_list<std::pair<const uint16_t*, 
     size_t row0 = 0;
     for (const auto& [W, m] : src) {
         const size_t nc = size_t(m / 16) * (K / 64) * 32, ns = size_t(m / 16) * (K / 256) * 16;
-        nvfp4_codes_kernel<<<unsigned((nc + 255) / 256), 256, 0, st>>>(W, m, K, scale2, codes + row0 * K / 2, nullptr, search);
-        nvfp4_scales_kernel<<<unsigned((ns + 255) / 256), 256, 0, st>>>(W, m, K, scale2, scales + row0 * K / 16, nullptr, search);
+        nvfp4_codes_kernel<false><<<unsigned((nc + 255) / 256), 256, 0, st>>>(W, m, K, scale2, codes + row0 * K / 2, nullptr, search);
+        nvfp4_scales_kernel<false><<<unsigned((ns + 255) / 256), 256, 0, st>>>(W, m, K, scale2, scales + row0 * K / 16, nullptr, search);
         row0 += size_t(m);
     }
     if ((e = cudaGetLastError()) != cudaSuccess) return e;
@@ -1937,33 +2028,51 @@ cudaError_t draft_compress(DraftModel& m, void* scratch, cudaStream_t st) {
 cudaError_t draft_screen_build(DraftModel& m, void* buffer, cudaStream_t st, int hot, const int* order, int n) {
     if (!buffer || !m.w.lm_head) return cudaErrorInvalidValue;
     uint8_t* codes = static_cast<uint8_t*>(buffer);
-    const int T = draft_hot_rows(hot);
+    const int H = draft_hot_rows(hot);
     m.hot = nullptr;
-    if (!T) {
+    if (!H) {
         uint8_t* scales = codes + kScreenCodeBytes;
         return nvfp4_build({{m.w.lm_head, kVocab}}, N, codes, scales, reinterpret_cast<unsigned*>(scales), st, &m.screen);
     }
-    // Hot rows: the added tokens and the first T - 33 others of order, then of the merge ranks, ascending; codes and
-    // scales as in the full screen (the same scale2: the largest magnitude of the whole head), so a hot id's screen value
-    // has the full screen's bits for that row.
-    uint8_t* scales = codes + size_t(T) * N / 2;
+    // The hot set: the added tokens and the first H - 33 others of order, then of the merge ranks. All ids in script groups
+    // (README "Script groups"), each ascending, in 2-bit codes (README "The hot screen in 2 bits"), scale2 as the full
+    // screen's (the largest magnitude of the whole head).
+    constexpr int T = kGroupRows;
+    uint8_t* scales = codes + size_t(T) * N / 4;
     int* ids = reinterpret_cast<int*>(scales + size_t(T) * N / 16);
     std::vector<char> in(kVocab, 0);
-    std::vector<int> h;
-    h.reserve(T);
+    int left = H - kDraftAdded;
     auto add = [&](int id) {
-        if (id >= 0 && id < kDraftAdded0 && !in[id] && int(h.size()) < T - kDraftAdded) in[id] = 1, h.push_back(id);
+        if (id >= 0 && id < kDraftAdded0 && !in[id] && left > 0) in[id] = 1, --left;
     };
     if (!order) order = kHotOrder, n = int(sizeof(kHotOrder) / sizeof(kHotOrder[0]));
     for (int i = 0; i < n; ++i) add(order[i]);
     for (int id = 0; id < kDraftAdded0; ++id) add(id);
-    for (int i = 0; i < kDraftAdded; ++i) h.push_back(kDraftAdded0 + i);
-    std::sort(h.begin(), h.end());
+    std::vector<int> gi[kDraftGroups];
+    for (int id = 0; id < kDraftAdded0; ++id) {
+        constexpr int kHotOf[7] = {0, 0, 2, 4, 3, 5, 0}, kRestOf[7] = {1, 1, 2, 4, 4, 5, 6};
+        gi[in[id] ? kHotOf[script_of(id)] : kRestOf[script_of(id)]].push_back(id);
+    }
+    for (int i = 0; i < kDraftAdded; ++i) gi[0].push_back(kDraftAdded0 + i);
+    std::vector<int> h;
+    h.reserve(T);
+    for (int g = 0; g < kDraftGroups; ++g)   // whole chunks, filled up with the rarest of the other Latin ids
+        for (; g != 1 && gi[g].size() % 128; gi[1].pop_back()) {
+            if (gi[1].empty()) return cudaErrorInvalidValue;
+            gi[g].push_back(gi[1].back());
+        }
+    gi[1].resize(gi[1].size() / 128 * 128);
+    for (int g = 0; g < kDraftGroups; ++g) {
+        std::sort(gi[g].begin(), gi[g].end());
+        h.insert(h.end(), gi[g].begin(), gi[g].end());
+        m.group_end[g] = int(h.size() / 128);
+    }
+    if (int(h.size()) != T || m.group_end[0] < kDraftScreenK) return cudaErrorInvalidValue;
     unsigned* word = reinterpret_cast<unsigned*>(scales);
     cudaError_t e;
     if ((e = cudaMemcpyAsync(ids, h.data(), size_t(T) * 4, cudaMemcpyHostToDevice, st)) != cudaSuccess) return e;
     if ((e = cudaMemsetAsync(word, 0, 4, st)) != cudaSuccess) return e;
-    screen_amax_kernel<<<48 * 8, 256, 0, st>>>(m.w.lm_head, size_t(kVocab) * N, word);
+    screen_amax_kernel<<<gpu::kSMs * 8, 256, 0, st>>>(m.w.lm_head, size_t(kVocab) * N, word);
     unsigned bits = 0;
     if ((e = cudaMemcpyAsync(&bits, word, 4, cudaMemcpyDeviceToHost, st)) != cudaSuccess) return e;
     if ((e = cudaStreamSynchronize(st)) != cudaSuccess) return e;
@@ -1973,10 +2082,11 @@ cudaError_t draft_screen_build(DraftModel& m, void* buffer, cudaStream_t st, int
     if (!(a > 0.f)) return cudaErrorInvalidValue;
     const float scale2 = a / (6.f * 448.f);
     const size_t nc = size_t(T / 16) * (N / 64) * 32, ns = size_t(T / 16) * (N / 256) * 16;
-    nvfp4_codes_kernel<<<unsigned((nc + 255) / 256), 256, 0, st>>>(m.w.lm_head, T, N, scale2, codes, ids);
-    nvfp4_scales_kernel<<<unsigned((ns + 255) / 256), 256, 0, st>>>(m.w.lm_head, T, N, scale2, scales, ids);
+    nvfp4_codes_kernel<true><<<unsigned((nc + 255) / 256), 256, 0, st>>>(m.w.lm_head, T, N, scale2, codes, ids);
+    nvfp4_scales_kernel<true><<<unsigned((ns + 255) / 256), 256, 0, st>>>(m.w.lm_head, T, N, scale2, scales, ids);
     if ((e = cudaGetLastError()) != cudaSuccess) return e;
     m.screen = ProdMatrix{WFmt::nvfp4, T, N, 1, codes, scales, scale2};   // one K-chain, as the full screen
+    m.screen.code_bits = 2;
     m.hot = ids;
     return cudaSuccess;
 }
@@ -2089,6 +2199,7 @@ cudaError_t draft_commit_rows(const DraftModel& m, const DraftRings& rings, cons
 // faster in the round: lever 18b), q|k|v (2,560 rows), o and the screen from 17 rows (q|k|v and o at 33..64 rows four
 // chains per CTA, rows.cu). The choice never changes a bit (all give prod()'s bits).
 static bool rows_path(const ProdMatrix& m, int R) {
+    if (m.code_bits != 4) return R > 16;   // the 2-bit hot screen: prod() and the staged rows only, at any row count
     if (m.fmt != WFmt::nvfp4 || R > 64) return false;
     if (m.M <= 512) return R > 32;
     if (m.M >= 8192 && m.chains > 1) return true;
@@ -2156,7 +2267,7 @@ cudaError_t draft_block(const DraftModel& m, const DraftRings& rings, const Draf
     if ((e = (x)) != cudaSuccess) return e;
     float* rope = at<float>(scratch, L.rope);
     DCK(launch(embed_norm_kernel, R, 256, 0, st, pdl, slots, ncap, n_live, m.w.embed, m.w.layer[0].input_norm, r, a,
-               a16, cnt, m.nvfp4, rope, th));
+               a16, cnt, m.nvfp4, rope, th, m.groups_on, at<int>(scratch, L.gate)));
     for (int l = 0; l < kDraftLayers; ++l) {
         const auto& P = m.layer[l];
         const auto& W = m.w.layer[l];
@@ -2286,18 +2397,21 @@ cudaError_t draft_walk(const DraftModel& m, const DraftSlot* slots, int ncap, co
         // (hot screen: rows of screen.M values, the selection of its own)
         const uint16_t* h7h = at<uint16_t>(scratch, L.h7h);
         const int ldz = m.hot ? m.screen.M : kVocab;
+        DraftGroups gr{};
+        std::copy_n(m.group_end, kDraftGroups, gr.end);
+        gr.gate = at<int>(scratch, L.gate);
+        gr.on = gr.gate + kDraftGroups;
         // hot screen on the staged rows kernel: its epilogue also writes each 128 ids' largest key, and the selection
         // reads only the chunks that can hold one of the 32 best (lever 18b; hot_select read all of z)
-        // At 9..16 slots (112 rows, lever 20f) too: there the staged rows kernel alone is slower than the tiles
-        // (kern_draft_tests rowspeed: 1,328 against 1,205 us), but the pick instead of hot_select's pass over all of z
-        // and the skipped stores pay more (kern_draft_tests many: candidates + walk -22 %).
-        const bool wide = R7 > 64 && R7 <= kDraftRowsMax && g_draft_many != 0;
-        const bool pick = m.hot && (rows_path(m.screen, R7) || wide) && m.screen.chains == 1 &&
-                          m.screen.M % kPickChunk == 0 && m.screen.M / kPickChunk >= kDraftScreenK &&
-                          m.screen.M / kPickChunk <= kPickMaxChunks && g_draft_hot_pick != 0;
+        // At any row count: at 1 slot (7 rows, lever 89) the screen with the keys costs what prod() costs and the pick
+        // saves ~50 us of a round against hot_select; at 9..16 slots (112 rows, lever 20f) the pick and the skipped
+        // stores pay more than the staged rows kernel loses to the tiles.
+        const bool pick = m.hot && m.screen.chains == 1 && m.screen.M % kPickChunk == 0 &&
+                          m.screen.M / kPickChunk >= kDraftScreenK && m.screen.M / kPickChunk <= kPickMaxChunks &&
+                          g_draft_hot_pick != 0;
         uint32_t* ck = at<uint32_t>(scratch, L.ck);
         if ((e = pick ? draft_screen_rows(m.screen, h7h, N, ho.logits, ldz, R7, cnt + 1, ck, kPickMaxChunks, st, pdl,
-                                          reinterpret_cast<uint32_t*>(cnt + 16 + kRowsCounters))
+                                          reinterpret_cast<uint32_t*>(cnt + 16 + kRowsCounters), &gr)
                  : rows_path(m.screen, R7) ? draft_prod_rows(m.screen, h7h, N, ho.logits, ldz, R7, cnt + 1, nullptr, nullptr, st, pdl)
                                            : prod_rows(m.screen, XFmt::x16, h7h, N, ho.logits, ldz, R7, cnt + 1, st, pdl)) !=
             cudaSuccess)
@@ -2307,7 +2421,7 @@ cudaError_t draft_walk(const DraftModel& m, const DraftSlot* slots, int ncap, co
         so.top_logit = at<float>(scratch, L.sval);
         so.top_logprob = at<float>(scratch, L.slp);
         if (m.hot) {
-            // extras: the ring's prompt ids outside the hot set, scored exactly (README "Prompt ids outside the hot set")
+            // extras: the ring's prompt ids outside its groups, scored exactly (README "Prompt ids outside the hot set")
             const bool ex = m.extra && m.extra_n;
             int* xid = at<int>(scratch, L.xid);
             int* xn = at<int>(scratch, L.xn);
@@ -2329,10 +2443,11 @@ cudaError_t draft_walk(const DraftModel& m, const DraftSlot* slots, int ncap, co
                     return e;
             }
             if ((e = pick ? hot_pick(ho.logits, m.screen.M, ck, kPickMaxChunks, R7, cnt + 1, m.hot, so.top_id, st, pdl,
-                                     ex ? (const float*)xz : nullptr, ex ? (const int*)xid : nullptr, ex ? (const int*)xn : nullptr)
+                                     ex ? (const float*)xz : nullptr, ex ? (const int*)xid : nullptr,
+                                     ex ? (const int*)xn : nullptr, gr)
                           : hot_select(ho.logits, m.screen.M, R7, cnt + 1, m.hot, so.top_id, st, pdl,
                                        ex ? (const float*)xz : nullptr, ex ? (const int*)xid : nullptr,
-                                       ex ? (const int*)xn : nullptr)) != cudaSuccess)
+                                       ex ? (const int*)xn : nullptr, gr)) != cudaSuccess)
                 return e;
         } else {
             for (int gi = 0; gi < groups; ++gi)
@@ -2403,7 +2518,7 @@ DraftDebug draft_debug(const void* scratch, int slots) {
     void* s = const_cast<void*>(scratch);
     return DraftDebug{at<float>(s, L.h),  at<int>(s, L.tid),  at<float>(s, L.tlogit), at<float>(s, L.g),
                       at<float>(s, L.path), at<float>(s, L.a1), at<float>(s, L.Q), at<float>(s, L.att),
-                      at<float>(s, L.cc), at<float>(s, L.lattice), at<float>(s, L.logits)};
+                      at<float>(s, L.cc), at<float>(s, L.lattice), at<float>(s, L.logits), at<uint32_t>(s, L.ck)};
 }
 
 }  // namespace fp4::kern

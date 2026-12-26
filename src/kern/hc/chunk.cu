@@ -6,6 +6,7 @@
 // so prep's DRAM reads overlap their tensor work. Each row gets the bits of the M1 and window kernels: the same
 // per-value functions (common.cuh) and the same reduction trees, walked in the order in which those kernels add.
 // Read::R16 (prompt_r16) is the exception: BF16 streams in prep and up (template flag R16), other bits by design.
+#include "src/gpu/chip.h"
 #include "src/kern/hc/common.cuh"
 
 #include <cstdlib>
@@ -228,10 +229,10 @@ __global__ void __launch_bounds__(kPrepSThreads) prep_s_kernel(const Read a, con
     CT_DECL;
     const bool inj = a.m.inject != nullptr;
     if (a.src != Source::kEmbed && warp < 2) {   // 32 KB per row, 1 KB per lane
-        // CTA b also takes row b + 48: at more than 48 rows (116 registers, 512 threads: one CTA per SM) those rows'
+        // CTA b also takes row b + kSMs: at more rows than SMs (116 registers, 512 threads: one CTA per SM) those rows'
         // CTAs start only when one of the first ends
-        const int jp = j + (warp ? kCtas : 0);
-        if (jp < base + ncap && jp < live_rows(a, ncap) && (warp == 0 || blockIdx.x < kCtas))
+        const int jp = j + (warp ? gpu::kSMs : 0);
+        if (jp < base + ncap && jp < live_rows(a, ncap) && (warp == 0 || blockIdx.x < gpu::kSMs))
             prefetch_l2(reinterpret_cast<const uint8_t*>(a.R + (size_t)jp * kWidth) + 1024 * lane, 1024);
     }
     int fi[kPrepSPer];
@@ -332,7 +333,7 @@ __global__ void __launch_bounds__(kPrepSThreads) prep_s_kernel(const Read a, con
 // scales, and gives the injection weights: prep's values in other summation orders (per thread 8 d, the warp's xor
 // tree, the 8 warps in order). Every lane loads its row's w_in (one request per warp): lever 28 measured lane 0's
 // load handed out by shuffles (level 2, removed 2026-12-22) holding the next row's loads behind this row's.
-constexpr int kP2Threads = 256, kP2Ctas = 48;
+constexpr int kP2Threads = 256, kP2Ctas = gpu::kSMs;
 
 template <bool E4>
 __global__ void __launch_bounds__(kP2Threads, 1) prep2_kernel(const Read a, const int base, const int ncap) {

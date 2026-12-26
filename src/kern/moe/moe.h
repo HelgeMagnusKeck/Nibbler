@@ -82,7 +82,10 @@ struct MoeLayer {
     // error), both products on kind::mxf4nvf4 with the weights as stored. Not the bits of moe() (the engine sets it
     // only for its K8 prompt chunks, whose numerics differ from decode anyway); a8 is ignored when it is set.
     // sx, sh: the layer's input_scale of gate/up and of down (one value for all 256 experts, S04 3.4).
+    // 1 = that form (k4x2), 2 = one term each (k4x1, README "k4x1"): half the products, a coarser activation; only the
+    // (row, expert) pairs with a routing weight of two_min or more keep two terms.
     int a4 = 0;
+    float two_min = 2.f;
     float sx = 0.f, sh = 0.f;
     // Scale codes (lever 66, README "Scale codes"): with sc5 set, gu_scales / dn_scales hold the routed experts' block
     // scales as sc5 codes (256 x kMoeGuSc5Bytes / kMoeDnSc5Bytes, the K3 tiles' bytes coded in place) and gu_ovf /
@@ -94,8 +97,10 @@ struct MoeLayer {
 };
 // Bytes of one activation row in the k4x2 form (MoeLayer::a4): K code bytes (per 64-value step 64 bytes, lane t's 16
 // at 16 t: term 0 values 8t..8t+7 and 32+8t..39+8t, then term 1 the same; nibble i = value 8t+i), then K / 8 bytes of
-// E4M3 block scales (per step 8 bytes: term 0's for values 0-15, 16-31, 32-47, 48-63, then term 1's).
-__host__ __device__ inline constexpr int moe_a4_row_bytes(int K) { return K + K / 8; }
+// E4M3 block scales (per step 8 bytes: term 0's for values 0-15, 16-31, 32-47, 48-63, then term 1's). With one term
+// (k4x1) term 1's halves are left out: per step 32 code bytes, lane t's 8 at 8 t, and 4 scale bytes; a pair's term 1 is
+// a row of its own.
+__host__ __device__ inline constexpr int moe_a4_row_bytes(int K, int terms = 2) { return terms * (K / 2 + K / 16); }
 inline constexpr int kMoeYf32 = 0, kMoeYf16 = 1;
 
 // At most kMoeJobRows (row, rank) pairs of one expert, built on the device by the top-k kernel: experts ascending,
@@ -155,8 +160,8 @@ struct MoePromptScratch {
     int* nq;          // [1] column tiles
     void* qt;         // column tiles of the experts
     int* qdone;       // per column tile: gate+up jobs finished (the down jobs of the tile wait for all 8)
-    int* spair;       // [nmax * 8] slot -> (row, rank) pair, grouped by expert
-    uint16_t* h;      // [nmax * 8][512] f16, by slot
+    int* spair;       // [nmax * 8] slot -> (row, rank) pair, grouped by expert (not with MoeLayer::a4 = 2)
+    uint16_t* h;      // [nmax * 8][512] f16, by slot (a4 = 2: up to two 288-byte rows per pair, then the column list)
     float* y;         // [nmax * 8][2048] f32, by pair (64 KiB per row: the bulk of the scratch; f16 in the front
                       // half with MoeLayer::yfmt = kMoeYf16; only that half with a scratch sized for kMoeYf16)
     uint16_t* hs;     // [nmax][512] bf16 (f16 with sh_gu4)

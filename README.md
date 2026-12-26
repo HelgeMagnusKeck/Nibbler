@@ -543,6 +543,9 @@ which ones have so far.
   server 0.4.8, on the user's 64 GB machine (plan `ok`, 0.67 GB to spare, start in 7.7 s). The installer checks for 128 GB; `Install Nibbler.cmd -MinRamGB 60` lets a 64 GB machine through.
   `--ngram-ssd` (settings.json `"ngramSsd": true`) keeps the 19 GB n-gram table on the SSD instead: with `--tables-gpu`
   the same start fits a 32 GB share, for writing about 9 % and long reads about 15 % slower.
+  `--ngram-bits 4` (settings.json `"ngramBits": 4`) keeps that table in 4 bits instead, 8.3 GB
+  smaller, at full speed; the text changes a little (5: 6.6 GB smaller, it changes less). By the plan a 64 GB machine then
+  starts with a 32 GB share without `--tables-gpu` (not tried on one yet).
   What every option costs, and the 64 GB settings: [docs/memory.md](docs/memory.md).
 - **NVIDIA driver 616.41** or newer (on the DGX Spark: 580 or newer, for CUDA 13.0; DGX OS 7 ships it).
 - **50 GB of free disk space**, and the internet for the 45 GB model download.
@@ -843,6 +846,7 @@ installer/      the Windows installer; installer/linux/ the Linux one
 tools/          gpu.ps1 and gpu.sh (one GPU program at a time), start/stop scripts, gate and calibration tools,
                 release/ (the Windows zip and the Linux tar.gz)
 build.cmd, build.sh   the Windows and the Linux build
+PORTING.md, skills/   how to bring this code to another model, for people and for coding agents
 ```
 
 Platform code is a pair, `#ifdef _WIN32` and `#else`, or a `<name>_linux.cpp` beside the Windows file; small shared
@@ -868,6 +872,9 @@ The house rules:
 Pull requests are welcome, against the `development` branch. Speed claims need numbers measured on an RTX Spark or
 a DGX Spark, and the output has to stay the same: the rules, the checklist and the sign-off are in
 [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Another model is a repository of its own. [PORTING.md](PORTING.md) says how to get there, step by step, with a check
+after each one; [skills/port-model](skills/port-model/SKILL.md) leads a coding agent through the same steps.
 
 Bugs go to the [issues](https://github.com/HelgeMagnusKeck/Nibbler/issues). News about Nibbler, and questions that
 are not bug reports: [@HelgeKeck15038 on X](https://x.com/HelgeKeck15038).

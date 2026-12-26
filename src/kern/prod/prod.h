@@ -24,6 +24,10 @@ struct ProdMatrix {
     const void* w = nullptr;   // BF16: [M][K] row-major, 16-byte aligned. NVFP4: codes in fragment order
     const void* s = nullptr;   // NVFP4: block scales in fragment order (prod_nvfp4_layout)
     float scale2 = 1.f;        // NVFP4: weight_scale_2, multiplies the finished f32 sum once; BF16: unused
+    int code_bits = 4;         // NVFP4: 2 or 3 = the codes at w are packed; the values and so the bits of a product are
+                               // the unpacked matrix's. 2: prod_pack2. 3: a scale per 32 values, one chain (the output
+                               // head's screen, src/kern/head/head2.h head2_screen3_build): here only prod() on f16 rows
+                               // takes it
 };
 
 // Launch shape; 0 = the built-in default for the matrix and n. Changes speed only, never a bit of the result.
@@ -121,6 +125,13 @@ ProdLaunch prod_default_launch(const ProdMatrix& m, int ncap);
 // checkpoint (row-major, two codes per byte, low nibble = even column) -> codes_f (M K / 2 bytes) and scales_f
 // (M K / 16 bytes). M % 16 == 0, K % 256 == 0. The loader's GPU permutation must produce the same bytes.
 void prod_nvfp4_layout(const uint8_t* codes, const uint8_t* scales, int M, int K, uint8_t* codes_f, uint8_t* scales_f);
+
+// 2-bit codes (ProdMatrix::code_bits = 2, README "2-bit codes"; the drafter's hot screen): an NVFP4 matrix whose values
+// are all +-2 or +-6 times their block scale, 2.5 bits per weight with the scales instead of 4.5. codes_f
+// (prod_nvfp4_layout) -> out (M K / 4 bytes): per tile and pair of steps 512 bytes, lane l's 16 at 16 l = {x|y, z|w} of the
+// even step, then of the odd one (nibble i: {sign y, high y, sign x, high x} of value i of the words x, y). The scales stay
+// as they are. false: another value. prod() and prod_rows() up to 32 rows take such a matrix, and src/kern/draft's rows.
+bool prod_pack2(const uint8_t* codes_f, int M, int K, uint8_t* out);
 
 // Scale codes (sc5.h, README "Scale codes (sc5)"): `tiles` consecutive tiles of K3 scale bytes (raw, K bytes each,
 // K % 512 == 0) -> out (sc5::tile_bytes(K) each) and, for the escaped tiles, their bytes at ovf + idx K, idx = 0, 1,

@@ -241,9 +241,20 @@ void usage() {
         "                         --tables-gpu, the GPU share: a page cache holds the rows in use (the same tokens;\n"
         "                         default off)\n"
         "  --ngram-cache-mib N    with --ngram-ssd: the page cache in MiB (default 1024)\n"
+        "  --ngram-bits N         keep the n-gram table in 5 or 4 bits, 12.5 or 10.7 instead of 19.1 GiB of pinned\n"
+        "                         " FP4_HOST_RAM " or, with --tables-gpu, of the GPU share, at the same speed; the text changes\n"
+        "                         slightly. Default 8, the table as it is in the files; 5 and 4 not together with\n"
+        "                         --ngram-ssd\n"
         "  --gdn16                keep the linear attention layers' state in 16 bits (bf16): 31.5 MB less per slot\n"
         "                         and per snapshot, the text changes slightly (default off; on with --ultra,\n"
         "                         --no-gdn16 keeps it off there)\n"
+        "  --prompt-k4x1          read long prompts faster: the experts take their input as one 4-bit term instead\n"
+        "                         of two, but for those that weigh most for a token; a coarser reading that changes\n"
+        "                         the text (default off; on with --ultra, --no-prompt-k4x1 keeps it off there)\n"
+        "  --head3                the output head's first pass over all 248K tokens in 3 bits instead of 4: 80 MB less\n"
+        "                         GPU memory and about 0.25 ms less per written round (new text about 1.5 %% faster,\n"
+        "                         long copies of a file as fast as before); the best 256 tokens are then scored exactly,\n"
+        "                         and no measured row lost one of its 20 best (default off, --no-head3)\n"
         "  --copy-corpus N        keep N MiB (1..4096; 0 off, the default; --no-copy-corpus) of what earlier requests\n"
         "                         read new and wrote, and let later requests draft from it: a retried request or a\n"
         "                         file written again in another conversation copies the earlier reply (the same\n"
@@ -256,7 +267,8 @@ void usage() {
         "                         code +6 %% at one request, +11-13 %% at four and eight, 2026-12-22); never at end,\n"
         "                         think or tool-call tokens. Sampled requests (temperature > 0) keep a drafted\n"
         "                         token the exact test refused when it is among their 3 most likely with at least\n"
-        "                         a tenth of the best one's probability. Also turns on --gdn16.\n"
+        "                         a tenth of the best one's probability. Also turns on --gdn16\n"
+        "                         and --prompt-k4x1.\n"
         "                         The start log's \"ultra mode\" line says what runs\n"
         "  --ultra-accept K,A     with --ultra: the lossy acceptance's top K (1..16) and probability ratio A (0..1];\n"
         "                         0 turns it off (default 3,0.1)\n"
@@ -320,8 +332,11 @@ int main(int argc, char** argv) {
     double agent_slice_ms = -1;    // --agent-slice-ms: -1 = the server's default (off; lever 22)
     bool ngram_ssd = false;
     int ngram_cache_mib = 1024;
+    int ngram_bits = 0;         // --ngram-bits: 8, 5 or 4; 0 = NIBBLER_NGRAM_BITS, else 8
     bool kv_on_demand = false;  // --kv-on-demand, --no-kv-on-demand
     int gdn16 = -1;             // --gdn16: 1 (bf16); -1 = NIBBLER_GDN16, else off
+    int prompt_k4x1 = -1;       // --prompt-k4x1: 1; -1 = NIBBLER_PROMPT_K4X1, else off
+    bool head3 = false;         // --head3, --no-head3
     // The switches of the kernel forms of 2026-12-21 and the expert scale codes, removed 2026-12-23 (those forms always
     // run): an older Nibbler app still passes them, so they are taken and ignored, each with a line in the start log
     std::vector<std::string> gone_switches;
@@ -371,10 +386,15 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-slice-ms" && has) prompt_slice_ms = std::clamp(std::atof(next().c_str()), 0.0, 60000.0);
         else if (a == "--agent-slice-ms" && has) agent_slice_ms = std::clamp(std::atof(next().c_str()), 0.0, 60000.0);
         else if (a == "--ngram-ssd") ngram_ssd = true;
+        else if (a == "--ngram-bits" && has) ngram_bits = std::atoi(next().c_str());
         else if (a == "--kv-on-demand") kv_on_demand = true;
         else if (a == "--no-kv-on-demand") kv_on_demand = false;
         else if (a == "--gdn16") gdn16 = 1;
         else if (a == "--no-gdn16") gdn16 = 0;
+        else if (a == "--prompt-k4x1") prompt_k4x1 = 1;
+        else if (a == "--no-prompt-k4x1") prompt_k4x1 = 0;
+        else if (a == "--head3") head3 = true;
+        else if (a == "--no-head3") head3 = false;
         else if (a == "--ngram-cache-mib" && has) ngram_cache_mib = std::atoi(next().c_str());
         else if (a == "--k8-tma" || a == "--no-k8-tma" || a == "--sc5" || a == "--no-sc5" || a == "--qfuse" ||
                  a == "--no-qfuse" || a == "--pick-parts" || a == "--no-pick-parts")
@@ -443,7 +463,7 @@ int main(int argc, char** argv) {
     (void)prompt_k8_min, (void)snap_stride;
     (void)tables_gpu, (void)snapshots, (void)prompt_slice_ms, (void)agent_slice_ms;
     (void)ultra, (void)ultra_k, (void)ultra_alpha, (void)ultra_sk, (void)ultra_salpha;
-    (void)ngram_ssd, (void)gdn16, (void)copy_corpus_mib, (void)kv_disk_gib, (void)kv_on_demand;
+    (void)ngram_ssd, (void)ngram_bits, (void)gdn16, (void)prompt_k4x1, (void)head3, (void)copy_corpus_mib, (void)kv_disk_gib, (void)kv_on_demand;
 #endif
     for (const std::string& g : gone_switches)
         std::fprintf(stderr, "nibbler: ignored %s: %s\n", g.c_str(),
@@ -464,6 +484,14 @@ int main(int argc, char** argv) {
     // checked here, so --plan refuses it as a start would (NgramSsd::open checks it again)
     if (ngram_cache_mib < 64 || ngram_cache_mib > 65536) {
         std::fprintf(stderr, "nibbler: --ngram-cache-mib must be 64..65536, not %d\n", ngram_cache_mib);
+        return 2;
+    }
+    if (ngram_bits != 0 && ngram_bits != 8 && ngram_bits != 5 && ngram_bits != 4) {
+        std::fprintf(stderr, "nibbler: --ngram-bits must be 8, 5 or 4, not %d\n", ngram_bits);
+        return 2;
+    }
+    if ((ngram_bits == 5 || ngram_bits == 4) && ngram_ssd) {
+        std::fprintf(stderr, "nibbler: --ngram-bits %d and --ngram-ssd exclude each other (the table on the SSD stays as it is in the files)\n", ngram_bits);
         return 2;
     }
     // The tower first: it must outlive the engine (a running request holds rows of its cache), and on the GPU it is
@@ -495,7 +523,10 @@ int main(int argc, char** argv) {
         es.ngram_ssd = ngram_ssd;
         es.kv_on_demand = kv_on_demand;
         es.ngram_cache_mib = ngram_cache_mib;
+        es.ngram_bits = ngram_bits;
         es.gdn16 = gdn16;
+        es.prompt_k4x1 = prompt_k4x1;
+        es.head3 = head3;
         es.ultra = ultra;
         es.ultra_accept_k = ultra_k;
         es.ultra_accept_alpha = ultra_alpha;

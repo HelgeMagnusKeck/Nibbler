@@ -69,6 +69,27 @@ __device__ __forceinline__ uint4 ldw(const void* p) {
     return r;
 }
 
+// 2-bit codes (prod.h ProdMatrix::code_bits): the four NVFP4 code words of a lane's step from its two packed words. A
+// nibble of xy is {sign y, high y, sign x, high x}; a value is 2 (NVFP4 nibble s100) or 6 (s111).
+__device__ __forceinline__ uint4 code2_words(uint32_t xy, uint32_t zw) {
+    auto lo = [](uint32_t v) { return ((v & 0x22222222u) << 2) | 0x44444444u | (v & 0x11111111u) * 3u; };
+    auto hi = [](uint32_t v) { return (v & 0x88888888u) | 0x44444444u | ((v >> 2) & 0x11111111u) * 3u; };
+    return make_uint4(lo(xy), hi(xy), lo(zw), hi(zw));
+}
+// 3-bit codes (the same; prod_core.cuh code_words): the code words of one of a group's steps 0-2, and of its step 3 from the
+// lowest bits of the three.
+__device__ __forceinline__ uint4 code3_words(const uint4& a) {
+    constexpr uint32_t L = 0x11111111u;
+    return make_uint4(a.x | L, a.y | L, a.z | L, a.w | L);
+}
+__device__ __forceinline__ uint4 code3_words(const uint4& a, const uint4& b, const uint4& c) {
+    auto u = [](uint32_t p, uint32_t q, uint32_t r) {
+        constexpr uint32_t L = 0x11111111u;
+        return ((p & L) << 1) | ((q & L) << 2) | ((r & L) << 3) | L;
+    };
+    return make_uint4(u(a.x, b.x, c.x), u(a.y, b.y, c.y), u(a.z, b.z, c.z), u(a.w, b.w, c.w));
+}
+
 // PDL (lab/graph): trigger at the start, wait before the first read of the previous kernel's output. Both are
 // no-ops when the kernel was launched without the programmatic-serialization attribute.
 __device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }

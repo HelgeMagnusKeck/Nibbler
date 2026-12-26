@@ -3,6 +3,7 @@
 // bound reaches the K-th largest lower bound (proof in README "Stage 2"), the full pass multiplies both planes for
 // rows that need every logit. Every product of a weight row is one function of that row and the activation row (the
 // same mma chain in pass 1, the rescoring and the full pass), so a row's results never depend on n or the others.
+#include "src/gpu/chip.h"
 #include "src/kern/head/head2.h"
 #include "src/kern/prod/prod_core.cuh"
 #include "src/kern/prod/rows_core.cuh"
@@ -465,35 +466,45 @@ __global__ void __launch_bounds__(kTauThreads) tau_kernel(const float* a, int ld
             }
             __syncthreads();
         }
-    const float L = srt[K - 1];
-    // a bitmask row with fewer than K chunks that hold an allowed id has L = -inf: only those chunks are gathered
-    if (c < kChunks && m >= L && (!bmr || m != -INFINITY)) qual[atomicAdd(&nq, 1)] = c;
-    __syncthreads();
-    // Thread c takes id c of every qualifying chunk, kTauU chunks' loads in flight at once (one dependent L2 round trip
-    // per chunk made this loop most of the kernel's ~50 us at 1 row). The candidates' order in cv / ci depends on the
-    // atomics anyway; the rank below is a total order, so tau does not.
-    static_assert(kChunk == kTauThreads);
-    constexpr int kTauU = 32;   // lever 6: 8 left nq / 8 dependent L2 round trips, nq >= K = 128 at approx 128
-    const float2 nm = s.norms[j];
-    const float* aj = a + size_t(j) * lda;
-    for (int q0 = 0; q0 < nq; q0 += kTauU) {
-        float lo[kTauU];
-        uint32_t ok = ~0u;   // bit u: id u of this pass is allowed (a bitmask row: only its allowed ids)
+    // The candidates are the ids with a >= L. Any L with at least K of them will do, and the C-th largest chunk maximum has
+    // K at rank K; but at K = 256 that one is so low that half the rows have more than kTauCap ids above it. So from rank
+    // 128 on (486 ids in the median, 7.6 % of the rows fewer than 256) upwards until K ids are there. K <= 128: rank K.
+    float L;
+    for (int rk = min(K, 128);; rk = min(rk + 32, K)) {
+        L = srt[rk - 1];
+        // a bitmask row with fewer than K chunks that hold an allowed id has L = -inf: only those chunks are gathered
+        if (c < kChunks && m >= L && (!bmr || m != -INFINITY)) qual[atomicAdd(&nq, 1)] = c;
+        __syncthreads();
+        // Thread c takes id c of every qualifying chunk, kTauU chunks' loads in flight at once (one dependent L2 round trip
+        // per chunk made this loop most of the kernel's ~50 us at 1 row). The candidates' order in cv / ci depends on the
+        // atomics anyway; the rank below is a total order, so tau does not.
+        static_assert(kChunk == kTauThreads);
+        constexpr int kTauU = 32;   // lever 6: 8 left nq / 8 dependent L2 round trips, nq >= K = 128 at approx 128
+        const float2 nm = s.norms[j];
+        const float* aj = a + size_t(j) * lda;
+        for (int q0 = 0; q0 < nq; q0 += kTauU) {
+            float lo[kTauU];
+            uint32_t ok = ~0u;   // bit u: id u of this pass is allowed (a bitmask row: only its allowed ids)
 #pragma unroll
-        for (int u = 0; u < kTauU; ++u)
-            if (q0 + u < nq) {
-                const int v = qual[q0 + u] * kChunk + c;
-                lo[u] = approx ? aj[v] : __fsub_rd(aj[v], eps_of(table[v], nm));
-                if (bmr && !allowed(bw, v)) ok &= ~(1u << u);
-            }
+            for (int u = 0; u < kTauU; ++u)
+                if (q0 + u < nq) {
+                    const int v = qual[q0 + u] * kChunk + c;
+                    lo[u] = approx ? aj[v] : __fsub_rd(aj[v], eps_of(table[v], nm));
+                    if (bmr && !allowed(bw, v)) ok &= ~(1u << u);
+                }
 #pragma unroll
-        for (int u = 0; u < kTauU; ++u)
-            if (q0 + u < nq && ((ok >> u) & 1u) && lo[u] >= L) {
-                const int slot = atomicAdd(&ncand, 1);
-                if (slot < kTauCap) cv[slot] = lo[u], ci[slot] = qual[q0 + u] * kChunk + c;
-            }
+            for (int u = 0; u < kTauU; ++u)
+                if (q0 + u < nq && ((ok >> u) & 1u) && lo[u] >= L) {
+                    const int slot = atomicAdd(&ncand, 1);
+                    if (slot < kTauCap) cv[slot] = lo[u], ci[slot] = qual[q0 + u] * kChunk + c;
+                }
+        }
+        __syncthreads();
+        if (ncand >= K || rk == K || L == -INFINITY) break;
+        __syncthreads();   // every thread has read the count
+        if (c == 0) nq = 0, ncand = 0;
+        __syncthreads();
     }
-    __syncthreads();
     const int cnt = ncand;
     if (cnt > kTauCap) {
         if (c == 0) s.tau[j] = L;
@@ -672,7 +683,8 @@ struct StoreYMax {
 // The same above 64 rows on src/kern/prod/tile_core.cuh's 128 x 128 tiles (lever 20h): a job is one piece of 128 ids
 // against every row (BN 128 >= ncap); y = sum * scale2 as prod_rows' tiles store it (prod()'s bits per row, A1), the
 // piece's maximum per row over its 4 m16 tiles in registers, the 8 lanes of a column by shuffles, the 2 warps of a
-// column in shared memory.
+// column in shared memory. BITS: the screen's code width, 4 or 3.
+template <int BITS>
 struct ScreenTileMax {
     const uint8_t* w;
     const uint8_t* s;
@@ -690,7 +702,7 @@ struct ScreenTileMax {
     }
     __device__ tilecore::Job job(int i) const { return {i * 8, 0, 0}; }
     __device__ bool m16_valid(const tilecore::Job&, int m16) const { return m16 * 16 < V; }
-    __device__ prodcore::TileRef tile(const tilecore::Job&, int m16) const { return prodcore::tile_nvfp4(w, s, H, m16); }
+    __device__ prodcore::TileRef tile(const tilecore::Job&, int m16) const { return prodcore::tile_nv<BITS>(w, s, H, m16); }
     __device__ const uint16_t* xrow(const tilecore::Job&, int col) const { return col < n ? x + size_t(col) * H : nullptr; }
     __device__ int ncols(const tilecore::Job&) const { return n; }
     template <class G>
@@ -917,7 +929,7 @@ cudaError_t launch_pass1(const Head2& m, int ncap, const int* n_live, const Scr&
     // Default (sweep in tests/kern/head, mode sweep): up to 8 rows one CTA of 4 warps per SM (fewer streams read the
     // high plane faster: 255-269 GB/s against 235-246 with one tile per warp); above, compute needs 2 CTAs per SM.
     const int ctas = g_head2_p1_ctas > 0 ? g_head2_p1_ctas : (ncap <= 8 ? 1 : 2);
-    const int grid = 48 * ctas, th = 32 * g_head2_p1_warps;
+    const int grid = gpu::kSMs * ctas, th = 32 * g_head2_p1_warps;
     if (g_head2_p1_g == 16) {
         switch ((ncap + 7) / 8) {
         case 1: return go(pass1p_kernel<1, 16, STATS>, dim3(grid), th, st, pdl, p, m.table, ncap, n_live, s, out, ldo);
@@ -934,7 +946,7 @@ cudaError_t launch_pass1(const Head2& m, int ncap, const int* n_live, const Scr&
     }
 }
 
-constexpr int kFullCtas = 48 * 8;   // persistent: 8 warps each, about 5 tiles per warp
+constexpr int kFullCtas = gpu::kSMs * 8;   // persistent: 8 warps each, about 5 tiles per warp
 cudaError_t launch_full(const Head2& m, int ncap, const int* n_live, const Scr& s, float* out, int ldo, const int* ex,
                         cudaStream_t st, bool pdl) {
     const uint8_t* p = static_cast<const uint8_t*>(m.planes);
@@ -948,8 +960,8 @@ cudaError_t launch_full(const Head2& m, int ncap, const int* n_live, const Scr& 
 }
 
 bool valid_approx(const Head2& m) {
-    return m.approx == 0 || (m.approx >= 1 && m.approx <= kHead2ApproxMax && m.screen.fmt == WFmt::nvfp4 && m.screen.M == V &&
-                             m.screen.K == H && m.screen.w && m.screen.s);
+    return m.approx == 0 || (m.approx >= 1 && m.approx <= kHead2ApproxMax && m.screen.M == V && m.screen.K == H && m.screen.w && m.screen.s &&
+                             m.screen.fmt == WFmt::nvfp4 && (m.screen.code_bits == 4 || (m.screen.code_bits == 3 && m.screen.chains == 1)));
 }
 
 // The approximate head's screen and threshold (Head2::approx): y of every id into out (prod on the f16 rows of prep),
@@ -964,7 +976,9 @@ cudaError_t launch_screen(const Head2& m, int ncap, const int* n_live, const Scr
     if (fused) {
         const rowscore::Args a{static_cast<const uint8_t*>(m.screen.w), static_cast<const uint8_t*>(m.screen.s), m.screen.scale2,
                                V, H, 1, s.x16, H, out, ldo, ncap, n_live, nullptr, nullptr};
-        if ((e = rowscore::chains(a, ScreenMax{s.cstat}, st, pdl)) != cudaSuccess) return e;
+        if ((e = m.screen.code_bits == 3 ? rowscore::chains<3>(a, ScreenMax{s.cstat}, st, pdl)
+                                         : rowscore::chains(a, ScreenMax{s.cstat}, st, pdl)) != cudaSuccess)
+            return e;
     } else if (!screened && (e = prod(m.screen, XFmt::x16, s.x16, H, out, ldo, ncap, n_live, st, pdl)) != cudaSuccess) {
         return e;
     }
@@ -1062,19 +1076,24 @@ cudaError_t head2_screen_rows(const Head2& m, const float* h, int ldh, int ncap,
     if (!m.approx || !valid_approx(m) || !h || !y || !x16 || ncap < 1 || ldh < H || ldh % 8 || ldy < V || ldy % 4 ||
         (pmax && (ncap <= 32 || ncap > kHead2PmaxRows || m.screen.chains != 1)))
         return cudaErrorInvalidValue;
-    if (pmax && pmax_on()) {
+    const bool b3 = m.screen.code_bits == 3;   // the 3-bit screen has only the forms with the maxima
+    if (b3 && !pmax) return cudaErrorInvalidValue;
+    if (pmax && (b3 || pmax_on())) {
         // with the maxima per 128 ids in the epilogue (lever 20h): the staged rows up to 64 rows, above the 128 x 128
-        // tiles (kern_head2_tests approx, "many-row head"; README "Screen maxima in the epilogue")
+        // tiles (kern_head2_tests approx, "many-row head"; README "Screen maxima in the epilogue"). The 3-bit tiles take
+        // two K steps per barrier and 4 stages (lever 87): 2-4 % less than one step at 80-128 rows, the same bits.
         cudaError_t e = prod_round_rows(WFmt::nvfp4, h, ldh, x16, H, H, ncap, n_live, st, pdl);
         if (e != cudaSuccess) return e;
         const uint8_t* w = static_cast<const uint8_t*>(m.screen.w);
         const uint8_t* sc = static_cast<const uint8_t*>(m.screen.s);
         if (ncap <= kScreenRowsMax) {
             const rowscore::Args a{w, sc, m.screen.scale2, V, H, 1, x16, H, y, ldy, ncap, n_live, nullptr, nullptr};
-            return rowscore::chains(a, StoreYMax{pmax}, st, pdl);
+            return b3 ? rowscore::chains<3>(a, StoreYMax{pmax}, st, pdl) : rowscore::chains(a, StoreYMax{pmax}, st, pdl);
         }
-        using G = tilecore::Cfg<prodcore::kNVFP4, 1, 2, 4, 4, 4, 3>;
-        return tilecore::launch<G>(ScreenTileMax{w, sc, m.screen.scale2, x16, y, ldy, n_live, ncap, pmax}, H, 48, st, pdl);
+        using G4 = tilecore::Cfg<prodcore::kNVFP4, 1, 2, 4, 4, 4, 3>;
+        using G3 = tilecore::Cfg<prodcore::kNV3, 1, 2, 4, 4, 4, 4, 1, 1, 2>;
+        return b3 ? tilecore::launch<G3>(ScreenTileMax<3>{w, sc, m.screen.scale2, x16, y, ldy, n_live, ncap, pmax}, H, gpu::kSMs, st, pdl)
+                  : tilecore::launch<G4>(ScreenTileMax<4>{w, sc, m.screen.scale2, x16, y, ldy, n_live, ncap, pmax}, H, gpu::kSMs, st, pdl);
     }
     if (ncap > 32 && ncap <= kScreenRowsMax && m.screen.chains == 1) {
         // the staged rows kernel (lever 20d): its bits per row are prod()'s, as prod_rows' tiles' are

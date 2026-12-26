@@ -15,7 +15,7 @@ Build: `build.cmd <name> src/gpu` (with `src/json+src/model+src/load+tests/load`
 
 | What | Meaning |
 |---|---|
-| `start(StartOptions)` | Call first. Driver and runtime versions first (no context yet): no driver, or a driver older than the runtime (also `cudaErrorInsufficientDriver` from the first calls), fails with "update the NVIDIA driver to 616.41 or later". `cudaSetDeviceFlags(ScheduleSpin \| MapHost)` before the context exists, creates the context, refuses any device but the N1X (cc 12.1, integrated, can map host memory; "this build runs only on the NVIDIA N1X"), stream priority range, the share size (DXGI `DedicatedVideoMemory` of the adapter with CUDA's LUID) and what all processes use of it. Then a power request (system + display required, until the process ends) and the power-throttling opt-out (`EXECUTION_SPEED \| IGNORE_TIMER_RESOLUTION`). Returns `DeviceInfo`. |
+| `start(StartOptions)` | Call first. Driver and runtime versions first (no context yet): no driver, or a driver older than the runtime (also `cudaErrorInsufficientDriver` from the first calls), fails with "update the NVIDIA driver to 616.41 or later". `cudaSetDeviceFlags(ScheduleSpin \| MapHost)` before the context exists, creates the context, refuses any device but the N1X (cc 12.1, integrated, can map host memory; "this build runs only on the NVIDIA N1X") and, in a build for more than 48 SMs, a GPU with fewer than it was built for ("SM count" below), stream priority range, the share size (DXGI `DedicatedVideoMemory` of the adapter with CUDA's LUID) and what all processes use of it. Then a power request (system + display required, until the process ends) and the power-throttling opt-out (`EXECUTION_SPEED \| IGNORE_TIMER_RESOLUTION`). Returns `DeviceInfo`. |
 | `device()`, `describe(info)` | The `DeviceInfo` of `start()`; two log lines. |
 | `check(cudaError_t, what)`, `FP4_CUDA(expr)` | A CUDA status as a `Result`. |
 | `process_memory()` | This process's `\GPU Process Memory(pid_N_luid_..)\Dedicated Usage` (in the share) and `Shared Usage` (Windows RAM, includes all pinned/mapped memory), filtered to CUDA's adapter. |
@@ -64,6 +64,49 @@ store), and the host template `launch_pdl(kernel, grid, block, smem, stream, arg
 
 Header rule: `.cu` files are C++20 (nvcc), host code is C++23; headers that `.cu` files include (`kernels.cuh`,
 `kernels.h`, `src/load/convert.h`, `src/load/fragment.h`) never include `result.h` (`<expected>`).
+
+## SM count (`chip.h`)
+
+`gpu::kSMs` (48: N1X, GB10) is the one number a kernel's launch grid takes from the chip. A port to another GPU sets it
+in `chip.h` or for every C++ and CUDA file with `-DNIBBLER_SMS=<n>` (environment `CXXFLAGS` and `CUDAFLAGS` before the
+first configure; both, since headers use it). `start()` of a build for more than 48 SMs refuses a GPU with fewer.
+
+**Sized by `kSMs`.** Every output value is computed inside one CTA (or is an integer count or a maximum), so another
+value changes the speed, never a bit. At 48 these grids would fill 28 % of a 170-SM chip's CTA slots.
+
+| Grid | Where | CTAs at 48 |
+|---|---|---|
+| Dense tiles, more than 32 rows (prompt chunks, wide rounds) | `prod.cu` `dense_tiles`, `dense_tiles_x`; `k8.cu` `tiles8`, `tiles8g`; `k8tma.cu` | min(tiles, 48) |
+| Prompt MoE: router, shared gate+up, shared down | `moe.cu` `dense()` | min(tiles, 48) |
+| Prompt MoE: routed experts | `moe.cu` `routed_a8`, `routed_a4`, `routed_a16` | 96 (2 per SM) |
+| hc chunk read: fold and norms (`prep2`) | `hc/chunk.cu` `kP2Ctas`; the row distance of `prep_s`'s prefetch | min(rows, 48) |
+| Sparse attention: bounds, scores, the deep row's partitions | `qsa.cu` `kBdCtas`, `kB16X`, `kScoreX`; `qsa.h` `kPickPartsCtas` | 96, 96, 192, 96 |
+| Head: screen above 64 rows; exact head's pass 1 and full pass | `head2.cu` | 48; 48 or 96, 384 |
+| Drafter's hot screen above 64 rows | `draft/rows.cu` | 48 |
+| Rounding to 16 bits | `prod.cu` `prod_round_rows*`, `moe.cu` `p_round_kernel` | up to 768 |
+| Load time: maxima of the screens' weights | `draft.cu` | 384 |
+
+Checked 2026-12-26: between builds with 36 and 170 the device code of `src/kern` differs in four instructions (`prep_s`'s
+prefetch distance), everything else is the grid in the host code. With 36 the kernel tests pass and the whole model
+gives the same log-probabilities and experts as with 48, byte for byte (`gate_run`, 34,860 positions, the served prompt
+form and the one without `prompt_k8`). With 170 the kernel tests pass on 48 SMs too; those of the MoE were left out.
+
+The routed experts' CTAs wait for each other: their whole grid has to be resident, so **a build with a larger `kSMs`
+than the GPU has can hang it**. That is what the check in `start()` is for. The kernel tests do not call `start()`: with
+such a build never run `kern_moe_tests` or `moe8_tests`.
+
+**Not sized by `kSMs`**, on purpose:
+
+| Grid | Why it stays | Part of 170 SMs in use |
+|---|---|---|
+| hc decode reads, 1-32 rows (`hc::kCtas` 48: `hc.cu`, `window.cu`) | The norm slices, injection partials, the workspace, the grid barrier and the order of the sums are all cut in 48. Another cut gives other bits. All 48 have to be resident. | 28 % |
+| hc chunk down and up (48 and 47 CTAs per 256 rows) | The rows per sub-chunk (`kSub`) are chosen for a 24 MiB L2; a larger L2 takes more rows and with them more CTAs, same bits. | 28 % |
+| Decode products, 1-32 rows (`prod()`, `prod8()`, MoE decode) | One CTA per tile group: 32 to 1,536 by the matrix, no cap at 48. The K-plan (`prod_chains`, `prod8_chains`) sets how many, and is part of the sum order on every path. | 19 % (512 x 2048) to 100 % |
+| gdn scan, commit, chunk (heads x slots), `prep_wide` (32) | One CTA per head: the rows of a head are serial. | 19 % at one slot |
+| `ple`, the drafter's per-row kernels, hash and ring kernels, `src/load` | One CTA per row or slot, or bound by something else (the pinned read). | small kernels |
+
+Also tuned to this chip's 24 MiB L2, not to its SMs: `6.0e6` (bytes of a weight panel) in `prod.cu`, `k8.cu`,
+`k8tma.cu`, and `kSub` in `hc/chunk.cu`.
 
 ## Measured (2026-12-08, Basalt stopped)
 
