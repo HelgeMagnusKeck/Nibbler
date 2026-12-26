@@ -62,9 +62,15 @@ bool is_shape(const model::TensorInfo& t, model::DType d, std::initializer_list<
     return true;
 }
 
-uint32_t add_region(LoadPlan& p, std::string tag, Where where, uint64_t bytes) {
-    p.regions.push_back(Region{std::move(tag), where, bytes, nullptr, nullptr, false});
+uint32_t add_region(LoadPlan& p, std::string tag, Where where, uint64_t bytes, bool peer = false) {
+    p.regions.push_back(Region{std::move(tag), where, bytes, nullptr, nullptr, false, peer});
     return static_cast<uint32_t>(p.regions.size() - 1);
+}
+
+int tensor_layer(std::string_view n) {
+    int l = -1;
+    if (eat(n, "model.language_model.layers.") && eat_int(n, l) && n.starts_with(".")) return l;
+    return -1;
 }
 
 }  // namespace
@@ -72,7 +78,14 @@ uint32_t add_region(LoadPlan& p, std::string tag, Where where, uint64_t bytes) {
 uint64_t LoadPlan::device_bytes() const {
     uint64_t sum = 0;
     for (const Region& r : regions)
-        if (r.where == Where::device) sum = align_up(sum, kAlign) + r.bytes;
+        if (r.where == Where::device && !r.peer) sum = align_up(sum, kAlign) + r.bytes;
+    return align_up(sum, kAlign);
+}
+
+uint64_t LoadPlan::peer_device_bytes() const {
+    uint64_t sum = 0;
+    for (const Region& r : regions)
+        if (r.where == Where::device && r.peer) sum = align_up(sum, kAlign) + r.bytes;
     return align_up(sum, kAlign);
 }
 
@@ -126,12 +139,34 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
     const uint64_t code_bytes = static_cast<uint64_t>(3 * I * H / 2);     // gate + up + down codes of one expert
     const uint64_t scale_bytes = static_cast<uint64_t>(3 * I * H / 16);
 
-    const uint32_t dense = add_region(p, "weights: dense (BF16 as stored)", Where::device, 0);
-    p.expert_codes = add_region(p, "weights: expert codes (fragment order)", Where::device, L * E * code_bytes);
-    p.expert_scales = add_region(p, "weights: expert scales (K3 order)", Where::device, L * E * scale_bytes);
-    p.expert_scale2 = add_region(p, "weights: expert weight_scale_2", Where::device, L * E * 3 * 4);
-    p.expert_input_scale = add_region(p, "weights: expert input_scale", Where::device, L * E * 3 * 4);
-    const uint32_t drafter = with_drafter ? add_region(p, "drafter: weights (BF16 as stored)", Where::device, 0) : 0;
+    const int64_t split = (options.split_layer > 0 && options.split_layer < L) ? options.split_layer : 0;
+    const int64_t L0 = split ? split : L;
+    const int64_t L1 = split ? (L - split) : 0;
+    const int64_t Lh = (options.host_experts > 0 && options.host_experts < L0) ? options.host_experts : 0;
+    const Where dw = options.compact_load ? Where::mapped : Where::device;
+    const Where esw = options.compact_sc5 ? Where::mapped : Where::device;
+    const uint32_t dense = add_region(p, options.compact_load ? "stage: dense (BF16)" : "weights: dense (BF16 as stored)", dw, 0, false);
+    p.dense_region = dense;
+    p.expert_codes = add_region(p, "weights: expert codes (fragment order)", Where::device, (L0 - Lh) * E * code_bytes, false);
+    p.expert_scales = add_region(p, options.compact_sc5 ? "stage: expert scales (K3)" : "weights: expert scales (K3 order)", esw, (L0 - Lh) * E * scale_bytes, false);
+    if (Lh > 0) {
+        p.host_expert_codes = add_region(p, "host: expert codes (fragment order)", Where::mapped, Lh * E * code_bytes, false);
+        p.host_expert_scales = add_region(p, "host: expert scales (K3 order)", Where::mapped, Lh * E * scale_bytes, false);
+    }
+    p.expert_scale2 = add_region(p, "weights: expert weight_scale_2", Where::device, L0 * E * 3 * 4, false);
+    p.expert_input_scale = add_region(p, "weights: expert input_scale", Where::device, L0 * E * 3 * 4, false);
+    uint32_t peer_dense = UINT32_MAX;
+    if (L1 > 0) {
+        // When compact_load is enabled, peer_dense is staged in pinned host RAM (written by primary GPU convert kernel).
+        peer_dense = add_region(p, options.compact_load ? "stage: peer dense (BF16)" : "peer weights: dense (BF16 as stored)", dw, 0, !options.compact_load);
+        p.peer_dense_region = peer_dense;
+        p.peer_expert_codes = add_region(p, "peer weights: expert codes (fragment order)", Where::device, L1 * E * code_bytes, true);
+        p.peer_expert_scales = add_region(p, "peer weights: expert scales (K3 order)", Where::device, L1 * E * scale_bytes, true);
+        p.peer_expert_scale2 = add_region(p, "peer weights: expert weight_scale_2", Where::device, L1 * E * 3 * 4, true);
+        p.peer_expert_input_scale = add_region(p, "peer weights: expert input_scale", Where::device, L1 * E * 3 * 4, true);
+    }
+    const uint32_t drafter = with_drafter ? add_region(p, options.compact_load ? "stage: drafter (BF16)" : "drafter: weights (BF16 as stored)", dw, 0) : 0;
+    if (with_drafter) p.drafter_region = drafter;
     const Where tw = options.tables_device ? Where::device : Where::mapped;   // the gather tables' place
     const std::string tt = options.tables_device ? "tables: " : "host: ";
     p.embedding_region = add_region(p, tt + "embedding", tw, 0);
@@ -176,26 +211,36 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
         } else if (parse_expert(n, layer, expert, proj, kind)) {
             if (layer < 0 || layer >= L || expert < 0 || expert >= E) return fail("expert tensor out of range: {}", n);
             const int64_t R = proj == 2 ? H : I, K = proj == 2 ? I : H;   // rows (outputs), cols (inputs)
+            const bool to_peer = split > 0 && layer >= split;
+            const bool to_host = !to_peer && Lh > 0 && layer < Lh;
             const uint64_t e = static_cast<uint64_t>(layer * E + expert);
+            const uint64_t el = static_cast<uint64_t>((to_peer ? (layer - split) : layer) * E + expert);
+            const uint64_t el_cs = static_cast<uint64_t>((to_peer ? (layer - split) : to_host ? layer : (layer - Lh)) * E + expert);
             const uint64_t mat = static_cast<uint64_t>(proj) * static_cast<uint64_t>(I * H);   // matrix's index in units of I*H values
             bool ok = false;
             if (kind == 0) {
                 ok = is_shape(t, model::DType::u8, {R, K / 2});
-                pl = {p.expert_codes, e * code_bytes + mat / 2, Where::device, Layout::fp4_codes, static_cast<uint32_t>(K)};
+                pl = {to_peer ? p.peer_expert_codes : to_host ? p.host_expert_codes : p.expert_codes,
+                      el_cs * code_bytes + mat / 2, to_host ? Where::mapped : Where::device, Layout::fp4_codes, static_cast<uint32_t>(K)};
             } else if (kind == 1) {
                 ok = is_shape(t, model::DType::f8_e4m3, {R, K / 16});
-                pl = {p.expert_scales, e * scale_bytes + mat / 16, Where::device, Layout::fp4_scales, static_cast<uint32_t>(K)};
+                pl = {to_peer ? p.peer_expert_scales : to_host ? p.host_expert_scales : p.expert_scales,
+                      el_cs * scale_bytes + mat / 16, to_peer ? Where::device : to_host ? Where::mapped : esw, Layout::fp4_scales, static_cast<uint32_t>(K)};
             } else {
                 ok = t.dtype == model::DType::f32 && t.ndim == 0;
-                pl = {kind == 2 ? p.expert_scale2 : p.expert_input_scale, (e * 3 + proj) * 4, Where::device, Layout::as_stored, 0};
+                const uint32_t reg = to_peer ? (kind == 2 ? p.peer_expert_scale2 : p.peer_expert_input_scale)
+                                             : (kind == 2 ? p.expert_scale2 : p.expert_input_scale);
+                pl = {reg, (el * 3 + proj) * 4, Where::device, Layout::as_stored, 0};
             }
             if (!ok) return fail("{} is {} {}", n, model::dtype_name(t.dtype), t.shape_text());
             uint8_t& f = filled[(e * 3 + proj) * 4 + kind];
             if (f++) return fail("{} appears twice", n);
         } else {
-            Region& r = p.regions[dense];
+            const int tl = tensor_layer(n);
+            const uint32_t reg = (split > 0 && tl >= split) ? peer_dense : dense;
+            Region& r = p.regions[reg];
             r.bytes = align_up(r.bytes, kAlign);
-            pl = {dense, r.bytes, Where::device, Layout::as_stored, 0};
+            pl = {reg, r.bytes, dw, Layout::as_stored, 0};
             r.bytes += t.bytes;
         }
     }
@@ -219,7 +264,7 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
             } else {
                 Region& r = p.regions[drafter];
                 r.bytes = align_up(r.bytes, kAlign);
-                p.drafter_placed[i] = {drafter, r.bytes, Where::device, Layout::as_stored, 0};
+                p.drafter_placed[i] = {drafter, r.bytes, dw, Layout::as_stored, 0};
                 r.bytes += t.bytes;
             }
         }

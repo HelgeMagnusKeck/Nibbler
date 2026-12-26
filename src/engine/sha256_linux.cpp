@@ -3,7 +3,9 @@
 // sha256su0 / sha256su1 make the next four words of the message schedule.
 #include "src/engine/sha256_linux.h"
 
+#if defined(__aarch64__)
 #include <arm_neon.h>
+#endif
 #include <cerrno>
 #include <cstring>
 #include <memory>
@@ -27,6 +29,7 @@ alignas(16) constexpr uint32_t kRound[64] = {
 
 // `blocks` whole 64-byte blocks into the state. The target attribute makes the instructions available whatever
 // -mcpu the build was given; both machines' cores have them.
+#if defined(__aarch64__)
 __attribute__((target("+sha2"))) void compress(uint32_t state[8], const uint8_t* p, size_t blocks) noexcept {
     uint32x4_t abcd = vld1q_u32(state), efgh = vld1q_u32(state + 4);
     for (; blocks > 0; --blocks, p += 64) {
@@ -49,6 +52,32 @@ __attribute__((target("+sha2"))) void compress(uint32_t state[8], const uint8_t*
     vst1q_u32(state, abcd);
     vst1q_u32(state + 4, efgh);
 }
+#else
+inline uint32_t rotr32(uint32_t x, int n) noexcept { return (x >> n) | (x << (32 - n)); }
+void compress(uint32_t state[8], const uint8_t* p, size_t blocks) noexcept {
+    for (; blocks > 0; --blocks, p += 64) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i)
+            w[i] = (uint32_t(p[4 * i]) << 24) | (uint32_t(p[4 * i + 1]) << 16) |
+                   (uint32_t(p[4 * i + 2]) << 8) | uint32_t(p[4 * i + 3]);
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t t1 = h + (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) + ((e & f) ^ (~e & g)) + kRound[i] + w[i];
+            const uint32_t t2 = (rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    }
+}
+#endif
 
 }  // namespace
 

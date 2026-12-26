@@ -162,23 +162,40 @@ Result<DeviceInfo> start(const StartOptions& options) {
     int count = 0;
     FP4_TRY(early(cudaGetDeviceCount(&count), "cudaGetDeviceCount"));
     if (count < 1) return no_gpu();
-    FP4_TRY(early(cudaSetDevice(0), "cudaSetDevice"));
+    int dev_idx = 0;
+    if (const char* e = std::getenv("NIBBLER_DEVICE"); e && *e) {
+        dev_idx = std::atoi(e);
+        if (dev_idx < 0 || dev_idx >= count)
+            return fail("NIBBLER_DEVICE={} out of range (found {} CUDA devices)", dev_idx, count);
+    }
+    FP4_TRY(early(cudaSetDevice(dev_idx), "cudaSetDevice"));
     FP4_TRY(early(cudaFree(nullptr), "cudaFree(nullptr)"));   // creates the context now, not inside the first timed call
 
     DeviceInfo d;
+    d.index = dev_idx;
     cudaDeviceProp prop{};
-    FP4_CUDA(cudaGetDeviceProperties(&prop, 0));
+    FP4_CUDA(cudaGetDeviceProperties(&prop, dev_idx));
     d.name = prop.name;
     int integrated = 0, can_map = 0;
-    FP4_CUDA(cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, 0));
-    FP4_CUDA(cudaDeviceGetAttribute(&d.cc_major, cudaDevAttrComputeCapabilityMajor, 0));
-    FP4_CUDA(cudaDeviceGetAttribute(&d.cc_minor, cudaDevAttrComputeCapabilityMinor, 0));
-    FP4_CUDA(cudaDeviceGetAttribute(&d.l2_bytes, cudaDevAttrL2CacheSize, 0));
-    FP4_CUDA(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0));
-    FP4_CUDA(cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, 0));
-    if (d.cc_major != 12 || d.cc_minor != 1 || !integrated || !can_map)
-        return fail("{}; this computer's GPU is '{}' (compute capability {}.{}, integrated {}, can map host memory {})",
-                    kNotN1X, d.name, d.cc_major, d.cc_minor, integrated, can_map);
+    FP4_CUDA(cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev_idx));
+    FP4_CUDA(cudaDeviceGetAttribute(&d.cc_major, cudaDevAttrComputeCapabilityMajor, dev_idx));
+    FP4_CUDA(cudaDeviceGetAttribute(&d.cc_minor, cudaDevAttrComputeCapabilityMinor, dev_idx));
+    FP4_CUDA(cudaDeviceGetAttribute(&d.l2_bytes, cudaDevAttrL2CacheSize, dev_idx));
+    FP4_CUDA(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev_idx));
+    FP4_CUDA(cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev_idx));
+    d.integrated = (integrated != 0);
+#ifdef NIBBLER_SM89
+    const bool ok_cc = (d.cc_major == 8 && d.cc_minor == 9);
+    if (!ok_cc || !can_map)
+        return fail("this NIBBLER_SM89 build requires an Ada Lovelace GPU (cc 8.9), but GPU {} is '{}' (cc {}.{}): set NIBBLER_DEVICE or use the default Blackwell build",
+                    dev_idx, d.name, d.cc_major, d.cc_minor);
+#else
+    const bool ok_cc = (d.cc_major == 12 && (d.cc_minor == 0 || d.cc_minor == 1)) ||
+                       (d.cc_major == 8 && d.cc_minor == 9);
+    if (!ok_cc || !can_map)
+        return fail("unsupported GPU '{}' (compute capability {}.{}, integrated {}, can map host memory {})",
+                    d.name, d.cc_major, d.cc_minor, integrated, can_map);
+#endif
     if constexpr (kSMs > 48)   // a port's build: on a smaller GPU a prompt kernel whose CTAs wait for each other would hang
         if (d.sms < kSMs)
             return fail("this build sizes its kernels for {} SMs, but the GPU '{}' has {}: set NIBBLER_SMS (src/gpu/chip.h)",

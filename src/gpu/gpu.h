@@ -33,7 +33,8 @@ struct StartOptions {
 
 struct DeviceInfo {
     std::string name;
-    int sms = 0, cc_major = 0, cc_minor = 0;
+    int index = 0, sms = 0, cc_major = 0, cc_minor = 0;
+    bool integrated = false;
     int driver_version = 0, runtime_version = 0;
     int l2_bytes = 0;
     int priority_least = 0, priority_greatest = 0;   // stream priority range (lower number = higher priority)

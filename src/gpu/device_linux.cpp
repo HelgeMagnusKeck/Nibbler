@@ -229,7 +229,19 @@ Result<KernelMemory> kernel_memory() {
     return m;
 }
 
-bool unified_memory() { return ::access("/dev/dxg", F_OK) != 0; }
+int selected_device() {
+    if (const char* e = std::getenv("NIBBLER_DEVICE"); e && *e) return std::max(0, std::atoi(e));
+    return device().index;
+}
+bool unified_memory() {
+    if (::access("/dev/dxg", F_OK) == 0) return false;
+    if (device().cc_major != 0) return device().integrated;
+    int integrated = 0;
+    if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, selected_device()) == cudaSuccess)
+        return integrated != 0;
+    (void)cudaGetLastError();
+    return false;
+}
 
 Result<Pool> memory_pool() {
     Pool p;
@@ -258,7 +270,7 @@ Result<void> start_memory(DeviceInfo& d) {
 
 const char* memory_source(bool unified) {
     return unified ? "unified memory: the RAM of /proc/meminfo, in use = MemTotal - MemAvailable"
-                   : "not unified, /dev/dxg: the host's GPU memory as cudaMemGetInfo counts it for this process";
+                   : "discrete GPU VRAM as cudaMemGetInfo counts it";
 }
 
 }  // namespace detail
@@ -331,7 +343,7 @@ Result<SystemMemory> system_memory() {
         // No context yet (Core::plan), and none may be made here: start() must still find the device untouched to
         // set its flags. The device's size needs no context; what is in use of it stays unknown (0).
         cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) m.share = prop.totalGlobalMem;
+        if (cudaGetDeviceProperties(&prop, detail::selected_device()) == cudaSuccess) m.share = prop.totalGlobalMem;
         else (void)cudaGetLastError();
     }
     return m;

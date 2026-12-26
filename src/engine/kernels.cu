@@ -485,18 +485,18 @@ cudaError_t relayout_experts(uint8_t* codes, uint8_t* scales, int experts, uint8
     uint8_t* tc = tmp;
     uint8_t* ts = tmp + code_bytes;
     cudaError_t e;
-    if ((e = cudaMemcpyAsync(tc, codes, code_bytes, cudaMemcpyDeviceToDevice, s)) != cudaSuccess) return e;
-    if ((e = cudaMemcpyAsync(ts, scales, scale_bytes, cudaMemcpyDeviceToDevice, s)) != cudaSuccess) return e;
+    if ((e = cudaMemcpyAsync(tc, codes, code_bytes, cudaMemcpyDefault, s)) != cudaSuccess) return e;
+    if ((e = cudaMemcpyAsync(ts, scales, scale_bytes, cudaMemcpyDefault, s)) != cudaSuccess) return e;
     const size_t nc = 1024ull * 256 * experts, ns = 1024ull * 128 * experts;
     gu_codes_kernel<<<static_cast<unsigned>((nc + 255) / 256), 256, 0, s>>>(tc, codes, experts);
     gu_scales_kernel<<<static_cast<unsigned>((ns + 255) / 256), 256, 0, s>>>(ts, scales, experts);
     if ((e = cudaGetLastError()) != cudaSuccess) return e;
     // down matrices keep their fragment order; they only move together behind the gate+up block
     if ((e = cudaMemcpy2DAsync(codes + kGuCode * experts, kDnCode, tc + kGuCode, kSrcCode, kDnCode, experts,
-                               cudaMemcpyDeviceToDevice, s)) != cudaSuccess)
+                               cudaMemcpyDefault, s)) != cudaSuccess)
         return e;
     return cudaMemcpy2DAsync(scales + kGuScale * experts, kDnScale, ts + kGuScale, kSrcScale, kDnScale, experts,
-                             cudaMemcpyDeviceToDevice, s);
+                             cudaMemcpyDefault, s);
 }
 
 cudaError_t interleave_shared(uint16_t* gate_up, uint8_t* tmp, cudaStream_t s) {

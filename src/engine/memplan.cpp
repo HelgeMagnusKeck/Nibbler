@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <format>
 #include <limits>
 
@@ -170,7 +171,12 @@ PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a) {
     p.kv_pages = pages_of(kv, a.page_cost);
     p.device_bytes = a.device_fixed + p.kv_pages * a.page_cost;
     // what the share must have free: the block, the graphs built after it, the headroom the driver keeps (memplan.h)
-    p.device_need = p.device_bytes + a.graph_bytes + kKvAutoHeadroomGiB * kGiBp;
+    double headroom_gib = kKvAutoHeadroomGiB;
+    if (!m.unified) {
+        if (const char* hm = std::getenv("NIBBLER_HEADROOM_MIB"); hm && *hm) headroom_gib = std::atof(hm) / 1024.0;
+        else if (const char* pe = std::getenv("NIBBLER_PEER_GPU"); pe && *pe) headroom_gib = 0.25;
+    }
+    p.device_need = p.device_bytes + a.graph_bytes + headroom_gib * kGiBp;
 
     // The snapshot pool and the pinned total: under the free RAM and the free part of the shared segment.
     const double ram_free = m.ram_free > 0 ? static_cast<double>(m.ram_free) : kNoLimit;   // no answer: no test

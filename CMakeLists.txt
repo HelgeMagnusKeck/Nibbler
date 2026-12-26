@@ -1,7 +1,13 @@
 cmake_minimum_required(VERSION 3.28)
 
-# One GPU: the N1X (compute capability 12.1). The 'a' target unlocks the FP4 block-scaled tensor-core instructions.
-set(CMAKE_CUDA_ARCHITECTURES "121a-real" CACHE STRING "CUDA architecture" FORCE)
+# Default GPU: Blackwell (12.0/12.1). Set -DNIBBLER_SM89=ON to build natively for Ada Lovelace (sm_89, e.g. RTX 4090/4060).
+option(NIBBLER_SM89 "Build natively for NVIDIA Ada Lovelace (sm_89) primary GPU" OFF)
+if(NIBBLER_SM89)
+    set(CMAKE_CUDA_ARCHITECTURES "89-real" CACHE STRING "CUDA architecture" FORCE)
+    add_compile_definitions(NIBBLER_SM89=1)
+else()
+    set(CMAKE_CUDA_ARCHITECTURES "121a-real" CACHE STRING "CUDA architecture")
+endif()
 set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
 # The C and C++ runtime linked in too (/MT, also for CUDA's host code): the programs need no Visual C++
 # Redistributable on another laptop, only Windows' own DLLs.
@@ -32,13 +38,18 @@ else()
 # measured with the signed one (comparisons of bytes, the tokenizer, the JSON scanner), so Linux gets the same.
 # NIBBLER_MCPU: the cores to compile for. "native" is right when the machine that builds is the one that runs, and
 # when a laptop with the N1X builds for the DGX Spark (the same cores).
-set(NIBBLER_MCPU "native" CACHE STRING "GCC -mcpu value for the host code")
+set(NIBBLER_MCPU "native" CACHE STRING "GCC -mcpu/-march value for the host code")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set(NIBBLER_CPU_FLAG "-march=${NIBBLER_MCPU}")
+else()
+    set(NIBBLER_CPU_FLAG "-mcpu=${NIBBLER_MCPU}")
+endif()
 # No source is a C++ module: without this CMake has GCC scan every file for modules before it compiles one.
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 # NIBBLER_OPT: the optimisation level, a variable so that another one can be measured against it.
 set(NIBBLER_OPT "-O2" CACHE STRING "GCC optimisation level for the host code")
 add_compile_options(
-    $<$<COMPILE_LANGUAGE:CXX>:${NIBBLER_OPT}> $<$<COMPILE_LANGUAGE:CXX>:-mcpu=${NIBBLER_MCPU}>
+    $<$<COMPILE_LANGUAGE:CXX>:${NIBBLER_OPT}> $<$<COMPILE_LANGUAGE:CXX>:${NIBBLER_CPU_FLAG}>
     $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti> $<$<COMPILE_LANGUAGE:CXX>:-fsigned-char>
     # GCC fuses a*b+c into one fma unless told not to (its default for C++ is -ffp-contract=fast); MSVC does not.
     # Host arithmetic must round as it does on Windows: kern_qsa_tests failed 6 of 134 checks against its host
@@ -76,6 +87,14 @@ include_directories(${CMAKE_SOURCE_DIR})
 # Code by others is listed in third_party/README.md; its headers are included from the root as well
 # ("third_party/stb/stb_image.h").
 find_package(CUDAToolkit REQUIRED)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND NOT WIN32)
+    set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
+    get_target_property(_cudart_so CUDA::cudart IMPORTED_LOCATION)
+    if(_cudart_so)
+        set_target_properties(CUDA::cudart_static PROPERTIES IMPORTED_LOCATION "${_cudart_so}")
+    endif()
+    add_link_options(-Wl,-rpath,$ORIGIN -Wl,-rpath,${CUDAToolkit_LIBRARY_DIR})
+endif()
 
 include(components.cmake)
 set(FP4_COMPONENTS "all" CACHE STRING "component folders joined with +, or all")

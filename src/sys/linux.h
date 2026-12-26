@@ -53,7 +53,11 @@ inline void sleep_ms(unsigned ms) noexcept {
 // Gives the rest of the time slice away (SwitchToThread).
 inline void yield_thread() noexcept { sched_yield(); }
 // The spin-wait hint (YieldProcessor). On these cores `yield` is a no-op that still tells the core it is spinning.
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+inline void cpu_pause() noexcept { __asm__ __volatile__("pause"); }
+#else
 inline void cpu_pause() noexcept { __asm__ __volatile__("yield"); }
+#endif
 
 // Names the calling thread for debuggers and top -H. Linux keeps 15 bytes.
 inline void name_thread(const char* name) noexcept {

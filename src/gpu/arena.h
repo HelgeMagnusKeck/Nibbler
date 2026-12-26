@@ -87,6 +87,8 @@ public:
     // in by several threads, then cudaHostRegister Mapped | Portable). Thread-safe. `host` and `dev` may differ
     // (registered memory under WSL): the CPU uses one, kernels the other.
     Result<HostSpan> mapped(size_t bytes, std::string_view tag);
+    // Releases a mapped host allocation previously returned by mapped() (used by compact_load staging).
+    void release_mapped(void* host_ptr);
 #ifndef _WIN32
     // How mapped() pins, for the load report: "register, 16 threads" or "cudaHostAlloc".
     std::string pin_how() const;

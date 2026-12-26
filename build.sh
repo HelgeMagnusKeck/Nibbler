@@ -20,9 +20,17 @@ comp=${2:-all}
 shift
 [ $# -gt 0 ] && shift
 
-cuda=${CUDA_DIR:-/usr/local/cuda-13.0}
+if [ -n "${CUDA_DIR:-}" ]; then
+    cuda=$CUDA_DIR
+elif [ -x /usr/local/cuda-13.0/bin/nvcc ]; then
+    cuda=/usr/local/cuda-13.0
+elif [ -x /usr/local/cuda/bin/nvcc ]; then
+    cuda=/usr/local/cuda
+else
+    cuda=/usr/local/cuda-13.0
+fi
 if [ ! -x "$cuda/bin/nvcc" ]; then
-    echo "CUDA 13.0 not found in $cuda: install cuda-minimal-build-13-0 from NVIDIA's apt repository, or set CUDA_DIR" >&2
+    echo "CUDA nvcc not found in $cuda: install CUDA or set CUDA_DIR" >&2
     exit 1
 fi
 cxx=${NIBBLER_CXX:-g++-14}
@@ -44,14 +52,19 @@ mkdir -p "$b"
 export CUDA_PATH=$cuda CUDAToolkit_ROOT=$cuda CUDACXX=$cuda/bin/nvcc CXX=$cxx PATH=$cuda/bin:$PATH
 # NIBBLER_CMAKE_ARGS: more cmake options, e.g. -DNIBBLER_RELEASE=ON
 # shellcheck disable=SC2086
-if ! cmake -S "$root" -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Release "-DFP4_COMPONENTS=$comp" \
+gen=${NIBBLER_GENERATOR:-}
+if [ -z "$gen" ]; then
+    if command -v ninja >/dev/null 2>&1; then gen=Ninja; else gen="Unix Makefiles"; fi
+fi
+if ! cmake -S "$root" -B "$b" -G "$gen" -DCMAKE_BUILD_TYPE=Release "-DFP4_COMPONENTS=$comp" \
         "-DCMAKE_CUDA_HOST_COMPILER=$cxx" ${NIBBLER_CMAKE_ARGS:-} >"$b/configure.log" 2>&1; then
     cat "$b/configure.log"
     exit 1
 fi
+jobs=${NIBBLER_JOBS:-$(nproc)}
 if [ $# -gt 0 ]; then
-    cmake --build "$b" --target "$@"
+    cmake --build "$b" -j "$jobs" --target "$@"
 else
-    cmake --build "$b"
+    cmake --build "$b" -j "$jobs"
 fi
 echo "build.sh: binaries in $b/bin"

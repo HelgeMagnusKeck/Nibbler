@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.28)
+set(CMAKE_CUDA_ARCHITECTURES "120a-real" CACHE STRING "" FORCE)
+set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
+project(nibbler_hc_sm120 LANGUAGES CXX CUDA)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../../../..)
+find_package(CUDAToolkit REQUIRED)
+add_compile_options(
+    $<$<COMPILE_LANGUAGE:CXX>:-O2> $<$<COMPILE_LANGUAGE:CXX>:-march=native> $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3> $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false> $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>
+)
+add_library(fp4_kern_hc_sm120 STATIC hc_compat.cu chunk.cu e4m3.cu)
+target_link_libraries(fp4_kern_hc_sm120 PUBLIC CUDA::cudart_static)

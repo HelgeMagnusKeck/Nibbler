@@ -31,7 +31,10 @@ uint32_t gpu_layout(Layout l) {
 
 }  // namespace
 
-Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaStream_t stream) {
+Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaStream_t stream, const PeerLoad* peer) {
+    int primary_dev = 0;
+    FP4_CUDA(cudaGetDevice(&primary_dev));
+    const bool has_peer = peer && peer->arena && peer->stream && peer->convert && peer->device >= 0;
     const auto t0 = Clock::now();
     std::unique_ptr<Weights> w(new Weights());
     w->plan_ = std::move(plan);
@@ -42,9 +45,18 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
     // 1. Device regions first, in one pass (design F2).
     for (Region& r : p.regions) {
         if (r.where != Where::device) continue;
-        auto span = arena.device(r.bytes, 256, r.tag);
-        if (!span) return std::unexpected(span.error());
-        r.ptr = span->ptr;
+        if (r.peer) {
+            if (!has_peer) return fail("peer region {} requires PeerLoad", r.tag);
+            FP4_CUDA(cudaSetDevice(peer->device));
+            auto span = peer->arena->device(r.bytes, 256, r.tag);
+            FP4_CUDA(cudaSetDevice(primary_dev));
+            if (!span) return std::unexpected(span.error());
+            r.ptr = span->ptr;
+        } else {
+            auto span = arena.device(r.bytes, 256, r.tag);
+            if (!span) return std::unexpected(span.error());
+            r.ptr = span->ptr;
+        }
         st.device_bytes += r.bytes;
     }
     mark("device regions");
@@ -117,14 +129,35 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
     auto queue = ReadQueue::open(p.files, buffers);
     if (!queue) return std::unexpected(queue.error());
     std::vector<cudaEvent_t> events(buffers, nullptr);
+    std::vector<cudaEvent_t> peer_events(buffers, nullptr);
+    std::vector<uint8_t> has_ev0(buffers, 0), has_ev1(buffers, 0);
     struct EventGuard {
         std::vector<cudaEvent_t>& e;
+        std::vector<cudaEvent_t>& pe;
+        int primary_dev, peer_dev;
         ~EventGuard() {
             for (cudaEvent_t x : e)
                 if (x) cudaEventDestroy(x);
+            if (peer_dev >= 0) {
+                cudaSetDevice(peer_dev);
+                for (cudaEvent_t x : pe)
+                    if (x) cudaEventDestroy(x);
+                cudaSetDevice(primary_dev);
+            }
         }
-    } event_guard{events};
+    } event_guard{events, peer_events, primary_dev, has_peer ? peer->device : -1};
     for (auto& e : events) FP4_CUDA(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    uint8_t *peer_ring_dev = nullptr, *peer_table_dev = nullptr;
+    if (has_peer) {
+        FP4_CUDA(cudaSetDevice(peer->device));
+        for (auto& e : peer_events) FP4_CUDA(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        void *pr = nullptr, *pt = nullptr;
+        FP4_CUDA(cudaHostGetDevicePointer(&pr, ring->host, 0));
+        FP4_CUDA(cudaHostGetDevicePointer(&pt, tables->host, 0));
+        peer_ring_dev = static_cast<uint8_t*>(pr);
+        peer_table_dev = static_cast<uint8_t*>(pt);
+        FP4_CUDA(cudaSetDevice(primary_dev));
+    }
     mark("ring and files");
 
     // 4. The read loop.
@@ -171,14 +204,28 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
     auto reclaim = [&](bool wait_for_one) -> Result<void> {
         while (!converting.empty()) {
             const uint32_t b = converting.front();
-            cudaError_t e = cudaEventQuery(events[b]);
-            if (e == cudaErrorNotReady && wait_for_one && free_buffers.empty()) {
-                const auto a = Clock::now();
-                e = cudaEventSynchronize(events[b]);
-                st.gpu_wait_s += seconds(a, Clock::now());
+            if (has_ev0[b]) {
+                cudaError_t e = cudaEventQuery(events[b]);
+                if (e == cudaErrorNotReady && wait_for_one && free_buffers.empty()) {
+                    const auto a = Clock::now();
+                    e = cudaEventSynchronize(events[b]);
+                    st.gpu_wait_s += seconds(a, Clock::now());
+                }
+                if (e == cudaErrorNotReady) break;
+                FP4_TRY(gpu::check(e, "conversion kernel"));
+                has_ev0[b] = 0;
             }
-            if (e == cudaErrorNotReady) break;
-            FP4_TRY(gpu::check(e, "conversion kernel"));
+            if (has_ev1[b]) {
+                cudaError_t e = cudaEventQuery(peer_events[b]);
+                if (e == cudaErrorNotReady && wait_for_one && free_buffers.empty()) {
+                    const auto a = Clock::now();
+                    e = cudaEventSynchronize(peer_events[b]);
+                    st.gpu_wait_s += seconds(a, Clock::now());
+                }
+                if (e == cudaErrorNotReady) break;
+                FP4_TRY(gpu::check(e, "peer conversion kernel"));
+                has_ev1[b] = 0;
+            }
             converting.pop_front();
             free_buffers.push_back(b);
         }
@@ -213,6 +260,12 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
     // ran on the GPU while the mapped regions were pinned (lever 38). The first reads are already under way.
     auto settled = arena.settle();
     if (!settled) return std::unexpected(settled.error());
+    if (has_peer) {
+        FP4_CUDA(cudaSetDevice(peer->device));
+        auto pset = peer->arena->settle();
+        FP4_CUDA(cudaSetDevice(primary_dev));
+        if (!pset) return std::unexpected(pset.error());
+    }
     if (*settled > 0) mark("block written");
     // --ngram-bits: the search tables of the conversion (288 KB on the GPU until the load ends).
     struct DeviceTemp {
@@ -242,18 +295,39 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
                 return fail("read of {} at {} returned {} of {} bytes (error {})", p.files[c.file].string(), c.offset,
                             d.bytes, c.need, d.error);
             auto* table = reinterpret_cast<GpuPiece*>(table_host + static_cast<size_t>(b) * table_bytes);
-            uint32_t coded = 0;   // pieces of a converted n-gram table
+            uint32_t n0 = 0, n1 = 0, coded0 = 0;
             for (uint32_t k = 0; k < c.pieces; ++k) {
                 const Piece& pc = p.pieces[c.first_piece + k];
-                table[k] = GpuPiece{reinterpret_cast<uint64_t>(p.regions[pc.region].ptr) + pc.dst_offset, pc.tofs, pc.src,
-                                    pc.bytes, gpu_layout(pc.layout), pc.cols};
-                coded += pc.layout == Layout::ngram_codes;
+                if (!p.regions[pc.region].peer) {
+                    table[n0++] = GpuPiece{reinterpret_cast<uint64_t>(p.regions[pc.region].ptr) + pc.dst_offset, pc.tofs, pc.src,
+                                           pc.bytes, gpu_layout(pc.layout), pc.cols};
+                    coded0 += pc.layout == Layout::ngram_codes;
+                }
             }
-            const auto* table_gpu = reinterpret_cast<const GpuPiece*>(table_dev + static_cast<size_t>(b) * table_bytes);
-            const uint8_t* block_gpu = ring_dev + static_cast<size_t>(b) * block;
-            if (coded < c.pieces) FP4_CUDA(enqueue_convert(table_gpu, c.pieces, block_gpu, stream));
-            if (coded) FP4_CUDA(enqueue_ngram_codes(p.ngram_bits, table_gpu, c.pieces, block_gpu, static_cast<const NgramSearch*>(search.p), stream));
-            FP4_CUDA(cudaEventRecord(events[b], stream));
+            for (uint32_t k = 0; k < c.pieces; ++k) {
+                const Piece& pc = p.pieces[c.first_piece + k];
+                if (p.regions[pc.region].peer) {
+                    table[n0 + n1++] = GpuPiece{reinterpret_cast<uint64_t>(p.regions[pc.region].ptr) + pc.dst_offset, pc.tofs, pc.src,
+                                                pc.bytes, gpu_layout(pc.layout), pc.cols};
+                }
+            }
+            has_ev0[b] = has_ev1[b] = 0;
+            if (n0 > 0) {
+                const auto* table_gpu = reinterpret_cast<const GpuPiece*>(table_dev + static_cast<size_t>(b) * table_bytes);
+                const uint8_t* block_gpu = ring_dev + static_cast<size_t>(b) * block;
+                if (coded0 < n0) FP4_CUDA(enqueue_convert(table_gpu, n0, block_gpu, stream));
+                if (coded0) FP4_CUDA(enqueue_ngram_codes(p.ngram_bits, table_gpu, n0, block_gpu, static_cast<const NgramSearch*>(search.p), stream));
+                FP4_CUDA(cudaEventRecord(events[b], stream));
+                has_ev0[b] = 1;
+            }
+            if (n1 > 0) {
+                FP4_CUDA(cudaSetDevice(peer->device));
+                const auto* ptbl = reinterpret_cast<const GpuPiece*>(peer_table_dev + static_cast<size_t>(b) * table_bytes) + n0;
+                FP4_CUDA(peer->convert(ptbl, n1, peer_ring_dev + static_cast<size_t>(b) * block, peer->stream));
+                FP4_CUDA(cudaEventRecord(peer_events[b], peer->stream));
+                FP4_CUDA(cudaSetDevice(primary_dev));
+                has_ev1[b] = 1;
+            }
             converting.push_back(b);
             st.read_bytes += c.bytes;
             if (++done == n) io_end = Clock::now();
@@ -271,12 +345,24 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
 
     // 5. Tensor references; host copies of the small constants and of the expert scalars.
     FP4_CUDA(cudaStreamSynchronize(stream));
+    if (has_peer) {
+        FP4_CUDA(cudaSetDevice(peer->device));
+        FP4_CUDA(cudaStreamSynchronize(peer->stream));
+        FP4_CUDA(cudaSetDevice(primary_dev));
+    }
     mark("conversions done");
-    w->scale2_host_.resize(p.regions[p.expert_scale2].bytes / 4);
-    w->input_scale_host_.resize(p.regions[p.expert_input_scale].bytes / 4);
-    FP4_CUDA(cudaMemcpy(w->scale2_host_.data(), p.regions[p.expert_scale2].ptr, p.regions[p.expert_scale2].bytes, cudaMemcpyDeviceToHost));
-    FP4_CUDA(cudaMemcpy(w->input_scale_host_.data(), p.regions[p.expert_input_scale].ptr, p.regions[p.expert_input_scale].bytes,
-                        cudaMemcpyDeviceToHost));
+    const size_t s2_n0 = p.regions[p.expert_scale2].bytes / 4;
+    const size_t s2_n1 = p.peer_expert_scale2 != UINT32_MAX ? p.regions[p.peer_expert_scale2].bytes / 4 : 0;
+    w->scale2_host_.resize(s2_n0 + s2_n1);
+    w->input_scale_host_.resize(s2_n0 + s2_n1);
+    FP4_CUDA(cudaMemcpy(w->scale2_host_.data(), p.regions[p.expert_scale2].ptr, s2_n0 * 4, cudaMemcpyDeviceToHost));
+    FP4_CUDA(cudaMemcpy(w->input_scale_host_.data(), p.regions[p.expert_input_scale].ptr, s2_n0 * 4, cudaMemcpyDeviceToHost));
+    if (s2_n1 > 0) {
+        FP4_CUDA(cudaSetDevice(peer->device));
+        FP4_CUDA(cudaMemcpy(w->scale2_host_.data() + s2_n0, p.regions[p.peer_expert_scale2].ptr, s2_n1 * 4, cudaMemcpyDeviceToHost));
+        FP4_CUDA(cudaMemcpy(w->input_scale_host_.data() + s2_n0, p.regions[p.peer_expert_input_scale].ptr, s2_n1 * 4, cudaMemcpyDeviceToHost));
+        FP4_CUDA(cudaSetDevice(primary_dev));
+    }
     auto make_refs = [&](const model::TensorIndex& idx, const std::vector<Placed>& placed, std::vector<WeightRef>& out) -> Result<void> {
         out.resize(idx.tensors().size());
         for (size_t i = 0; i < out.size(); ++i) {
@@ -292,12 +378,18 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
                 ref.host = static_cast<uint8_t*>(r.host) + pl.offset;
             } else if (pl.region == p.expert_scale2) {
                 ref.host = w->scale2_host_.data() + pl.offset / 4;
+            } else if (pl.region == p.peer_expert_scale2) {
+                ref.host = w->scale2_host_.data() + s2_n0 + pl.offset / 4;
             } else if (pl.region == p.expert_input_scale) {
                 ref.host = w->input_scale_host_.data() + pl.offset / 4;
+            } else if (pl.region == p.peer_expert_input_scale) {
+                ref.host = w->input_scale_host_.data() + s2_n0 + pl.offset / 4;
             } else if (ref.info->bytes <= 4096 && (ref.info->dtype == model::DType::i64 || ref.info->dtype == model::DType::f32)) {
                 // small values the host needs (PLE hash constants, the n-gram scale)
                 std::vector<uint8_t>& v = w->constants_.emplace_back(ref.info->bytes);
+                if (r.peer) FP4_CUDA(cudaSetDevice(peer->device));
                 FP4_CUDA(cudaMemcpy(v.data(), ref.ptr, v.size(), cudaMemcpyDeviceToHost));
+                if (r.peer) FP4_CUDA(cudaSetDevice(primary_dev));
                 ref.host = v.data();
             }
         }
@@ -336,11 +428,22 @@ ExpertLayer Weights::experts(int layer) const {
     x.down_codes = 1ull * c.moe_intermediate * c.hidden;
     x.down_scales = 1ull * c.moe_intermediate * c.hidden / 8;
     if (layer < 0 || layer >= c.layers) return x;
+    const int split = (plan_.options.split_layer > 0 && plan_.options.split_layer < c.layers) ? plan_.options.split_layer : 0;
+    const int L0 = split ? split : c.layers;
+    const int Lh = (plan_.options.host_experts > 0 && plan_.options.host_experts < L0) ? plan_.options.host_experts : 0;
+    const bool to_peer = split > 0 && layer >= split;
+    const bool to_host = !to_peer && Lh > 0 && layer < Lh;
     const uint64_t first = static_cast<uint64_t>(layer) * c.experts;
-    x.codes = static_cast<const uint8_t*>(plan_.regions[plan_.expert_codes].ptr) + first * x.code_stride;
-    x.scales = static_cast<const uint8_t*>(plan_.regions[plan_.expert_scales].ptr) + first * x.scale_stride;
-    x.scale2 = static_cast<const float*>(plan_.regions[plan_.expert_scale2].ptr) + first * 3;
-    x.input_scale = static_cast<const float*>(plan_.regions[plan_.expert_input_scale].ptr) + first * 3;
+    const uint64_t local = static_cast<uint64_t>(to_peer ? (layer - split) : layer) * c.experts;
+    const uint64_t local_cs = static_cast<uint64_t>(to_peer ? (layer - split) : to_host ? layer : (layer - Lh)) * c.experts;
+    const uint32_t rc = to_peer ? plan_.peer_expert_codes : to_host ? plan_.host_expert_codes : plan_.expert_codes;
+    const uint32_t rs = to_peer ? plan_.peer_expert_scales : to_host ? plan_.host_expert_scales : plan_.expert_scales;
+    const uint32_t r2 = to_peer ? plan_.peer_expert_scale2 : plan_.expert_scale2;
+    const uint32_t ri = to_peer ? plan_.peer_expert_input_scale : plan_.expert_input_scale;
+    x.codes = static_cast<const uint8_t*>(plan_.regions[rc].ptr) + local_cs * x.code_stride;
+    x.scales = static_cast<const uint8_t*>(plan_.regions[rs].ptr) + local_cs * x.scale_stride;
+    x.scale2 = static_cast<const float*>(plan_.regions[r2].ptr) + local * 3;
+    x.input_scale = static_cast<const float*>(plan_.regions[ri].ptr) + local * 3;
     x.scale2_host = std::span<const float>(scale2_host_).subspan(first * 3, static_cast<size_t>(c.experts) * 3);
     x.input_scale_host = std::span<const float>(input_scale_host_).subspan(first * 3, static_cast<size_t>(c.experts) * 3);
     return x;

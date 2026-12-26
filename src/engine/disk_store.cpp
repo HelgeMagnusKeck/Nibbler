@@ -7,7 +7,11 @@
 #include <intrin.h>
 #include <sddl.h>
 #else
+#if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_acle.h>
+#elif defined(__x86_64__) || defined(_M_X64)
+#include <nmmintrin.h>
+#endif
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -42,10 +46,18 @@ size_t align_up(size_t n) { return (n + kAlign - 1) & ~(kAlign - 1); }
 // inlines the helper into it.
 #ifdef _WIN32
 #define FP4_CRC_TARGET
-#else
+#elif defined(__aarch64__)
 #define FP4_CRC_TARGET __attribute__((target("+crc")))
+#elif defined(__x86_64__)
+#define FP4_CRC_TARGET __attribute__((target("sse4.2")))
+#else
+#define FP4_CRC_TARGET
 #endif
+#if defined(__aarch64__) || defined(_M_ARM64)
 FP4_CRC_TARGET inline uint32_t crc8(uint32_t c, uint64_t v) { return __crc32cd(c, v); }
+#elif defined(__x86_64__) || defined(_M_X64)
+FP4_CRC_TARGET inline uint32_t crc8(uint32_t c, uint64_t v) { return static_cast<uint32_t>(_mm_crc32_u64(c, v)); }
+#endif
 
 // ------------------------------------------------------------------------------------------------ header bytes
 

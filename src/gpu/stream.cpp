@@ -163,7 +163,7 @@ Result<void> Graph::begin(cudaStream_t stream) {
         g_probe.ded_begin = dedicated_now();
         if (g_probe.n == 0) g_probe.free0 = g_probe.free_begin, g_probe.ded0 = g_probe.ded_begin;
     }
-    return check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
+    return check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "cudaStreamBeginCapture");
 }
 
 Result<Graph> Graph::finish(cudaGraph_t graph, cudaStream_t stream) {
@@ -174,7 +174,14 @@ Result<Graph> Graph::finish(cudaGraph_t graph, cudaStream_t stream) {
     params.flags = cudaGraphInstantiateFlagUpload;
     params.uploadStream = stream;
     const size_t free_captured = g_probe.on ? cuda_free() : 0;
-    if (e == cudaSuccess) e = cudaGraphInstantiateWithParams(&out.exec_, graph, &params);
+    if (e == cudaSuccess) {
+        e = cudaGraphInstantiateWithParams(&out.exec_, graph, &params);
+        if (e != cudaSuccess && params.flags != 0) {
+            params.flags = 0;
+            params.uploadStream = nullptr;
+            e = cudaGraphInstantiateWithParams(&out.exec_, graph, &params);
+        }
+    }
 #ifdef NIBBLER_PROBE
     if (e == cudaSuccess) probe_keep(graph, out.exec_);   // the graph stays: its node handles name the exec's nodes
     else

@@ -13,10 +13,18 @@
 namespace fp4::gpu {
 
 // Waits until the previous kernel in the stream has finished and its writes are visible.
-__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
 
 // Lets the next kernel in the stream start its blocks (they still wait in their own pdl_wait()).
-__device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
+__device__ __forceinline__ void pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
 
 // Nanoseconds of the GPU's global timer (the same clock for every SM).
 __device__ __forceinline__ uint64_t globaltimer_ns() {
@@ -44,8 +52,14 @@ cudaError_t launch_pdl(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem,
     config.blockDim = block;
     config.dynamicSmemBytes = smem;
     config.stream = stream;
+#ifdef NIBBLER_SM89
+    (void)attr;
+    config.attrs = nullptr;
+    config.numAttrs = 0;
+#else
     config.attrs = attr;
     config.numAttrs = 1;
+#endif
     return cudaLaunchKernelEx(&config, kernel, std::forward<A>(args)...);
 }
 

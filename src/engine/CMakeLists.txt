@@ -25,7 +25,8 @@ add_library(fp4_engine STATIC core.cpp kernels.cu score.cu sampler.cpp lookup.cp
 target_link_libraries(fp4_engine PUBLIC fp4_engine_mrope fp4_engine_memplan fp4_load fp4_kern_prod fp4_kern_hc fp4_kern_gdn fp4_kern_qsa fp4_kern_moe
                       fp4_kern_ple fp4_kern_head fp4_kern_draft fp4_chat)
 if(NOT WIN32)
-    target_link_libraries(fp4_engine PUBLIC fp4_engine_sha256)
+    target_sources(fp4_engine PRIVATE ../kern_compat/loader.cpp)
+    target_link_libraries(fp4_engine PUBLIC fp4_engine_sha256 ${CMAKE_DL_LIBS})
 endif()
 target_compile_options(fp4_engine PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
 

@@ -50,6 +50,9 @@
 #include "src/kern/qsa/qsa.h"
 #include "src/load/loader.h"
 #include "src/load/ngram_codes.h"
+#ifndef _WIN32
+#include "src/kern_compat/ops.h"
+#endif
 
 namespace fp4::engine {
 namespace {
@@ -417,6 +420,12 @@ struct Core::Impl {
     bool sc5 = true;
     int sc5_layers = 0;
     size_t sc5_raw = 0, sc5_coded = 0, sc5_esc_gu = 0, sc5_esc_dn = 0;
+    bool compact_load = false, compact_sc5 = false;
+    uint8_t *compact_dense = nullptr, *compact_sc5_buf = nullptr, *compact_drafter = nullptr;
+    size_t compact_dense_cap = 0, compact_dense_used = 0;
+    size_t compact_sc5_cap = 0, compact_sc5_used = 0;
+    size_t compact_drafter_cap = 0, compact_drafter_used = 0;
+    size_t peer_compact_dense_cap = 0, peer_compact_dense_used = 0;
     std::string sc5_note;
     bool w4 = false;                          // dense_w4 (kStageDenseW4): the K8 groups as NVFP4 (convert_w4)
     double w4_k8 = 0, w4_bytes = 0;           // dense_w4: bytes per pass of those matrices as K8 and as NVFP4
@@ -880,18 +889,160 @@ struct Core::Impl {
     Result<load::LoadPlan> configure();
     double graph_estimate() const;
     void snap_layout();
+
+    // Runtime-loaded compat kernel plugins (Linux x86_64: 36-SM sm_120a non-coop hc/ple + sm_89 peer PP=2)
+#ifndef _WIN32
+    const compat::KernOps* local_compat = nullptr;
+#endif
+    struct Peer {
+        bool on = false;
+        int device = -1;
+        int split_layer = 0;
+        int gdn0 = 0, gdn_n = 0;
+        int qsa0 = 0, qsa_n = 0;
+        int tap0 = 5, tap_n = 0;
+#ifndef _WIN32
+        const compat::KernOps* ops = nullptr;
+#endif
+        std::unique_ptr<gpu::Arena> arena;
+        gpu::Stream stream;
+        cudaEvent_t ev01 = nullptr, ev10 = nullptr, ev01_c = nullptr, ev10_c = nullptr;
+        uint8_t* hop_host = nullptr;
+        size_t hop_bytes = 0;
+        size_t block_mine = 0;
+        size_t page_b = 0;
+        uint8_t* scratch_base = nullptr;
+        size_t scratch_total = 0;
+        uint8_t* compact_dense = nullptr;
+        // Window buffers on peer
+        float *R = nullptr, *X = nullptr, *Y = nullptr, *Wv = nullptr;
+        uint16_t *X16 = nullptr, *X16h = nullptr, *Z16 = nullptr;
+        int8_t* Q8 = nullptr; float* QS = nullptr;
+        float *proj = nullptr, *qs = nullptr, *stage = nullptr, *r = nullptr;
+        float *q = nullptr, *k = nullptr, *v = nullptr, *ik = nullptr;
+        float *qn = nullptr, *iq = nullptr, *scores = nullptr, *part_o = nullptr, *part_ml = nullptr, *rwin = nullptr, *u = nullptr;
+        int32_t* sel = nullptr; uint32_t* hist = nullptr;
+        void *hc_work = nullptr, *hc_cwork = nullptr, *moe_base = nullptr;
+        kern::MoeScratch moe_s{};
+        float* mid_part = nullptr; int* mid_ctr = nullptr;
+        unsigned* gdn_ready = nullptr;
+        // Prompt chunk buffers on peer
+        float *cR = nullptr, *cX = nullptr, *cY = nullptr, *cWv = nullptr, *cproj = nullptr;
+        uint16_t *cR16 = nullptr, *cx16 = nullptr;
+        int8_t* cq8 = nullptr; float* cqs = nullptr;
+        uint8_t* ckg16 = nullptr;
+        float *cqn = nullptr, *ciq = nullptr, *cscores = nullptr, *crwin = nullptr;
+        int32_t* csel = nullptr; uint32_t* chist = nullptr;
+        void* moe_pbase = nullptr;
+        kern::MoePromptScratch moe_ps{};
+        unsigned* cgate = nullptr;
+        // Peer states & KV pool
+        uint8_t* leaf_kv = nullptr;
+        float* tail = nullptr;
+        float* gdn_state = nullptr;
+        float* gdn_logs = nullptr;
+        uint8_t* kv_pool = nullptr;
+        uint8_t* ikey16 = nullptr;
+        float* stage_snap = nullptr;
+        uint16_t* dtaps = nullptr;
+        uint16_t* taps_ring = nullptr;
+        Control* ctl_gpu = nullptr;
+        ChunkControl* cctl_gpu = nullptr;
+        FlushControl* fctl_gpu = nullptr;
+        int32_t* pages_dev_peer = nullptr;
+        const int32_t* ctl_dev_peer = nullptr;
+        const int32_t* cctl_dev_peer = nullptr;
+        const int32_t* fctl_dev_peer = nullptr;
+    } peer;
+
+    bool is_peer_layer(int l) const { return peer.on && l >= peer.split_layer; }
+    size_t call_hc_workspace_bytes() const {
+#ifndef _WIN32
+        if (local_compat && local_compat->hc_workspace_bytes) return local_compat->hc_workspace_bytes();
+#endif
+        return hc::workspace_bytes();
+    }
+    size_t call_hc_chunk_workspace_bytes(int rows) const {
+#ifndef _WIN32
+        if (local_compat && local_compat->hc_chunk_workspace_bytes) return local_compat->hc_chunk_workspace_bytes(rows);
+#endif
+        return hc::chunk_workspace_bytes(rows);
+    }
+    cudaError_t call_hc_setup() const {
+#ifndef _WIN32
+        if (local_compat && local_compat->hc_setup) return local_compat->hc_setup();
+#endif
+        return hc::setup();
+    }
+    cudaError_t call_hc_convert_e4m3(hc::Module& m, void* scratch, cudaStream_t s) const {
+#ifndef _WIN32
+        if (local_compat && local_compat->hc_convert_e4m3) return local_compat->hc_convert_e4m3(m, scratch, s);
+#endif
+        return hc::convert_e4m3(m, scratch, s);
+    }
+    cudaError_t call_hc_read_window(const hc::Read& rd, int rows, cudaStream_t s) const {
+#ifndef _WIN32
+        if (local_compat && local_compat->hc_read_window) return local_compat->hc_read_window(rd, rows, s, true);
+#endif
+        return hc::read_window(rd, rows, s);
+    }
+    cudaError_t call_hc_read_chunk(const hc::Read& rd, int rows, cudaStream_t s) const {
+#ifndef _WIN32
+        if (local_compat && local_compat->hc_read_chunk) return local_compat->hc_read_chunk(rd, rows, s, true);
+#endif
+        return hc::read_chunk(rd, rows, s);
+    }
+    size_t call_ple_workspace_bytes() const {
+#ifndef _WIN32
+        if (local_compat && local_compat->ple_workspace_bytes) return local_compat->ple_workspace_bytes();
+#endif
+        return ple::workspace_bytes();
+    }
+    cudaError_t call_ple_setup() const {
+#ifndef _WIN32
+        if (local_compat && local_compat->ple_setup) return local_compat->ple_setup();
+#endif
+        return ple::setup();
+    }
+    cudaError_t call_ple_gather_rows(const ple::Gather& g, int rows, cudaStream_t s) const {
+#ifndef _WIN32
+        if (local_compat && local_compat->ple_gather_rows) return local_compat->ple_gather_rows(g, rows, s, true);
+#endif
+        return ple::gather_rows(g, rows, s);
+    }
+    cudaError_t call_ple_gather_grid(const ple::Gather& g, int rows, int ctas, cudaStream_t s, bool pdl) const {
+#ifndef _WIN32
+        if (local_compat && local_compat->ple_gather_grid) return local_compat->ple_gather_grid(g, rows, ctas, s, pdl);
+#endif
+        return ple::gather_grid(g, rows, ctas, s, pdl);
+    }
+    cudaError_t call_ple_mix_rows(const ple::Mix& m, int rows, cudaStream_t s) const {
+#ifndef _WIN32
+        if (local_compat && local_compat->ple_mix_rows) return local_compat->ple_mix_rows(m, rows, s, true);
+#endif
+        return ple::mix_rows(m, rows, s);
+    }
+    Result<void> peer_layout(bool dry, size_t* total);
+    Result<void> peer_zero_scratch();
+    void compute_compact_caps(const load::LoadPlan& lp);
+    Result<uint8_t*> compact_alloc_dense(bool on_p, size_t bytes);
+    Result<uint8_t*> compact_alloc_sc5(size_t bytes);
+    Result<uint8_t*> compact_alloc_drafter(size_t bytes);
+    const void* stage_src(const void* p) const;
+    Result<const void*> compact_copy_const(bool on_p, const void* ptr, size_t bytes, cudaStream_t s);
+
     Result<void> layout(bool dry, size_t* total);
     Result<void> relayout();
     Result<void> sc5_layer(int l, const load::ExpertLayer& ex);
     Result<void> convert_stage2();
     // gu8: the parts are gate and up of the shared expert, rows interleaved by 8 (moe_interleave_gate_up) on the device
     Result<void> convert_w4(const kern::ProdMatrix& m, kern::ProdMatrix* out, const std::vector<W4Part>& parts = {},
-                            bool gu8 = false);
+                            bool gu8 = false, bool on_peer = false);
     Result<void> w4_open();
     Result<void> w4_check();
     bool w4_skip(std::string_view type, int layer) const;
     std::string w4_skip_note() const;
-    Result<bool> w4_side(const kern::ProdMatrix& m, const std::vector<W4Part>& parts, kern::ProdMatrix* out, bool gu8);
+    Result<bool> w4_side(const kern::ProdMatrix& m, const std::vector<W4Part>& parts, kern::ProdMatrix* out, bool gu8, bool on_peer = false);
     Result<void> do_score(int s, std::span<const int32_t> tokens, std::span<const int32_t> gather,
                           std::span<const uint8_t> force, ScoreRows* out, const MediaPlan* media = nullptr);
     Result<void> describe_layers();
@@ -931,7 +1082,8 @@ struct Core::Impl {
     Result<void> job_run(int parts, int* read, bool* finished);
     Result<void> do_snapshot_save(int s, int e);
     Result<void> do_snapshot_save_staged(int s, int e);
-    Result<void> snap_copy(int s, int e, const float* gdn_src, const float* tail_src);
+    Result<void> snap_copy(int s, int e, const float* gdn_src, const float* tail_src,
+                           const float* peer_gdn_src = nullptr, const float* peer_tail_src = nullptr);
     Result<bool> do_end_save_begin(int s, int e);
     Result<bool> do_end_save_finish(int s);
     Result<void> end_save_ring(int s);
@@ -1002,10 +1154,12 @@ Result<load::LoadPlan> Core::Impl::configure() {
     // joint chunks (lever 21): several slots, the chunk path; NIBBLER_JOINT_READ=0 (Batch's switch for joint reads)
     // builds none. Not in score mode (its chunks are one sequence's by design).
     joint_slots = 0;
+#ifndef NIBBLER_SM89
     if (chunk_cap > 0 && opt.slots > 1 && !opt.score) {
         const char* e = std::getenv("NIBBLER_JOINT_READ");
         if (!(e && e[0] == '0')) joint_slots = std::min(kJointSlots, opt.slots);
     }
+#endif
     ws = std::min(opt.slots, kWS);   // a window holds distinct slots < opt.slots: kernels never look further
     leaf_cap = std::min(2 * ws, kLeafCap);
     have_multi = drafter && opt.multi_draft;
@@ -1062,6 +1216,9 @@ Result<load::LoadPlan> Core::Impl::configure() {
     // CoreOptions::head3: a coarser copy, so twice the ids rescored (README "3-bit head screen").
     head3 = opt.head3;
     if (const char* e = std::getenv("NIBBLER_HEAD3"); e && *e) head3 = e[0] == '1';
+#ifdef NIBBLER_SM89
+    if (head3) return fail("--head3 is not supported on sm_89 builds");
+#endif
     head_approx = head3 ? kern::kHead2Approx3 : kHeadApproxDefault;
     if (const char* e = std::getenv("NIBBLER_HEAD_APPROX"); e && *e) {
         head_approx = std::atoi(e);
@@ -1070,10 +1227,14 @@ Result<load::LoadPlan> Core::Impl::configure() {
     }
     FP4_TRY(w4_open());   // may switch dense_w4 off (no valid side file): before anything is sized for it (plan_only:
                           // the file's presence, no hash)
+    if (const char* ce = std::getenv("NIBBLER_COMPACT_LOAD"); ce && *ce) {
+        compact_load = std::string_view(ce) == "1";
+    }
     if (opt.prompt_k8 >= 0) prompt_k8 = w4 && opt.prompt_k8 > 0;
     else {
         const char* e = std::getenv("NIBBLER_PROMPT_K8");
-        prompt_k8 = w4 && !(e && std::string_view(e) == "0");
+        if (compact_load) prompt_k8 = w4 && (e && std::string_view(e) == "1");
+        else prompt_k8 = w4 && !(e && std::string_view(e) == "0");
     }
     k8_min = opt.prompt_k8_min;
     if (k8_min < 0) {
@@ -1102,6 +1263,10 @@ Result<load::LoadPlan> Core::Impl::configure() {
         if (*end || mask >> kLayers) return fail("NIBBLER_PROMPT_K4X1: {} (0, 1 or a mask of layers, 0x...)", e);
         k4x1 = mask == 1 ? kK4x1Layers : mask;
     }
+#ifdef NIBBLER_SM89
+    k4x2 = false;
+    k4x1 = 0;
+#endif
     if (!k4x2 || !prompt_k8) k4x1 = 0;
     if (const char* e = std::getenv("NIBBLER_SCORE_FORM"); e && *e) {
         if (std::string_view(e) != "prompt" && std::string_view(e) != "decode")
@@ -1189,8 +1354,43 @@ Result<load::LoadPlan> Core::Impl::configure() {
     host_gib = opt.host_cache_gib;
     if (!(host_gib >= 0 && host_gib <= 1024)) return fail("host_cache_gib must be 0..1024 GiB, not {}", host_gib);
     if (opt.snapshots == 0) host_gib = 0;   // the host tier keeps conversations of the cache, which needs snapshots
+#ifndef _WIN32
+    if (const char* pe = std::getenv("NIBBLER_PEER_GPU"); pe && *pe) {
+        peer.device = std::atoi(pe);
+        peer.on = peer.device >= 0;
+        peer.split_layer = 26;
+        if (const char* se = std::getenv("NIBBLER_SPLIT_LAYER"); se && *se) {
+            peer.split_layer = std::atoi(se);
+        }
+        if (peer.on && (peer.split_layer <= 1 || peer.split_layer >= kLayers))
+            return fail("NIBBLER_SPLIT_LAYER must be in 2..{}, not {}", kLayers - 1, peer.split_layer);
+        lo.split_layer = peer.on ? peer.split_layer : 0;
+        if (peer.on) joint_slots = 0;   // sm89 peer qsa::prompt handles single-slot chunks
+    }
+    if (const char* he = std::getenv("NIBBLER_HOST_EXPERTS"); he && *he) {
+        lo.host_experts = std::max(0, std::atoi(he));
+    }
+#endif
+    compact_sc5 = compact_load && sc5;
+    lo.compact_load = compact_load;
+    lo.compact_sc5 = compact_sc5;
     auto plan = load::make_plan(lo);
     if (!plan) return fail_with("plan", plan.error());
+    if (peer.on) {
+        peer.gdn0 = peer.qsa0 = 0;
+        for (int l = 0; l < peer.split_layer; ++l) {
+            if (plan->config.layer_kind[static_cast<size_t>(l)] == model::LayerKind::gdn) ++peer.gdn0;
+            else ++peer.qsa0;
+        }
+        peer.gdn_n = 30 - peer.gdn0;
+        peer.qsa_n = qsa::kLayers - peer.qsa0;
+        peer.tap0 = 5;
+        for (int k = 0; k < 5; ++k) {
+            if (kern::kDraftTapLayers[k] >= peer.split_layer) { peer.tap0 = k; break; }
+        }
+        peer.tap_n = 5 - peer.tap0;
+    }
+    if (compact_load) compute_compact_caps(*plan);
     ld_pages = opt.max_context / 256;
     ld_scores = (opt.max_context / 4 + 3) & ~3;
     kg16_groups = joint_slots > 1 ? std::max(ld_scores, kJointKeys) : ld_scores;
@@ -1226,6 +1426,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
         if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_KV_VMM: {} (0, 1)", e);
         kv_vmm = std::string_view(e) == "1";
     }
+    if (peer.on && kv_vmm) return fail("--kv-on-demand is not supported with NIBBLER_PEER_GPU");
     // bytes of the pool per page: the KV page, and with Key16 its copy's block (kept inside kv_gib)
     const double kv_page_cost = static_cast<double>(page_b) + (key16 ? static_cast<double>(qsa::kK16Page) : 0.0);
     // The block without the pool (a dry layout with no pages: the pool is pages x kv_page_cost on top), the pinned
@@ -1269,6 +1470,18 @@ Result<load::LoadPlan> Core::Impl::configure() {
     if (static_cast<double>(kv_pages) * page_b < 433.0 * 1024 * 1024)
         return fail("kv_gib {} is too small (the expert re-layout borrows 433 MiB of the pool)", opt.kv_gib);
     FP4_TRY(layout(true, &block_mine));   // the block with the pool
+    if (peer.on) {
+        peer.page_b = static_cast<size_t>(peer.qsa_n) * qsa::layer_bytes(kv8);
+        FP4_TRY(peer_layout(true, &peer.block_mine));
+        peer.block_mine = std::max(peer.block_mine, static_cast<size_t>(434ull << 20));
+        if (opt.verbose || plan_only) {
+            std::fprintf(stderr, "dual-GPU PP=2: primary layers 0..%d (%.2f GiB weights + %.2f GiB engine), "
+                         "peer GPU %d layers %d..%d (%d GDN, %d QSA; %.2f GiB weights + %.2f GiB engine)\n",
+                         peer.split_layer - 1, plan->device_bytes() / kGiB, block_mine / kGiB,
+                         peer.device, peer.split_layer, kLayers - 1, peer.gdn_n, peer.qsa_n,
+                         plan->peer_device_bytes() / kGiB, peer.block_mine / kGiB);
+        }
+    }
     engine_device = static_cast<double>(block_mine) + static_cast<double>(16ull << 20);
     return plan;
 }
@@ -1333,8 +1546,17 @@ Result<void> Core::Impl::init() {
     // The kernels' own start-up first: whatever device memory it takes (hc::setup: ~38 MB, measured 2026-12-08)
     // then counts before the plan and the arena, whose placement check expects the dedicated counter to grow by the
     // arena alone.
-    FP4_CUDA(hc::setup());
-    FP4_CUDA(ple::setup());
+#ifndef _WIN32
+    if (dev.cc_major == 12 && dev.sms < 48) {
+        std::string perr;
+        local_compat = compat::load_plugin("libnibbler_kern_sm120_compat.so", &perr);
+        if (!local_compat) return fail("loading libnibbler_kern_sm120_compat.so for {}-SM Blackwell: {}", dev.sms, perr);
+        std::fprintf(stderr, "compat plugin: loaded %s for %d-SM GPU %d (%s)\n",
+                     local_compat->name, dev.sms, dev.index, dev.name.c_str());
+    }
+#endif
+    FP4_CUDA(call_hc_setup());
+    FP4_CUDA(call_ple_setup());
     auto sm = gpu::system_memory();
     if (!sm) return std::unexpected(sm.error());
     sys = *sm;
@@ -1361,7 +1583,53 @@ Result<void> Core::Impl::init() {
     auto st = gpu::Stream::create(dev.priority_greatest);
     if (!st) return std::unexpected(st.error());
     stream = std::move(*st);
+#ifndef _WIN32
+    load::PeerLoad peer_load{};
+    if (peer.on) {
+        if (peer.device == dev.index)
+            return fail("NIBBLER_PEER_GPU ({}) cannot equal primary GPU ({})", peer.device, dev.index);
+        cudaDeviceProp pp{};
+        FP4_CUDA(cudaGetDeviceProperties(&pp, peer.device));
+        std::string perr;
+        const char* pso = (pp.major == 8 && pp.minor == 9) ? "libnibbler_kern_sm89.so"
+                        : (pp.major == 12)                 ? "libnibbler_kern_sm120_compat.so"
+                                                           : "libnibbler_kern_sm89.so";
+        peer.ops = compat::load_plugin(pso, &perr);
+        if (!peer.ops) return fail("loading peer plugin {}: {}", pso, perr);
+        FP4_CUDA(cudaSetDevice(peer.device));
+        FP4_CUDA(peer.ops->hc_setup());
+        if (peer.ops->qsa_set_layers) FP4_CUDA(peer.ops->qsa_set_layers(peer.qsa_n));
+        int pprio_lo = 0, pprio_hi = 0;
+        FP4_CUDA(cudaDeviceGetStreamPriorityRange(&pprio_lo, &pprio_hi));
+        auto pa = gpu::Arena::create(plan->peer_device_bytes() + peer.block_mine + (16ull << 20), true);
+        if (!pa) { cudaSetDevice(dev.index); return std::unexpected(pa.error()); }
+        peer.arena = std::move(*pa);
+        auto pst = gpu::Stream::create(pprio_hi);
+        if (!pst) { cudaSetDevice(dev.index); return std::unexpected(pst.error()); }
+        peer.stream = std::move(*pst);
+        FP4_CUDA(cudaEventCreateWithFlags(&peer.ev10, cudaEventDisableTiming));
+        FP4_CUDA(cudaEventCreateWithFlags(&peer.ev10_c, cudaEventDisableTiming));
+        FP4_CUDA(cudaSetDevice(dev.index));
+        FP4_CUDA(cudaEventCreateWithFlags(&peer.ev01, cudaEventDisableTiming));
+        FP4_CUDA(cudaEventCreateWithFlags(&peer.ev01_c, cudaEventDisableTiming));
+        const size_t w_hop = static_cast<size_t>(rows_max) * (kW * 4 + kH * 4 + 16 + peer.tap_n * kH * 2) + 4096;
+        const size_t c_hop = chunk_cap
+            ? static_cast<size_t>(chunk_cap) * (kW * 4 + kH * 4 + 16) +
+              static_cast<size_t>(kRingTapRows) * peer.tap_n * kH * 2 + 4096
+            : 0;
+        peer.hop_bytes = std::max(w_hop, c_hop);
+        auto mh = arena->mapped(peer.hop_bytes, "mapped: peer hop staging");
+        if (!mh) return std::unexpected(mh.error());
+        peer.hop_host = static_cast<uint8_t*>(mh->host);
+        peer_load = load::PeerLoad{peer.device, peer.arena.get(), peer.stream.get(), peer.ops->load_convert};
+        std::fprintf(stderr, "peer GPU %d: %s (cc %d.%d, %d SMs, plugin=%s, split_layer=%d, hop=%.1f MiB)\n",
+                     peer.device, pp.name, pp.major, pp.minor, pp.multiProcessorCount, peer.ops->name,
+                     peer.split_layer, peer.hop_bytes / (1024.0 * 1024.0));
+    }
+    auto lw = load::load(std::move(*plan), *arena, stream.get(), peer.on ? &peer_load : nullptr);
+#else
     auto lw = load::load(std::move(*plan), *arena, stream.get());
+#endif
     if (!lw) return fail_with("load", lw.error());
     w = std::move(*lw);
     load_s = w->stats().total_s;
@@ -1371,6 +1639,7 @@ Result<void> Core::Impl::init() {
     if (kv_vmm) FP4_TRY(kv_reserve());
     FP4_TRY(layout(false, nullptr));
     kv_init_pages();
+    if (peer.on) FP4_TRY(peer_layout(false, nullptr));
     auto dw = gpu::DoneWord::create(*arena);
     if (!dw) return std::unexpected(dw.error());
     done = *dw;
@@ -1379,6 +1648,7 @@ Result<void> Core::Impl::init() {
     FP4_TRY(relayout());
     step("re-layout");
     FP4_TRY(convert_stage2());
+    if (peer.on) FP4_TRY(peer_zero_scratch());
     if (drafter) FP4_CUDA(kern::draft_rings_clear(rings, -1, stream.get()));
     step("stage 2");
     kv_trim_to(0);   // the start-up scratch's memory goes back before the check: no pool memory until a request
@@ -1406,6 +1676,7 @@ Result<void> Core::Impl::init() {
     // graphs are captured. The engine's streams are non-blocking and never wait for the legacy stream (README "Weights
     // written behind the engine's back", "Host writes and stream order (audit)").
     FP4_CUDA(cudaDeviceSynchronize());
+    if (peer.on) { FP4_CUDA(cudaSetDevice(peer.device)); FP4_CUDA(cudaDeviceSynchronize()); FP4_CUDA(cudaSetDevice(dev.index)); }
 
     // the chunks' PLE gather branch (README "PLE gather beside layer 0"): a stream and two events the captures fork
     // and join through; the graphs hold only the edges
@@ -1913,8 +2184,8 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
     }
     ple_K = f(N * kW, "engine: row buffers");
     ple_V = f(N * kH, "engine: row buffers");
-    ple_work = take(ple::workspace_bytes(), "engine: scratch");
-    hc_work = take(hc::workspace_bytes(), "engine: scratch");
+    ple_work = take(call_ple_workspace_bytes(), "engine: scratch");
+    hc_work = take(call_hc_workspace_bytes(), "engine: scratch");
     head_scratch = take(std::max(kern::head_scratch_bytes(), stage2g & kStageHead ? kern::head2_scratch_bytes() : size_t{0}),
                         "engine: scratch");
     if (stage2g & kStageHead) head2_table = static_cast<float2*>(take(kern::head2_table_bytes(), "engine: head table"));
@@ -1990,7 +2261,7 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         cple_ring_rows = std::max(ring_rows, std::min(kPleRingRows, chunk_cap + 9));
         cple_ring = f(static_cast<size_t>(cple_ring_rows) * kW, "prompt: PLE");
         if (!share) emb_x = static_cast<uint16_t*>(take(C * kH * 2, "prompt: image rows"));
-        hc_cwork = take(hc::chunk_workspace_bytes(chunk_cap), "prompt: scratch");
+        hc_cwork = take(call_hc_chunk_workspace_bytes(chunk_cap), "prompt: scratch");
         if (share) {
             uint8_t* sb = static_cast<uint8_t*>(take(sp.bytes, "prompt: shared scratch"));
             auto at = [&](size_t o) -> void* { return sb ? sb + o : nullptr; };
@@ -2042,6 +2313,14 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         taps.wts = f(kLayers * 8, "debug taps");
         taps.h = f(kH, "debug taps");
     }
+    if (compact_load) {
+        if (compact_dense_cap > 0)
+            compact_dense = static_cast<uint8_t*>(take(compact_dense_cap, "weights: compact dense"));
+        if (compact_sc5 && compact_sc5_cap > 0)
+            compact_sc5_buf = static_cast<uint8_t*>(take(compact_sc5_cap, "weights: compact sc5"));
+        if (drafter && compact_drafter_cap > 0)
+            compact_drafter = static_cast<uint8_t*>(take(compact_drafter_cap, "weights: compact drafter"));
+    }
     if (dry) {
         *total = sum;
         return {};
@@ -2055,8 +2334,8 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         // README "Host writes and stream order (audit)")
         FP4_CUDA(cudaMemsetAsync(moe_ps.cnt, 0, kern::kMoeExperts * 4, stream.get()));
     }
-    FP4_CUDA(cudaMemsetAsync(ple_work, 0, ple::workspace_bytes(), stream.get()));
-    FP4_CUDA(cudaMemsetAsync(hc_work, 0, hc::workspace_bytes(), stream.get()));
+    FP4_CUDA(cudaMemsetAsync(ple_work, 0, call_ple_workspace_bytes(), stream.get()));
+    FP4_CUDA(cudaMemsetAsync(hc_work, 0, call_hc_workspace_bytes(), stream.get()));
     if (cgate) FP4_CUDA(cudaMemsetAsync(cgate, 0, 30 * kGateWords * 4, stream.get()));   // the row gate's words start at zero (prod.h RowGate)
     if (gdn_ready)   // the wide windows' row flags start at zero; each window leaves them so (gdn.h Layer::ready)
         FP4_CUDA(cudaMemsetAsync(gdn_ready, 0, static_cast<size_t>(30) * rows_max * gdn::kReadyFlags * 4, stream.get()));
@@ -2201,6 +2480,310 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
 }
 
 // Weight pointers and the kernels' layer descriptors.
+
+Result<void> Core::Impl::peer_layout(bool dry, size_t* total) {
+#ifdef _WIN32
+    (void)dry; if (total) *total = 0; return {};
+#else
+    if (!peer.on) { if (total) *total = 0; return {}; }
+    if (!dry) FP4_CUDA(cudaSetDevice(peer.device));
+    size_t sum = 0;
+    Result<void> err{};
+    uint8_t* first_ptr = nullptr;
+    auto take = [&](size_t bytes, std::string_view tag) -> void* {
+        bytes = (bytes + 255) & ~size_t{255};
+        if (dry) { sum += bytes; return nullptr; }
+        auto sp = peer.arena->device(bytes, 256, tag);
+        if (!sp) { if (err) err = std::unexpected(sp.error()); return nullptr; }
+        if (!first_ptr) first_ptr = static_cast<uint8_t*>(sp->ptr);
+        sum += bytes;
+        return sp->ptr;
+    };
+    auto f = [&](size_t n, std::string_view tag) { return static_cast<float*>(take(n * 4, tag)); };
+    const int S = opt.slots;
+    const size_t N = static_cast<size_t>(rows_max);
+    peer.R = f(N * kW, "peer: rows");
+    peer.X = f(N * kH, "peer: rows");
+    peer.Y = f(N * kH, "peer: rows");
+    peer.Wv = f(N * 4, "peer: rows");
+    peer.proj = f(N * kGdnProj, "peer: rows");
+    peer.qs = f(N * 2048, "peer: rows");
+    peer.stage = f(2 * static_cast<size_t>(peer.gdn_n) * N * gdn::kRowFloats, "peer: GDN staging");
+    if (rows_max > kMaxWindow)
+        peer.gdn_ready = static_cast<unsigned*>(take(static_cast<size_t>(peer.gdn_n) * N * gdn::kReadyFlags * 4, "peer: GDN ready"));
+    peer.r = f(N * gdn::kValue, "peer: rows");
+    peer.q = f(N * qsa::kQg, "peer: rows");
+    peer.k = f(N * qsa::kKv, "peer: rows");
+    peer.v = f(N * qsa::kKv, "peer: rows");
+    peer.ik = f(N * qsa::kIk, "peer: rows");
+    peer.qn = f(qsa::scratch_qn(rows_max), "peer: rows");
+    peer.iq = f(qsa::scratch_iq(rows_max), "peer: rows");
+    peer.scores = f(N * static_cast<size_t>(ld_scores), "peer: rows");
+    peer.sel = static_cast<int32_t*>(take(N * qsa::kBudget * 4, "peer: rows"));
+    peer.hist = static_cast<uint32_t*>(take(qsa::scratch_hist(rows_max) * 4, "peer: rows"));
+    peer.part_o = f(qsa::scratch_part_o(rows_max), "peer: rows");
+    peer.part_ml = f(qsa::scratch_part_ml(rows_max), "peer: rows");
+    peer.rwin = f(static_cast<size_t>(peer.qsa_n) * qsa::scratch_rwin(rows_max), "peer: rows");
+    peer.u = f(N * qsa::kOut, "peer: rows");
+    peer.moe_base = take(kern::moe_scratch_bytes(moe_mid ? kern::kMoeMidRows : kMaxWindow), "peer: moe scratch");
+    peer.X16 = static_cast<uint16_t*>(take(N * kH * 2, "peer: rows"));
+    if (w4) peer.X16h = static_cast<uint16_t*>(take(N * kH * 2, "peer: rows"));
+    peer.Z16 = static_cast<uint16_t*>(take(N * std::max(gdn::kValue, qsa::kOut) * 2, "peer: rows"));
+    if (a8) {
+        peer.Q8 = static_cast<int8_t*>(take(N * std::max(gdn::kValue, qsa::kOut), "peer: rows"));
+        peer.QS = f(N * std::max(gdn::kValue, qsa::kOut) / 32, "peer: rows");
+    }
+    const size_t hc_ws = peer.ops ? peer.ops->hc_workspace_bytes() : size_t{7479296};
+    peer.hc_work = take(hc_ws, "peer: hc scratch");
+    if (mid) {
+        peer.mid_part = f(mid_part_bytes / 4, "peer: mid partials");
+        peer.mid_ctr = static_cast<int*>(take(kMidCounters * 4, "peer: mid counters"));
+    }
+    peer.ctl_gpu = static_cast<Control*>(take(sizeof(Control), "peer: control copy"));
+    peer.fctl_gpu = static_cast<FlushControl*>(take(sizeof(FlushControl), "peer: flush control"));
+    if (drafter && peer.tap_n > 0) {
+        peer.dtaps = static_cast<uint16_t*>(take(N * static_cast<size_t>(peer.tap_n) * kH * 2, "peer: draft taps"));
+        if (chunk_cap)
+            peer.taps_ring = static_cast<uint16_t*>(take(static_cast<size_t>(kRingTapRows) * peer.tap_n * kH * 2, "peer: prompt taps"));
+    }
+    if (chunk_cap) {
+        const size_t C = static_cast<size_t>(chunk_cap);
+        const SharePlan sp = scratch_share ? share_plan(chunk_cap, moe_yfmt) : SharePlan{};
+        const bool share = scratch_share && sp.error.empty();
+        peer.cR = f(cr16_only ? C * kW / 2 : C * kW, "peer prompt: streams");
+        peer.cR16 = reinterpret_cast<uint16_t*>(peer.cR);
+        if (!share) peer.cX = f(C * kH, "peer prompt: rows");
+        peer.cY = f(C * kH, "peer prompt: rows");
+        peer.cWv = f(C * 4, "peer prompt: rows");
+        if (!share) peer.cproj = f(C * kGdnProj, "peer prompt: products");
+        peer.cx16 = static_cast<uint16_t*>(take(C * gdn::kValue * 2, "peer prompt: products"));
+        if (a8) {
+            peer.cq8 = static_cast<int8_t*>(take(C * std::max(gdn::kValue, qsa::kOut), "peer prompt: products"));
+            peer.cqs = f(C * std::max(gdn::kValue, qsa::kOut) / 32, "peer prompt: products");
+        }
+        peer.cgate = static_cast<unsigned*>(take(static_cast<size_t>(peer.gdn_n) * kGateWords * 4, "peer prompt: cgate"));
+        if (!share) {
+            peer.cqn = f(qsa::scratch_qn(chunk_cap), "peer prompt: attn");
+            peer.ciq = f(qsa::scratch_iq(chunk_cap), "peer prompt: attn");
+            peer.csel = static_cast<int32_t*>(take(C * qsa::kBudget * 4, "peer prompt: attn"));
+        }
+        peer.crwin = f(static_cast<size_t>(peer.qsa_n) * qsa::scratch_rwin(chunk_cap), "peer prompt: attn");
+        peer.cscores = f(static_cast<size_t>(ctile) * ld_scores, "peer prompt: attn");
+        peer.chist = static_cast<uint32_t*>(take(qsa::scratch_hist(ctile) * 4, "peer prompt: attn"));
+        peer.ckg16 = static_cast<uint8_t*>(take(qsa::scratch_kg16(ld_scores), "peer prompt: attn"));
+        const size_t hc_cws = peer.ops ? peer.ops->hc_chunk_workspace_bytes(chunk_cap) : hc::chunk_workspace_bytes(chunk_cap);
+        peer.hc_cwork = take(hc_cws, "peer prompt: hc scratch");
+        if (share) {
+            uint8_t* sb = static_cast<uint8_t*>(take(sp.bytes, "peer prompt: shared scratch"));
+            auto at = [&](size_t o) -> void* { return sb ? sb + o : nullptr; };
+            peer.moe_pbase = at(sp.moe);
+            peer.cproj = static_cast<float*>(at(sp.proj));
+            peer.cX = static_cast<float*>(at(sp.x));
+            peer.cqn = static_cast<float*>(at(sp.qn));
+            peer.ciq = static_cast<float*>(at(sp.iq));
+            peer.csel = static_cast<int32_t*>(at(sp.sel));
+        } else {
+            peer.moe_pbase = take(kern::moe_prompt_scratch_bytes(chunk_cap, moe_yfmt), "peer prompt: moe scratch");
+        }
+        peer.cctl_gpu = static_cast<ChunkControl*>(take(sizeof(ChunkControl), "peer prompt: control copy"));
+        if (opt.snapshots > 0)
+            peer.stage_snap = f(static_cast<size_t>(peer.gdn_n) * gfl + qsa::kTailFloats, "peer prompt: snap staging");
+    }
+    peer.leaf_kv = static_cast<uint8_t*>(take(static_cast<size_t>(peer.qsa_n) * qsa::kLeafKvBytes, "peer: leaf kv"));
+    peer.tail = f(static_cast<size_t>(S) * qsa::kTailFloats, "peer: TAIL");
+    peer.gdn_state = f(static_cast<size_t>(S) * peer.gdn_n * gfl, "peer: GDN states");
+    if (gdn_log) peer.gdn_logs = f(static_cast<size_t>(S) * peer.gdn_n * gdn_log * gdn::kLogFloats, "peer: GDN logs");
+    peer.kv_pool = static_cast<uint8_t*>(take(static_cast<size_t>(kv_pages) * peer.page_b, "peer: KV pool"));
+    if (key16)
+        peer.ikey16 = static_cast<uint8_t*>(take(static_cast<size_t>(kv_pages + 1) * peer.qsa_n * qsa::kK16Layer, "peer: key16"));
+    constexpr size_t kMinRelayout = 433ull << 20;
+    if (sum < kMinRelayout) (void)take(kMinRelayout - sum, "peer: relayout pad");
+    const size_t scratch_sum = sum;
+    if (compact_load && peer_compact_dense_cap > 0)
+        peer.compact_dense = static_cast<uint8_t*>(take(peer_compact_dense_cap, "peer: compact dense"));
+    if (dry) {
+        if (total) *total = sum;
+        return {};
+    }
+    peer.scratch_base = first_ptr;
+    peer.scratch_total = scratch_sum;
+    if (err) {
+        void *p_pages = nullptr, *p_ctl = nullptr, *p_cctl = nullptr, *p_fctl = nullptr;
+        FP4_CUDA(cudaHostGetDevicePointer(&p_pages, pages_host, 0));
+        FP4_CUDA(cudaHostGetDevicePointer(&p_ctl, ctl, 0));
+        if (cctl) FP4_CUDA(cudaHostGetDevicePointer(&p_cctl, cctl, 0));
+        FP4_CUDA(cudaHostGetDevicePointer(&p_fctl, fctl, 0));
+        peer.pages_dev_peer = static_cast<int32_t*>(p_pages);
+        peer.ctl_dev_peer = static_cast<const int32_t*>(p_ctl);
+        peer.cctl_dev_peer = static_cast<const int32_t*>(p_cctl);
+        peer.fctl_dev_peer = static_cast<const int32_t*>(p_fctl);
+    }
+    FP4_CUDA(cudaSetDevice(dev.index));
+    if (!err) return err;
+    return peer_zero_scratch();
+#endif
+}
+
+Result<void> Core::Impl::peer_zero_scratch() {
+#ifdef _WIN32
+    return {};
+#else
+    if (!peer.on) return {};
+    FP4_CUDA(cudaSetDevice(peer.device));
+    cudaStream_t ps = peer.stream.get();
+    peer.moe_s = kern::moe_scratch(peer.moe_base, moe_mid ? kern::kMoeMidRows : kMaxWindow);
+    if (chunk_cap) {
+        peer.moe_ps = kern::moe_prompt_scratch(peer.moe_pbase, chunk_cap, moe_yfmt);
+        FP4_CUDA(cudaMemsetAsync(peer.moe_ps.cnt, 0, kern::kMoeExperts * 4, ps));
+    }
+    FP4_CUDA(cudaMemsetAsync(peer.hc_work, 0, peer.ops->hc_workspace_bytes(), ps));
+    if (peer.cgate) FP4_CUDA(cudaMemsetAsync(peer.cgate, 0, static_cast<size_t>(peer.gdn_n) * kGateWords * 4, ps));
+    if (peer.gdn_ready)
+        FP4_CUDA(cudaMemsetAsync(peer.gdn_ready, 0, static_cast<size_t>(peer.gdn_n) * rows_max * gdn::kReadyFlags * 4, ps));
+    if (peer.mid_ctr) FP4_CUDA(cudaMemsetAsync(peer.mid_ctr, 0, kMidCounters * 4, ps));
+    FP4_CUDA(cudaMemsetAsync(peer.gdn_state, 0, static_cast<size_t>(opt.slots) * peer.gdn_n * gfl * 4, ps));
+    FP4_CUDA(cudaMemsetAsync(peer.tail, 0, static_cast<size_t>(opt.slots) * qsa::kTailFloats * 4, ps));
+    FP4_CUDA(cudaStreamSynchronize(ps));
+    FP4_CUDA(cudaSetDevice(dev.index));
+    return {};
+#endif
+}
+
+void Core::Impl::compute_compact_caps(const load::LoadPlan& lp) {
+    auto al256 = [](size_t b) { return (b + 255) & ~size_t{255}; };
+    auto nv4_b = [&](int M, int K) { return al256(static_cast<size_t>(M) * K * 9 / 16); };
+    auto k8_b = [&](int M, int K) { return al256(kern::k8_bytes(M, K)); };
+    auto bf_b = [&](int M, int K) { return al256(static_cast<size_t>(M) * K * 2); };
+    const bool hc_e4 = (stage2g & kStageHc) != 0;
+    const size_t hc_mat = al256(hc_e4 ? (256ull * kW + 256ull * kW / 32) : (256ull * kW * 2));
+    const size_t hc_inj = al256(hc_e4 ? (4ull * kW + 4ull * kW / 32) : (4ull * kW * 2));
+    const size_t hc_mod_inj = al256(kW * 2) + 2 * hc_mat + hc_inj;
+    const size_t hc_mod_mix = al256(kW * 2) + 2 * hc_mat;
+    size_t cap0 = 0, cap1 = 0;
+    for (int l = 0; l < kLayers; ++l) {
+        size_t& cap = is_peer_layer(l) ? cap1 : cap0;
+        cap += 2 * hc_mod_inj;
+        if (lp.config.layer_kind[static_cast<size_t>(l)] == model::LayerKind::gdn) {
+            cap += al256(8192ull * 4 * 2) + al256(64) + al256(64) + al256(256);
+            if (stage2g & kStageGdn) {
+                if (w4 && !w4_skip("gdn_in", l)) cap += nv4_b(kGdnProj, kH) + (prompt_k8 ? k8_b(kGdnProj, kH) : 0);
+                else cap += k8_b(kGdnProj, kH);
+                if (w4 && !w4_skip("gdn_out", l)) cap += nv4_b(kH, gdn::kValue) + (prompt_k8 ? k8_b(kH, gdn::kValue) : 0);
+                else cap += k8_b(kH, gdn::kValue);
+            } else {
+                cap += bf_b(kGdnProj, kH) + bf_b(kH, gdn::kValue);
+            }
+        } else {
+            cap += al256(512) + al256(512) + al256(256) + al256(256);
+            auto qmat = [&](unsigned bit, const char* tag, int M, int K, uint64_t mask, bool extra_w4) {
+                const bool in_s2 = (stage2g & bit) && ((mask >> l) & 1);
+                if (in_s2) {
+                    if (w4 && bit != kStageAttnV && !w4_skip(tag, l)) cap += nv4_b(M, K) + (prompt_k8 ? k8_b(M, K) : 0);
+                    else cap += k8_b(M, K);
+                } else if (extra_w4 && w4 && !w4_skip(tag, l)) {
+                    cap += nv4_b(M, K);
+                } else {
+                    cap += bf_b(M, K);
+                }
+            };
+            qmat(kStageAttnQ, "attn_q", qsa::kQg, kH, ~0ull, false);
+            qmat(kStageAttnK, "attn_k", qsa::kKv, kH, ~0ull, false);
+            qmat(kStageAttnV, "attn_v", qsa::kKv, kH, ~0ull, true);
+            if (w4 && !w4_skip("attn_ik", l)) cap += nv4_b(qsa::kIk, kH);
+            else cap += bf_b(qsa::kIk, kH);
+            qmat(kStageAttnO, "attn_o", kH, qsa::kOut, kAttnOLayers, true);
+        }
+        cap += al256(256ull * kH * 2) + al256(1ull * kH * 2);
+        if ((stage2g & kStageShared) && ((kSharedLayers >> l) & 1)) {
+            if (w4 && !w4_skip("shared", l)) cap += nv4_b(1024, kH) + nv4_b(kH, kern::kMoeInner);
+            else cap += k8_b(1024, kH) + k8_b(kH, kern::kMoeInner);
+        } else {
+            cap += bf_b(1024, kH) + bf_b(kH, kern::kMoeInner);
+        }
+    }
+    cap0 += hc_mod_mix;
+    cap0 += bf_b(8192, kH) + bf_b(kH, kH) + 3 * al256(kW * 2) + al256(8192ull * 4 * 2);
+    cap0 += al256(1ull * kVocab * kH * 2);
+    compact_dense_cap = al256(cap0 + (16ull << 20));
+    peer_compact_dense_cap = peer.on ? al256(cap1 + (8ull << 20)) : 0;
+    if (compact_sc5) {
+        const int L0 = peer.on ? peer.split_layer : kLayers;
+        const int Lh = (lp.options.host_experts > 0 && lp.options.host_experts < L0) ? lp.options.host_experts : 0;
+        const int L_sc5 = L0 - Lh;
+        // Observed sc5 coded + escapes on Qwen4-35B-A3B is ~31.7 MiB/layer; reserve 34.5 MiB/layer + 24 MiB margin.
+        compact_sc5_cap = L_sc5 > 0 ? al256(static_cast<size_t>(L_sc5) * (34ull * 1024 * 1024 + 512 * 1024) + (24ull << 20)) : 0;
+    }
+    if (drafter) {
+        size_t dc = al256(kern::kDraftHidden * 2) * 2 + al256(static_cast<size_t>(kern::kDraftRank) * kern::kDraftHidden * 2);
+        dc += nv4_b(kern::kDraftHidden, kern::kDraftTapWidth);
+        for (int l = 0; l < kern::kDraftLayers; ++l) {
+            dc += al256(kern::kDraftHidden * 2) * 2 + al256(4ull * kern::kDraftHidden * 2) * 2 + al256(128 * 2) * 2;
+            dc += nv4_b(512, kern::kDraftHidden) * 2 + nv4_b(kern::kDraftHidden + 512, kern::kDraftHidden)
+                + nv4_b(kern::kDraftHidden, kern::kDraftHidden)
+                + nv4_b(2 * kern::kDraftFF, kern::kDraftHidden) + nv4_b(kern::kDraftHidden, kern::kDraftFF);
+        }
+        compact_drafter_cap = al256(dc + (4ull << 20));
+    }
+}
+
+Result<uint8_t*> Core::Impl::compact_alloc_dense(bool on_p, size_t bytes) {
+    bytes = (bytes + 255) & ~size_t{255};
+    uint8_t* base = on_p ? peer.compact_dense : compact_dense;
+    size_t& used = on_p ? peer_compact_dense_used : compact_dense_used;
+    const size_t cap = on_p ? peer_compact_dense_cap : compact_dense_cap;
+    if (!base || used + bytes > cap)
+        return fail("compact_load ({}): out of compact dense VRAM ({} + {} > {})", on_p ? "peer" : "primary", used, bytes, cap);
+    uint8_t* p = base + used;
+    used += bytes;
+    return p;
+}
+
+Result<uint8_t*> Core::Impl::compact_alloc_sc5(size_t bytes) {
+    bytes = (bytes + 255) & ~size_t{255};
+    if (!compact_sc5_buf || compact_sc5_used + bytes > compact_sc5_cap)
+        return fail("compact_load: out of compact sc5 VRAM ({} + {} > {})", compact_sc5_used, bytes, compact_sc5_cap);
+    uint8_t* p = compact_sc5_buf + compact_sc5_used;
+    compact_sc5_used += bytes;
+    return p;
+}
+
+Result<uint8_t*> Core::Impl::compact_alloc_drafter(size_t bytes) {
+    bytes = (bytes + 255) & ~size_t{255};
+    if (!compact_drafter || compact_drafter_used + bytes > compact_drafter_cap)
+        return fail("compact_load: out of compact drafter VRAM ({} + {} > {})", compact_drafter_used, bytes, compact_drafter_cap);
+    uint8_t* p = compact_drafter + compact_drafter_used;
+    compact_drafter_used += bytes;
+    return p;
+}
+
+const void* Core::Impl::stage_src(const void* p) const {
+    if (!compact_load || !p || !w) return nullptr;
+    const auto& pl = w->plan();
+    for (uint32_t ri : {pl.dense_region, pl.peer_dense_region, pl.drafter_region}) {
+        if (ri == UINT32_MAX) continue;
+        const auto& reg = pl.regions[ri];
+        if (reg.where == load::Where::mapped && reg.ptr && reg.host) {
+            const auto a = reinterpret_cast<uintptr_t>(reg.ptr);
+            const auto x = reinterpret_cast<uintptr_t>(p);
+            if (x >= a && x < a + reg.bytes)
+                return static_cast<const uint8_t*>(reg.host) + (x - a);
+        }
+    }
+    return nullptr;
+}
+
+Result<const void*> Core::Impl::compact_copy_const(bool on_p, const void* ptr, size_t bytes, cudaStream_t s) {
+    if (!compact_load) return ptr;
+    const void* hs = stage_src(ptr);
+    if (!hs) return ptr;
+    auto dst = compact_alloc_dense(on_p, bytes);
+    if (!dst) return std::unexpected(dst.error());
+    if (on_p) FP4_CUDA(cudaSetDevice(peer.device));
+    FP4_CUDA(cudaMemcpyAsync(*dst, hs, bytes, cudaMemcpyHostToDevice, s));
+    if (on_p) FP4_CUDA(cudaSetDevice(dev.index));
+    return static_cast<const void*>(*dst);
+}
+
 Result<void> Core::Impl::describe_layers() {
     const model::TextConfig& c = w->plan().config;
     if (c.layers != kLayers || c.hidden != kH || c.vocab != kVocab) return fail("unexpected config sizes");
@@ -2219,10 +2802,17 @@ Result<void> Core::Impl::describe_layers() {
         var = *p_;                                    \
     }
     auto u16 = [](const void* p) { return static_cast<const uint16_t*>(p); };
-    auto hcmod = [&](const std::string& base, bool inject, hc::Module* m) -> Result<void> {
+    auto cconst = [&](bool on_p, const void*& p, size_t bytes) -> Result<void> {
+        auto r = compact_copy_const(on_p, p, bytes, on_p ? peer.stream.get() : stream.get());
+        if (!r) return std::unexpected(r.error());
+        p = *r;
+        return {};
+    };
+    auto hcmod = [&](const std::string& base, bool inject, bool on_p, hc::Module* m) -> Result<void> {
         GET(norm, base + ".hc_norm.weight", kW * 2);
         GET(down, base + ".input_mix_weight_down.weight", 256ull * kW * 2);
         GET(up, base + ".input_mix_weight_up.weight", 256ull * kW * 2);
+        FP4_TRY(cconst(on_p, norm, kW * 2));
         m->norm = u16(norm), m->down = u16(down), m->up = u16(up), m->inject = nullptr;
         fam_bytes[0] += kW * 2 + 2.0 * 256 * kW * 2;
         if (inject) {
@@ -2234,10 +2824,10 @@ Result<void> Core::Impl::describe_layers() {
     };
     std::fill(std::begin(fam_bytes), std::end(fam_bytes), 0.0);
     for (int l = 0; l < kLayers; ++l) {
-        FP4_TRY(hcmod(lname(l, "attn_hyper_connection"), true, &hc_attn[l]));
-        FP4_TRY(hcmod(lname(l, "mlp_hyper_connection"), true, &hc_mlp[l]));
+        FP4_TRY(hcmod(lname(l, "attn_hyper_connection"), true, is_peer_layer(l), &hc_attn[l]));
+        FP4_TRY(hcmod(lname(l, "mlp_hyper_connection"), true, is_peer_layer(l), &hc_mlp[l]));
     }
-    FP4_TRY(hcmod("model.language_model.hyper_connection_mixer", false, &hc_mixer));
+    FP4_TRY(hcmod("model.language_model.hyper_connection_mixer", false, false, &hc_mixer));
 
     int ng = 0, nq = 0;
     gdn.clear(), qsa.clear();
@@ -2265,37 +2855,47 @@ Result<void> Core::Impl::describe_layers() {
             g.qkv = bf16_matrix(pqkv, gdn::kQkv, kH);
             g.z = bf16_matrix(pz, gdn::kValue, kH);
             g.out = bf16_matrix(po, kH, gdn::kValue);
+            const bool on_p = is_peer_layer(l);
+            FP4_TRY(cconst(on_p, pconv, 8192ull * 4 * 2));
+            FP4_TRY(cconst(on_p, palog, 64));
+            FP4_TRY(cconst(on_p, pdt, 64));
+            FP4_TRY(cconst(on_p, pnorm, 256));
             gdn::Layer& L = g.L;
             L.w = {u16(pconv), u16(palog), u16(pdt), u16(pnorm)};
-            L.m = proj + kOffM, L.ld_m = kGdnProj;
-            L.z = proj + kOffZ, L.ld_z = kGdnProj;
-            L.b = proj + kOffB, L.ld_b = kGdnProj;
-            L.a = proj + kOffA, L.ld_a = kGdnProj;
-            L.state_base = gdn_state + static_cast<size_t>(gdn_index[l]) * gfl;
-            L.state_stride = 30 * gfl;
+            const size_t gi = static_cast<size_t>(on_p ? (gdn_index[l] - peer.gdn0) : gdn_index[l]);
+            const size_t gn = static_cast<size_t>(on_p ? peer.gdn_n : 30);
+            float* pj = on_p ? peer.proj : proj;
+            L.m = pj + kOffM, L.ld_m = kGdnProj;
+            L.z = pj + kOffZ, L.ld_z = kGdnProj;
+            L.b = pj + kOffB, L.ld_b = kGdnProj;
+            L.a = pj + kOffA, L.ld_a = kGdnProj;
+            L.state_base = (on_p ? peer.gdn_state : gdn_state) + gi * gfl;
+            L.state_stride = gn * gfl;
             L.s16 = gdn16;
-            L.stage = stage + static_cast<size_t>(gdn_index[l]) * rows_max * gdn::kRowFloats;
-            L.stage_b = L.stage + static_cast<size_t>(30) * rows_max * gdn::kRowFloats;
-            if (gdn_log) {   // slot-major as the states: [slot][layer][row]
-                L.log = gdn_logs + static_cast<size_t>(gdn_index[l]) * gdn_log * gdn::kLogFloats;
-                L.log_stride = static_cast<size_t>(30) * gdn_log * gdn::kLogFloats;
+            L.stage = (on_p ? peer.stage : stage) + gi * rows_max * gdn::kRowFloats;
+            L.stage_b = L.stage + gn * rows_max * gdn::kRowFloats;
+            if (gdn_log) {
+                L.log = (on_p ? peer.gdn_logs : gdn_logs) + gi * gdn_log * gdn::kLogFloats;
+                L.log_stride = gn * gdn_log * gdn::kLogFloats;
             }
-            L.qs = qs;
-            L.out = r, L.ld_out = gdn::kValue;
+            L.qs = on_p ? peer.qs : qs;
+            L.out = on_p ? peer.r : r, L.ld_out = gdn::kValue;
             L.o_debug = nullptr;
-            L.slots = ctl_gpu->gslot;
+            L.slots = (on_p ? peer.ctl_gpu : ctl_gpu)->gslot;
             L.max_slots = ws;
-            if (chunk_cap) {   // the chunk form: one sequence, in place, no staging
+            if (chunk_cap) {
                 gdn::Layer& C = g.Lc;
                 C = L;
-                C.m = cproj + kOffM, C.z = cproj + kOffZ, C.b = cproj + kOffB, C.a = cproj + kOffA;
+                float* cpj = on_p ? peer.cproj : cproj;
+                C.m = cpj + kOffM, C.z = cpj + kOffZ, C.b = cpj + kOffB, C.a = cpj + kOffA;
                 C.stage = nullptr, C.qs = nullptr, C.out = nullptr;
-                C.out16 = cx16, C.ld_out16 = gdn::kValue;
-                C.slots = cctl_gpu->gslot, C.max_slots = 1;
-                C.snap = stage_snap ? stage_snap + static_cast<size_t>(gdn_index[l]) * gfl : nullptr;
+                C.out16 = on_p ? peer.cx16 : cx16, C.ld_out16 = gdn::kValue;
+                C.slots = (on_p ? peer.cctl_gpu : cctl_gpu)->gslot, C.max_slots = 1;
+                float* ss = on_p ? peer.stage_snap : stage_snap;
+                C.snap = ss ? ss + gi * gfl : nullptr;
             }
             g.Lf = L;
-            g.Lf.slots = fctl_gpu->gslot, g.Lf.max_slots = opt.slots;
+            g.Lf.slots = (on_p ? peer.fctl_gpu : fctl_gpu)->gslot, g.Lf.max_slots = opt.slots;
             gdn.push_back(g);
             fam_bytes[1] += (double)kGdnProj * kH * 2 + (double)kH * gdn::kValue * 2 + 8192.0 * 8 + 64 + 64 + 256 +
                             2.0 * (gfl * 4);
@@ -2316,39 +2916,48 @@ Result<void> Core::Impl::describe_layers() {
             a.v = bf16_matrix(pv, qsa::kKv, kH);
             a.ik = bf16_matrix(pik, qsa::kIk, kH);
             a.o = bf16_matrix(po, kH, qsa::kOut);
+            const bool on_p = is_peer_layer(l);
+            const int qi = on_p ? (qsa_index[l] - peer.qsa0) : qsa_index[l];
             qsa::Layer& L = a.L;
-            L.layer = qsa_index[l];
+            FP4_TRY(cconst(on_p, nq_, 512));
+            FP4_TRY(cconst(on_p, nk_, 512));
+            FP4_TRY(cconst(on_p, niq, 256));
+            FP4_TRY(cconst(on_p, nik, 256));
+            L.layer = qi;
             L.budget = qsa::kBudget;
             L.w = {u16(nq_), u16(nk_), u16(niq), u16(nik)};
-            L.q = q, L.ld_q = qsa::kQg;
-            L.k = k, L.ld_k = qsa::kKv;
-            L.v = v, L.ld_v = qsa::kKv;
-            L.ik = ik, L.ld_ik = qsa::kIk;
-            L.pool = kv_pool, L.pages = pages_dev, L.ld_pages = ld_pages;
-            L.tail = tail;
-            L.qn = qn, L.iq = iq, L.scores = scores, L.ld_scores = ld_scores, L.sel = sel, L.hist = hist;
-            L.part_o = part_o, L.part_ml = part_ml;
-            L.rwin = rwin + static_cast<size_t>(qsa_index[l]) * qsa::scratch_rwin(rows_max);
-            L.out = u, L.ld_out = qsa::kOut;
-            L.slots = ctl_gpu->qslot, L.max_slots = std::min(kQsaSlots, ws + leaf_cap);
-            L.leaf_kv = leaf_kv + static_cast<size_t>(qsa_index[l]) * qsa::kLeafKvBytes;
+            L.q = on_p ? peer.q : q, L.ld_q = qsa::kQg;
+            L.k = on_p ? peer.k : k, L.ld_k = qsa::kKv;
+            L.v = on_p ? peer.v : v, L.ld_v = qsa::kKv;
+            L.ik = on_p ? peer.ik : ik, L.ld_ik = qsa::kIk;
+            L.pool = on_p ? peer.kv_pool : kv_pool, L.pages = on_p ? peer.pages_dev_peer : pages_dev, L.ld_pages = ld_pages;
+            L.tail = on_p ? peer.tail : tail;
+            L.qn = on_p ? peer.qn : qn, L.iq = on_p ? peer.iq : iq, L.scores = on_p ? peer.scores : scores, L.ld_scores = ld_scores;
+            L.sel = on_p ? peer.sel : sel, L.hist = on_p ? peer.hist : hist;
+            L.part_o = on_p ? peer.part_o : part_o, L.part_ml = on_p ? peer.part_ml : part_ml;
+            L.rwin = (on_p ? peer.rwin : rwin) + static_cast<size_t>(qi) * qsa::scratch_rwin(rows_max);
+            L.out = on_p ? peer.u : u, L.ld_out = qsa::kOut;
+            L.slots = (on_p ? peer.ctl_gpu : ctl_gpu)->qslot, L.max_slots = std::min(kQsaSlots, ws + leaf_cap);
+            L.leaf_kv = (on_p ? peer.leaf_kv : leaf_kv) + static_cast<size_t>(qi) * qsa::kLeafKvBytes;
             L.kv8 = kv8, L.kvq = kvq;
-            L.ikey16 = ikey16, L.ikey16_leaf = kv_pages;   // nullptr unless Key16 (the chunk form below writes the copy too)
-            if (chunk_cap) {   // the chunk form (qsa::prompt): its own scratch for chunk_cap rows
+            L.ikey16 = on_p ? peer.ikey16 : ikey16, L.ikey16_leaf = kv_pages;
+            if (chunk_cap) {
                 qsa::Layer& C = a.Lc;
                 C = L;
-                C.q = cproj + kCq, C.ld_q = kGdnProj;
-                C.k = cproj + kCk, C.ld_k = kGdnProj;
-                C.v = cproj + kCv, C.ld_v = kGdnProj;
-                C.ik = cproj + kCik, C.ld_ik = kGdnProj;
-                C.qn = cqn, C.iq = ciq, C.scores = cscores, C.sel = csel, C.hist = chist, C.kg16 = ckg16;
+                float* cpj = on_p ? peer.cproj : cproj;
+                C.q = cpj + kCq, C.ld_q = kGdnProj;
+                C.k = cpj + kCk, C.ld_k = kGdnProj;
+                C.v = cpj + kCv, C.ld_v = kGdnProj;
+                C.ik = cpj + kCik, C.ld_ik = kGdnProj;
+                C.qn = on_p ? peer.cqn : cqn, C.iq = on_p ? peer.ciq : ciq, C.scores = on_p ? peer.cscores : cscores;
+                C.sel = on_p ? peer.csel : csel, C.hist = on_p ? peer.chist : chist, C.kg16 = on_p ? peer.ckg16 : ckg16;
                 C.part_o = nullptr, C.part_ml = nullptr;
-                C.rwin = crwin + static_cast<size_t>(qsa_index[l]) * qsa::scratch_rwin(chunk_cap);
-                C.out = nullptr, C.out16 = cx16, C.ld_out16 = qsa::kOut;
-                C.slots = cctl_gpu->qslot, C.max_slots = 1;
+                C.rwin = (on_p ? peer.crwin : crwin) + static_cast<size_t>(qi) * qsa::scratch_rwin(chunk_cap);
+                C.out = nullptr, C.out16 = on_p ? peer.cx16 : cx16, C.ld_out16 = qsa::kOut;
+                C.slots = (on_p ? peer.cctl_gpu : cctl_gpu)->qslot, C.max_slots = 1;
                 C.leaf_kv = nullptr;
-                // images: the rows' (t, h, w) from the chunk control when pos3_on (windows: none, pos + delta)
-                C.pos3 = &cctl_gpu->pos3[0][0], C.pos3_on = &cctl_gpu->pos3_on;
+                ChunkControl* cc = on_p ? peer.cctl_gpu : cctl_gpu;
+                C.pos3 = &cc->pos3[0][0], C.pos3_on = &cc->pos3_on;
             }
             qsa.push_back(a);
             fam_bytes[2] += ((double)qsa::kQg + 2 * qsa::kKv + qsa::kIk) * kH * 2 + (double)kH * qsa::kOut * 2 + 1536;
@@ -2361,6 +2970,9 @@ Result<void> Core::Impl::describe_layers() {
         GET(psd, lname(l, "mlp.shared_expert.down_proj.weight"), 1ull * kH * 512 * 2);
         if (static_cast<const uint8_t*>(psu) != static_cast<const uint8_t*>(psg) + 512ull * kH * 2)
             return fail("layer {}: shared expert gate_proj and up_proj are not stored back to back", l);
+        const bool on_pm = is_peer_layer(l);
+        FP4_TRY(cconst(on_pm, prouter, 256ull * kH * 2));
+        FP4_TRY(cconst(on_pm, pgate, 1ull * kH * 2));
         const load::ExpertLayer ex = w->experts(l);
         kern::MoeLayer& M = moe[l];
         M.router = prouter, M.gate_vec = pgate, M.sh_gu = psg, M.sh_down = psd;
@@ -2390,6 +3002,12 @@ Result<void> Core::Impl::describe_layers() {
         GET(pnq, lname(l, "ple.norm_query.weight"), kW * 2);
         GET(pnc, lname(l, "ple.norm_conv.weight"), kW * 2);
         GET(pconv, lname(l, "ple.conv1d.weight"), 8192ull * 4 * 2);
+        FP4_TRY(cconst(false, pk, 8192ull * kH * 2));
+        FP4_TRY(cconst(false, pv, 1ull * kH * kH * 2));
+        FP4_TRY(cconst(false, pnk, kW * 2));
+        FP4_TRY(cconst(false, pnq, kW * 2));
+        FP4_TRY(cconst(false, pnc, kW * 2));
+        FP4_TRY(cconst(false, pconv, 8192ull * 4 * 2));
         ple_key = bf16_matrix(pk, kW, kH);
         ple_value = bf16_matrix(pv, kH, kH);
         ple::Consts cs{};
@@ -2454,6 +3072,7 @@ Result<void> Core::Impl::describe_layers() {
         fam_bytes[4] = (8192.0 + 2048) * kH * 2 + 3.0 * kW * 2 + 8192.0 * 8 + 16 * 128;
     }
     GET(phead, "lm_head.weight", 1ull * kVocab * kH * 2);
+    FP4_TRY(cconst(false, phead, 1ull * kVocab * kH * 2));
     lm_head = phead;
     fam_bytes[5] = (double)kVocab * kH * 2;
     fam_bytes[6] = drafter ? 2048.0 * 10240 * 2 + 5.0 * 2 * 256 * 2048 * 2 : 0;   // ring commit: fc, k, v
@@ -2461,6 +3080,16 @@ Result<void> Core::Impl::describe_layers() {
     embed = u16(pemb);
 #undef GET
     if (drafter) {   // DFlash 2 as shipped (src/kern/draft README "What the engine calls" 1)
+        const load::Region* dreg = (compact_load && w->plan().drafter_region != UINT32_MAX)
+                                       ? &w->plan().regions[w->plan().drafter_region] : nullptr;
+        const bool stage_draft = dreg && dreg->where == load::Where::mapped && dreg->host;
+        if (stage_draft) {
+            const size_t kv_cap = static_cast<size_t>(kv_pages) * page_b;
+            if (kv_cap < dreg->bytes)
+                return fail("compact_load: KV pool ({:.1f} MiB) smaller than drafter staging ({:.1f} MiB); raise --kv-gib",
+                            kv_cap / (1024.0 * 1024.0), dreg->bytes / (1024.0 * 1024.0));
+            FP4_CUDA(cudaMemcpyAsync(kv_pool, dreg->host, dreg->bytes, cudaMemcpyHostToDevice, stream.get()));
+        }
         kern::DraftWeights dw{};
         Result<void> err{};
         auto D = [&](const std::string& name) -> const uint16_t* {
@@ -2468,6 +3097,12 @@ Result<void> Core::Impl::describe_layers() {
             if (!r || !r->ptr) {
                 if (err) err = fail("drafter tensor {} not loaded", name);
                 return nullptr;
+            }
+            if (stage_draft && r->host) {
+                const auto a = reinterpret_cast<uintptr_t>(dreg->host);
+                const auto x = reinterpret_cast<uintptr_t>(r->host);
+                if (x >= a && x < a + dreg->bytes)
+                    return reinterpret_cast<const uint16_t*>(kv_pool + (x - a));
             }
             return static_cast<const uint16_t*>(r->ptr);
         };
@@ -2519,6 +3154,67 @@ Result<void> Core::Impl::describe_layers() {
             }
         }
         FP4_CUDA(kern::draft_compress(dmodel, draft_scratch, stream.get()));
+        if (stage_draft) {
+            auto move_bf = [&](const uint16_t*& p, size_t elems) -> Result<void> {
+                const size_t bytes = elems * 2;
+                auto dst = compact_alloc_drafter(bytes);
+                if (!dst) return std::unexpected(dst.error());
+                FP4_CUDA(cudaMemcpyAsync(*dst, p, bytes, cudaMemcpyDeviceToDevice, stream.get()));
+                p = reinterpret_cast<const uint16_t*>(*dst);
+                return {};
+            };
+            auto move_nv4 = [&](kern::ProdMatrix& pm) -> Result<void> {
+                const size_t cb = static_cast<size_t>(pm.M) * pm.K / 2;
+                const size_t sb = static_cast<size_t>(pm.M) * pm.K / 16;
+                auto dst = compact_alloc_drafter(cb + sb);
+                if (!dst) return std::unexpected(dst.error());
+                FP4_CUDA(cudaMemcpyAsync(*dst, pm.w, cb, cudaMemcpyDeviceToDevice, stream.get()));
+                FP4_CUDA(cudaMemcpyAsync(*dst + cb, pm.s, sb, cudaMemcpyDeviceToDevice, stream.get()));
+                pm.w = *dst;
+                pm.s = *dst + cb;
+                return {};
+            };
+            auto sub_rows = [](const kern::ProdMatrix& a, int r0, int m) {
+                const uint8_t* c = static_cast<const uint8_t*>(a.w) + static_cast<size_t>(r0) * a.K / 2;
+                const uint8_t* sc = static_cast<const uint8_t*>(a.s) + static_cast<size_t>(r0) * a.K / 16;
+                return kern::ProdMatrix{kern::WFmt::nvfp4, m, a.K, kern::prod_chains(kern::WFmt::nvfp4, m, a.K), c, sc, a.scale2};
+            };
+            FP4_TRY(move_bf(dmodel.w.hidden_norm, kern::kDraftHidden));
+            FP4_TRY(move_bf(dmodel.w.norm, kern::kDraftHidden));
+            FP4_TRY(move_bf(dmodel.w.hidden_proj, static_cast<size_t>(kern::kDraftRank) * kern::kDraftHidden));
+            dmodel.hidden_proj.w = dmodel.w.hidden_proj;
+            FP4_TRY(move_nv4(dmodel.fc));
+            dmodel.w.fc = static_cast<const uint16_t*>(dmodel.fc.w);
+            for (int l = 0; l < kern::kDraftLayers; ++l) {
+                auto& W = dmodel.w.layer[l];
+                auto& L = dmodel.layer[l];
+                FP4_TRY(move_bf(W.input_norm, kern::kDraftHidden));
+                FP4_TRY(move_bf(W.attn_conv_base, 4ull * kern::kDraftHidden));
+                FP4_TRY(move_bf(W.q_norm, kern::kDraftHeadDim));
+                FP4_TRY(move_bf(W.k_norm, kern::kDraftHeadDim));
+                FP4_TRY(move_bf(W.post_norm, kern::kDraftHidden));
+                FP4_TRY(move_bf(W.mlp_conv_base, 4ull * kern::kDraftHidden));
+                FP4_TRY(move_nv4(L.kpa));
+                FP4_TRY(move_nv4(L.qkv));
+                FP4_TRY(move_nv4(L.o));
+                FP4_TRY(move_nv4(L.kpm));
+                FP4_TRY(move_nv4(L.gu));
+                FP4_TRY(move_nv4(L.down));
+                L.q = sub_rows(L.qkv, 0, kern::kDraftHidden);
+                L.k = sub_rows(L.qkv, kern::kDraftHidden, 256);
+                L.v = sub_rows(L.qkv, kern::kDraftHidden + 256, 256);
+                L.kv = sub_rows(L.qkv, kern::kDraftHidden, 512);
+                L.gate = sub_rows(L.gu, 0, kern::kDraftFF);
+                L.up = sub_rows(L.gu, kern::kDraftFF, kern::kDraftFF);
+                W.attn_conv_proj = W.q_proj = W.k_proj = W.v_proj = W.o_proj = nullptr;
+                W.mlp_conv_proj = W.gate_proj = W.up_proj = W.down_proj = nullptr;
+            }
+            FP4_TRY(stream.sync());
+        }
+    }
+    if (compact_load) {
+        FP4_TRY(stream.sync());
+        if (peer.on) { FP4_CUDA(cudaSetDevice(peer.device)); FP4_TRY(peer.stream.sync()); FP4_CUDA(cudaSetDevice(dev.index)); }
     }
     if (ng != 30 || nq != qsa::kLayers) return fail("layer plan: {} GDN and {} attention layers", ng, nq);
     return {};
@@ -2537,20 +3233,40 @@ Result<void> Core::Impl::relayout() {
         if (ex.code_stride != 1572864 || ex.scale_stride != 196608 || ex.down_codes != kern::kMoeGuCodeBytes ||
             ex.down_scales != kern::kMoeGuScaleBytes)
             return fail("layer {}: unexpected expert layout of the loader", l);
-        FP4_CUDA(relayout_experts(const_cast<uint8_t*>(ex.codes), const_cast<uint8_t*>(ex.scales), E, kv_pool,
-                                  stream.get()));
+        const bool on_p = is_peer_layer(l);
+        cudaStream_t rs = on_p ? peer.stream.get() : stream.get();
+        uint8_t* rtmp = on_p ? peer.scratch_base : kv_pool;
+        if (on_p) FP4_CUDA(cudaSetDevice(peer.device));
+#ifndef _WIN32
+        if (on_p) FP4_CUDA(peer.ops->relayout_experts(const_cast<uint8_t*>(ex.codes), const_cast<uint8_t*>(ex.scales), E, rtmp, rs));
+        else
+#endif
+        FP4_CUDA(relayout_experts(const_cast<uint8_t*>(ex.codes), const_cast<uint8_t*>(ex.scales), E, rtmp, rs));
+        if (on_p) FP4_CUDA(cudaSetDevice(dev.index));
         if (sc5) FP4_TRY(sc5_layer(l, ex));
-        // weight_scale_2 [e][gate, up, down] -> [gate 256 | down 256 | up 256]; gate == up is what moe assumes
         for (int e = 0; e < E; ++e) {
             const float g = ex.scale2_host[3 * e], up = ex.scale2_host[3 * e + 1], dn = ex.scale2_host[3 * e + 2];
             if (g != up) return fail("layer {} expert {}: gate and up weight_scale_2 differ ({} vs {})", l, e, g, up);
             s2[e] = g, s2[E + e] = dn, s2[2 * E + e] = up;
         }
-        FP4_CUDA(cudaMemcpyAsync(const_cast<float*>(ex.scale2), s2.data(), s2.size() * 4, cudaMemcpyHostToDevice, stream.get()));
-        FP4_CUDA(cudaStreamSynchronize(stream.get()));   // s2 is reused, the scratch too
-        FP4_CUDA(interleave_shared(static_cast<uint16_t*>(const_cast<void*>(moe[l].sh_gu)), kv_pool, stream.get()));
+        if (on_p) FP4_CUDA(cudaSetDevice(peer.device));
+        FP4_CUDA(cudaMemcpyAsync(const_cast<float*>(ex.scale2), s2.data(), s2.size() * 4, cudaMemcpyHostToDevice, rs));
+        FP4_CUDA(cudaStreamSynchronize(rs));
+        if (!compact_load) {
+#ifndef _WIN32
+            if (on_p) FP4_CUDA(peer.ops->interleave_shared(static_cast<uint16_t*>(const_cast<void*>(moe[l].sh_gu)), rtmp, rs));
+            else
+#endif
+            FP4_CUDA(interleave_shared(static_cast<uint16_t*>(const_cast<void*>(moe[l].sh_gu)), rtmp, rs));
+        }
+        if (on_p) FP4_CUDA(cudaSetDevice(dev.index));
     }
     FP4_TRY(stream.sync());
+    if (peer.on) {
+        FP4_CUDA(cudaSetDevice(peer.device));
+        FP4_TRY(peer.stream.sync());
+        FP4_CUDA(cudaSetDevice(dev.index));
+    }
     relayout_s = seconds_since(t);
     return {};
 }
@@ -2573,6 +3289,7 @@ Result<void> Core::Impl::sc5_layer(int l, const load::ExpertLayer& ex) {
         sc5 = false;
         return {};
     }
+    if (is_peer_layer(l)) return {};   // sm_89 reads raw K3 E4M3 scales directly
     uint8_t* Ss = const_cast<uint8_t*>(ex.scales);
     uint8_t* K3s = kv_pool;
     uint8_t* Cs = K3s + raw;
@@ -2581,7 +3298,7 @@ Result<void> Core::Impl::sc5_layer(int l, const load::ExpertLayer& ex) {
     int* work = reinterpret_cast<int*>(Od + dn_raw);
     int* cnt = work + dn_tiles;   // escaped gate+up tiles, escaped down tiles, words that do not decode
     cudaStream_t st = stream.get();
-    FP4_CUDA(cudaMemcpyAsync(K3s, Ss, raw, cudaMemcpyDeviceToDevice, st));
+    FP4_CUDA(cudaMemcpyAsync(K3s, Ss, raw, cudaMemcpyDefault, st));
     FP4_CUDA(cudaMemsetAsync(cnt, 0, 4 * sizeof(int), st));
     FP4_CUDA(kern::sc5_encode(K3s, kern::kMoeHidden, gu_tiles, Cs, Og, work, cnt, st));
     FP4_CUDA(kern::sc5_encode(K3s + gu_raw, kern::kMoeInner, dn_tiles, Cs + gu_c, Od, work, cnt + 1, st));
@@ -2593,22 +3310,32 @@ Result<void> Core::Impl::sc5_layer(int l, const load::ExpertLayer& ex) {
         sc5_note += std::format(" layer {} keeps its E4M3 scales ({} of {} gate+up tiles escape);", l, h[0], gu_tiles);
         return {};
     }
-    FP4_CUDA(cudaMemcpyAsync(Ss, Cs, coded, cudaMemcpyDeviceToDevice, st));
-    FP4_CUDA(cudaMemcpyAsync(Ss + coded, Og, og, cudaMemcpyDeviceToDevice, st));
-    FP4_CUDA(cudaMemcpyAsync(Ss + coded + og, Od, od, cudaMemcpyDeviceToDevice, st));
-    FP4_CUDA(kern::sc5_verify(Ss, Ss + coded, K3s, kern::kMoeHidden, gu_tiles, cnt + 2, st));
-    FP4_CUDA(kern::sc5_verify(Ss + gu_c, Ss + coded + og, K3s + gu_raw, kern::kMoeInner, dn_tiles, cnt + 2, st));
+    const int Lh = (w->plan().options.host_experts > 0 && w->plan().options.host_experts < (peer.on ? peer.split_layer : kLayers))
+                       ? w->plan().options.host_experts : 0;
+    const bool dst_compact = compact_sc5 && l >= Lh;
+    uint8_t* dst = Ss;
+    if (dst_compact) {
+        auto d = compact_alloc_sc5(coded + og + od);
+        if (!d) return std::unexpected(d.error());
+        dst = *d;
+    }
+    FP4_CUDA(cudaMemcpyAsync(dst, Cs, coded, cudaMemcpyDefault, st));
+    FP4_CUDA(cudaMemcpyAsync(dst + coded, Og, og, cudaMemcpyDefault, st));
+    FP4_CUDA(cudaMemcpyAsync(dst + coded + og, Od, od, cudaMemcpyDefault, st));
+    FP4_CUDA(kern::sc5_verify(dst, dst + coded, K3s, kern::kMoeHidden, gu_tiles, cnt + 2, st));
+    FP4_CUDA(kern::sc5_verify(dst + gu_c, dst + coded + og, K3s + gu_raw, kern::kMoeInner, dn_tiles, cnt + 2, st));
     FP4_CUDA(cudaMemcpyAsync(h + 2, cnt + 2, sizeof(int), cudaMemcpyDeviceToHost, st));
     FP4_CUDA(cudaStreamSynchronize(st));
     if (h[2] != 0) {   // a bug: the E4M3 bytes back, the layer stays as loaded
-        FP4_CUDA(cudaMemcpyAsync(Ss, K3s, raw, cudaMemcpyDeviceToDevice, st));
+        if (dst_compact) return fail("compact_load: sc5 verify failed on layer {} ({} words)", l, h[2]);
+        FP4_CUDA(cudaMemcpyAsync(Ss, K3s, raw, cudaMemcpyDefault, st));
         FP4_CUDA(cudaStreamSynchronize(st));
         sc5_note += std::format(" layer {} keeps its E4M3 scales ({} scale words did not decode: a bug);", l, h[2]);
         return {};
     }
     kern::MoeLayer& M = moe[l];
     M.sc5 = 1;
-    M.gu_scales = Ss, M.dn_scales = Ss + gu_c, M.gu_ovf = Ss + coded, M.dn_ovf = Ss + coded + og;
+    M.gu_scales = dst, M.dn_scales = dst + gu_c, M.gu_ovf = dst + coded, M.dn_ovf = dst + coded + og;
     ++sc5_layers;
     sc5_raw += raw, sc5_coded += coded + og + od, sc5_esc_gu += static_cast<size_t>(h[0]), sc5_esc_dn += static_cast<size_t>(h[1]);
     return {};
@@ -2809,9 +3536,10 @@ Result<void> Core::Impl::w4_check() {
 // their blocks would saturate). Natural layout -> K3 fragment order (prod_nvfp4_layout) -> over the BF16 bytes.
 // false (with a line in w4_note): something does not fit, the caller makes the matrix by RTN.
 Result<bool> Core::Impl::w4_side(const kern::ProdMatrix& m, const std::vector<W4Part>& parts, kern::ProdMatrix* out,
-                                  bool gu8) {
+                                  bool gu8, bool on_peer) {
     const int M = m.M, K = m.K;
     auto no = [&](const std::string& why) -> Result<bool> {
+        if (on_peer) cudaSetDevice(dev.index);
         w4_note += std::format("dense_w4: {}x{} ({}): {}: RTN\n", M, K, parts.empty() ? "" : parts.back().name, why);
         return false;
     };
@@ -2824,7 +3552,7 @@ Result<bool> Core::Impl::w4_side(const kern::ProdMatrix& m, const std::vector<W4
                std::fread(dst, 1, ti->bytes, w4_fp) == ti->bytes;
 #endif
     };
-    FP4_TRY(stream.sync());   // earlier conversions run on the stream; the copies below are plain cudaMemcpy
+    if (on_peer) { FP4_CUDA(cudaSetDevice(peer.device)); FP4_TRY(peer.stream.sync()); } else { FP4_TRY(stream.sync()); }
     float s2 = 0.f;
     for (const W4Part& p : parts) {
         if (p.name.empty()) continue;
@@ -2852,8 +3580,12 @@ Result<bool> Core::Impl::w4_side(const kern::ProdMatrix& m, const std::vector<W4
             if (!rd(tw, c) || !rd(ts, sc)) return no("read error");
         } else {   // RTN rows with the file's scale2 (the device rows are still BF16 here)
             bf.resize(static_cast<size_t>(p.rows) * K);
-            FP4_CUDA(cudaMemcpy(bf.data(), static_cast<const uint16_t*>(m.w) + static_cast<size_t>(row) * K, bf.size() * 2,
-                                cudaMemcpyDeviceToHost));
+            if (const void* hs = stage_src(m.w)) {
+                std::memcpy(bf.data(), static_cast<const uint16_t*>(hs) + static_cast<size_t>(row) * K, bf.size() * 2);
+            } else {
+                FP4_CUDA(cudaMemcpy(bf.data(), static_cast<const uint16_t*>(m.w) + static_cast<size_t>(row) * K, bf.size() * 2,
+                                    cudaMemcpyDeviceToHost));
+            }
             for (int rr = 0; rr < p.rows; ++rr)
                 for (int b = 0; b < K / 16; ++b) {
                     float x[16], a = 0.f;
@@ -2888,13 +3620,19 @@ Result<bool> Core::Impl::w4_side(const kern::ProdMatrix& m, const std::vector<W4
     std::vector<uint8_t> cf(codes.size()), sf(scales.size());
     kern::prod_nvfp4_layout(codes.data(), scales.data(), M, K, cf.data(), sf.data());
     uint8_t* dst = static_cast<uint8_t*>(const_cast<void*>(m.w));
+    if (compact_load) {
+        auto cd = compact_alloc_dense(on_peer, cf.size() + sf.size());
+        if (!cd) { if (on_peer) cudaSetDevice(dev.index); return std::unexpected(cd.error()); }
+        dst = *cd;
+    }
     // On the engine's stream, then waited for: a plain cudaMemcpy runs on the legacy stream, which the engine's
     // non-blocking streams do not wait for, and from pageable memory it may return before its DMA has landed. It was
     // seen (2026-12-21, README "Weights written behind the engine's back") to land only after a second engine of one
     // process had read whole prompts with BF16 bytes still in the scales of the last matrix converted here.
-    FP4_CUDA(cudaMemcpyAsync(dst, cf.data(), cf.size(), cudaMemcpyHostToDevice, stream.get()));
-    FP4_CUDA(cudaMemcpyAsync(dst + cf.size(), sf.data(), sf.size(), cudaMemcpyHostToDevice, stream.get()));
-    FP4_TRY(stream.sync());
+    cudaStream_t ws_s = on_peer ? peer.stream.get() : stream.get();
+    FP4_CUDA(cudaMemcpyAsync(dst, cf.data(), cf.size(), cudaMemcpyHostToDevice, ws_s));
+    FP4_CUDA(cudaMemcpyAsync(dst + cf.size(), sf.data(), sf.size(), cudaMemcpyHostToDevice, ws_s));
+    if (on_peer) { FP4_TRY(peer.stream.sync()); FP4_CUDA(cudaSetDevice(dev.index)); } else { FP4_TRY(stream.sync()); }
     *out = kern::ProdMatrix{kern::WFmt::nvfp4, M, K, kern::prod_chains(kern::WFmt::nvfp4, M, K), dst, dst + cf.size(), s2};
     return true;
 }
@@ -2950,11 +3688,11 @@ Result<void> Core::Impl::hess_init() {
 // scale2 = amax / (6 448), per 16 values e4m3(amax_16 / 6 / scale2), codes rounded to the nearest E2M1 value
 // (NIBBLER_W4_SEARCH=1: the drafter's +-1 scale search by squared error). No kernel depends on where they came from.
 Result<void> Core::Impl::convert_w4(const kern::ProdMatrix& m, kern::ProdMatrix* out, const std::vector<W4Part>& parts,
-                                     bool gu8) {
+                                     bool gu8, bool on_peer) {
     if (m.fmt != kern::WFmt::bf16 || m.M % 16 || m.K % 256) return fail("dense_w4: {}x{} cannot be NVFP4", m.M, m.K);
     if (w4_index && !parts.empty()) {
         const int M = m.M, K = m.K;
-        auto sr = w4_side(m, parts, out, gu8);
+        auto sr = w4_side(m, parts, out, gu8, on_peer);
         if (!sr) return std::unexpected(sr.error());
         if (*sr) {
             w4_k8 += static_cast<double>(kern::k8_bytes(M, K));
@@ -2969,7 +3707,64 @@ Result<void> Core::Impl::convert_w4(const kern::ProdMatrix& m, kern::ProdMatrix*
         const char* e = std::getenv("NIBBLER_W4_SEARCH");
         return e && std::string_view(e) == "1";
     }();
-    FP4_CUDA(kern::nvfp4_compress(static_cast<const uint16_t*>(m.w), m.M, m.K, kv_pool, stream.get(), out, search));
+    if (on_peer) {
+        const int M = m.M, K = m.K;
+        FP4_CUDA(cudaSetDevice(peer.device));
+        FP4_TRY(peer.stream.sync());
+        std::vector<uint16_t> bf(static_cast<size_t>(M) * K);
+        if (const void* hs = stage_src(m.w)) std::memcpy(bf.data(), hs, bf.size() * 2);
+        else FP4_CUDA(cudaMemcpy(bf.data(), m.w, bf.size() * 2, cudaMemcpyDeviceToHost));
+        float amax = 0.f;
+        for (uint16_t b : bf) amax = std::max(amax, std::fabs(std::bit_cast<float>(static_cast<uint32_t>(b) << 16)));
+        const float s2 = amax > 0.f ? amax / (6.f * 448.f) : 1.f;
+        std::vector<uint8_t> codes(static_cast<size_t>(M) * K / 2), scales(static_cast<size_t>(M) * K / 16);
+        for (int rr = 0; rr < M; ++rr)
+            for (int b = 0; b < K / 16; ++b) {
+                float x[16], a = 0.f;
+                for (int j = 0; j < 16; ++j) {
+                    x[j] = std::bit_cast<float>(static_cast<uint32_t>(bf[static_cast<size_t>(rr) * K + 16 * b + j]) << 16);
+                    a = std::max(a, std::fabs(x[j]));
+                }
+                const int sb = e4m3_rn_host(a / 6.f / s2);
+                const float sv = e4m3_host(sb) * s2;
+                scales[static_cast<size_t>(rr) * K / 16 + b] = static_cast<uint8_t>(sb);
+                for (int j = 0; j < 16; j += 2) {
+                    const uint32_t lo = sv > 0.f ? e2m1_host(x[j] / sv) : 0u, hi = sv > 0.f ? e2m1_host(x[j + 1] / sv) : 0u;
+                    codes[static_cast<size_t>(rr) * K / 2 + 8 * b + j / 2] = static_cast<uint8_t>(lo | hi << 4);
+                }
+            }
+        std::vector<uint8_t> cf(codes.size()), sf(scales.size());
+        kern::prod_nvfp4_layout(codes.data(), scales.data(), M, K, cf.data(), sf.data());
+        uint8_t* dst = static_cast<uint8_t*>(const_cast<void*>(m.w));
+        if (compact_load) {
+            auto cd = compact_alloc_dense(true, cf.size() + sf.size());
+            if (!cd) { cudaSetDevice(dev.index); return std::unexpected(cd.error()); }
+            dst = *cd;
+        }
+        FP4_CUDA(cudaMemcpyAsync(dst, cf.data(), cf.size(), cudaMemcpyHostToDevice, peer.stream.get()));
+        FP4_CUDA(cudaMemcpyAsync(dst + cf.size(), sf.data(), sf.size(), cudaMemcpyHostToDevice, peer.stream.get()));
+        FP4_TRY(peer.stream.sync());
+        FP4_CUDA(cudaSetDevice(dev.index));
+        *out = kern::ProdMatrix{kern::WFmt::nvfp4, M, K, kern::prod_chains(kern::WFmt::nvfp4, M, K), dst, dst + cf.size(), s2};
+    } else if (compact_load) {
+        const size_t cb = static_cast<size_t>(m.M) * m.K / 2, sb = static_cast<size_t>(m.M) * m.K / 16;
+        const size_t scr_off = (cb + sb + 511) & ~size_t{255};
+        const size_t bf_bytes = static_cast<size_t>(m.M) * m.K * 2;
+        if (static_cast<size_t>(kv_pages) * page_b < scr_off + bf_bytes)
+            return fail("compact_load: KV pool too small for RTN nvfp4_compress");
+        uint8_t* bf_dev = kv_pool + scr_off;
+        const void* hs = stage_src(m.w);
+        FP4_CUDA(cudaMemcpyAsync(bf_dev, hs ? hs : m.w, bf_bytes, hs ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice, stream.get()));
+        kern::ProdMatrix tmp_out{};
+        FP4_CUDA(kern::nvfp4_compress(reinterpret_cast<const uint16_t*>(bf_dev), m.M, m.K, kv_pool, stream.get(), &tmp_out, search));
+        auto cd = compact_alloc_dense(false, cb + sb);
+        if (!cd) return std::unexpected(cd.error());
+        FP4_CUDA(cudaMemcpyAsync(*cd, tmp_out.w, cb + sb, cudaMemcpyDeviceToDevice, stream.get()));
+        FP4_TRY(stream.sync());
+        *out = kern::ProdMatrix{kern::WFmt::nvfp4, m.M, m.K, tmp_out.chains, *cd, *cd + cb, tmp_out.scale2};
+    } else {
+        FP4_CUDA(kern::nvfp4_compress(static_cast<const uint16_t*>(m.w), m.M, m.K, kv_pool, stream.get(), out, search));
+    }
     w4_k8 += static_cast<double>(kern::k8_bytes(m.M, m.K));
     w4_bytes += static_cast<double>(m.M) * m.K * 9 / 16;
     ++w4_count;
@@ -2982,25 +3777,58 @@ Result<void> Core::Impl::convert_w4(const kern::ProdMatrix& m, kern::ProdMatrix*
 Result<void> Core::Impl::convert_stage2() {
     const auto t = Clock::now();
     cudaStream_t cs = stream.get();
-    auto convert = [&](const kern::ProdMatrix& m, kern::K8Matrix* out) -> Result<void> {
+    auto convert = [&](const kern::ProdMatrix& m, kern::K8Matrix* out, bool on_p = false, bool interleave_gu = false) -> Result<void> {
         const size_t b8 = kern::k8_bytes(m.M, m.K);
-        if (!scratch_fits(static_cast<double>(b8))) return fail("KV pool too small for the conversion{}", kv_why());
+        const size_t bf_b = static_cast<size_t>(m.M) * m.K * 2;
+        uint8_t* tmp = on_p ? peer.scratch_base : kv_pool;
+        const void* hs = stage_src(m.w);
+        const size_t bf_off = (b8 + 255) & ~size_t{255};
+        const size_t need = hs ? (bf_off + bf_b + (interleave_gu ? bf_b : 0)) : b8;
+        if (on_p) {
+            if (peer.scratch_total < need) return fail("peer scratch too small for the conversion");
+        } else if (!scratch_fits(static_cast<double>(need))) {
+            return fail("KV pool too small for the conversion{}", kv_why());
+        }
         uint8_t* dst = static_cast<uint8_t*>(const_cast<void*>(m.w));
-        FP4_CUDA(kern::prod8_quantize(static_cast<const uint16_t*>(m.w), m.M, m.K, kv_pool,
-                                      reinterpret_cast<float*>(kv_pool + static_cast<size_t>(m.M) * m.K), cs));
-        FP4_CUDA(cudaMemcpyAsync(dst, kv_pool, b8, cudaMemcpyDeviceToDevice, cs));
+        if (compact_load) {
+            auto cd = compact_alloc_dense(on_p, b8);
+            if (!cd) return std::unexpected(cd.error());
+            dst = *cd;
+        }
+        cudaStream_t qs_ = on_p ? peer.stream.get() : cs;
+        if (on_p) FP4_CUDA(cudaSetDevice(peer.device));
+        const uint16_t* src_bf = static_cast<const uint16_t*>(m.w);
+        if (hs) {
+            uint16_t* staged = reinterpret_cast<uint16_t*>(tmp + bf_off);
+            FP4_CUDA(cudaMemcpyAsync(staged, hs, bf_b, cudaMemcpyHostToDevice, qs_));
+            if (interleave_gu) {
+                uint8_t* itmp = tmp + bf_off + bf_b;
+#ifndef _WIN32
+                if (on_p) FP4_CUDA(peer.ops->interleave_shared(staged, itmp, qs_));
+                else
+#endif
+                FP4_CUDA(interleave_shared(staged, itmp, qs_));
+            }
+            src_bf = staged;
+        }
+#ifndef _WIN32
+        if (on_p) FP4_CUDA(peer.ops->prod8_quantize(src_bf, m.M, m.K, tmp,
+                                                     reinterpret_cast<float*>(tmp + static_cast<size_t>(m.M) * m.K), qs_));
+        else
+#endif
+        FP4_CUDA(kern::prod8_quantize(src_bf, m.M, m.K, tmp,
+                                      reinterpret_cast<float*>(tmp + static_cast<size_t>(m.M) * m.K), qs_));
+        FP4_CUDA(cudaMemcpyAsync(dst, tmp, b8, cudaMemcpyDeviceToDevice, qs_));
+        if (on_p) FP4_CUDA(cudaSetDevice(dev.index));
         *out = kern::K8Matrix{m.M, m.K, kern::prod8_chains(m.M, m.K), dst,
                               reinterpret_cast<const float*>(dst + static_cast<size_t>(m.M) * m.K)};
         k8_freed += static_cast<double>(m.M) * m.K * 2 - static_cast<double>(b8);
         return {};
     };
-    // prompt_k8: one BF16 matrix -> NVFP4 (convert_w4, the front of its bytes) AND K8 (behind it, at the next 256 B:
-    // 9/16 + 1 of the BF16 2 bytes per value, so both fit in place). K8 is quantized first (into the KV pool, behind
-    // what convert_w4's RTN path uses there), then copied behind the NVFP4 bytes: the same values as convert() gives.
     auto both = [&](const kern::ProdMatrix& m, kern::ProdMatrix* out4, kern::K8Matrix* out8,
-                    const std::vector<W4Part>& parts) -> Result<void> {
+                    const std::vector<W4Part>& parts, bool on_p = false) -> Result<void> {
         const int M = m.M, K = m.K;
-        if (dfw) {   // gate emulation of D3: the matrix stays BF16 with its MXFP8 values (score mode: prompt form only)
+        if (dfw) {
             if (!dfw_bf) FP4_CUDA(kern::mx8_fake_weights(static_cast<uint16_t*>(const_cast<void*>(m.w)), M, K, cs));
             FP4_TRY(stream.sync());
             *out4 = m, *out8 = kern::K8Matrix{};
@@ -3008,16 +3836,37 @@ Result<void> Core::Impl::convert_stage2() {
             ++pk8_count;
             return {};
         }
+        if (compact_load) {
+            FP4_TRY(convert(m, out8, on_p));
+            FP4_TRY(convert_w4(m, out4, parts, false, on_p));
+            ++pk8_count, pk8_bytes += static_cast<double>(kern::k8_bytes(M, K));
+            return {};
+        }
         const size_t mk = static_cast<size_t>(M) * K, b8 = kern::k8_bytes(M, K);
         const size_t at = (mk / 16 * 9 + 255) / 256 * 256, so = (mk / 16 * 9 + 256 + 255) / 256 * 256;
         if (at + b8 > mk * 2) return fail("prompt_k8: {}x{}: NVFP4 + K8 do not fit in the BF16 bytes", M, K);
-        if (!scratch_fits(static_cast<double>(so + b8))) return fail("KV pool too small for the conversion{}", kv_why());
+        uint8_t* tmp = on_p ? peer.scratch_base : kv_pool;
+        if (on_p) {
+            if (peer.scratch_total < so + b8) return fail("peer scratch too small for the conversion");
+        } else if (!scratch_fits(static_cast<double>(so + b8))) {
+            return fail("KV pool too small for the conversion{}", kv_why());
+        }
         uint8_t* dst = static_cast<uint8_t*>(const_cast<void*>(m.w));
-        FP4_CUDA(kern::prod8_quantize(static_cast<const uint16_t*>(m.w), M, K, kv_pool + so,
-                                      reinterpret_cast<float*>(kv_pool + so + mk), cs));
-        FP4_TRY(convert_w4(m, out4, parts));   // syncs the stream before it writes (w4_side) / runs on it (RTN)
-        FP4_CUDA(cudaMemcpyAsync(dst + at, kv_pool + so, b8, cudaMemcpyDeviceToDevice, cs));
-        FP4_TRY(stream.sync());
+        cudaStream_t qs_ = on_p ? peer.stream.get() : cs;
+        if (on_p) FP4_CUDA(cudaSetDevice(peer.device));
+#ifndef _WIN32
+        if (on_p) FP4_CUDA(peer.ops->prod8_quantize(static_cast<const uint16_t*>(m.w), M, K, tmp + so,
+                                                     reinterpret_cast<float*>(tmp + so + mk), qs_));
+        else
+#endif
+        FP4_CUDA(kern::prod8_quantize(static_cast<const uint16_t*>(m.w), M, K, tmp + so,
+                                      reinterpret_cast<float*>(tmp + so + mk), qs_));
+        if (on_p) FP4_CUDA(cudaSetDevice(dev.index));
+        FP4_TRY(convert_w4(m, out4, parts, false, on_p));
+        if (on_p) FP4_CUDA(cudaSetDevice(peer.device));
+        FP4_CUDA(cudaMemcpyAsync(dst + at, tmp + so, b8, cudaMemcpyDeviceToDevice, qs_));
+        if (on_p) { FP4_TRY(peer.stream.sync()); FP4_CUDA(cudaSetDevice(dev.index)); }
+        else { FP4_TRY(stream.sync()); }
         *out8 = kern::K8Matrix{M, K, kern::prod8_chains(M, K), dst + at, reinterpret_cast<const float*>(dst + at + mk)};
         ++pk8_count, pk8_bytes += static_cast<double>(b8);
         return {};
@@ -3146,22 +3995,22 @@ Result<void> Core::Impl::convert_stage2() {
                     else parts = {{"", 64}};
                     parts.push_back({lname(l, "linear_attn.in_proj_qkv"), gdn::kQkv});
                     parts.push_back({lname(l, "linear_attn.in_proj_z"), gdn::kValue});
-                    if (prompt_k8) FP4_TRY(both(g.in, &g.in, &g.in8, parts));   // in8: prompt chunks only
-                    else FP4_TRY(convert_w4(g.in, &g.in, parts));
+                    if (prompt_k8) FP4_TRY(both(g.in, &g.in, &g.in8, parts, is_peer_layer(l)));
+                    else FP4_TRY(convert_w4(g.in, &g.in, parts, false, is_peer_layer(l)));
                     g.w4 = true;
                     fam_bytes[1] -= in_mk * (2 - 9.0 / 16);
                 } else {
-                    FP4_TRY(convert(g.in, &g.in8));
+                    FP4_TRY(convert(g.in, &g.in8, is_peer_layer(l)));
                     w4_kept += w4;
                     fam_bytes[1] -= in_mk - 4.0 * kGdnProj;
                 }
                 if (w4 && !w4_skip("gdn_out", l)) {
-                    if (prompt_k8) FP4_TRY(both(g.out, &g.out, &g.out8, {{lname(l, "linear_attn.out_proj"), kH}}));
-                    else FP4_TRY(convert_w4(g.out, &g.out, {{lname(l, "linear_attn.out_proj"), kH}}));
+                    if (prompt_k8) FP4_TRY(both(g.out, &g.out, &g.out8, {{lname(l, "linear_attn.out_proj"), kH}}, is_peer_layer(l)));
+                    else FP4_TRY(convert_w4(g.out, &g.out, {{lname(l, "linear_attn.out_proj"), kH}}, false, is_peer_layer(l)));
                     g.Lc.out16_h = true;   // prompt chunks: r as f16(bf16(r)), decode's Z16 rows (round_z)
                     fam_bytes[1] -= out_mk * (2 - 9.0 / 16);
                 } else {
-                    FP4_TRY(convert(g.out, &g.out8));
+                    FP4_TRY(convert(g.out, &g.out8, is_peer_layer(l)));
                     w4_kept += w4;
                     fam_bytes[1] -= out_mk - 4.0 * kH;
                 }
@@ -3195,18 +4044,17 @@ Result<void> Core::Impl::convert_stage2() {
                 else if (w4 && bit != kStageAttnV) {   // dense_w4: the BF16 matrix becomes an NVFP4 one (K3), no K8
                     const char* nm = bit == kStageAttnQ ? "self_attn.q_proj" : bit == kStageAttnK ? "self_attn.k_proj"
                                                                                                   : "self_attn.o_proj";
-                    if (prompt_k8) FP4_TRY(both(m, &(a.*bf), &(a.*k8), {{lname(l, nm), m.M}}));   // k8: prompt chunks
-                    else FP4_TRY(convert_w4(m, &(a.*bf), {{lname(l, nm), m.M}}));
+                    if (prompt_k8) FP4_TRY(both(m, &(a.*bf), &(a.*k8), {{lname(l, nm), m.M}}, is_peer_layer(l)));
+                    else FP4_TRY(convert_w4(m, &(a.*bf), {{lname(l, nm), m.M}}, false, is_peer_layer(l)));
                     if (bit == kStageAttnO) {
-                        a.Lc.out16_h = true;   // prompt chunks: u as f16(bf16(u))
-                        // decode windows: the merge writes f16(bf16(u)) into Z16 itself (no round_z pass before o_proj)
-                        a.L.out16 = Z16, a.L.ld_out16 = qsa::kOut, a.L.out16_h = true;
+                        a.Lc.out16_h = true;
+                        a.L.out16 = is_peer_layer(l) ? peer.Z16 : Z16, a.L.ld_out16 = qsa::kOut, a.L.out16_h = true;
                     }
                     fam_bytes[2] -= mk * (2 - 9.0 / 16);
                     continue;
                 }
                 fam_bytes[2] -= mk - 4.0 * m.M;
-                FP4_TRY(convert(a.*bf, &(a.*k8)));
+                FP4_TRY(convert(a.*bf, &(a.*k8), is_peer_layer(l)));
             }
             return {};
         };
@@ -3231,7 +4079,7 @@ Result<void> Core::Impl::convert_stage2() {
                 std::vector<W4Part> parts;
                 if (nm) parts.push_back({lname(l, nm), m.M});
                 const size_t k8b = kern::k8_bytes(m.M, m.K);
-                FP4_TRY(convert_w4(m, &m, parts));
+                FP4_TRY(convert_w4(m, &m, parts, false, is_peer_layer(l)));
                 fam_bytes[2] -= mk * (2 - 9.0 / 16);
                 w4_k8 += mk * 2 - static_cast<double>(k8b);   // the bytes before: BF16, not K8
                 w4_bf16 += mk * 2;
@@ -3244,7 +4092,7 @@ Result<void> Core::Impl::convert_stage2() {
             if (*o) {
                 a.Lc.out16_h = true;   // prompt chunks: u as f16(bf16(u))
                 // decode windows: the merge writes f16(bf16(u)) into Z16 itself (no round_z pass before o_proj)
-                a.L.out16 = Z16, a.L.ld_out16 = qsa::kOut, a.L.out16_h = true;
+                a.L.out16 = is_peer_layer(l) ? peer.Z16 : Z16, a.L.ld_out16 = qsa::kOut, a.L.out16_h = true;
             }
         }
     }
@@ -3259,38 +4107,127 @@ Result<void> Core::Impl::convert_stage2() {
                                                  // relayout (src/kern/moe README "Shared expert as NVFP4"); K-plans 8, 2
                 FP4_TRY(convert_w4(bf16_matrix(M.sh_gu, 1024, kH), &M.sh_gu4,
                                    {{lname(l, "mlp.shared_expert.gate_proj"), 512}, {lname(l, "mlp.shared_expert.up_proj"), 512}},
-                                   true));
+                                   true, is_peer_layer(l)));
                 FP4_TRY(convert_w4(bf16_matrix(M.sh_down, kH, kern::kMoeInner), &M.sh_dn4,
-                                   {{lname(l, "mlp.shared_expert.down_proj"), kH}}));
+                                   {{lname(l, "mlp.shared_expert.down_proj"), kH}}, false, is_peer_layer(l)));
                 if (M.sh_gu4.chains != 8 || M.sh_dn4.chains != 2)
                     return fail("dense_w4: shared expert K-plans {} {}", M.sh_gu4.chains, M.sh_dn4.chains);
                 fam_bytes[3] -= mk * (2 - 9.0 / 16);
                 continue;
             }
             w4_kept += 2 * w4;   // gate+up and down
-            FP4_TRY(convert(bf16_matrix(M.sh_gu, 1024, kH), &M.sh_gu8));
-            FP4_TRY(convert(bf16_matrix(M.sh_down, kH, kern::kMoeInner), &M.sh_dn8));
+            FP4_TRY(convert(bf16_matrix(M.sh_gu, 1024, kH), &M.sh_gu8, is_peer_layer(l), compact_load));
+            FP4_TRY(convert(bf16_matrix(M.sh_down, kH, kern::kMoeInner), &M.sh_dn8, is_peer_layer(l)));
             M.sh_gu8.chains = pl.sh_gu, M.sh_dn8.chains = pl.sh_down;
             fam_bytes[3] -= mk - 4.0 * (1024 + kH);
         }
     }
+    if (compact_load) {
+        for (int l = 0; l < kLayers; ++l) {
+            kern::MoeLayer& M = moe[l];
+            const bool on_p = is_peer_layer(l);
+            if (M.sh_gu4.w || M.sh_gu8.w) {
+                M.sh_gu = nullptr, M.sh_down = nullptr;
+                continue;
+            }
+            // Shared expert stays BF16 (layers 20..39): move to compact VRAM and interleave gate+up.
+            cudaStream_t qs_ = on_p ? peer.stream.get() : cs;
+            uint8_t* rtmp = on_p ? peer.scratch_base : kv_pool;
+            const void* hgu = stage_src(M.sh_gu);
+            const void* hdn = stage_src(M.sh_down);
+            if (hgu) {
+                auto dgu = compact_alloc_dense(on_p, 1024ull * kH * 2);
+                if (!dgu) return std::unexpected(dgu.error());
+                if (on_p) FP4_CUDA(cudaSetDevice(peer.device));
+                FP4_CUDA(cudaMemcpyAsync(*dgu, hgu, 1024ull * kH * 2, cudaMemcpyHostToDevice, qs_));
+#ifndef _WIN32
+                if (on_p) FP4_CUDA(peer.ops->interleave_shared(reinterpret_cast<uint16_t*>(*dgu), rtmp, qs_));
+                else
+#endif
+                FP4_CUDA(interleave_shared(reinterpret_cast<uint16_t*>(*dgu), rtmp, qs_));
+                if (on_p) FP4_CUDA(cudaSetDevice(dev.index));
+                M.sh_gu = *dgu;
+            }
+            if (hdn) {
+                auto ddn = compact_alloc_dense(on_p, static_cast<size_t>(kH) * kern::kMoeInner * 2);
+                if (!ddn) return std::unexpected(ddn.error());
+                if (on_p) FP4_CUDA(cudaSetDevice(peer.device));
+                FP4_CUDA(cudaMemcpyAsync(*ddn, hdn, static_cast<size_t>(kH) * kern::kMoeInner * 2, cudaMemcpyHostToDevice, qs_));
+                if (on_p) FP4_CUDA(cudaSetDevice(dev.index));
+                M.sh_down = *ddn;
+            }
+        }
+    }
     if (stage2g & kStageMoeY)   // y as f16 in every layer, decode and prompt paths alike (MoeLayer::yfmt)
         for (int l = 0; l < kLayers; ++l) moe[l].yfmt = kern::kMoeYf16;
-    if (stage2g & kStageMoeA8)   // W4A8 routed experts in every layer, decode and prompt alike (MoeLayer::a8; 2 = the
-        for (int l = 0; l < kLayers; ++l) moe[l].a8 = 2;   // prompt tile shape measured fastest: 4 warps x 32 rows)
+    if (stage2g & kStageMoeA8)
+        for (int l = 0; l < kLayers; ++l) moe[l].a8 = is_peer_layer(l) ? 0 : 2;
     if (stage2g & kStageHc) {   // E4M3 + a power-of-two scale per 32 (src/kern/hc e4m3.cu), in place
-        auto conv = [&](hc::Module& m) -> Result<void> {
-            FP4_CUDA(hc::convert_e4m3(m, kv_pool, cs));
+        auto conv = [&](hc::Module& m, bool on_p = false) -> Result<void> {
+            if (compact_load) {
+                constexpr size_t kMatBf = 256ull * kW * 2;
+                constexpr size_t kInjBf = 4ull * kW * 2;
+                constexpr size_t kMatE4 = 256ull * kW + 256ull * kW / 32;
+                constexpr size_t kInjE4 = 4ull * kW + 4ull * kW / 32;
+                uint8_t* tmp = on_p ? peer.scratch_base : kv_pool;
+                uint8_t* td = tmp;
+                uint8_t* tu = td + kMatBf;
+                uint8_t* ti = tu + kMatBf;
+                uint8_t* tscr = ti + ((kInjBf + 255) & ~size_t{255});
+                cudaStream_t qs_ = on_p ? peer.stream.get() : cs;
+                const void* hd = stage_src(m.down);
+                const void* hu = stage_src(m.up);
+                const void* hi = m.inject ? stage_src(m.inject) : nullptr;
+                if (on_p) FP4_CUDA(cudaSetDevice(peer.device));
+                FP4_CUDA(cudaMemcpyAsync(td, hd ? hd : m.down, kMatBf, hd ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice, qs_));
+                FP4_CUDA(cudaMemcpyAsync(tu, hu ? hu : m.up, kMatBf, hu ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice, qs_));
+                if (m.inject)
+                    FP4_CUDA(cudaMemcpyAsync(ti, hi ? hi : m.inject, kInjBf, hi ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice, qs_));
+                hc::Module tm = m;
+                tm.down = reinterpret_cast<const uint16_t*>(td);
+                tm.up = reinterpret_cast<const uint16_t*>(tu);
+                tm.inject = m.inject ? reinterpret_cast<const uint16_t*>(ti) : nullptr;
+#ifndef _WIN32
+                if (on_p) FP4_CUDA(peer.ops->hc_convert_e4m3(tm, tscr, qs_));
+                else
+#endif
+                FP4_CUDA(call_hc_convert_e4m3(tm, tscr, qs_));
+                auto dd = compact_alloc_dense(on_p, kMatE4);
+                if (!dd) { if (on_p) cudaSetDevice(dev.index); return std::unexpected(dd.error()); }
+                auto du = compact_alloc_dense(on_p, kMatE4);
+                if (!du) { if (on_p) cudaSetDevice(dev.index); return std::unexpected(du.error()); }
+                FP4_CUDA(cudaMemcpyAsync(*dd, td, kMatE4, cudaMemcpyDeviceToDevice, qs_));
+                FP4_CUDA(cudaMemcpyAsync(*du, tu, kMatE4, cudaMemcpyDeviceToDevice, qs_));
+                m.down = reinterpret_cast<const uint16_t*>(*dd);
+                m.up = reinterpret_cast<const uint16_t*>(*du);
+                if (m.inject) {
+                    auto di = compact_alloc_dense(on_p, kInjE4);
+                    if (!di) { if (on_p) cudaSetDevice(dev.index); return std::unexpected(di.error()); }
+                    FP4_CUDA(cudaMemcpyAsync(*di, ti, kInjE4, cudaMemcpyDeviceToDevice, qs_));
+                    m.inject = reinterpret_cast<const uint16_t*>(*di);
+                }
+                m.fmt = hc::WFmt::kE4m3;
+                if (on_p) FP4_CUDA(cudaSetDevice(dev.index));
+                hc_e4_bytes += static_cast<double>(hc::read_bytes(m));
+                return {};
+            }
+            if (on_p) FP4_CUDA(cudaSetDevice(peer.device));
+#ifndef _WIN32
+            if (on_p) FP4_CUDA(peer.ops->hc_convert_e4m3(m, peer.scratch_base, peer.stream.get()));
+            else
+#endif
+            FP4_CUDA(call_hc_convert_e4m3(m, kv_pool, cs));
+            if (on_p) FP4_CUDA(cudaSetDevice(dev.index));
             hc_e4_bytes += static_cast<double>(hc::read_bytes(m));
             return {};
         };
         if (!scratch_fits(static_cast<double>(hc::e4m3_scratch_bytes())))
             return fail("KV pool too small for the conversion{}", kv_why());
         for (int l = 0; l < kLayers; ++l) {
-            FP4_TRY(conv(hc_attn[l]));
-            FP4_TRY(conv(hc_mlp[l]));
+            FP4_TRY(conv(hc_attn[l], is_peer_layer(l)));
+            FP4_TRY(conv(hc_mlp[l], is_peer_layer(l)));
         }
-        FP4_TRY(conv(hc_mixer));
+        FP4_TRY(conv(hc_mixer, false));
         fam_bytes[0] = hc_e4_bytes;
     }
     if (stage2g & kStageHead) {   // two int16 planes in the BF16 head's bytes (src/kern/head head2.h), after the
@@ -3316,12 +4253,142 @@ Result<void> Core::Impl::convert_stage2() {
                          head3 ? "3-bit" : "NVFP4", sb / 1e6);
         }
     }
+    if (compact_load) {
+        // Relocate any dense matrix that stayed BF16 (e.g. attn_o@11,15,19, or when stage2 groups are off).
+        auto move_bf_mat = [&](kern::ProdMatrix& pm, bool on_p) -> Result<void> {
+            if (pm.fmt != kern::WFmt::bf16) return {};
+            const void* hs = stage_src(pm.w);
+            if (!hs) return {};
+            const size_t bytes = static_cast<size_t>(pm.M) * pm.K * 2;
+            auto cd = compact_alloc_dense(on_p, bytes);
+            if (!cd) return std::unexpected(cd.error());
+            cudaStream_t qs_ = on_p ? peer.stream.get() : cs;
+            if (on_p) FP4_CUDA(cudaSetDevice(peer.device));
+            FP4_CUDA(cudaMemcpyAsync(*cd, hs, bytes, cudaMemcpyHostToDevice, qs_));
+            if (on_p) FP4_CUDA(cudaSetDevice(dev.index));
+            pm.w = *cd;
+            return {};
+        };
+        for (int l = 0; l < kLayers; ++l) {
+            const bool on_p = is_peer_layer(l);
+            if (kind[l] == model::LayerKind::gdn) {
+                GdnLayer& g = gdn[gdn_index[l]];
+                if (!g.w4 && !g.in8.w) {
+                    if (g.fused) {
+                        FP4_TRY(move_bf_mat(g.in, on_p));
+                        const auto* ba = static_cast<const uint8_t*>(g.in.w);
+                        g.a.w = ba;
+                        g.b.w = ba + 32ull * kH * 2;
+                        g.qkv.w = ba + 64ull * kH * 2;
+                        g.z.w = ba + (64ull + gdn::kQkv) * kH * 2;
+                    } else {
+                        FP4_TRY(move_bf_mat(g.a, on_p));
+                        FP4_TRY(move_bf_mat(g.b, on_p));
+                        FP4_TRY(move_bf_mat(g.qkv, on_p));
+                        FP4_TRY(move_bf_mat(g.z, on_p));
+                    }
+                } else {
+                    g.a.w = g.b.w = g.qkv.w = g.z.w = nullptr;
+                }
+                if (g.out.fmt == kern::WFmt::bf16 && !g.out8.w) FP4_TRY(move_bf_mat(g.out, on_p));
+            } else {
+                QsaLayer& a = qsa[qsa_index[l]];
+                if (a.q.fmt == kern::WFmt::bf16 && !a.q8.w) FP4_TRY(move_bf_mat(a.q, on_p));
+                if (a.k.fmt == kern::WFmt::bf16 && !a.k8m.w) FP4_TRY(move_bf_mat(a.k, on_p));
+                if (a.v.fmt == kern::WFmt::bf16 && !a.v8.w) FP4_TRY(move_bf_mat(a.v, on_p));
+                if (a.ik.fmt == kern::WFmt::bf16) FP4_TRY(move_bf_mat(a.ik, on_p));
+                if (a.o.fmt == kern::WFmt::bf16 && !a.o8.w) FP4_TRY(move_bf_mat(a.o, on_p));
+            }
+            if (!(stage2g & kStageHc)) {
+                auto move_hc_bf = [&](hc::Module& m) -> Result<void> {
+                    cudaStream_t qs_ = on_p ? peer.stream.get() : cs;
+                    auto cp = [&](const uint16_t*& p, size_t b) -> Result<void> {
+                        auto r = compact_copy_const(on_p, p, b, qs_);
+                        if (!r) return std::unexpected(r.error());
+                        p = static_cast<const uint16_t*>(*r);
+                        return {};
+                    };
+                    FP4_TRY(cp(m.down, 256ull * kW * 2));
+                    FP4_TRY(cp(m.up, 256ull * kW * 2));
+                    if (m.inject) FP4_TRY(cp(m.inject, 4ull * kW * 2));
+                    return {};
+                };
+                FP4_TRY(move_hc_bf(hc_attn[l]));
+                FP4_TRY(move_hc_bf(hc_mlp[l]));
+            }
+        }
+        if (!(stage2g & kStageHc)) {
+            auto cp = [&](const uint16_t*& p, size_t b) -> Result<void> {
+                auto r = compact_copy_const(false, p, b, cs);
+                if (!r) return std::unexpected(r.error());
+                p = static_cast<const uint16_t*>(*r);
+                return {};
+            };
+            FP4_TRY(cp(hc_mixer.down, 256ull * kW * 2));
+            FP4_TRY(cp(hc_mixer.up, 256ull * kW * 2));
+        }
+    }
     FP4_TRY(stream.sync());
 #ifndef _WIN32
     // The side file went through the page cache twice (the hash, then the matrices above) and nothing reads it again:
     // out of the cache with it, 0.76 GB that on a DGX Spark the GPU's own allocations would first have to win back.
     if (w4_fp) ::posix_fadvise(::fileno(w4_fp), 0, 0, POSIX_FADV_DONTNEED);
 #endif
+    if (peer.on) { FP4_CUDA(cudaSetDevice(peer.device)); FP4_TRY(peer.stream.sync()); FP4_CUDA(cudaSetDevice(dev.index)); }
+    if (compact_load) {
+        // Audit: ensure zero live pointers still point into temporary mapped staging regions before releasing them.
+        auto chk = [&](const void* p, const char* what) -> Result<void> {
+            if (stage_src(p)) return fail("compact_load bug: {} still points to temporary staging memory", what);
+            return {};
+        };
+        for (int l = 0; l < kLayers; ++l) {
+            FP4_TRY(chk(hc_attn[l].norm, "hc_attn.norm")); FP4_TRY(chk(hc_attn[l].down, "hc_attn.down"));
+            FP4_TRY(chk(hc_attn[l].up, "hc_attn.up")); FP4_TRY(chk(hc_attn[l].inject, "hc_attn.inject"));
+            FP4_TRY(chk(hc_mlp[l].norm, "hc_mlp.norm")); FP4_TRY(chk(hc_mlp[l].down, "hc_mlp.down"));
+            FP4_TRY(chk(hc_mlp[l].up, "hc_mlp.up")); FP4_TRY(chk(hc_mlp[l].inject, "hc_mlp.inject"));
+            FP4_TRY(chk(moe[l].router, "moe.router")); FP4_TRY(chk(moe[l].gate_vec, "moe.gate_vec"));
+            FP4_TRY(chk(moe[l].sh_gu, "moe.sh_gu")); FP4_TRY(chk(moe[l].sh_down, "moe.sh_down"));
+            if (kind[l] == model::LayerKind::gdn) {
+                const GdnLayer& g = gdn[gdn_index[l]];
+                if (!g.in8.w) FP4_TRY(chk(g.in.w, "gdn.in"));
+                if (!g.out8.w) FP4_TRY(chk(g.out.w, "gdn.out"));
+                FP4_TRY(chk(g.L.w.conv, "gdn.conv")); FP4_TRY(chk(g.L.w.norm, "gdn.norm"));
+            } else {
+                const QsaLayer& a = qsa[qsa_index[l]];
+                if (!a.q8.w) FP4_TRY(chk(a.q.w, "qsa.q"));
+                if (!a.k8m.w) FP4_TRY(chk(a.k.w, "qsa.k"));
+                if (!a.v8.w) FP4_TRY(chk(a.v.w, "qsa.v"));
+                FP4_TRY(chk(a.ik.w, "qsa.ik"));
+                if (!a.o8.w) FP4_TRY(chk(a.o.w, "qsa.o"));
+                FP4_TRY(chk(a.L.w.q_norm, "qsa.q_norm"));
+            }
+        }
+        FP4_TRY(chk(hc_mixer.norm, "hc_mixer.norm")); FP4_TRY(chk(hc_mixer.down, "hc_mixer.down"));
+        FP4_TRY(chk(hc_mixer.up, "hc_mixer.up"));
+        FP4_TRY(chk(ple_key.w, "ple_key")); FP4_TRY(chk(ple_value.w, "ple_value"));
+        FP4_TRY(chk(lm_head, "lm_head"));
+        const auto& pl = w->plan();
+        size_t freed_stage = 0;
+        auto rel = [&](uint32_t ri) {
+            if (ri == UINT32_MAX) return;
+            const auto& reg = pl.regions[ri];
+            if (reg.where == load::Where::mapped && reg.host) {
+                arena->release_mapped(reg.host);
+                freed_stage += reg.bytes;
+            }
+        };
+        rel(pl.dense_region);
+        rel(pl.peer_dense_region);
+        rel(pl.drafter_region);
+        if (compact_sc5) rel(pl.expert_scales);
+        std::fprintf(stderr, "compact_load: primary dense %.1f/%.1f MiB, sc5 %.1f/%.1f MiB, drafter %.1f/%.1f MiB; "
+                     "peer dense %.1f/%.1f MiB (released %.2f GiB host staging)\n",
+                     compact_dense_used / 1048576.0, compact_dense_cap / 1048576.0,
+                     compact_sc5_used / 1048576.0, compact_sc5_cap / 1048576.0,
+                     compact_drafter_used / 1048576.0, compact_drafter_cap / 1048576.0,
+                     peer_compact_dense_used / 1048576.0, peer_compact_dense_cap / 1048576.0,
+                     freed_stage / kGiB);
+    }
     if (w4_fp) std::fclose(w4_fp), w4_fp = nullptr;
     w4_index.reset();
     if (w4_count || w4_kept)   // also without verbose (gate_run): the variant and its bytes belong in every log
@@ -3397,91 +4464,183 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
     // (ldy 0: the matrix's own M)
     // dense_a8: the K8 products quantize their input rows once into Q8 / QS (the attention read's rows once for
     // q, k, v; hc_read and every Z input start a new quantization), then the int8 loop (prod8g).
-    bool q8x = false;   // Q8 holds the current attention read's rows
+    bool on_p = false;
+    cudaStream_t cur_s = s;
+    const int* cur_nlive = nlive;
+    auto p_R = [&]() { return on_p ? peer.R : R; };
+    auto p_X = [&]() { return on_p ? peer.X : X; };
+    auto p_Y = [&]() { return on_p ? peer.Y : Y; };
+    auto p_Wv = [&]() { return on_p ? peer.Wv : Wv; };
+    auto p_X16 = [&]() { return on_p ? peer.X16 : X16; };
+    auto p_X16h = [&]() { return on_p ? peer.X16h : X16h; };
+    auto p_Z16 = [&]() { return on_p ? peer.Z16 : Z16; };
+    auto p_Q8 = [&]() { return on_p ? peer.Q8 : Q8; };
+    auto p_QS = [&]() { return on_p ? peer.QS : QS; };
+    auto p_ctl = [&]() { return on_p ? peer.ctl_gpu : ctl_gpu; };
+    bool q8x = false;
     auto prodx = [&](const kern::ProdMatrix& m, const kern::K8Matrix* m8, bool from_z, const float* xf, float* y,
                      int ldy = 0) -> Result<void> {
+        const int dy = ldy ? ldy : (m8 && m8->w ? m8->M : m.M);
+        uint16_t *x16b = p_X16(), *x16h = p_X16h(), *z16 = p_Z16();
+        int8_t* q8 = p_Q8(); float* qs_ = p_QS();
+#ifndef _WIN32
+        const compat::KernOps* po = on_p ? peer.ops : nullptr;
+#endif
         if (m.fmt == kern::WFmt::nvfp4) {
-            // dense_w4 (K3, f16 rows): the attention read's f32 rows, rounded to f16 in the product (RN: the values
-            // hc's mixed_f16 writes in prompt chunks); r / u as f16(bf16(z)) in Z16 (round_z), what prompt chunks make
-            // of gdn::chunk's / qsa::prompt's bf16 rows (prod_round_rows_bh)
-            if (many) {   // x16 is on: Z16 / X16h hold the f16 rows
-                const uint16_t* xh = from_z ? Z16 : X16h;
-                // 33..64 rows: the form measured fastest for the shape (prod.h prod_rows_mid; README "Dense products
-                // and hc reads at 33-64 rows"), the slices' live rows from hn
+            if (many) {
+                const uint16_t* xh = from_z ? z16 : x16h;
                 if (mid && rows <= 2 * kMaxWindow && kern::prod_rows_mid_part_bytes(m, rows) <= mid_part_bytes &&
-                    kern::prod_rows_mid_counters(m) <= kMidCounters)
-                    return gpu::check(kern::prod_rows_mid(m, xh, m.K, y, ldy ? ldy : m.M, rows, nlive, ctl_gpu->hn,
-                                                          mid_part, mid_ctr, s),
-                                      "prod_rows_mid (w4)");
-                return gpu::check(kern::prod_rows(m, XFmt::x16, xh, m.K, y, ldy ? ldy : m.M, rows, nlive, s),
-                                  "prod_rows (w4, wide)");
+                    kern::prod_rows_mid_counters(m) <= kMidCounters) {
+                    float* mp = on_p ? peer.mid_part : mid_part;
+                    int* mc = on_p ? peer.mid_ctr : mid_ctr;
+#ifndef _WIN32
+                    if (po) return gpu::check(po->prod_rows_mid(m, xh, m.K, y, ldy ? ldy : m.M, rows, cur_nlive, p_ctl()->hn, mp, mc, cur_s, false, 0), "peer prod_rows_mid");
+#endif
+                    return gpu::check(kern::prod_rows_mid(m, xh, m.K, y, ldy ? ldy : m.M, rows, cur_nlive, p_ctl()->hn, mp, mc, cur_s), "prod_rows_mid (w4)");
+                }
+#ifndef _WIN32
+                if (po) return gpu::check(po->prod_rows(m, XFmt::x16, xh, m.K, y, ldy ? ldy : m.M, rows, cur_nlive, cur_s, false, nullptr), "peer prod_rows (w4)");
+#endif
+                return gpu::check(kern::prod_rows(m, XFmt::x16, xh, m.K, y, ldy ? ldy : m.M, rows, cur_nlive, cur_s), "prod_rows (w4, wide)");
             }
-            return gpu::check(from_z ? kern::prod(m, XFmt::x16, Z16, m.K, y, ldy ? ldy : m.M, rows, nlive, s)
-                                     : x16 && X16h ? kern::prod(m, XFmt::x16, X16h, m.K, y, ldy ? ldy : m.M, rows, nlive, s)
-                                                   : kern::prod(m, XFmt::f32, xf, m.K, y, ldy ? ldy : m.M, rows, nlive, s),
-                              "prod (w4)");
+            const XFmt fx = from_z ? XFmt::x16 : (x16 && x16h ? XFmt::x16 : XFmt::f32);
+            const void* fp = from_z ? static_cast<const void*>(z16) : (x16 && x16h ? static_cast<const void*>(x16h) : static_cast<const void*>(xf));
+#ifndef _WIN32
+            if (po) return gpu::check(po->prod(m, fx, fp, m.K, y, ldy ? ldy : m.M, rows, cur_nlive, cur_s, false, {}), "peer prod (w4)");
+#endif
+            return gpu::check(kern::prod(m, fx, fp, m.K, y, ldy ? ldy : m.M, rows, cur_nlive, cur_s), "prod (w4)");
         }
-        const void* xp = x16 ? static_cast<const void*>(from_z ? Z16 : X16) : static_cast<const void*>(xf);
+        const void* xp = x16 ? static_cast<const void*>(from_z ? z16 : x16b) : static_cast<const void*>(xf);
         const XFmt xfmt = x16 ? XFmt::x16 : XFmt::f32;
         if (m8 && m8->w && a8) {
             if (from_z || !q8x) {
-                // r / u straight from their f32 rows (round_z skips them): the quantization rounds them to bf16 itself,
-                // RN, the values prod_round_rows would have written (k8.h)
                 const bool zf = from_z && x16;
-                FP4_TRY(gpu::check(kern::prod8g_quantize(zf ? XFmt::f32 : xfmt, zf ? static_cast<const void*>(xf) : xp,
-                                                         m8->K, m8->K, Q8, m8->K, QS, rows, nlive, s, true),
-                                   "prod8g_quantize"));
+                const XFmt qf_ = zf ? XFmt::f32 : xfmt;
+                const void* qp_ = zf ? static_cast<const void*>(xf) : xp;
+#ifndef _WIN32
+                if (po) FP4_TRY(gpu::check(po->prod8g_quantize(qf_, qp_, m8->K, m8->K, q8, m8->K, qs_, rows, cur_nlive, cur_s, false), "peer prod8g_quantize"));
+                else
+#endif
+                FP4_TRY(gpu::check(kern::prod8g_quantize(qf_, qp_, m8->K, m8->K, q8, m8->K, qs_, rows, cur_nlive, cur_s, true), "prod8g_quantize"));
                 q8x = !from_z;
             }
-            if (many)
-                return gpu::check(kern::prod8g_rows(*m8, Q8, m8->K, QS, y, ldy ? ldy : m8->M, rows, nlive, s, true,
-                                                    kern::Prod8RowsLaunch{wide_loop}, nullptr),
-                                  "prod8g_rows (wide)");
-            return gpu::check(kern::prod8g(*m8, Q8, m8->K, QS, y, ldy ? ldy : m8->M, rows, nlive, s, true, 0, kern::Prod8Launch{}),
-                              "prod8g");
+            if (many) {
+#ifndef _WIN32
+                if (po) return gpu::check(po->prod8g_rows(*m8, q8, m8->K, qs_, y, dy, rows, cur_nlive, cur_s, false, kern::Prod8RowsLaunch{wide_loop}, nullptr), "peer prod8g_rows");
+#endif
+                return gpu::check(kern::prod8g_rows(*m8, q8, m8->K, qs_, y, dy, rows, cur_nlive, cur_s, true, kern::Prod8RowsLaunch{wide_loop}, nullptr), "prod8g_rows (wide)");
+            }
+#ifndef _WIN32
+            if (po) return gpu::check(po->prod8g(*m8, q8, m8->K, qs_, y, dy, rows, cur_nlive, cur_s, false, 0, kern::Prod8Launch{}), "peer prod8g");
+#endif
+            return gpu::check(kern::prod8g(*m8, q8, m8->K, qs_, y, dy, rows, cur_nlive, cur_s, true, 0, kern::Prod8Launch{}), "prod8g");
         }
-        if (many && m8 && m8->w)   // bf16 rows (X16, or Z16 from round_z)
-            return gpu::check(kern::prod8_rows(*m8, static_cast<const uint16_t*>(xp), m8->K, y, ldy ? ldy : m8->M, rows, nlive, s,
-                                               true, nullptr, kern::Prod8RowsLaunch{wide_loop}),
-                              "prod8_rows (wide)");
-        if (many) return gpu::check(kern::prod_rows(m, xfmt, xp, m.K, y, ldy ? ldy : m.M, rows, nlive, s), "prod_rows (wide)");
-        if (m8 && m8->w) return gpu::check(kern::prod8(*m8, xfmt, xp, m8->K, y, ldy ? ldy : m8->M, rows, nlive, s), "prod8");
-        return gpu::check(kern::prod(m, xfmt, xp, m.K, y, ldy ? ldy : m.M, rows, nlive, s), "prod");
+        if (many && m8 && m8->w) {
+#ifndef _WIN32
+            if (po) return gpu::check(po->prod8_rows(*m8, static_cast<const uint16_t*>(xp), m8->K, y, dy, rows, cur_nlive, cur_s, false, nullptr, kern::Prod8RowsLaunch{wide_loop}, nullptr), "peer prod8_rows");
+#endif
+            return gpu::check(kern::prod8_rows(*m8, static_cast<const uint16_t*>(xp), m8->K, y, dy, rows, cur_nlive, cur_s, true, nullptr, kern::Prod8RowsLaunch{wide_loop}), "prod8_rows (wide)");
+        }
+        if (many) {
+#ifndef _WIN32
+            if (po) return gpu::check(po->prod_rows(m, xfmt, xp, m.K, y, ldy ? ldy : m.M, rows, cur_nlive, cur_s, false, nullptr), "peer prod_rows");
+#endif
+            return gpu::check(kern::prod_rows(m, xfmt, xp, m.K, y, ldy ? ldy : m.M, rows, cur_nlive, cur_s), "prod_rows (wide)");
+        }
+        if (m8 && m8->w) {
+#ifndef _WIN32
+            if (po) return gpu::check(po->prod8(*m8, xfmt, xp, m8->K, y, dy, rows, cur_nlive, cur_s, false, 0, kern::Prod8Launch{}), "peer prod8");
+#endif
+            return gpu::check(kern::prod8(*m8, xfmt, xp, m8->K, y, dy, rows, cur_nlive, cur_s), "prod8");
+        }
+#ifndef _WIN32
+        if (po) return gpu::check(po->prod(m, xfmt, xp, m.K, y, ldy ? ldy : m.M, rows, cur_nlive, cur_s, false, {}), "peer prod");
+#endif
+        return gpu::check(kern::prod(m, xfmt, xp, m.K, y, ldy ? ldy : m.M, rows, cur_nlive, cur_s), "prod");
     };
-    // (not for an 8-bit product with int8 rows: prodx quantizes the f32 rows directly)
     auto round_z = [&](const float* z, int K, const kern::K8Matrix& next, const kern::ProdMatrix& m) -> Result<void> {
-        if (m.fmt == kern::WFmt::nvfp4)   // dense_w4: f16(bf16(z)) at every row count (prodx)
-            return gpu::check(kern::prod_round_rows_bh(XFmt::f32, z, K, Z16, K, K, rows, nlive, s), "prod_round_rows_bh");
+        uint16_t* z16 = p_Z16();
+#ifndef _WIN32
+        const compat::KernOps* po = on_p ? peer.ops : nullptr;
+#endif
+        if (m.fmt == kern::WFmt::nvfp4) {
+#ifndef _WIN32
+            if (po) return gpu::check(po->prod_round_rows_bh(XFmt::f32, z, K, z16, K, K, rows, cur_nlive, cur_s, false), "peer prod_round_rows_bh");
+#endif
+            return gpu::check(kern::prod_round_rows_bh(XFmt::f32, z, K, z16, K, K, rows, cur_nlive, cur_s), "prod_round_rows_bh");
+        }
         if (!x16 || (next.w && a8)) return {};
-        return gpu::check(kern::prod_round_rows(kern::WFmt::bf16, z, K, Z16, K, K, rows, nlive, s), "prod_round_rows");
+#ifndef _WIN32
+        if (po) return gpu::check(po->prod_round_rows(kern::WFmt::bf16, z, K, z16, K, K, rows, cur_nlive, cur_s, false), "peer prod_round_rows");
+#endif
+        return gpu::check(kern::prod_round_rows(kern::WFmt::bf16, z, K, z16, K, K, rows, cur_nlive, cur_s), "prod_round_rows");
     };
     auto hc_read = [&](const hc::Module& m, hc::Source src, bool attn = false) -> Result<void> {
         if (!(fam & kHc)) return {};
         hc::Read rd{};
-        rd.m = m, rd.src = src, rd.R = R, rd.y = Y, rd.w_in = Wv, rd.emb = embed;
-        rd.ids = ctl_gpu->ids, rd.ids_stride = 1;
-        rd.mixed = X, rd.w_out = Wv, rd.nrows = nlive, rd.work = hc_work;
-        if (attn && x16) rd.mixed_bf16 = X16;
-        if (attn && x16 && X16h) rd.mixed_f16 = X16h;
+        rd.m = m, rd.src = src, rd.R = p_R(), rd.y = p_Y(), rd.w_in = p_Wv(), rd.emb = embed;
+        rd.ids = p_ctl()->ids, rd.ids_stride = 1;
+        rd.mixed = p_X(), rd.w_out = p_Wv(), rd.nrows = cur_nlive, rd.work = on_p ? peer.hc_work : hc_work;
+        if (attn && x16) rd.mixed_bf16 = p_X16();
+        if (attn && x16 && p_X16h()) rd.mixed_f16 = p_X16h();
         count(0, 1);
         q8x = false;
-        if (many) {   // the chunk read: the same bits per row as read_window (hc.h), its own workspace
-            rd.work = hc_cwork;
-            return gpu::check(hc::read_chunk(rd, rows, s), "hc::read_chunk (wide)");
+        if (many) {
+            rd.work = on_p ? peer.hc_cwork : hc_cwork;
+#ifndef _WIN32
+            if (on_p) return gpu::check(peer.ops->hc_read_chunk(rd, rows, cur_s, false), "peer hc::read_chunk");
+#endif
+            return gpu::check(call_hc_read_chunk(rd, rows, cur_s), "hc::read_chunk (wide)");
         }
-        return gpu::check(hc::read_window(rd, rows, s), "hc::read_window");
+#ifndef _WIN32
+        if (on_p) return gpu::check(peer.ops->hc_read_window(rd, rows, cur_s, false), "peer hc::read_window");
+#endif
+        return gpu::check(call_hc_read_window(rd, rows, cur_s), "hc::read_window");
     };
     auto tap = [&](TapPiece a, TapPiece b = {}, TapPiece c = {}) -> Result<void> {
         return gpu::check(engine::tap(a, b, c, s), "tap");
     };
+    const size_t hop_R_b = static_cast<size_t>(rows) * kW * 4;
+    const size_t hop_Y_b = static_cast<size_t>(rows) * kH * 4;
+    const size_t hop_W_b = static_cast<size_t>(rows) * 4 * 4;
+    const size_t hop_T_b = static_cast<size_t>(rows) * static_cast<size_t>(peer.tap_n) * kH * 2;
+    uint8_t* hop_R = peer.hop_host;
+    uint8_t* hop_Y = hop_R ? hop_R + hop_R_b : nullptr;
+    uint8_t* hop_W = hop_Y ? hop_Y + hop_Y_b : nullptr;
+    uint8_t* hop_T = hop_W ? hop_W + hop_W_b : nullptr;
+    uint8_t* hop_Q = hop_T ? hop_T + hop_T_b : nullptr;
     int tap_k = 0;
     for (int l = 0; l < kLayers; ++l) {
+#ifndef _WIN32
+        if (peer.on && l == peer.split_layer) {
+            FP4_CUDA(cudaMemcpyAsync(hop_R, R, hop_R_b, cudaMemcpyDeviceToHost, s));
+            FP4_CUDA(cudaMemcpyAsync(hop_Y, Y, hop_Y_b, cudaMemcpyDeviceToHost, s));
+            FP4_CUDA(cudaMemcpyAsync(hop_W, Wv, hop_W_b, cudaMemcpyDeviceToHost, s));
+            FP4_CUDA(cudaEventRecord(peer.ev01, s));
+            FP4_CUDA(cudaSetDevice(peer.device));
+            on_p = true;
+            cur_s = peer.stream.get();
+            cur_nlive = &peer.ctl_gpu->nrows;
+            FP4_CUDA(cudaStreamWaitEvent(cur_s, peer.ev01, 0));
+            FP4_CUDA(peer.ops->copy_words(peer.ctl_dev_peer, reinterpret_cast<int32_t*>(peer.ctl_gpu),
+                                          static_cast<int>(sizeof(Control) / 4), cur_s));
+            FP4_CUDA(cudaMemcpyAsync(peer.R, hop_R, hop_R_b, cudaMemcpyHostToDevice, cur_s));
+            FP4_CUDA(cudaMemcpyAsync(peer.Y, hop_Y, hop_Y_b, cudaMemcpyHostToDevice, cur_s));
+            FP4_CUDA(cudaMemcpyAsync(peer.Wv, hop_W, hop_W_b, cudaMemcpyHostToDevice, cur_s));
+        }
+#endif
         FP4_TRY(hc_read(hc_attn[l], l == 0 ? hc::Source::kEmbed : l == 1 ? hc::Source::kStreams : hc::Source::kFold, true));
-        if (debug) {
+        if (debug && !on_p) {
             FP4_TRY(tap({Wv, taps.w_attn + 4 * l, 4}, l == 0 ? TapPiece{R, taps.stream0, kW} : TapPiece{}));
         }
-        if (cut_taps && l == cut_tap) FP4_CUDA(tap_rows(X, cut_taps, kH, nlive, rows, nullptr, rows, s));
-        if (with_drafter && tap_k < 5 && l == kern::kDraftTapLayers[tap_k]) {   // DFlash 2 tap k: `mixed` of this read
+        if (cut_taps && l == cut_tap && !on_p) FP4_CUDA(tap_rows(X, cut_taps, kH, nlive, rows, nullptr, rows, s));
+        if (with_drafter && tap_k < 5 && l == kern::kDraftTapLayers[tap_k]) {
+#ifndef _WIN32
+            if (on_p) {
+                FP4_CUDA(peer.ops->tap_rows_f16(peer.X, peer.dtaps + (tap_k - peer.tap0) * kH, peer.tap_n * kH,
+                                                cur_nlive, rows, nullptr, rows, cur_s));
+            } else
+#endif
             FP4_CUDA(tap_rows(X, reinterpret_cast<uint16_t*>(dtaps) + tap_k * kH, kTapLd, nlive, rows, nullptr, rows, s));
             count(6, 1);
             ++tap_k;
@@ -3489,68 +4648,95 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
         if (kind[l] == model::LayerKind::gdn) {
             if (fam & kGdn) {
                 const GdnLayer& g = gdn[gdn_index[l]];
+                float* pj = on_p ? peer.proj : proj;
+                float* r_ = on_p ? peer.r : r;
                 if (g.k8 || g.fused) {
-                    FP4_TRY(prodx(g.in, &g.in8, false, X, proj, kGdnProj));
+                    FP4_TRY(prodx(g.in, &g.in8, false, p_X(), pj, kGdnProj));
                     count(1, 1);
                 } else {
-                    FP4_TRY(prodx(g.a, nullptr, false, X, proj + kOffA, kGdnProj));
-                    FP4_TRY(prodx(g.b, nullptr, false, X, proj + kOffB, kGdnProj));
-                    FP4_TRY(prodx(g.qkv, nullptr, false, X, proj + kOffM, kGdnProj));
-                    FP4_TRY(prodx(g.z, nullptr, false, X, proj + kOffZ, kGdnProj));
+                    FP4_TRY(prodx(g.a, nullptr, false, p_X(), pj + kOffA, kGdnProj));
+                    FP4_TRY(prodx(g.b, nullptr, false, p_X(), pj + kOffB, kGdnProj));
+                    FP4_TRY(prodx(g.qkv, nullptr, false, p_X(), pj + kOffM, kGdnProj));
+                    FP4_TRY(prodx(g.z, nullptr, false, p_X(), pj + kOffZ, kGdnProj));
                     count(1, 4);
                 }
-                // a wide round: prep_wide hands each row to the window as it lands (src/kern/gdn README "Wide prep";
-                // -21 us per layer at 128 rows). Graphs whose drafter block serves 2..32 slots only ever run windows of
-                // several slots, where prep() is faster (16 x 4 rows: 336 against 355 us per round; README "Many-row
-                // windows of several slots"); g_wide and g_wided also run one-slot wide copy rounds and keep prep_wide.
                 if (many && draft_slots <= 1) {
                     gdn::Layer Lw = g.L;
-                    Lw.ready = gdn_ready + static_cast<size_t>(gdn_index[l]) * rows_max * gdn::kReadyFlags;
-                    FP4_CUDA(gdn::prep_wide(Lw, rows, s));
-                    FP4_CUDA(gdn::window(Lw, s));
+                    const size_t gi = static_cast<size_t>(on_p ? (gdn_index[l] - peer.gdn0) : gdn_index[l]);
+                    Lw.ready = (on_p ? peer.gdn_ready : gdn_ready) + gi * rows_max * gdn::kReadyFlags;
+#ifndef _WIN32
+                    if (on_p) { FP4_CUDA(peer.ops->gdn_prep_wide(Lw, rows, cur_s, false)); FP4_CUDA(peer.ops->gdn_window(Lw, cur_s, false)); }
+                    else
+#endif
+                    { FP4_CUDA(gdn::prep_wide(Lw, rows, cur_s)); FP4_CUDA(gdn::window(Lw, cur_s)); }
                 } else {
-                    FP4_CUDA(gdn::prep(g.L, rows, s));
-                    FP4_CUDA(gdn::window(g.L, s));
+#ifndef _WIN32
+                    if (on_p) { FP4_CUDA(peer.ops->gdn_prep(g.L, rows, cur_s, false)); FP4_CUDA(peer.ops->gdn_window(g.L, cur_s, false)); }
+                    else
+#endif
+                    { FP4_CUDA(gdn::prep(g.L, rows, cur_s)); FP4_CUDA(gdn::window(g.L, cur_s)); }
                 }
-                FP4_TRY(round_z(r, gdn::kValue, g.out8, g.out));
-                FP4_TRY(prodx(g.out, &g.out8, true, r, Y, kH));
+                FP4_TRY(round_z(r_, gdn::kValue, g.out8, g.out));
+                FP4_TRY(prodx(g.out, &g.out8, true, r_, p_Y(), kH));
                 count(1, x16 && !(g.out8.w && a8) ? 4 : 3);
             }
         } else if (fam & kQsa) {
             const QsaLayer& a = qsa[qsa_index[l]];
-            // a part converted to K8 (stage 2) runs prod8, the others their BF16 product
-            FP4_TRY(prodx(a.q, &a.q8, false, X, q));
-            FP4_TRY(prodx(a.k, &a.k8m, false, X, k));
-            FP4_TRY(prodx(a.v, &a.v8, false, X, v));
-            FP4_TRY(prodx(a.ik, nullptr, false, X, ik));
-            FP4_CUDA(qsa::forward(a.L, rows, s));
-            if (!a.L.out16) FP4_TRY(round_z(u, qsa::kOut, a.o8, a.o));   // out16: the merge wrote Z16
-            FP4_TRY(prodx(a.o, &a.o8, true, u, Y));
+            FP4_TRY(prodx(a.q, &a.q8, false, p_X(), on_p ? peer.q : q));
+            FP4_TRY(prodx(a.k, &a.k8m, false, p_X(), on_p ? peer.k : k));
+            FP4_TRY(prodx(a.v, &a.v8, false, p_X(), on_p ? peer.v : v));
+            FP4_TRY(prodx(a.ik, nullptr, false, p_X(), on_p ? peer.ik : ik));
+#ifndef _WIN32
+            if (on_p) FP4_CUDA(peer.ops->qsa_forward(a.L, rows, cur_s, false));
+            else
+#endif
+            FP4_CUDA(qsa::forward(a.L, rows, cur_s));
+            float* u_ = on_p ? peer.u : u;
+            if (!a.L.out16) FP4_TRY(round_z(u_, qsa::kOut, a.o8, a.o));
+            FP4_TRY(prodx(a.o, &a.o8, true, u_, p_Y()));
             count(2, x16 && !(a.o8.w && a8) ? 11 : 10);
         }
         FP4_TRY(hc_read(hc_mlp[l], hc::Source::kFold));
-        if (debug) FP4_TRY(tap({Wv, taps.w_mlp + 4 * l, 4}));
+        if (debug && !on_p) FP4_TRY(tap({Wv, taps.w_mlp + 4 * l, 4}));
         if (fam & kMoe) {
             kern::MoeLayer M = moe[l];
-            if (debug) M.force = force_dev + 8 * l;
-            if (many && moe_mid && rows <= kern::kMoeMidRows) {   // 33..64 rows: moe() on its 64-row scratch (no route copy)
-                FP4_CUDA(kern::moe(M, X, kH, Y, kH, rows, nlive, moe_s, s));
+            if (on_p) { M.a8 = 0; M.a4 = 0; M.route = nullptr; }
+            if (debug && !on_p) M.force = force_dev + 8 * l;
+            if (many && moe_mid && rows <= kern::kMoeMidRows) {
+#ifndef _WIN32
+                if (on_p) FP4_CUDA(peer.ops->moe(M, p_X(), kH, p_Y(), kH, rows, cur_nlive, peer.moe_s, cur_s, false));
+                else
+#endif
+                FP4_CUDA(kern::moe(M, p_X(), kH, p_Y(), kH, rows, cur_nlive, moe_s, cur_s));
                 count(3, 4);
-            } else if (many) {   // moe_prompt equals moe() per row (src/kern/moe README); no route copy (the model view skips wide rounds)
-                kern::MoePromptScratch mps = moe_ps;   // the shared expert's gate+up on its branch (moe_side)
-                if (moe_side.get()) mps.side = moe_side.get(), mps.fork = moe_ev.fork, mps.join = moe_ev.join;
-                FP4_CUDA(kern::moe_prompt(M, X, kH, Y, kH, rows, nlive, mps, s));
+            } else if (many) {
+                kern::MoePromptScratch mps = on_p ? peer.moe_ps : moe_ps;
+                if (!on_p && moe_side.get()) mps.side = moe_side.get(), mps.fork = moe_ev.fork, mps.join = moe_ev.join;
+#ifndef _WIN32
+                if (on_p) FP4_CUDA(peer.ops->moe_prompt_f32(M, p_X(), kH, p_Y(), kH, rows, cur_nlive, mps, cur_s, false));
+                else
+#endif
+                #ifndef _WIN32
+                if (local_compat && local_compat->moe_prompt_f32)
+                    FP4_CUDA(local_compat->moe_prompt_f32(M, p_X(), kH, p_Y(), kH, rows, cur_nlive, mps, cur_s, true));
+                else
+#endif
+                FP4_CUDA(kern::moe_prompt(M, p_X(), kH, p_Y(), kH, rows, cur_nlive, mps, cur_s));
                 count(3, 8);
             } else {
-                if (full && !debug) M.route = route_dev + 8 * l, M.route_ld = kLayers * 8;   // [row][layer][rank]
-                FP4_CUDA(kern::moe(M, X, kH, Y, kH, rows, nlive, moe_s, s));
-                count(3, 4);   // start (router + top-k + shared gate+up), routed gate+up, down, shared down
+                if (full && !debug && !on_p) M.route = route_dev + 8 * l, M.route_ld = kLayers * 8;
+#ifndef _WIN32
+                if (on_p) FP4_CUDA(peer.ops->moe(M, p_X(), kH, p_Y(), kH, rows, cur_nlive, peer.moe_s, cur_s, false));
+                else
+#endif
+                FP4_CUDA(kern::moe(M, p_X(), kH, p_Y(), kH, rows, cur_nlive, moe_s, cur_s));
+                count(3, 4);
             }
-            if (xstat_dev && full && !debug && !many)
+            if (xstat_dev && full && !debug && !many && !on_p)
                 FP4_TRY(tap({reinterpret_cast<const float*>(moe_s.idx), reinterpret_cast<float*>(xstat_dev) + l * kMaxWindow * 8,
                              rows * 8}));
         }
-        if (debug) {
+        if (debug && !on_p) {
             FP4_TRY(tap({R, taps.R + static_cast<size_t>(l) * kW, kW}, {Y, taps.Y + static_cast<size_t>(l) * kH, kH},
                         {moe_s.w, taps.wts + 8 * l, 8}));
             FP4_TRY(tap({reinterpret_cast<const float*>(moe_s.idx), taps.idx + 8 * l, 8}));
@@ -3558,8 +4744,8 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
         if (l == 0 && (fam & kPle)) {
             ple::Gather g = ple_gather;
             g.rows = ctl_gpu->prow, g.nrows = nlive, g.e = ple_e, g.staged = stage_w_dev;
-            FP4_CUDA(ple::gather_rows(g, rows, s));
-            if (many) {   // (mix_rows above 32 rows: sub-chunks of ring_rows - 9 rows through the slot's ring, same bits)
+            FP4_CUDA(call_ple_gather_rows(g, rows, s));
+            if (many) {
                 FP4_CUDA(kern::prod_rows(ple_key, kern::XFmt::x16, ple_e, kH, ple_K, kW, rows, nlive, s));
                 FP4_CUDA(kern::prod_rows(ple_value, kern::XFmt::x16, ple_e, kH, ple_V, kH, rows, nlive, s));
             } else {
@@ -3568,10 +4754,33 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
             }
             ple::Mix m = ple_mix;
             m.rows = ctl_gpu->prow, m.nrows = nlive;
-            FP4_CUDA(ple::mix_rows(m, rows, s));
+            FP4_CUDA(call_ple_mix_rows(m, rows, s));
             count(4, 4);
         }
     }
+#ifndef _WIN32
+    if (on_p) {
+        FP4_CUDA(cudaMemcpyAsync(hop_R, peer.R, hop_R_b, cudaMemcpyDeviceToHost, cur_s));
+        FP4_CUDA(cudaMemcpyAsync(hop_Y, peer.Y, hop_Y_b, cudaMemcpyDeviceToHost, cur_s));
+        FP4_CUDA(cudaMemcpyAsync(hop_W, peer.Wv, hop_W_b, cudaMemcpyDeviceToHost, cur_s));
+        if (with_drafter && peer.tap_n > 0)
+            FP4_CUDA(cudaMemcpyAsync(hop_T, peer.dtaps, hop_T_b, cudaMemcpyDeviceToHost, cur_s));
+        FP4_CUDA(cudaEventRecord(peer.ev10, cur_s));
+        FP4_CUDA(cudaSetDevice(dev.index));
+        on_p = false;
+        cur_s = s;
+        cur_nlive = nlive;
+        FP4_CUDA(cudaStreamWaitEvent(s, peer.ev10, 0));
+        FP4_CUDA(cudaMemcpyAsync(R, hop_R, hop_R_b, cudaMemcpyHostToDevice, s));
+        FP4_CUDA(cudaMemcpyAsync(Y, hop_Y, hop_Y_b, cudaMemcpyHostToDevice, s));
+        FP4_CUDA(cudaMemcpyAsync(Wv, hop_W, hop_W_b, cudaMemcpyHostToDevice, s));
+        if (with_drafter && peer.tap_n > 0) {
+            const size_t t_row = static_cast<size_t>(peer.tap_n) * kH * 2;
+            FP4_CUDA(cudaMemcpy2DAsync(reinterpret_cast<uint16_t*>(dtaps) + peer.tap0 * kH, kTapLd * 2,
+                                       hop_T, t_row, t_row, rows, cudaMemcpyHostToDevice, s));
+        }
+    }
+#endif
     if (full) {
         FP4_TRY(hc_read(hc_mixer, hc::Source::kFold));
         if (debug) FP4_TRY(tap({X, taps.h, kH}));
@@ -3640,13 +4849,31 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
         }
         // No GDN commit here: the kept rows are replayed by the slot's next window (lazy commit, README) or a flush.
     }
+    bool peer_qsa_forked = false;
     if (fam & kQsa) {
-        // TAIL commit; it reads keep (written by the accept) after griddepcontrol.wait (src/kern/qsa README).
         qsa::Commit cm{ctl_gpu->qslot, ws, tail, rwin, qsa::scratch_rwin(rows_max), leaf_kv, qsa::kLeafKvBytes, kv_pool,
                        pages_dev, ld_pages, kv8};
-        cm.ikey16 = ikey16, cm.ikey16_leaf = kv_pages;   // Key16: a kept leaf's copy too
+        cm.ikey16 = ikey16, cm.ikey16_leaf = kv_pages;
         FP4_CUDA(qsa::commit(cm, s));
         count(2, 1);
+#ifndef _WIN32
+        if (peer.on && peer.qsa_n > 0) {
+            const size_t qb = static_cast<size_t>(ws) * sizeof(qsa::Slot);
+            FP4_CUDA(cudaMemcpyAsync(hop_Q, ctl_gpu->qslot, qb, cudaMemcpyDeviceToHost, s));
+            FP4_CUDA(cudaEventRecord(peer.ev01_c, s));
+            FP4_CUDA(cudaSetDevice(peer.device));
+            cudaStream_t ps = peer.stream.get();
+            FP4_CUDA(cudaStreamWaitEvent(ps, peer.ev01_c, 0));
+            FP4_CUDA(cudaMemcpyAsync(peer.ctl_gpu->qslot, hop_Q, qb, cudaMemcpyHostToDevice, ps));
+            qsa::Commit pcm{peer.ctl_gpu->qslot, ws, peer.tail, peer.rwin, qsa::scratch_rwin(rows_max),
+                            peer.leaf_kv, qsa::kLeafKvBytes, peer.kv_pool, peer.pages_dev_peer, ld_pages, kv8};
+            pcm.ikey16 = peer.ikey16, pcm.ikey16_leaf = kv_pages;
+            FP4_CUDA(peer.ops->qsa_commit(pcm, ps, false));
+            FP4_CUDA(cudaEventRecord(peer.ev10_c, ps));
+            FP4_CUDA(cudaSetDevice(dev.index));
+            peer_qsa_forked = true;
+        }
+#endif
     }
     if (with_drafter) {
         // DFlash 2 ring commit of the window's rows (A11): in a round only rows below ring_end (the kept ones) land;
@@ -3690,6 +4917,7 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
             }
         }
     }
+    if (peer_qsa_forked) FP4_CUDA(cudaStreamWaitEvent(s, peer.ev10_c, 0));
     FP4_CUDA(gpu::enqueue_done(s, done.device_ptr(), 1, true));
     return {};
 }
@@ -3728,35 +4956,46 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
     if (l0 == 0) {
         FP4_CUDA(cudaEventRecord(ple_ev.fork, s));
         FP4_CUDA(cudaStreamWaitEvent(ple_side.get(), ple_ev.fork, 0));
-        FP4_CUDA(ple::gather_grid(pg, rows, kPleBranchCtas, ple_side.get(), false));
+        FP4_CUDA(call_ple_gather_grid(pg, rows, kPleBranchCtas, ple_side.get(), false));
         FP4_CUDA(cudaEventRecord(ple_ev.join, ple_side.get()));
     }
     using kern::XFmt;
     // The read writes `mixed` already rounded for the products that read it (hc::Read::mixed_bf16 / mixed_f16, the
     // same values as prod_round_rows): bf16 rows into cx16 (GDN / QSA input products, the score head) or bf16 + f16
     // rows into the MoE scratch; the f32 rows (cX) only where a tap reads them.
-    bool cq8x = false;   // cq8 holds the current hc read's rows
-    const uint16_t* cxh = nullptr;   // dense_w4: f16 rows of the current product input (NVFP4 matrices read these)
+    bool on_p = false;
+    cudaStream_t cur_s = s;
+    const int* cur_nlive = nlive;
+    auto pc_R = [&]() { return on_p ? peer.cR : cR; };
+    auto pc_R16 = [&]() { return on_p ? peer.cR16 : cR16; };
+    auto pc_X = [&]() { return on_p ? peer.cX : cX; };
+    auto pc_Y = [&]() { return on_p ? peer.cY : cY; };
+    auto pc_Wv = [&]() { return on_p ? peer.cWv : cWv; };
+    auto pc_proj = [&]() { return on_p ? peer.cproj : cproj; };
+    auto pc_x16 = [&]() { return on_p ? peer.cx16 : cx16; };
+    auto pc_q8 = [&]() { return on_p ? peer.cq8 : cq8; };
+    auto pc_qs = [&]() { return on_p ? peer.cqs : cqs; };
+    auto pc_ctl = [&]() { return on_p ? peer.cctl_gpu : cctl_gpu; };
+    bool cq8x = false;
+    const uint16_t* cxh = nullptr;
     auto hc_read = [&](const hc::Module& m, hc::Source src, bool f32, uint16_t* xb, uint16_t* xh) -> Result<void> {
         hc::Read rd{};
-        rd.m = m, rd.src = src, rd.R = r16 ? nullptr : cR, rd.y = cY, rd.w_in = cWv, rd.emb = embed;
-        rd.R16 = r16 ? cR16 : nullptr;
-        rd.hc2 = r16 ? hc2 : 0;   // prompt_hc2: the faster chunk kernels (hc.h Read::hc2)
-        rd.emb_x = emb_x;   // image rows: ids >= kVocab (job_fill_chunk)
-        rd.ids = cctl_gpu->ids, rd.ids_stride = 1;
-        rd.mixed = f32 ? cX : nullptr, rd.w_out = cWv, rd.nrows = nlive, rd.work = hc_cwork;
+        rd.m = m, rd.src = src, rd.R = r16 ? nullptr : pc_R(), rd.y = pc_Y(), rd.w_in = pc_Wv(), rd.emb = embed;
+        rd.R16 = r16 ? pc_R16() : nullptr;
+        rd.hc2 = r16 ? (on_p ? std::min(hc2, 1) : hc2) : 0;
+        rd.emb_x = on_p ? nullptr : emb_x;
+        rd.ids = pc_ctl()->ids, rd.ids_stride = 1;
+        rd.mixed = f32 ? pc_X() : nullptr, rd.w_out = pc_Wv(), rd.nrows = cur_nlive, rd.work = on_p ? peer.hc_cwork : hc_cwork;
         rd.mixed_bf16 = xb, rd.mixed_f16 = xh;
         cq8x = false;
         cxh = xh;
-        return gpu::check(hc::read_chunk(rd, rows, s), "hc::read_chunk");
+#ifndef _WIN32
+        if (on_p) return gpu::check(peer.ops->hc_read_chunk(rd, rows, cur_s, false), "peer hc::read_chunk");
+#endif
+        return gpu::check(call_hc_read_chunk(rd, rows, cur_s), "hc::read_chunk");
     };
-    // gate emulation of D3 (NIBBLER_GATE_DFAKE, score mode, K8 chunks): the D3 candidates' input rows (cx16) in the
-    // emulated form into dq16 (dfa), and their products on those rows: K8 weights with bf16 activations, or (dfw) the
-    // BF16 matrices holding MXFP8 values on the K0 tiles. No row gate behind the scan (the rows are rounded first).
     const bool dfake = score && pk8 && (dfa || dfw);
-    const bool dfake8 = dfake && !dfw;   // the K8 products too (mx8, i8g32); with dfw the K8 ones (gdn out_proj) stay D2
-    // prompt_qfuse: the scan / the attention write out_proj's / o_proj's int8 group rows into cq8 / cqs themselves
-    // (the bytes quant8 would make of their bf16 rows; no bf16 rows then, so not while hacc or the gate emulation read them)
+    const bool dfake8 = dfake && !dfw;
     const bool qf = qfuse && !dfake8 && hess.empty();
     const uint16_t* dfx = dfa ? dq16 : cx16;
     auto fake_rows = [&](int K) -> Result<void> {
@@ -3764,53 +5003,53 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         return gpu::check(kern::mx8_fake_rows(dfa, cx16, K, dq16, K, K, rows, nlive, s), "mx8_fake_rows");
     };
     auto prod16 = [&](const kern::ProdMatrix& m, float* y, int ldy) -> Result<void> {
-        if (dfake && dfw && std::find(dfw_m.begin(), dfw_m.end(), m.w) != dfw_m.end()) {
+        if (!on_p && dfake && dfw && std::find(dfw_m.begin(), dfw_m.end(), m.w) != dfw_m.end()) {
             FP4_TRY(fake_rows(m.K));
-            return gpu::check(kern::prod_rows(m, XFmt::x16, dfx, m.K, y, ldy, rows, nlive, s), "prod_rows (dfake)");
+            return gpu::check(kern::prod_rows(m, XFmt::x16, dfx, m.K, y, ldy, rows, cur_nlive, cur_s), "prod_rows (dfake)");
         }
-        if (m.fmt == kern::WFmt::nvfp4)
-            return gpu::check(kern::prod_rows(m, XFmt::x16, cxh, m.K, y, ldy, rows, nlive, s), "prod_rows (w4)");
-        return gpu::check(kern::prod_rows(m, XFmt::x16, cx16, m.K, y, ldy, rows, nlive, s), "prod_rows");
+        const uint16_t* xin = (m.fmt == kern::WFmt::nvfp4) ? cxh : pc_x16();
+#ifndef _WIN32
+        if (on_p) return gpu::check(peer.ops->prod_rows(m, XFmt::x16, xin, m.K, y, ldy, rows, cur_nlive, cur_s, false, nullptr), "peer prod_rows");
+#endif
+        return gpu::check(kern::prod_rows(m, XFmt::x16, xin, m.K, y, ldy, rows, cur_nlive, cur_s), "prod_rows");
     };
-    // dense_w4's out_proj / o_proj: gdn::chunk / qsa::prompt wrote their input rows into cx16 as f16(bf16(r / u))
-    // (Layer::out16_h), the rows decode makes from the f32 r / u (prod_round_rows_bh); then the K3 tiles
     auto prod4o = [&](const kern::ProdMatrix& m, float* y, int ldy) -> Result<void> {
-        cxh = cx16;
+        cxh = pc_x16();
         return prod16(m, y, ldy);
     };
-    // K8 reads the same bf16 rows (K0's rounding, k8.h); above k8_loop_rows rows its int8 tiles (no scratch)
-    // dense_a8: cx16 quantized once into cq8 / cqs (per hc read, and per GDN r / QSA u), then the int8 tiles
     auto quant8 = [&](int K) -> Result<void> {
-        return gpu::check(kern::prod8g_quantize(XFmt::x16, cx16, K, K, cq8, K, cqs, rows, nlive, s, true),
-                          "prod8g_quantize");
+#ifndef _WIN32
+        if (on_p) return gpu::check(peer.ops->prod8g_quantize(XFmt::x16, pc_x16(), K, K, pc_q8(), K, pc_qs(), rows, cur_nlive, cur_s, false), "peer prod8g_quantize");
+#endif
+        return gpu::check(kern::prod8g_quantize(XFmt::x16, pc_x16(), K, K, pc_q8(), K, pc_qs(), rows, cur_nlive, cur_s, true), "prod8g_quantize");
     };
-    auto prod8d = [&](const kern::K8Matrix& m, float* y, int ldy) -> Result<void> {   // dfake: K8 x emulated rows
+    auto prod8d = [&](const kern::K8Matrix& m, float* y, int ldy) -> Result<void> {
         FP4_TRY(fake_rows(m.K));
-        return gpu::check(kern::prod8_rows(m, dfx, m.K, y, ldy, rows, nlive, s, true, nullptr,
-                                           kern::Prod8RowsLaunch{opt.k8_loop_rows}),
-                          "prod8_rows (dfake)");
+        return gpu::check(kern::prod8_rows(m, dfx, m.K, y, ldy, rows, nlive, s, true, nullptr, kern::Prod8RowsLaunch{opt.k8_loop_rows}), "prod8_rows (dfake)");
     };
     auto prod8x = [&](const kern::K8Matrix& m, float* y, int ldy) -> Result<void> {
-        if (dfake8) return prod8d(m, y, ldy);
+        if (!on_p && dfake8) return prod8d(m, y, ldy);
         if (a8) {
             if (!cq8x) FP4_TRY(quant8(m.K));
             cq8x = true;
-            return gpu::check(kern::prod8g_rows(m, cq8, m.K, cqs, y, ldy, rows, nlive, s, true,
-                                                kern::Prod8RowsLaunch{opt.k8_loop_rows}, nullptr),
-                              "prod8g_rows");
+#ifndef _WIN32
+            if (on_p) return gpu::check(peer.ops->prod8g_rows(m, pc_q8(), m.K, pc_qs(), y, ldy, rows, cur_nlive, cur_s, false, kern::Prod8RowsLaunch{opt.k8_loop_rows}, nullptr), "peer prod8g_rows");
+#endif
+            return gpu::check(kern::prod8g_rows(m, pc_q8(), m.K, pc_qs(), y, ldy, rows, cur_nlive, cur_s, true, kern::Prod8RowsLaunch{opt.k8_loop_rows}, nullptr), "prod8g_rows");
         }
-        return gpu::check(kern::prod8_rows(m, cx16, m.K, y, ldy, rows, nlive, s, true, nullptr,
-                                           kern::Prod8RowsLaunch{opt.k8_loop_rows}),
-                          "prod8_rows");
+#ifndef _WIN32
+        if (on_p) return gpu::check(peer.ops->prod8_rows(m, pc_x16(), m.K, y, ldy, rows, cur_nlive, cur_s, false, nullptr, kern::Prod8RowsLaunch{opt.k8_loop_rows}, nullptr), "peer prod8_rows");
+#endif
+        return gpu::check(kern::prod8_rows(m, pc_x16(), m.K, y, ldy, rows, cur_nlive, cur_s, true, nullptr, kern::Prod8RowsLaunch{opt.k8_loop_rows}), "prod8_rows");
     };
-    // the out_proj / o_proj input (r / u in cx16): a new quantization
     auto prod8o = [&](const kern::K8Matrix& m, float* y, int ldy) -> Result<void> {
-        if (dfake8) return prod8d(m, y, ldy);
+        if (!on_p && dfake8) return prod8d(m, y, ldy);
         FP4_TRY(quant8(m.K));
         cq8x = false;
-        return gpu::check(kern::prod8g_rows(m, cq8, m.K, cqs, y, ldy, rows, nlive, s, true,
-                                            kern::Prod8RowsLaunch{opt.k8_loop_rows}, nullptr),
-                          "prod8g_rows (out)");
+#ifndef _WIN32
+        if (on_p) return gpu::check(peer.ops->prod8g_rows(m, pc_q8(), m.K, pc_qs(), y, ldy, rows, cur_nlive, cur_s, false, kern::Prod8RowsLaunch{opt.k8_loop_rows}, nullptr), "peer prod8g_rows (out)");
+#endif
+        return gpu::check(kern::prod8g_rows(m, pc_q8(), m.K, pc_qs(), y, ldy, rows, cur_nlive, cur_s, true, kern::Prod8RowsLaunch{opt.k8_loop_rows}, nullptr), "prod8g_rows (out)");
     };
     // NIBBLER_W4_HESS (hess_init): H += X^T X of the bf16 rows in cx16 (the layer's input, which = 0, or the input of
     // its out_proj / o_proj, which = 1) or in the MoE scratch (the shared expert's xb, which = 2, and hs, which = 3)
@@ -3832,159 +5071,239 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
     // writes its K, V cells, raw index keys and group keys (qsa::prep's KV-only form, the same kernel and bits as
     // qsa::prompt's prep) and skips q, the attention output, o_proj, the MLP read and the MoE block. Kept whole while
     // NIBBLER_W4_HESS collects (hacc reads u, xb and hs).
+    const size_t chop_R_b = static_cast<size_t>(rows) * kW * (r16 ? 2 : 4);
+    const size_t chop_Y_b = static_cast<size_t>(rows) * kH * 4;
+    const size_t chop_W_b = static_cast<size_t>(rows) * 4 * 4;
+    const size_t chop_T_b = static_cast<size_t>(kRingTapRows) * static_cast<size_t>(peer.tap_n) * kH * 2;
+    uint8_t* chop_R = peer.hop_host;
+    uint8_t* chop_Y = chop_R ? chop_R + chop_R_b : nullptr;
+    uint8_t* chop_W = chop_Y ? chop_Y + chop_Y_b : nullptr;
+    uint8_t* chop_T = chop_W ? chop_W + chop_W_b : nullptr;
+    bool peer_tapped = false;
     const bool tail_dead = !score && l1 == kLayers && hess.empty();
     for (int l = l0; l < l1; ++l) {
+#ifndef _WIN32
+        if (peer.on && !on_p && l >= peer.split_layer) {
+            const bool copy_streams = (l == peer.split_layer);
+            if (copy_streams) {
+                FP4_CUDA(cudaMemcpyAsync(chop_R, r16 ? static_cast<void*>(cR16) : static_cast<void*>(cR), chop_R_b, cudaMemcpyDeviceToHost, s));
+                FP4_CUDA(cudaMemcpyAsync(chop_Y, cY, chop_Y_b, cudaMemcpyDeviceToHost, s));
+                FP4_CUDA(cudaMemcpyAsync(chop_W, cWv, chop_W_b, cudaMemcpyDeviceToHost, s));
+            }
+            FP4_CUDA(cudaEventRecord(peer.ev01, s));
+            FP4_CUDA(cudaSetDevice(peer.device));
+            on_p = true;
+            cur_s = peer.stream.get();
+            cur_nlive = &peer.cctl_gpu->nrows;
+            FP4_CUDA(cudaStreamWaitEvent(cur_s, peer.ev01, 0));
+            FP4_CUDA(peer.ops->copy_words(peer.cctl_dev_peer, reinterpret_cast<int32_t*>(peer.cctl_gpu),
+                                          static_cast<int>(sizeof(ChunkControl) / 4), cur_s));
+            if (copy_streams) {
+                FP4_CUDA(cudaMemcpyAsync(r16 ? static_cast<void*>(peer.cR16) : static_cast<void*>(peer.cR), chop_R, chop_R_b, cudaMemcpyHostToDevice, cur_s));
+                FP4_CUDA(cudaMemcpyAsync(peer.cY, chop_Y, chop_Y_b, cudaMemcpyHostToDevice, cur_s));
+                FP4_CUDA(cudaMemcpyAsync(peer.cWv, chop_W, chop_W_b, cudaMemcpyHostToDevice, cur_s));
+            }
+        }
+#endif
         const bool tap = drafter && tap_k < 5 && l == kern::kDraftTapLayers[tap_k];
-        // dense_w4: the NVFP4 in-projections read f16 rows: a GDN layer's only product is in_proj (f16 into cx16, no
-        // bf16 rows); an attention layer's q / k (NVFP4) read f16 rows in the MoE scratch's xh (free until the MLP
-        // read), its v / index key (BF16 or K8) the bf16 rows in cx16
-        uint16_t *xb = cx16, *xh = nullptr;
-        if (kind[l] == model::LayerKind::gdn ? nvfp4(gdn[gdn_index[l]].in, gdn[gdn_index[l]].in8) : false) xb = nullptr, xh = cx16;
+        kern::MoePromptScratch& mps_cur = on_p ? peer.moe_ps : moe_ps;
+        uint16_t *xb = pc_x16(), *xh = nullptr;
+        if (kind[l] == model::LayerKind::gdn ? nvfp4(gdn[gdn_index[l]].in, gdn[gdn_index[l]].in8) : false) xb = nullptr, xh = pc_x16();
         else if (kind[l] != model::LayerKind::gdn) {
             const QsaLayer& a = qsa[qsa_index[l]];
-            if (nvfp4(a.q, a.q8) || nvfp4(a.k, a.k8m) || nvfp4(a.v, a.v8) || nvfp4(a.ik, no8)) xh = moe_ps.xh;
+            if (nvfp4(a.q, a.q8) || nvfp4(a.k, a.k8m) || nvfp4(a.v, a.v8) || nvfp4(a.ik, no8)) xh = mps_cur.xh;
         }
         FP4_TRY(hc_read(hc_attn[l], l == 0 ? hc::Source::kEmbed : l == 1 ? hc::Source::kStreams : hc::Source::kFold, tap,
                         xb, xh));
-        FP4_TRY(hacc(l, 0, kH));
+        if (!on_p) FP4_TRY(hacc(l, 0, kH));
         if (tap) {
+#ifndef _WIN32
+            if (on_p) {
+                FP4_CUDA(peer.ops->tap_rows_f16(peer.cX, peer.taps_ring + (tap_k - peer.tap0) * kH, peer.tap_n * kH,
+                                                cur_nlive, rows, &peer.cctl_gpu->tap_off, kRingTapRows, cur_s));
+                peer_tapped = true;
+            } else
+#endif
             FP4_CUDA(tap_rows(cX, reinterpret_cast<uint16_t*>(taps_ring) + tap_k * kH, kTapLd, nlive, rows,
                               &cctl_gpu->tap_off, kRingTapRows, s));
             ++tap_k;
         }
         if (kind[l] == model::LayerKind::gdn) {
             const GdnLayer& g = gdn[gdn_index[l]];
+            float* cpj = pc_proj();
             if (g.in8.w && !nvfp4(g.in, g.in8)) {
-                FP4_TRY(prod8x(g.in8, cproj, kGdnProj));
+                FP4_TRY(prod8x(g.in8, cpj, kGdnProj));
             } else if (g.fused) {
-                FP4_TRY(prod16(g.in, cproj, kGdnProj));
+                FP4_TRY(prod16(g.in, cpj, kGdnProj));
             } else {
-                FP4_TRY(prod16(g.a, cproj + kOffA, kGdnProj));
-                FP4_TRY(prod16(g.b, cproj + kOffB, kGdnProj));
-                FP4_TRY(prod16(g.qkv, cproj + kOffM, kGdnProj));
-                FP4_TRY(prod16(g.z, cproj + kOffZ, kGdnProj));
+                FP4_TRY(prod16(g.a, cpj + kOffA, kGdnProj));
+                FP4_TRY(prod16(g.b, cpj + kOffB, kGdnProj));
+                FP4_TRY(prod16(g.qkv, cpj + kOffM, kGdnProj));
+                FP4_TRY(prod16(g.z, cpj + kOffZ, kGdnProj));
             }
-            // out_proj behind the scan (row gate, README "GDN out_proj behind the scan"): the scan publishes its
-            // finished rows, the product's first tiles run on the 16 SMs the scan leaves free. The tile paths only
-            // (the K8 32-row slices of small chunks wait for the whole scan).
-            unsigned* gw = cgate + static_cast<size_t>(gdn_index[l]) * kGateWords;
-            // W8A8 out_proj: behind the scan too, through a gated quantization (prod8g_quantize_gated publishes its
-            // progress in words kGateQuant.. of the layer's gate block, its product's exits in word kGateQuantExit)
+            const size_t gi = static_cast<size_t>(on_p ? (gdn_index[l] - peer.gdn0) : gdn_index[l]);
+            unsigned* gw = (on_p ? peer.cgate : cgate) + gi * kGateWords;
             const bool o4 = nvfp4(g.out, g.out8);   // prompt_k8: out8 (K8) instead of the NVFP4 out
             const kern::K8Matrix& go8 = o4 ? no8 : g.out8;
             const bool out8 = go8.w && a8;
-            const bool gq8 = out8 && qf && qfuse_gdn;   // the scan writes cq8 / cqs (gdn::Layer::q8)
-            // (dense_w4: the NVFP4 tiles behind the gate, prod_rows_gated, on the f16 rows the scan writes)
+            const bool gq8 = out8 && qf && qfuse_gdn;
             const bool gated = !dfake8 && rows > (go8.w ? std::max(opt.k8_loop_rows, 32) : 32);
             gdn::Layer Lc = g.Lc;
             Lc.max_slots = ms;
             if (gated) Lc.done = gw;
             Lc.out16_h = Lc.out16_h && o4;   // the K8 out reads bf16 rows
-            if (gq8) Lc.q8 = cq8, Lc.ld_q8 = g.out8.K, Lc.qs8 = cqs;
-            // prompt_gdnc: the chunked (WY) form on tensor cores, same Layer, same outputs, other arithmetic; only in
-            // the K8 chunks (pk8: reads of prompt_k8_min tokens and more, score mode with NIBBLER_SCORE_FORM=prompt),
-            // so short reads keep the windows' bits: a short read in another form changes the text written after it,
-            // and the drafter kept 4.5 % fewer tokens per round on the speed test's prompts (prompt_k8_min, README)
-            if (gdnc && pk8) FP4_CUDA(gdn::chunk_wy(Lc, s));
-            else FP4_CUDA(gdn::chunk(Lc, s));   // r as bf16 rows into cx16 (out16)
-            // the scan's words: one per (slot, value head); a joint chunk's finished slots hold kRowsDone, so the
-            // smallest word is how far every slot whose rows a tile holds has come
+            if (gq8) Lc.q8 = pc_q8(), Lc.ld_q8 = g.out8.K, Lc.qs8 = pc_qs();
+#ifndef _WIN32
+            if (on_p) {
+                if (gdnc && pk8) FP4_CUDA(peer.ops->gdn_chunk_wy(Lc, cur_s, false));
+                else FP4_CUDA(peer.ops->gdn_chunk(Lc, cur_s, false));
+            } else
+#endif
+            {
+                if (gdnc && pk8) FP4_CUDA(gdn::chunk_wy(Lc, cur_s));
+                else FP4_CUDA(gdn::chunk(Lc, cur_s));
+            }
             const kern::RowGate rg{gw, gdn::kHeads * ms, gw + kGateExit};
             if (o4 && !gated) {
-                FP4_TRY(prod4o(g.out, cY, kH));
-            } else if (gq8) {   // behind the scan's own row gate when gated: its rows are the codes
+                FP4_TRY(prod4o(g.out, pc_Y(), kH));
+            } else if (gq8) {
                 cq8x = false;
-                FP4_TRY(gpu::check(kern::prod8g_rows(g.out8, cq8, g.out8.K, cqs, cY, kH, rows, nlive, s, true,
-                                                     kern::Prod8RowsLaunch{opt.k8_loop_rows}, gated ? &rg : nullptr),
-                                   "prod8g_rows (out_proj, q8)"));
+#ifndef _WIN32
+                if (on_p) FP4_TRY(gpu::check(peer.ops->prod8g_rows(g.out8, pc_q8(), g.out8.K, pc_qs(), pc_Y(), kH, rows, cur_nlive, cur_s, false, kern::Prod8RowsLaunch{opt.k8_loop_rows}, gated ? &rg : nullptr), "peer prod8g_rows (out, q8)"));
+                else
+#endif
+                FP4_TRY(gpu::check(kern::prod8g_rows(g.out8, pc_q8(), g.out8.K, pc_qs(), pc_Y(), kH, rows, cur_nlive, cur_s, true, kern::Prod8RowsLaunch{opt.k8_loop_rows}, gated ? &rg : nullptr), "prod8g_rows (out_proj, q8)"));
             } else if (out8 && gated) {
                 const kern::RowGate qg{gw + kGateQuant, 16, gw + kGateQuantExit};
-                FP4_TRY(gpu::check(kern::prod8g_quantize_gated(cx16, g.out8.K, g.out8.K, cq8, g.out8.K, cqs, rows, nlive, rg,
-                                                               qg, s, true),
-                                   "prod8g_quantize_gated"));
-                cq8x = false;
-                FP4_TRY(gpu::check(kern::prod8g_rows(g.out8, cq8, g.out8.K, cqs, cY, kH, rows, nlive, s, true,
-                                                     kern::Prod8RowsLaunch{opt.k8_loop_rows}, &qg),
-                                   "prod8g_rows (out_proj)"));
+#ifndef _WIN32
+                if (on_p) {
+                    FP4_TRY(gpu::check(peer.ops->prod8g_quantize_gated(pc_x16(), g.out8.K, g.out8.K, pc_q8(), g.out8.K, pc_qs(), rows, cur_nlive, rg, qg, cur_s, false), "peer prod8g_quantize_gated"));
+                    cq8x = false;
+                    FP4_TRY(gpu::check(peer.ops->prod8g_rows(g.out8, pc_q8(), g.out8.K, pc_qs(), pc_Y(), kH, rows, cur_nlive, cur_s, false, kern::Prod8RowsLaunch{opt.k8_loop_rows}, &qg), "peer prod8g_rows (out)"));
+                } else
+#endif
+                {
+                    FP4_TRY(gpu::check(kern::prod8g_quantize_gated(pc_x16(), g.out8.K, g.out8.K, pc_q8(), g.out8.K, pc_qs(), rows, cur_nlive, rg, qg, cur_s, true), "prod8g_quantize_gated"));
+                    cq8x = false;
+                    FP4_TRY(gpu::check(kern::prod8g_rows(g.out8, pc_q8(), g.out8.K, pc_qs(), pc_Y(), kH, rows, cur_nlive, cur_s, true, kern::Prod8RowsLaunch{opt.k8_loop_rows}, &qg), "prod8g_rows (out_proj)"));
+                }
             } else if (out8) {
-                FP4_TRY(prod8o(g.out8, cY, kH));
+                FP4_TRY(prod8o(g.out8, pc_Y(), kH));
             } else if (go8.w) {
-                FP4_TRY(gpu::check(kern::prod8_rows(g.out8, cx16, g.out8.K, cY, kH, rows, nlive, s, true, nullptr,
-                                                    kern::Prod8RowsLaunch{opt.k8_loop_rows}, gated ? &rg : nullptr),
-                                   "prod8_rows (out_proj)"));
+#ifndef _WIN32
+                if (on_p) FP4_TRY(gpu::check(peer.ops->prod8_rows(g.out8, pc_x16(), g.out8.K, pc_Y(), kH, rows, cur_nlive, cur_s, false, nullptr, kern::Prod8RowsLaunch{opt.k8_loop_rows}, gated ? &rg : nullptr), "peer prod8_rows (out)"));
+                else
+#endif
+                FP4_TRY(gpu::check(kern::prod8_rows(g.out8, pc_x16(), g.out8.K, pc_Y(), kH, rows, cur_nlive, cur_s, true, nullptr, kern::Prod8RowsLaunch{opt.k8_loop_rows}, gated ? &rg : nullptr), "prod8_rows (out_proj)"));
             } else if (gated) {
-                FP4_TRY(gpu::check(kern::prod_rows_gated(g.out, cx16, g.out.K, cY, kH, rows, nlive, s, true, rg),
-                                   "prod_rows_gated (out_proj)"));
+#ifndef _WIN32
+                if (on_p) FP4_TRY(gpu::check(peer.ops->prod_rows_gated(g.out, pc_x16(), g.out.K, pc_Y(), kH, rows, cur_nlive, cur_s, false, rg), "peer prod_rows_gated"));
+                else
+#endif
+                FP4_TRY(gpu::check(kern::prod_rows_gated(g.out, pc_x16(), g.out.K, pc_Y(), kH, rows, cur_nlive, cur_s, true, rg), "prod_rows_gated (out_proj)"));
             } else {
-                FP4_TRY(prod16(g.out, cY, kH));
+                FP4_TRY(prod16(g.out, pc_Y(), kH));
             }
-            FP4_TRY(hacc(l, 1, gdn::kValue));
+            if (!on_p) FP4_TRY(hacc(l, 1, gdn::kValue));
         } else {
             const QsaLayer& a = qsa[qsa_index[l]];
+            float* cpj = pc_proj();
             auto pq = [&](const kern::K8Matrix& m8, const kern::ProdMatrix& m, float* y, int ldy) -> Result<void> {
                 return m8.w && !nvfp4(m, m8) ? prod8x(m8, y, ldy) : prod16(m, y, ldy);
             };
             if (tail_dead && l == kLayers - 1 && !tap) {
-                // k, v and the index key as below (the first K8 product quantizes the same cx16 rows q would have)
-                FP4_TRY(pq(a.k8m, a.k, cproj + kCk, kGdnProj));
-                FP4_TRY(pq(a.v8, a.v, cproj + kCv, kGdnProj));
-                FP4_TRY(prod16(a.ik, cproj + kCik, kGdnProj));
+                FP4_TRY(pq(a.k8m, a.k, cpj + kCk, kGdnProj));
+                FP4_TRY(pq(a.v8, a.v, cpj + kCv, kGdnProj));
+                FP4_TRY(prod16(a.ik, cpj + kCik, kGdnProj));
                 qsa::Layer Lk = a.Lc;
                 Lk.max_slots = ms;
                 // KV only: no queries, no index queries; no histogram (it holds ctile rows, qsa::prep zeroes rows_cap)
                 Lk.qn = nullptr, Lk.iq = nullptr, Lk.hist = nullptr;
-                FP4_CUDA(qsa::prep(Lk, rows, s));
+#ifndef _WIN32
+                if (on_p) FP4_CUDA(peer.ops->qsa_prep(Lk, rows, cur_s, false));
+                else
+#endif
+                FP4_CUDA(qsa::prep(Lk, rows, cur_s));
                 continue;
             }
-            FP4_TRY(pq(a.q8, a.q, cproj + kCq, kGdnProj));
-            FP4_TRY(pq(a.k8m, a.k, cproj + kCk, kGdnProj));
-            FP4_TRY(pq(a.v8, a.v, cproj + kCv, kGdnProj));
-            FP4_TRY(prod16(a.ik, cproj + kCik, kGdnProj));
-            const bool o4 = nvfp4(a.o, a.o8);   // prompt_k8: o8 (K8) instead of the NVFP4 o_proj
+            FP4_TRY(pq(a.q8, a.q, cpj + kCq, kGdnProj));
+            FP4_TRY(pq(a.k8m, a.k, cpj + kCk, kGdnProj));
+            FP4_TRY(pq(a.v8, a.v, cpj + kCv, kGdnProj));
+            FP4_TRY(prod16(a.ik, cpj + kCik, kGdnProj));
+            const bool o4 = nvfp4(a.o, a.o8);
             qsa::Layer Lc = a.Lc;
             Lc.max_slots = ms;
             if (joint) Lc.kg16_groups = kg16_groups;   // the selecting sequences' keys side by side (ckg16 holds them)
             Lc.out16_h = Lc.out16_h && o4;     // the K8 o_proj reads bf16 rows
             Lc.a16 = a16 && pk8;               // prompt_a16: only the K8 chunks (as prompt_gdnc), kv8 pages only
-            const bool aq8 = qf && qfuse_attn && !o4 && a.o8.w;   // the attention writes cq8 / cqs (qsa::Layer::q8)
-            if (aq8) Lc.q8 = cq8, Lc.ld_q8 = a.o8.K, Lc.qs8 = cqs;
-            FP4_CUDA(qsa::prompt(Lc, rows, std::min(ctile, rows), s));   // u as bf16 rows into cx16 (out16)
-            for (int qi = 0; qi < kQdumpLayers; ++qi)
-                if (qdump[qi] && !score && !joint && qsa_index[l] == kQdumpLayer[qi])
-                    FP4_CUDA(dump_iq(Lc.iq, nlive, rows, &cctl_gpu->qslot[0].pos0, qdump[qi], qdump_rows, s));
-            if (o4) FP4_TRY(prod4o(a.o, cY, kH));
+            const bool aq8 = qf && qfuse_attn && !o4 && a.o8.w;
+            if (aq8) Lc.q8 = pc_q8(), Lc.ld_q8 = a.o8.K, Lc.qs8 = pc_qs();
+#ifndef _WIN32
+            if (on_p) FP4_CUDA(peer.ops->qsa_prompt(Lc, rows, std::min(ctile, rows), cur_s, false));
+            else
+#endif
+            FP4_CUDA(qsa::prompt(Lc, rows, std::min(ctile, rows), cur_s));
+            if (!on_p) {
+                for (int qi = 0; qi < kQdumpLayers; ++qi)
+                    if (qdump[qi] && !score && !joint && qsa_index[l] == kQdumpLayer[qi])
+                        FP4_CUDA(dump_iq(Lc.iq, nlive, rows, &cctl_gpu->qslot[0].pos0, qdump[qi], qdump_rows, s));
+            }
+            if (o4) FP4_TRY(prod4o(a.o, pc_Y(), kH));
             else if (aq8) {
                 cq8x = false;
-                FP4_TRY(gpu::check(kern::prod8g_rows(a.o8, cq8, a.o8.K, cqs, cY, kH, rows, nlive, s, true,
-                                                     kern::Prod8RowsLaunch{opt.k8_loop_rows}, nullptr),
-                                   "prod8g_rows (o_proj, q8)"));
-            } else if (a.o8.w && a8) FP4_TRY(prod8o(a.o8, cY, kH));
-            else if (a.o8.w && dfake8) FP4_TRY(prod8d(a.o8, cY, kH));
+#ifndef _WIN32
+                if (on_p) FP4_TRY(gpu::check(peer.ops->prod8g_rows(a.o8, pc_q8(), a.o8.K, pc_qs(), pc_Y(), kH, rows, cur_nlive, cur_s, false, kern::Prod8RowsLaunch{opt.k8_loop_rows}, nullptr), "peer prod8g_rows (o, q8)"));
+                else
+#endif
+                FP4_TRY(gpu::check(kern::prod8g_rows(a.o8, pc_q8(), a.o8.K, pc_qs(), pc_Y(), kH, rows, cur_nlive, cur_s, true, kern::Prod8RowsLaunch{opt.k8_loop_rows}, nullptr), "prod8g_rows (o_proj, q8)"));
+            } else if (a.o8.w && a8) FP4_TRY(prod8o(a.o8, pc_Y(), kH));
+            else if (!on_p && a.o8.w && dfake8) FP4_TRY(prod8d(a.o8, pc_Y(), kH));
             else if (a.o8.w) {
-                FP4_TRY(gpu::check(kern::prod8_rows(a.o8, cx16, a.o8.K, cY, kH, rows, nlive, s, true, nullptr,
-                                                    kern::Prod8RowsLaunch{opt.k8_loop_rows}),
-                                   "prod8_rows (o_proj)"));
-            } else FP4_TRY(prod16(a.o, cY, kH));
-            FP4_TRY(hacc(l, 1, qsa::kOut));
+#ifndef _WIN32
+                if (on_p) FP4_TRY(gpu::check(peer.ops->prod8_rows(a.o8, pc_x16(), a.o8.K, pc_Y(), kH, rows, cur_nlive, cur_s, false, nullptr, kern::Prod8RowsLaunch{opt.k8_loop_rows}, nullptr), "peer prod8_rows (o)"));
+                else
+#endif
+                FP4_TRY(gpu::check(kern::prod8_rows(a.o8, pc_x16(), a.o8.K, pc_Y(), kH, rows, cur_nlive, cur_s, true, nullptr, kern::Prod8RowsLaunch{opt.k8_loop_rows}), "prod8_rows (o_proj)"));
+            } else FP4_TRY(prod16(a.o, pc_Y(), kH));
+            if (!on_p) FP4_TRY(hacc(l, 1, qsa::kOut));
         }
-        FP4_TRY(hc_read(hc_mlp[l], hc::Source::kFold, false, moe_ps.xb, moe_ps.xh));
-        FP4_TRY(hacc(l, 2, kH, moe_ps.xb));
+        FP4_TRY(hc_read(hc_mlp[l], hc::Source::kFold, false, mps_cur.xb, mps_cur.xh));
+        if (!on_p) FP4_TRY(hacc(l, 2, kH, mps_cur.xb));
         kern::MoeLayer M = moe[l];
-        // prompt_k4x2 / k4x1: the K8 chunks only (src/kern/moe README "k4x2 routed experts in K8 prompt chunks", "k4x1")
-        M.a4 = !(k4x2 && pk8) ? 0 : (k4x1 >> l & 1) ? 2 : 1, M.two_min = kK4x1TwoMin;
-        if (score) {   // score mode (A7): routing given per row (or its own), the experts used recorded
-            M.force = sio_dev.force + static_cast<size_t>(l) * chunk_cap * 8;
-            FP4_CUDA(kern::moe_prompt(M, moe_ps.xb, moe_ps.xh, kH, cY, kH, rows, nlive, moe_ps, s));
-            FP4_CUDA(copy_words(moe_ps.idx, sio_dev.experts + static_cast<size_t>(l) * chunk_cap * 8, rows * 8, s));
+        // prompt_k4x2 / k4x1: the K8 chunks only; sm89 peer and sm120 compat plugin keep k4x1 off
+        if (on_p) {
+            M.a4 = 0;
+            M.a8 = 0;
         } else {
-            FP4_CUDA(kern::moe_prompt(M, moe_ps.xb, moe_ps.xh, kH, cY, kH, rows, nlive, moe_ps, s));
+#ifdef NIBBLER_SM89
+            M.a4 = 0;
+            M.a8 = 0;
+#else
+            M.a4 = !(k4x2 && pk8) ? 0 : (k4x1 >> l & 1) ? 2 : 1;
+            M.two_min = kK4x1TwoMin;
+#endif
         }
-        FP4_TRY(hacc(l, 3, kern::kMoeInner, moe_ps.hs));   // the shared expert's hs (bf16 for the K8 one)
+        if (score && !on_p) {
+            M.force = sio_dev.force + static_cast<size_t>(l) * chunk_cap * 8;
+#ifndef _WIN32
+            if (local_compat && local_compat->moe_prompt_x16)
+                FP4_CUDA(local_compat->moe_prompt_x16(M, mps_cur.xb, mps_cur.xh, kH, pc_Y(), kH, rows, cur_nlive, mps_cur, cur_s, true));
+            else
+#endif
+            FP4_CUDA(kern::moe_prompt(M, mps_cur.xb, mps_cur.xh, kH, pc_Y(), kH, rows, cur_nlive, mps_cur, cur_s));
+            FP4_CUDA(copy_words(mps_cur.idx, sio_dev.experts + static_cast<size_t>(l) * chunk_cap * 8, rows * 8, cur_s));
+        } else {
+#ifndef _WIN32
+            if (on_p) FP4_CUDA(peer.ops->moe_prompt_x16(M, mps_cur.xb, mps_cur.xh, kH, pc_Y(), kH, rows, cur_nlive, mps_cur, cur_s, false));
+            else if (local_compat && local_compat->moe_prompt_x16)
+                FP4_CUDA(local_compat->moe_prompt_x16(M, mps_cur.xb, mps_cur.xh, kH, pc_Y(), kH, rows, cur_nlive, mps_cur, cur_s, true));
+            else
+#endif
+            FP4_CUDA(kern::moe_prompt(M, mps_cur.xb, mps_cur.xh, kH, pc_Y(), kH, rows, cur_nlive, mps_cur, cur_s));
+        }
+        if (!on_p) FP4_TRY(hacc(l, 3, kern::kMoeInner, mps_cur.hs));
         if (l == 0) {
-            // the join: the key product is the first reader of cple_e; launched without PDL there, so both of its
-            // parents (layer 0's last kernel, the gather) end before it starts. The value product after it waits
-            // for it, so for the gather too.
-            FP4_CUDA(cudaStreamWaitEvent(s, ple_ev.join, 0));   // (l == 0: this graph forked the branch)
+            FP4_CUDA(cudaStreamWaitEvent(s, ple_ev.join, 0));
             FP4_CUDA(kern::prod_rows(ple_key, XFmt::x16, cple_e, kH, cple_K, kW, rows, nlive, s, false));
             FP4_CUDA(kern::prod_rows(ple_value, XFmt::x16, cple_e, kH, cple_V, kH, rows, nlive, s));
             ple::Mix m = ple_mix;
@@ -3994,9 +5313,45 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             // a chunk is one sequence, consecutive positions: the prompt ring; a joint chunk's sequences go through
             // their slots' rings (sub-chunks of ring_rows - 9 rows, the same bits)
             if (!joint) m.pring = cple_ring, m.pring_rows = cple_ring_rows;
-            FP4_CUDA(ple::mix_rows(m, rows, s));
+            FP4_CUDA(call_ple_mix_rows(m, rows, s));
         }
     }
+#ifndef _WIN32
+    if (on_p) {
+        if (l1 == kLayers && peer.qsa_n > 0) {
+            if (peer.stage_snap && !score)
+                FP4_CUDA(peer.ops->snapshot_tail(&peer.cctl_gpu->snap, &peer.cctl_gpu->qslot[0].pos0,
+                                                 &peer.cctl_gpu->qslot[0].state, peer.tail, peer.crwin,
+                                                 qsa::scratch_rwin(chunk_cap), peer.stage_snap + static_cast<size_t>(peer.gdn_n) * gfl, cur_s));
+            qsa::Commit pcm{peer.cctl_gpu->qslot, 1, peer.tail, peer.crwin, qsa::scratch_rwin(chunk_cap)};
+            pcm.kv8 = kv8;
+            FP4_CUDA(peer.ops->qsa_commit(pcm, cur_s, false));
+        }
+        if (peer_tapped && peer.tap_n > 0)
+            FP4_CUDA(cudaMemcpyAsync(chop_T, peer.taps_ring, chop_T_b, cudaMemcpyDeviceToHost, cur_s));
+        if (score) {
+            FP4_CUDA(cudaMemcpyAsync(chop_R, r16 ? static_cast<void*>(peer.cR16) : static_cast<void*>(peer.cR), chop_R_b, cudaMemcpyDeviceToHost, cur_s));
+            FP4_CUDA(cudaMemcpyAsync(chop_Y, peer.cY, chop_Y_b, cudaMemcpyDeviceToHost, cur_s));
+            FP4_CUDA(cudaMemcpyAsync(chop_W, peer.cWv, chop_W_b, cudaMemcpyDeviceToHost, cur_s));
+        }
+        FP4_CUDA(cudaEventRecord(peer.ev10, cur_s));
+        FP4_CUDA(cudaSetDevice(dev.index));
+        on_p = false;
+        cur_s = s;
+        cur_nlive = nlive;
+        FP4_CUDA(cudaStreamWaitEvent(s, peer.ev10, 0));
+        if (peer_tapped && peer.tap_n > 0) {
+            const size_t t_row = static_cast<size_t>(peer.tap_n) * kH * 2;
+            FP4_CUDA(cudaMemcpy2DAsync(reinterpret_cast<uint16_t*>(taps_ring) + peer.tap0 * kH, kTapLd * 2,
+                                       chop_T, t_row, t_row, kRingTapRows, cudaMemcpyHostToDevice, s));
+        }
+        if (score) {
+            FP4_CUDA(cudaMemcpyAsync(r16 ? static_cast<void*>(cR16) : static_cast<void*>(cR), chop_R, chop_R_b, cudaMemcpyHostToDevice, s));
+            FP4_CUDA(cudaMemcpyAsync(cY, chop_Y, chop_Y_b, cudaMemcpyHostToDevice, s));
+            FP4_CUDA(cudaMemcpyAsync(cWv, chop_W, chop_W_b, cudaMemcpyHostToDevice, s));
+        }
+    }
+#endif
     if (l1 == kLayers) {
         // a snapshot point inside this chunk (ChunkControl::snap > 0): its TAIL, from the slot's TAIL before the
         // commit below changes it (the GDN states were stored by gdn::chunk)
@@ -4077,7 +5432,23 @@ Result<void> Core::Impl::record_flush() {
     static_assert(sizeof(FlushControl) % 4 == 0);
     FP4_CUDA(copy_words(reinterpret_cast<const int32_t*>(fctl_dev), reinterpret_cast<int32_t*>(fctl_gpu),
                         static_cast<int>(sizeof(FlushControl) / 4), s));
-    for (const GdnLayer& g : gdn) FP4_CUDA(gdn::window(g.Lf, s));
+    const int g_end = peer.on ? peer.gdn0 : static_cast<int>(gdn.size());
+    for (int i = 0; i < g_end; ++i) FP4_CUDA(gdn::window(gdn[static_cast<size_t>(i)].Lf, s));
+#ifndef _WIN32
+    if (peer.on && peer.gdn_n > 0) {
+        FP4_CUDA(cudaEventRecord(peer.ev01, s));
+        FP4_CUDA(cudaSetDevice(peer.device));
+        cudaStream_t ps = peer.stream.get();
+        FP4_CUDA(cudaStreamWaitEvent(ps, peer.ev01, 0));
+        FP4_CUDA(peer.ops->copy_words(peer.fctl_dev_peer, reinterpret_cast<int32_t*>(peer.fctl_gpu),
+                                      static_cast<int>(sizeof(FlushControl) / 4), ps));
+        for (int i = peer.gdn0; i < static_cast<int>(gdn.size()); ++i)
+            FP4_CUDA(peer.ops->gdn_window(gdn[static_cast<size_t>(i)].Lf, ps, false));
+        FP4_CUDA(cudaEventRecord(peer.ev10, ps));
+        FP4_CUDA(cudaSetDevice(dev.index));
+        FP4_CUDA(cudaStreamWaitEvent(s, peer.ev10, 0));
+    }
+#endif
     FP4_CUDA(gpu::enqueue_done(s, done.device_ptr(), 1, true));
     return {};
 }
@@ -4955,7 +6326,9 @@ Result<void> Core::Impl::do_snapshot_save(int s, int e) {
     FP4_TRY(flush(s));
     const SlotState& st = slot[s];
     FP4_TRY(snap_copy(s, e, gdn_state + static_cast<size_t>(s) * 30 * gfl,
-                      tail + static_cast<size_t>(s) * qsa::kTailFloats));
+                      tail + static_cast<size_t>(s) * qsa::kTailFloats,
+                      peer.on ? peer.gdn_state + static_cast<size_t>(s) * peer.gdn_n * gfl : nullptr,
+                      peer.on ? peer.tail + static_cast<size_t>(s) * qsa::kTailFloats : nullptr));
     snap_info[static_cast<size_t>(e)] = SnapshotInfo{true, st.pos, st.prev1, st.prev2, st.delta, st.media_end};
     return {};
 }
@@ -4969,7 +6342,9 @@ Result<void> Core::Impl::do_snapshot_save_staged(int s, int e) {
     if (e < 0 || e >= opt.snapshots) return fail("snapshot entry {} out of range", e);
     if (!staged.valid || staged.slot != s || slot[s].pos != staged.end || job.slot >= 0)
         return fail("slot {} has no snapshot taken inside its last read", s);
-    FP4_TRY(snap_copy(s, e, stage_snap, stage_snap + static_cast<size_t>(30) * gfl));
+    FP4_TRY(snap_copy(s, e, stage_snap, stage_snap + static_cast<size_t>(30) * gfl,
+                      peer.on ? peer.stage_snap : nullptr,
+                      peer.on ? peer.stage_snap + static_cast<size_t>(peer.gdn_n) * gfl : nullptr));
     const Staged& g = staged;
     snap_info[static_cast<size_t>(e)] = SnapshotInfo{true, g.pos, g.prev1, g.prev2, g.delta, g.media_end};
     staged.valid = false;
@@ -4986,9 +6361,17 @@ Result<bool> Core::Impl::do_end_save_begin(int s, int e) {
     if (job.slot == s || st.pkeep > 0 || st.nlog > 0) return false;   // not at the end of a read: no save
     snap_info[static_cast<size_t>(e)] = SnapshotInfo{};   // empty until end_save_finish
     end_save[static_cast<size_t>(s)] = EndSave{e, 0, true, false, SnapshotInfo{true, st.pos, st.prev1, st.prev2, st.delta, st.media_end}};
-    FP4_CUDA(cudaMemcpyAsync(snap_pool + static_cast<size_t>(e) * snap_bytes + snap_off_tail,
-                             tail + static_cast<size_t>(s) * qsa::kTailFloats, qsa::kTailFloats * 4, cudaMemcpyDefault,
+    const size_t tail_layer_b = 4ull * qsa::kIdxDim * 4;
+    const size_t tail0_b = static_cast<size_t>(peer.on ? peer.qsa0 : qsa::kLayers) * tail_layer_b;
+    uint8_t* tail_dst = snap_pool + static_cast<size_t>(e) * snap_bytes + snap_off_tail;
+    FP4_CUDA(cudaMemcpyAsync(tail_dst, tail + static_cast<size_t>(s) * qsa::kTailFloats, tail0_b, cudaMemcpyDefault,
                              stream.get()));
+    if (peer.on && peer.qsa_n > 0) {
+        FP4_CUDA(cudaSetDevice(peer.device));
+        FP4_CUDA(cudaMemcpyAsync(tail_dst + tail0_b, peer.tail + static_cast<size_t>(s) * qsa::kTailFloats,
+                                 static_cast<size_t>(peer.qsa_n) * tail_layer_b, cudaMemcpyDefault, peer.stream.get()));
+        FP4_CUDA(cudaSetDevice(dev.index));
+    }
     return true;
 }
 
@@ -5017,7 +6400,15 @@ Result<bool> Core::Impl::do_end_save_finish(int s) {
     if (got.entry < 0 || got.windows != 1 || !got.ok) return false;
     uint8_t* dst = snap_pool + static_cast<size_t>(got.entry) * snap_bytes;
     cudaStream_t cs = stream.get();
-    FP4_CUDA(cudaMemcpyAsync(dst, gdn_state + static_cast<size_t>(s) * 30 * gfl, 30 * (gfl * 4), cudaMemcpyDefault, cs));
+    const size_t gdn0_b = static_cast<size_t>(peer.on ? peer.gdn0 : 30) * (gfl * 4);
+    FP4_CUDA(cudaMemcpyAsync(dst, gdn_state + static_cast<size_t>(s) * 30 * gfl, gdn0_b, cudaMemcpyDefault, cs));
+    if (peer.on && peer.gdn_n > 0) {
+        FP4_CUDA(cudaSetDevice(peer.device));
+        FP4_CUDA(cudaMemcpyAsync(dst + gdn0_b, peer.gdn_state + static_cast<size_t>(s) * peer.gdn_n * gfl,
+                                 static_cast<size_t>(peer.gdn_n) * (gfl * 4), cudaMemcpyDefault, peer.stream.get()));
+        FP4_TRY(peer.stream.sync());
+        FP4_CUDA(cudaSetDevice(dev.index));
+    }
     FP4_CUDA(cudaMemcpyAsync(dst + snap_off_ple, ring + static_cast<size_t>(s) * ring_rows * kW,
                              static_cast<size_t>(ring_rows) * kW * 4, cudaMemcpyDefault, cs));
     if (drafter && !got.ring) {
@@ -5030,11 +6421,15 @@ Result<bool> Core::Impl::do_end_save_finish(int s) {
 }
 
 // One pool entry: the given GDN states and TAIL, the slot's PLE ring and DFlash ring (cells and tags); waits for the copy.
-Result<void> Core::Impl::snap_copy(int s, int e, const float* gdn_src, const float* tail_src) {
+Result<void> Core::Impl::snap_copy(int s, int e, const float* gdn_src, const float* tail_src,
+                                   const float* peer_gdn_src, const float* peer_tail_src) {
     cudaStream_t cs = stream.get();
     uint8_t* dst = snap_pool + static_cast<size_t>(e) * snap_bytes;
-    FP4_CUDA(cudaMemcpyAsync(dst, gdn_src, 30 * (gfl * 4), cudaMemcpyDefault, cs));
-    FP4_CUDA(cudaMemcpyAsync(dst + snap_off_tail, tail_src, qsa::kTailFloats * 4, cudaMemcpyDefault, cs));
+    const size_t gdn0_b = static_cast<size_t>(peer.on ? peer.gdn0 : 30) * (gfl * 4);
+    const size_t tail_layer_b = 4ull * qsa::kIdxDim * 4;
+    const size_t tail0_b = static_cast<size_t>(peer.on ? peer.qsa0 : qsa::kLayers) * tail_layer_b;
+    FP4_CUDA(cudaMemcpyAsync(dst, gdn_src, gdn0_b, cudaMemcpyDefault, cs));
+    FP4_CUDA(cudaMemcpyAsync(dst + snap_off_tail, tail_src, tail0_b, cudaMemcpyDefault, cs));
     FP4_CUDA(cudaMemcpyAsync(dst + snap_off_ple, ring + static_cast<size_t>(s) * ring_rows * kW,
                              static_cast<size_t>(ring_rows) * kW * 4, cudaMemcpyDefault, cs));
     if (drafter) {
@@ -5043,7 +6438,19 @@ Result<void> Core::Impl::snap_copy(int s, int e, const float* gdn_src, const flo
         FP4_CUDA(cudaMemcpyAsync(dst + snap_off_dtag, reinterpret_cast<uint8_t*>(rings.tag) + static_cast<size_t>(s) * kern::kDraftRingTagBytes,
                                  kern::kDraftRingTagBytes, cudaMemcpyDefault, cs));
     }
-    return stream.sync();
+    FP4_TRY(stream.sync());
+    if (peer.on) {
+        FP4_CUDA(cudaSetDevice(peer.device));
+        cudaStream_t ps = peer.stream.get();
+        if (peer.gdn_n > 0 && peer_gdn_src)
+            FP4_CUDA(cudaMemcpyAsync(dst + gdn0_b, peer_gdn_src, static_cast<size_t>(peer.gdn_n) * (gfl * 4), cudaMemcpyDefault, ps));
+        if (peer.qsa_n > 0 && peer_tail_src)
+            FP4_CUDA(cudaMemcpyAsync(dst + snap_off_tail + tail0_b, peer_tail_src,
+                                     static_cast<size_t>(peer.qsa_n) * tail_layer_b, cudaMemcpyDefault, ps));
+        FP4_TRY(peer.stream.sync());
+        FP4_CUDA(cudaSetDevice(dev.index));
+    }
+    return {};
 }
 
 Result<void> Core::Impl::do_resume(int s, int e, std::span<const int32_t> history, std::span<const int> pages, bool adopt) {
@@ -5064,10 +6471,24 @@ Result<void> Core::Impl::do_resume(int s, int e, std::span<const int32_t> histor
     SlotState& st = slot[s];
     cudaStream_t cs = stream.get();
     const uint8_t* src = snap_pool + static_cast<size_t>(e) * snap_bytes;
-    FP4_CUDA(cudaMemcpyAsync(gdn_state + static_cast<size_t>(s) * 30 * gfl, src, 30 * (gfl * 4),
+    const size_t gdn0_b = static_cast<size_t>(peer.on ? peer.gdn0 : 30) * (gfl * 4);
+    const size_t tail_layer_b = 4ull * qsa::kIdxDim * 4;
+    const size_t tail0_b = static_cast<size_t>(peer.on ? peer.qsa0 : qsa::kLayers) * tail_layer_b;
+    FP4_CUDA(cudaMemcpyAsync(gdn_state + static_cast<size_t>(s) * 30 * gfl, src, gdn0_b,
                              cudaMemcpyDefault, cs));
-    FP4_CUDA(cudaMemcpyAsync(tail + static_cast<size_t>(s) * qsa::kTailFloats, src + snap_off_tail, qsa::kTailFloats * 4,
+    FP4_CUDA(cudaMemcpyAsync(tail + static_cast<size_t>(s) * qsa::kTailFloats, src + snap_off_tail, tail0_b,
                              cudaMemcpyDefault, cs));
+    if (peer.on) {
+        FP4_CUDA(cudaSetDevice(peer.device));
+        cudaStream_t ps = peer.stream.get();
+        if (peer.gdn_n > 0)
+            FP4_CUDA(cudaMemcpyAsync(peer.gdn_state + static_cast<size_t>(s) * peer.gdn_n * gfl, src + gdn0_b,
+                                     static_cast<size_t>(peer.gdn_n) * (gfl * 4), cudaMemcpyDefault, ps));
+        if (peer.qsa_n > 0)
+            FP4_CUDA(cudaMemcpyAsync(peer.tail + static_cast<size_t>(s) * qsa::kTailFloats, src + snap_off_tail + tail0_b,
+                                     static_cast<size_t>(peer.qsa_n) * tail_layer_b, cudaMemcpyDefault, ps));
+        FP4_CUDA(cudaSetDevice(dev.index));
+    }
     FP4_CUDA(cudaMemcpyAsync(ring + static_cast<size_t>(s) * ring_rows * kW, src + snap_off_ple,
                              static_cast<size_t>(ring_rows) * kW * 4, cudaMemcpyDefault, cs));
     if (drafter) {
@@ -5098,6 +6519,20 @@ Result<void> Core::Impl::do_resume(int s, int e, std::span<const int32_t> histor
             FP4_CUDA(cudaMemcpyAsync(ikey16 + static_cast<size_t>(fresh) * qsa::kK16Page,
                                      ikey16 + static_cast<size_t>(st.pages.back()) * qsa::kK16Page, qsa::kK16Page,
                                      cudaMemcpyDeviceToDevice, cs));
+        if (peer.on && peer.qsa_n > 0) {
+            FP4_CUDA(cudaSetDevice(peer.device));
+            cudaStream_t ps = peer.stream.get();
+            FP4_CUDA(cudaMemcpyAsync(peer.kv_pool + static_cast<size_t>(fresh) * peer.page_b,
+                                     peer.kv_pool + static_cast<size_t>(st.pages.back()) * peer.page_b, peer.page_b,
+                                     cudaMemcpyDeviceToDevice, ps));
+            if (peer.ikey16) {
+                const size_t pk16 = static_cast<size_t>(peer.qsa_n) * qsa::kK16Layer;
+                FP4_CUDA(cudaMemcpyAsync(peer.ikey16 + static_cast<size_t>(fresh) * pk16,
+                                         peer.ikey16 + static_cast<size_t>(st.pages.back()) * pk16, pk16,
+                                         cudaMemcpyDeviceToDevice, ps));
+            }
+            FP4_CUDA(cudaSetDevice(dev.index));
+        }
         release_page(st.pages.back());
         st.pages.back() = fresh;
     }
@@ -5105,6 +6540,11 @@ Result<void> Core::Impl::do_resume(int s, int e, std::span<const int32_t> histor
     std::memcpy(history_host + static_cast<size_t>(s) * opt.max_context, history.data(), static_cast<size_t>(si.pos) * 4);
     st.pos = si.pos, st.prev1 = si.prev1, st.prev2 = si.prev2;
     st.delta = si.rope_delta, st.media_end = si.media_end;
+    if (peer.on) {
+        FP4_CUDA(cudaSetDevice(peer.device));
+        FP4_TRY(peer.stream.sync());
+        FP4_CUDA(cudaSetDevice(dev.index));
+    }
     return stream.sync();
 }
 
@@ -5126,6 +6566,39 @@ Result<void> Core::Impl::host_pages(std::span<const int> pages, std::span<const 
     for (size_t i = 0; i < pages.size(); ++i)
         if (pages[i] < 0 || pages[i] >= kv_pages || blocks[i] < 0 || blocks[i] >= host_n)
             return fail("host tier: page {} / block {} out of range", pages[i], blocks[i]);
+    if (peer.on && peer.qsa_n > 0) {
+        const size_t primary_b = static_cast<size_t>(peer.qsa0) * qsa::layer_bytes(kv8);
+        const size_t primary_k16 = static_cast<size_t>(peer.qsa0) * qsa::kK16Layer;
+        const size_t peer_k16 = static_cast<size_t>(peer.qsa_n) * qsa::kK16Layer;
+        host_dst.clear(), host_src.clear(), host_len.clear();
+        for (size_t i = 0; i < pages.size(); ++i) {
+            uint8_t* pg = kv_pool + static_cast<size_t>(pages[i]) * page_b;
+            uint8_t* bl = host_pool + static_cast<size_t>(blocks[i]) * page_b;
+            host_dst.push_back(put ? bl : pg), host_src.push_back(put ? pg : bl), host_len.push_back(primary_b);
+            if (host_k16) {
+                uint8_t* pk = ikey16 + static_cast<size_t>(pages[i]) * qsa::kK16Page;
+                uint8_t* bk = host_k16 + static_cast<size_t>(blocks[i]) * qsa::kK16Page;
+                host_dst.push_back(put ? bk : pk), host_src.push_back(put ? pk : bk), host_len.push_back(primary_k16);
+            }
+        }
+        FP4_TRY(host_batch(false));
+        FP4_CUDA(cudaSetDevice(peer.device));
+        cudaStream_t ps = peer.stream.get();
+        if (put) FP4_TRY(peer.stream.sync());
+        for (size_t i = 0; i < pages.size(); ++i) {
+            uint8_t* ppg = peer.kv_pool + static_cast<size_t>(pages[i]) * peer.page_b;
+            uint8_t* pbl = host_pool + static_cast<size_t>(blocks[i]) * page_b + primary_b;
+            FP4_CUDA(cudaMemcpyAsync(put ? pbl : ppg, put ? ppg : pbl, peer.page_b, cudaMemcpyDefault, ps));
+            if (host_k16 && peer.ikey16) {
+                uint8_t* ppk = peer.ikey16 + static_cast<size_t>(pages[i]) * peer_k16;
+                uint8_t* pbk = host_k16 + static_cast<size_t>(blocks[i]) * qsa::kK16Page + primary_k16;
+                FP4_CUDA(cudaMemcpyAsync(put ? pbk : ppk, put ? ppk : pbk, peer_k16, cudaMemcpyDefault, ps));
+            }
+        }
+        FP4_TRY(peer.stream.sync());
+        FP4_CUDA(cudaSetDevice(dev.index));
+        return {};
+    }
     host_dst.clear(), host_src.clear(), host_len.clear();
     for (size_t i = 0; i < pages.size();) {
         size_t j = i + 1;
@@ -5222,6 +6695,12 @@ Result<void> Core::Impl::do_reset(int s) {
     end_save[static_cast<size_t>(s)] = EndSave{};   // lever 84: a pending save goes with the content
     FP4_CUDA(cudaMemsetAsync(gdn_state + static_cast<size_t>(s) * 30 * gfl, 0, 30 * (gfl * 4),
                              stream.get()));
+    if (peer.on && peer.gdn_n > 0) {
+        FP4_CUDA(cudaSetDevice(peer.device));
+        FP4_CUDA(cudaMemsetAsync(peer.gdn_state + static_cast<size_t>(s) * peer.gdn_n * gfl, 0,
+                                 static_cast<size_t>(peer.gdn_n) * gfl * 4, peer.stream.get()));
+        FP4_CUDA(cudaSetDevice(dev.index));
+    }
     if (drafter) FP4_CUDA(kern::draft_rings_clear(rings, s, stream.get()));
     if (dmodel.hot) prompt_ids[static_cast<size_t>(s)] = PromptIds{};
     return {};
@@ -5374,6 +6853,17 @@ Core::Impl::~Impl() {
         for (auto& f : host_fences) cudaEventDestroy(f.second);
         for (cudaEvent_t e : host_spare) cudaEventDestroy(e);
         if (host_main) cudaEventDestroy(host_main);
+    }
+    if (peer.on) {
+        if (peer.ev01) cudaEventDestroy(peer.ev01);
+        if (peer.ev01_c) cudaEventDestroy(peer.ev01_c);
+        cudaSetDevice(peer.device);
+        if (peer.stream.get()) cudaStreamSynchronize(peer.stream.get());
+        if (peer.ev10) cudaEventDestroy(peer.ev10);
+        if (peer.ev10_c) cudaEventDestroy(peer.ev10_c);
+        peer.stream = gpu::Stream{};
+        peer.arena.reset();
+        cudaSetDevice(dev.index);
     }
 }
 

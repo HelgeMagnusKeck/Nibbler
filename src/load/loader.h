@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "src/gpu/arena.h"
+#include "src/load/convert.h"
 #include "src/model/model.h"
 #include "src/model/paths.h"
 
@@ -38,6 +39,10 @@ struct LoadOptions {
     bool tables_device = false;
     bool skip_ngram = false;             // --ngram-ssd: the n-gram table stays on the SSD (plan skips its region)
     int ngram_bits = 8;                  // --ngram-bits: 5 or 4 converts the n-gram table while it is read (ngram_codes.h)
+    int split_layer = 0;                 // asymmetric PP=2: layers >= split_layer go to peer GPU (0 = single GPU)
+    int host_experts = 0;                // layers 0..host_experts-1 routed experts in pinned host RAM (0 = all VRAM)
+    bool compact_load = false;           // stage dense + drafter in pinned host RAM and compact into VRAM at load
+    bool compact_sc5 = false;            // stage primary expert scales in pinned host RAM and compact sc5 into VRAM
 };
 
 enum class Where : uint8_t { device, mapped, skip };
@@ -51,6 +56,7 @@ struct Region {
     void* ptr = nullptr;    // after load: device address (mapped: the device-side pointer)
     void* host = nullptr;   // after load, mapped only: CPU address
     bool table = false;     // a gather table (LoadOptions::tables_device decides its place)
+    bool peer = false;      // allocated on peer GPU arena (layers >= split_layer)
 };
 
 // Where one tensor goes.
@@ -100,8 +106,13 @@ public:
     int ngram_bits = 8;
     uint32_t expert_codes = UINT32_MAX, expert_scales = UINT32_MAX, expert_scale2 = UINT32_MAX,
              expert_input_scale = UINT32_MAX;
+    uint32_t peer_expert_codes = UINT32_MAX, peer_expert_scales = UINT32_MAX, peer_expert_scale2 = UINT32_MAX,
+             peer_expert_input_scale = UINT32_MAX;
+    uint32_t host_expert_codes = UINT32_MAX, host_expert_scales = UINT32_MAX;
+    uint32_t dense_region = UINT32_MAX, peer_dense_region = UINT32_MAX, drafter_region = UINT32_MAX;
 
-    uint64_t device_bytes() const;   // the device block the weights need (regions with their alignment)
+    uint64_t device_bytes() const;
+    uint64_t peer_device_bytes() const;   // the device block the weights need (regions with their alignment)
     uint64_t mapped_bytes() const;   // mapped regions (without the loader's own ring)
     uint64_t table_bytes() const;    // the gather tables, mapped or in the device block (LoadOptions::tables_device)
     uint64_t read_bytes() const;     // what the chunks read from disk
@@ -164,7 +175,8 @@ public:
     const LoadStats& stats() const noexcept { return stats_; }
 
 private:
-    friend Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaStream_t stream);
+    friend Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaStream_t stream,
+                                                 const struct PeerLoad* peer);
     LoadPlan plan_;
     LoadStats stats_;
     std::vector<WeightRef> main_, drafter_;
@@ -174,6 +186,14 @@ private:
 
 // Allocates the plan's device regions from `arena` (call it right after Arena::create, before anything else),
 // the mapped regions and the read ring, reads every chunk and converts it on `stream`. Returns when all is done.
-Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaStream_t stream);
+struct PeerLoad {
+    int device = -1;
+    gpu::Arena* arena = nullptr;
+    cudaStream_t stream = nullptr;
+    cudaError_t (*convert)(const GpuPiece*, uint32_t, const uint8_t*, cudaStream_t) = nullptr;
+};
+
+Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaStream_t stream,
+                                      const PeerLoad* peer = nullptr);
 
 }  // namespace fp4::load

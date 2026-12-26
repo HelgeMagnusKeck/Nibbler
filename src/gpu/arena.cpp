@@ -235,6 +235,43 @@ std::string Arena::pin_how() const {
 }
 #endif
 
+void Arena::release_mapped(void* host_ptr) {
+    if (!host_ptr) return;
+    size_t freed = 0;
+#ifndef _WIN32
+    Registered reg{nullptr, 0};
+    bool was_reg = false;
+#endif
+    {
+        std::lock_guard lock(mutex_);
+        auto it = std::find_if(allocations_.begin(), allocations_.end(),
+                               [&](const Allocation& x) { return !x.device && x.ptr == host_ptr; });
+        if (it == allocations_.end()) return;
+        freed = it->bytes;
+        allocations_.erase(it);
+#ifndef _WIN32
+        auto r = std::find_if(registered_.begin(), registered_.end(),
+                              [&](const Registered& g) { return g.ptr == host_ptr; });
+        if (r != registered_.end()) {
+            reg = *r;
+            was_reg = true;
+            registered_.erase(r);
+        }
+#endif
+    }
+#ifdef _WIN32
+    cudaFreeHost(host_ptr);
+#else
+    if (was_reg) {
+        cudaHostUnregister(reg.ptr);
+        munmap(reg.ptr, reg.length);
+    } else {
+        cudaFreeHost(host_ptr);
+    }
+#endif
+    note_held(0, -static_cast<int64_t>(freed));
+}
+
 size_t Arena::mapped_total() const {
     std::lock_guard lock(mutex_);
     size_t sum = 0;

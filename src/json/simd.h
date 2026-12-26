@@ -1,3 +1,80 @@
+// simd.h - internal to src/json: 16-byte SIMD helpers (NEON on ARM64, SSSE3 on x86_64).
+#pragma once
+
+#include <cstdint>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <tmmintrin.h>
+
+using uint8x16_t = __m128i;
+using int8x16_t = __m128i;
+
+inline uint8x16_t vld1q_u8(const uint8_t* p) noexcept {
+    return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+}
+inline void vst1q_u8(uint8_t* p, uint8x16_t v) noexcept {
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(p), v);
+}
+inline uint8x16_t vdupq_n_u8(uint8_t x) noexcept { return _mm_set1_epi8(static_cast<char>(x)); }
+inline int8x16_t vdupq_n_s8(int8_t x) noexcept { return _mm_set1_epi8(static_cast<char>(x)); }
+inline uint8x16_t vorrq_u8(uint8x16_t a, uint8x16_t b) noexcept { return _mm_or_si128(a, b); }
+inline uint8x16_t vandq_u8(uint8x16_t a, uint8x16_t b) noexcept { return _mm_and_si128(a, b); }
+inline uint8x16_t veorq_u8(uint8x16_t a, uint8x16_t b) noexcept { return _mm_xor_si128(a, b); }
+inline uint8x16_t vaddq_u8(uint8x16_t a, uint8x16_t b) noexcept { return _mm_add_epi8(a, b); }
+inline uint8x16_t vqsubq_u8(uint8x16_t a, uint8x16_t b) noexcept { return _mm_subs_epu8(a, b); }
+inline uint8x16_t vceqq_u8(uint8x16_t a, uint8x16_t b) noexcept { return _mm_cmpeq_epi8(a, b); }
+inline uint8x16_t vcltq_u8(uint8x16_t a, uint8x16_t b) noexcept {
+    const __m128i sign = _mm_set1_epi8(static_cast<char>(0x80));
+    return _mm_cmplt_epi8(_mm_xor_si128(a, sign), _mm_xor_si128(b, sign));
+}
+inline uint8x16_t vcltq_s8(int8x16_t a, int8x16_t b) noexcept { return _mm_cmplt_epi8(a, b); }
+inline int8x16_t vreinterpretq_s8_u8(uint8x16_t a) noexcept { return a; }
+inline uint8x16_t vqtbl1q_u8(uint8x16_t tbl, uint8x16_t idx) noexcept { return _mm_shuffle_epi8(tbl, idx); }
+template <int N>
+inline uint8x16_t vextq_u8_c(uint8x16_t a, uint8x16_t b) noexcept {
+    return _mm_alignr_epi8(b, a, N);
+}
+#define vextq_u8(a, b, n) vextq_u8_c<(n)>((a), (b))
+template <int N>
+inline uint8x16_t vshrq_n_u8_c(uint8x16_t a) noexcept {
+    const uint8_t mask = static_cast<uint8_t>(0xFFu >> N);
+    return _mm_and_si128(_mm_srli_epi16(a, N), _mm_set1_epi8(static_cast<char>(mask)));
+}
+#define vshrq_n_u8(a, n) vshrq_n_u8_c<(n)>((a))
+inline uint8_t vmaxvq_u8(uint8x16_t a) noexcept {
+    __m128i v = _mm_max_epu8(a, _mm_srli_si128(a, 8));
+    v = _mm_max_epu8(v, _mm_srli_si128(v, 4));
+    v = _mm_max_epu8(v, _mm_srli_si128(v, 2));
+    v = _mm_max_epu8(v, _mm_srli_si128(v, 1));
+    return static_cast<uint8_t>(_mm_cvtsi128_si32(v) & 0xFF);
+}
+
+namespace fp4::json::detail {
+
+inline uint64_t nibbles(uint8x16_t mask) noexcept {
+    uint64_t x = static_cast<uint32_t>(_mm_movemask_epi8(mask));
+    x = (x | (x << 24)) & 0x000000FF000000FFULL;
+    x = (x | (x << 12)) & 0x000F000F000F000FULL;
+    x = (x | (x << 6))  & 0x0303030303030303ULL;
+    x = (x | (x << 3))  & 0x1111111111111111ULL;
+    return x * 0xFULL;
+}
+
+inline unsigned first_marked(uint64_t bits) noexcept {
+    return static_cast<unsigned>(__builtin_ctzll(bits)) >> 2;
+}
+
+inline constexpr uint8_t kIndexFrom[32] = {0,    1,    2,    3,    4,    5,    6,    7,    8,    9,    10,
+                                           11,   12,   13,   14,   15,   0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                           0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+inline uint8x16_t rest_from(uint8x16_t block, unsigned from) noexcept {
+    return vqtbl1q_u8(block, vld1q_u8(kIndexFrom + from));
+}
+
+}  // namespace fp4::json::detail
+
+#else
 // simd.h - internal to src/json: the NEON steps the reader and the escaper share.
 #pragma once
 
@@ -38,3 +115,5 @@ inline uint8x16_t rest_from(uint8x16_t block, unsigned from) noexcept {
 }
 
 }  // namespace fp4::json::detail
+
+#endif
