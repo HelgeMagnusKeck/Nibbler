@@ -1,0 +1,53 @@
+Nibbler - a server for large language models
+============================================
+
+Install
+  Unpack the whole archive and double-click install.cmd. It asks which models you want, downloads them from Hugging
+  Face, and starts the server on http://127.0.0.1:8085. Nothing needs administrator rights.
+  The server goes to %LOCALAPPDATA%\Nibbler; "install.cmd -Root D:\Nibbler" puts it, and the models it
+  downloads, elsewhere.
+  You need a graphics card the model runs on, and its driver. The installer finds the cards of NVIDIA and AMD in the
+  computer and offers the models made for them. Most are for NVIDIA cards; the one for AMD cards is
+  experimental and runs on Linux only.
+
+Model files you already have
+  They are used where they are, never copied or changed:
+    install.cmd -Models qwen4 -ModelDir qwen4=D:\Models\Qwen4
+
+From version 0.4 of Nibbler or older
+  Run install.cmd: it is an update. The settings, the model files and a start at sign-in are taken over, and it says what
+  it could not take over. The settings of before are kept as settings.earlier.json.
+  The servers for Mistral 5 Nano and Nemotron Cascade-3 have folders of their own and are not changed. Their settings are
+  taken over too, and their model files used where they are: keep those.
+
+Update
+  Run install.cmd of the new package. Settings and models stay as they are. The kernels are updated too.
+
+More models, more kernels
+  Every model has a kernel, the part of the server that runs it. One comes with the server at most, the others are
+  downloaded with their model. The installer looks up which there are in a list on GitHub.
+  In the installation's folder:
+    install.cmd                                    asks which models to add, and updates the kernels
+    install.cmd -Models cascade3                   adds a model and the kernel it needs
+    install.cmd -UpdateKernels                     updates the kernels
+    install.cmd -RemoveKernel cascade3             removes a kernel and its model from the server;
+                                                   -RemoveModels behind it deletes the model's
+                                                   downloaded files too
+    install.cmd -AddKernel C:\some\kernel.zip      adds a kernel that is not on the list (an
+                                                   archive or a folder). It is a program nobody
+                                                   here has looked at: add only what you trust
+  "-DryRun" behind any of these says what would be done and changes nothing. The first lines of install.ps1 name every
+  option.
+
+Every day
+  start-nibbler.cmd, stop-nibbler.cmd        also in the Start menu; "install.cmd -Autostart" starts it at sign-in
+  http://127.0.0.1:8085/                     the dashboard
+  settings.json                              the settings; they count from the next start on
+  logs\server.log                            what the server says
+
+Remove
+  uninstall.cmd. The downloaded models stay unless you say otherwise.
+
+License
+  Nibbler is under the MIT License (LICENSE). THIRD-PARTY-NOTICES.md names the code by others in it; every model has a
+  license of its own, which the installer shows.

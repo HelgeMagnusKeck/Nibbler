@@ -8,7 +8,7 @@
 #include <cwchar>
 #include <regex>
 
-namespace fp4::grammar::check {
+namespace nibbler::grammar::check {
 
 namespace {
 
@@ -960,4 +960,4 @@ bool pattern_search(std::string_view pattern, std::string_view s, bool& known) {
     }
 }
 
-}  // namespace fp4::grammar::check
+}  // namespace nibbler::grammar::check

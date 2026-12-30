@@ -1,0 +1,1336 @@
+<!DOCTYPE html>
+<!-- dashboard.html - the live page the server has at / and /dashboard, compiled in: the models, the server's speeds,
+     slots and finished requests, the agents that use it and the experts of the loaded model, from the status routes,
+     read every second or two. Plain HTML, CSS and JavaScript in one file that loads nothing from anywhere else. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="nibbler-dashboard">
+<meta name="color-scheme" content="dark">
+<title>Nibbler</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2016%2016%22%3E%3Crect%20width=%2216%22%20height=%2216%22%20rx=%223%22%20fill=%22%23111111%22/%3E%3Cg%20fill=%22%23ffffff%22%3E%3Crect%20x=%222%22%20y=%222%22%20width=%225%22%20height=%225%22%20rx=%221.2%22/%3E%3Crect%20x=%229%22%20y=%222%22%20width=%225%22%20height=%225%22%20rx=%221.2%22/%3E%3Crect%20x=%222%22%20y=%229%22%20width=%225%22%20height=%225%22%20rx=%221.2%22/%3E%3C/g%3E%3Crect%20x=%229.5%22%20y=%229.5%22%20width=%224%22%20height=%224%22%20rx=%220.8%22%20fill=%22none%22%20stroke=%22%23ffffff%22%20stroke-width=%221%22/%3E%3C/svg%3E">
+<style>
+:root {
+  /* Flat and dark: no gradients, no shadows (a popover has a 1 px border instead). Text levels on --surface: 15.3, 6.4
+     and 5.1 to 1 (4.7 on --surface-2). Three hues for the series, which also people with a colour vision deficiency can
+     tell apart; still every use of a colour carries its label. Thinking and requests running are a neutral grey: a
+     violet would look like the blue to some. Status colours are never a series. */
+  color-scheme: dark;
+  --page: #111111;
+  --surface: #191919;
+  --surface-2: #202020;
+  --surface-3: #2a2a2a;   /* tooltips, chips */
+  --ink: #efefef;
+  --ink-2: #9c9c9c;
+  --ink-3: #8a8a8a;
+  --grid: #303030;
+  --axis: #474747;
+  --border: rgba(255,255,255,0.10);
+  --write: #338ced;       /* blue, also the accent */
+  --read: #e76624;        /* orange */
+  --tool: #00a888;        /* tool calls: green-teal */
+  --think: var(--ink-2);  /* neutral */
+  --run: var(--ink-2);    /* requests running: a count, neutral */
+  --accent: var(--write); /* focus rings, the primary button */
+  --good: #0aac23;
+  --warning: #fbb315;
+  --critical: #dc3c3d;     /* marks: dots, bars */
+  --critical-text: #eb6263; /* as text: 5.4 to 1 on --surface, 5.0 on --surface-2 (--critical is 3.98) */
+  --track: #303030;
+  --mono: "Cascadia Mono", "Cascadia Code", ui-monospace, Consolas, "SF Mono", Menlo, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.4 var(--sans); }
+html { scrollbar-color: var(--axis) transparent; }
+body { min-height: 100vh; }
+button { font: inherit; color: inherit; }
+.wrap { max-width: 1880px; margin: 0 auto; padding: 16px 20px 40px; }
+
+/* header */
+header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 24px; padding: 2px 0 12px; margin-bottom: 14px;
+  border-bottom: 1px solid var(--border); }
+/* The title: the mark, a grid of four bits, left of the name in the text colour and as tall as its capitals. */
+.brand { flex: none; display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 100%; color: var(--ink); }
+.brand h1 { display: flex; align-items: center; gap: 9px; margin: 0; font: 600 21px/1 var(--sans); letter-spacing: 0.01em; }
+.brand .mark { width: 15px; height: 15px; flex: none; fill: currentColor; }
+.side { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; margin-left: auto; min-width: 0; }
+.side .line { display: flex; align-items: center; gap: 12px; min-width: 0; max-width: 100%; }
+.model { color: var(--ink-2); font: 13px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status { display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px 4px 10px; border-radius: 999px;
+  background: var(--surface); border: 1px solid var(--border); font: 600 12px var(--mono); text-transform: uppercase;
+  letter-spacing: 0.08em; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ink-3); flex: none; }
+.status[data-s=ready] .dot { background: var(--good); }
+.status[data-s=busy] .dot { background: var(--write); animation: blink 1.4s ease-in-out infinite; }
+.status[data-s=down] .dot { background: var(--critical); }
+.status[data-s=key] .dot { background: var(--warning); }
+.status[data-s=loading] .dot { background: var(--warning); animation: blink 1.4s ease-in-out infinite; }
+.facts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px 18px; color: var(--ink-2); font: 12.5px var(--mono); }
+.facts b { color: var(--ink); font-weight: 600; }
+.iconbtn { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 4px 10px;
+  cursor: pointer; color: var(--ink-2); font: 12px var(--mono); }
+.iconbtn:hover { color: var(--ink); background: var(--surface-2); }
+.iconbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.iconbtn:disabled { opacity: 0.5; cursor: default; pointer-events: none; }
+.banner { display: none; margin: 0 0 14px; padding: 10px 14px; border-radius: 10px; background: var(--surface);
+  border: 1px solid var(--border); border-left: 4px solid var(--critical); }
+.banner.on { display: block; }
+.banner.calm { border-left-color: var(--ink-3); color: var(--ink-2); }
+.banner a { color: var(--ink); }
+
+/* KPI row */
+.kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  min-width: 0; }
+.kpi { padding: 14px 18px 16px; }
+.kpi .label { display: flex; align-items: center; gap: 8px; color: var(--ink-2); font: 600 11.5px var(--mono);
+  text-transform: uppercase; letter-spacing: 0.12em; }
+.kpi .key { width: 14px; height: 3px; border-radius: 2px; flex: none; }
+.kpi .value { font-size: 40px; font-weight: 600; line-height: 1.1; margin-top: 6px; white-space: nowrap;
+  font-variant-numeric: tabular-nums; }
+.kpi.hero .value { font-size: 52px; }
+.kpi .unit { font-size: 15px; font-weight: 500; color: var(--ink-2); margin-left: 6px; }
+.kpi .sub { color: var(--ink-2); font-size: 12.5px; margin-top: 4px; min-height: 18px; }
+
+/* section heads */
+.sect { display: flex; align-items: baseline; gap: 12px; padding: 14px 18px 8px; }
+.sect h2 { font: 600 12px var(--mono); margin: 0; text-transform: uppercase; letter-spacing: 0.12em; }
+.sect .note { color: var(--ink-2); font-size: 12.5px; }
+.sect .right { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+.empty { color: var(--ink-3); padding: 18px; text-align: center; font-size: 13px; }
+
+/* charts */
+.charts { display: grid; grid-template-columns: 1fr 1fr 0.7fr; gap: 14px; margin-bottom: 14px; }
+.chart { position: relative; padding-bottom: 6px; }
+.chart .plot { position: relative; height: 170px; margin: 0 10px 0 6px; outline: none; touch-action: pan-y; }
+.chart .plot:focus-visible { box-shadow: 0 0 0 2px var(--accent); border-radius: 6px; }
+.chart svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.chart svg text { font-family: var(--mono); }
+.chart .now { font-size: 13px; color: var(--ink-2); }
+.chart .now b { color: var(--ink); font-size: 15px; font-weight: 600; }
+.tip { position: absolute; pointer-events: none; background: var(--surface-3); border: 1px solid var(--border);
+  border-radius: 8px; padding: 6px 10px; font-size: 12px; white-space: nowrap; display: none; z-index: 2; }
+.tip .v { font-weight: 650; font-size: 14px; display: flex; align-items: center; gap: 6px; }
+.tip .v i { width: 12px; height: 2px; border-radius: 1px; display: inline-block; }
+.tip .t { color: var(--ink-2); }
+.chart-table { display: none; padding: 0 12px 12px; }
+.charts-wrap.as-table .chart-table { display: block; }
+.charts-wrap.as-table .charts { display: none; }
+.charts-head { display: flex; align-items: center; gap: 10px; margin: 0 2px 8px; color: var(--ink-2); font: 600 11.5px var(--mono);
+  text-transform: uppercase; letter-spacing: 0.12em; }
+.charts-head .right { margin-left: auto; }
+
+/* main grid */
+.main { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+.col { display: grid; gap: 14px; min-width: 0; }
+
+/* models */
+.models { padding: 0 8px 10px; }
+.mdl { display: grid; grid-template-columns: 112px minmax(0, 1fr) auto; gap: 3px 12px; align-items: center; padding: 8px 10px; }
+.mdl + .mdl { border-top: 1px solid var(--grid); }
+.mdl .name { display: flex; align-items: center; gap: 8px; min-width: 0; font-weight: 550; }
+.mdl .name > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mdl .meta { grid-column: 2 / 4; color: var(--ink-2); font-size: 12px; display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.mdl .why { grid-column: 2 / 4; color: var(--critical-text); font-size: 12.5px; overflow-wrap: anywhere; }
+.mdl .act { display: inline-block; }
+.mdl .act .iconbtn { min-width: 84px; background: var(--surface-2); color: var(--ink); }
+.mdl .act .iconbtn:hover { background: var(--surface-3); }
+
+/* slots */
+.slots { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; padding: 4px 14px 14px; }
+.slot { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px 11px; min-height: 108px; }
+.slots > .empty { grid-column: 1 / -1; }
+.slot.idle { opacity: 0.78; }
+.slot .h { display: flex; align-items: center; gap: 8px; font: 12px var(--mono); color: var(--ink-2); }
+.slot .h .n { color: var(--ink); font-weight: 650; }
+.slot .h .st { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--ink); }
+.slot .h .st .dot { width: 8px; height: 8px; }
+.slot .big { font-size: 20px; font-weight: 600; margin: 6px 0 2px; white-space: nowrap; }
+.slot .big small { font-size: 12.5px; color: var(--ink-2); font-weight: 500; margin-left: 4px; }
+.slot .line { font-size: 12px; color: var(--ink-2); display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.slot .line b { color: var(--ink); font-weight: 600; }
+.meter { height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; display: flex; gap: 2px; margin: 7px 0 6px; }
+.meter > span { display: block; height: 100%; border-radius: 3px; min-width: 0; }
+.meter.thin { height: 4px; margin: 5px 0 0; }
+.slot .done { color: var(--ink); font-size: 13px; margin-top: 10px; }
+.slot .done .ok { color: var(--good); font-weight: 700; margin-right: 4px; }
+
+/* tables */
+.tbl-wrap { overflow-x: auto; padding: 0 6px 10px; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th, td { padding: 6px 10px; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+th { color: var(--ink-2); font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: 0.08em;
+  border-bottom: 1px solid var(--grid); position: sticky; top: 0; background: var(--surface); }
+td { border-bottom: 1px solid var(--grid); }
+tr:last-child td { border-bottom: none; }
+th.l, td.l { text-align: left; }
+td.dim { color: var(--ink-3); }
+tr.fresh td { animation: fresh 2.5s ease-out; }
+@keyframes fresh { from { background: color-mix(in srgb, var(--accent) 18%, transparent); } to { background: transparent; } }
+.fin { display: inline-flex; align-items: center; gap: 6px; }
+.fin i { width: 7px; height: 7px; border-radius: 50%; display: inline-block; background: var(--ink-3); }
+.fin.stop i { background: var(--good); } .fin.tool_calls i { background: var(--tool); }
+.fin.length i { background: var(--warning); } .fin.cancelled i, .fin.error i { background: var(--critical); }
+
+/* agents */
+.agents { padding: 0 8px 10px; }
+.agent { display: grid; grid-template-columns: 112px minmax(0, 1fr) auto; gap: 4px 12px; align-items: center;
+  padding: 9px 10px; border-radius: 9px; cursor: pointer; border: 1px solid transparent; }
+.agent:hover { background: var(--surface-2); }
+.agent:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.agent.sel { background: var(--surface-2); border-color: var(--border); }
+.agent.old { opacity: 0.62; }
+.agent.old.err { opacity: 0.85; }
+.state { display: inline-flex; align-items: center; gap: 7px; font: 600 12px var(--mono); white-space: nowrap; }
+.state .dot { width: 9px; height: 9px; }
+.state.active .dot { animation: blink 1.4s ease-in-out infinite; }
+.state.error { color: var(--critical-text); }
+@keyframes blink { 50% { opacity: 0.35; } }
+.agent .title { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent .meta { grid-column: 2 / 4; color: var(--ink-2); font-size: 12px; display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.agent .ago { color: var(--ink-2); font-size: 12px; white-space: nowrap; text-align: right; }
+.chip { display: inline-block; padding: 0 7px; border-radius: 999px; background: var(--surface-3); color: var(--ink-2);
+  font: 600 11px/18px var(--mono); }
+.chip.main { color: var(--ink); }
+
+/* agent detail panel */
+.panel { position: fixed; top: 0; right: 0; bottom: 0; width: min(760px, 100vw); background: var(--surface);
+  border-left: 1px solid var(--border); display: flex; flex-direction: column;
+  transform: translateX(105%); transition: transform 0.18s ease-out; z-index: 10; }
+.panel.open { transform: none; }
+.panel .ph { padding: 14px 18px 12px; border-bottom: 1px solid var(--grid); display: grid; gap: 6px; }
+.panel .ph .row { display: flex; align-items: center; gap: 10px; }
+.panel .ph .row .x { margin-left: auto; }
+.panel .ph h3 { margin: 0; font-size: 16px; font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }
+.panel .ph .meta { color: var(--ink-2); font-size: 12.5px; display: flex; flex-wrap: wrap; gap: 2px 14px; }
+.panel .pb { flex: 1; overflow-y: auto; padding: 12px 18px 30px; overscroll-behavior: contain; }
+.panel .follow { position: absolute; right: 22px; bottom: 18px; display: none; }
+.panel .follow.on { display: block; }
+.blk { margin: 0 0 10px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.5; }
+.blk.text { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; }
+.blk.head { color: var(--ink-2); font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: 0.12em;
+  margin: 16px 0 6px; }
+.blk.head:first-child { margin-top: 2px; }
+.blk.error { color: var(--critical-text); border-left: 3px solid var(--critical); padding: 4px 10px; }
+.blk.answer { color: var(--ink); }
+.blk.info { color: var(--ink-3); font-size: 12px; }
+.blk.call { font-family: var(--mono); font-size: 12.5px; background: color-mix(in srgb, var(--tool) 10%, transparent);
+  border-left: 3px solid var(--tool); border-radius: 4px; padding: 6px 10px; }
+.blk.call .fn { font-weight: 700; }
+details.blk.thinking { color: var(--ink-2); }
+details.blk.thinking > summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--ink-3); list-style: none;
+  display: inline-flex; gap: 6px; align-items: center; user-select: none; }
+details.blk.thinking > summary::-webkit-details-marker { display: none; }
+details.blk.thinking > summary::before { content: "\25B8"; display: inline-block; transition: transform 0.12s; }
+details.blk.thinking[open] > summary::before { transform: rotate(90deg); }
+details.blk.thinking > div { border-left: 2px solid var(--think); padding: 2px 0 2px 12px; margin-top: 4px; opacity: 0.85; font-size: 12.5px; }
+.scrim { position: fixed; inset: 0; background: rgba(0,0,0,0.35); z-index: 9; display: none; }
+.scrim.on { display: block; }
+
+/* experts */
+.experts { margin-top: 14px; }
+.experts .grid { padding: 4px 18px 14px; }
+.experts canvas { display: block; width: 100%; background: var(--surface-2); image-rendering: pixelated; border-radius: 4px; }
+.experts .line { display: flex; flex-wrap: wrap; gap: 2px 18px; margin-top: 8px; color: var(--ink-2); font-size: 12.5px;
+  min-height: 18px; }
+
+/* key dialog */
+dialog { background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 12px;
+  padding: 20px 22px; width: min(420px, 92vw); }
+dialog::backdrop { background: rgba(0,0,0,0.5); }
+dialog h3 { margin: 0 0 6px; font-size: 16px; }
+dialog p { margin: 0 0 12px; color: var(--ink-2); font-size: 13px; }
+dialog input { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--axis); background: var(--surface-2);
+  color: var(--ink); font: 14px var(--mono); }
+dialog .btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+dialog .btns button { padding: 6px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2); cursor: pointer; }
+dialog .btns button.pri { background: var(--accent); border-color: var(--accent); color: var(--page); font-weight: 600; }
+dialog .err { color: var(--critical-text); font-size: 12.5px; min-height: 18px; margin-top: 6px; }
+
+@media (max-width: 1280px) {
+  .main { grid-template-columns: 1fr; }
+  .charts { grid-template-columns: 1fr 1fr; }
+  .charts .chart:nth-child(3) { grid-column: 1 / 3; }
+}
+@media (max-width: 760px) {
+  .wrap { padding: 10px 10px 30px; }
+  .kpis { grid-template-columns: 1fr 1fr; gap: 10px; }
+  .kpi { padding: 10px 12px 12px; }
+  .kpi .value, .kpi.hero .value { font-size: 30px; }
+  .charts { grid-template-columns: 1fr; }
+  .charts .chart:nth-child(3) { grid-column: auto; }
+  .side { margin-left: 0; align-items: flex-start; }
+  .facts { justify-content: flex-start; }
+  .side, .side .line { width: 100%; }
+  .mdl { grid-template-columns: 96px minmax(0, 1fr) auto; padding: 8px 6px; }
+  .mdl .meta, .mdl .why { grid-column: 1 / 4; }
+  .agent { grid-template-columns: 96px minmax(0, 1fr); }
+  .agent .ago { grid-column: 2; text-align: left; }
+  .slots { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+<body>
+<div class="wrap" id="nibbler-dashboard">
+  <header class="top">
+    <div class="brand">
+      <h1><svg class="mark" viewBox="120 120 784 784" aria-hidden="true"><rect x="120" y="120" width="332" height="332" rx="90"/><rect x="572" y="120" width="332" height="332" rx="90"/><rect x="120" y="572" width="332" height="332" rx="90"/><rect x="602" y="602" width="272" height="272" rx="60" fill="none" stroke="currentColor" stroke-width="60"/></svg>Nibbler</h1>
+    </div>
+    <div class="side">
+      <div class="line">
+        <span class="status" id="h-status" data-s="" role="status" aria-live="polite"><span class="dot"></span><span id="h-status-t">connecting</span></span>
+        <span class="model" id="h-model">connecting&hellip;</span>
+      </div>
+      <div class="facts">
+        <span>up <b id="h-up">&ndash;</b></span>
+        <span>context <b id="h-ctx">&ndash;</b></span>
+        <span>slots <b id="h-slots">&ndash;</b></span>
+        <span id="h-build" title="build" hidden></span>
+        <button class="iconbtn" id="h-key" type="button" hidden title="Change or forget the API key">key</button>
+      </div>
+    </div>
+  </header>
+  <div class="banner" id="banner" role="alert"></div>
+  <div class="banner calm" id="nomodel" role="status">No model is loaded. <a href="#models-card">Choose one</a> to start.</div>
+
+  <section class="kpis" aria-label="Live figures">
+    <div class="card kpi hero"><div class="label"><span class="key" style="background:var(--write)"></span>Writing</div>
+      <div class="value"><span id="k-write">&ndash;</span><span class="unit">tok/s</span></div><div class="sub" id="k-write-s"></div></div>
+    <div class="card kpi"><div class="label"><span class="key" style="background:var(--read)"></span>Reading</div>
+      <div class="value"><span id="k-read">&ndash;</span><span class="unit">tok/s</span></div><div class="sub" id="k-read-s"></div></div>
+    <div class="card kpi"><div class="label"><span class="key" style="background:var(--run)"></span>Requests running</div>
+      <div class="value"><span id="k-run">&ndash;</span><span class="unit" id="k-run-of"></span></div><div class="sub" id="k-run-s"></div></div>
+    <div class="card kpi"><div class="label">Agents working</div>
+      <div class="value"><span id="k-agents">&ndash;</span></div><div class="sub" id="k-agents-s"></div></div>
+  </section>
+
+  <section class="charts-wrap" id="charts-wrap" aria-label="The last 5 minutes">
+    <div class="charts-head"><span>Last 5 minutes</span>
+      <span class="right"><button class="iconbtn" id="charts-toggle" type="button" aria-pressed="false">table</button></span></div>
+    <div class="charts">
+      <div class="card chart" id="c-write"></div>
+      <div class="card chart" id="c-read"></div>
+      <div class="card chart" id="c-run"></div>
+    </div>
+    <div class="card chart-table" id="charts-table"></div>
+  </section>
+
+  <div class="main">
+    <div class="col">
+      <section class="card" id="models-card" aria-label="Models" hidden>
+        <div class="sect"><h2>Models</h2><span class="note" id="models-note"></span></div>
+        <div class="models" id="models"></div>
+      </section>
+      <section class="card" aria-label="Slots">
+        <div class="sect"><h2>Slots</h2><span class="note" id="slots-note"></span></div>
+        <div class="slots" id="slots"><div class="empty">waiting for the server&hellip;</div></div>
+      </section>
+      <section class="card" aria-label="Finished requests">
+        <div class="sect"><h2>Finished requests</h2><span class="note" id="fin-note"></span></div>
+        <div class="tbl-wrap" id="fin"><div class="empty">no requests yet</div></div>
+      </section>
+    </div>
+    <div class="col">
+      <section class="card" aria-label="Agents">
+        <div class="sect"><h2>Agents</h2><span class="note" id="agents-note"></span></div>
+        <div class="agents" id="agents"><div class="empty">no agents yet</div></div>
+      </section>
+    </div>
+  </div>
+
+  <section class="card experts" id="experts" aria-label="Experts" hidden>
+    <div class="sect"><h2>Experts</h2><span class="note" id="x-note"></span>
+      <span class="right"><button class="iconbtn" id="x-toggle" type="button" aria-expanded="false" aria-controls="x-grid">show</button></span></div>
+    <div class="grid" id="x-grid" hidden>
+      <canvas id="x-canvas" role="img" aria-label="Experts taken by the latest tokens"></canvas>
+      <div class="line"><span id="x-info"></span></div>
+    </div>
+  </section>
+</div>
+
+<div class="scrim" id="scrim"></div>
+<aside class="panel" id="panel" aria-label="Agent" aria-hidden="true">
+  <div class="ph">
+    <div class="row"><span class="state" id="p-state"></span><span class="chip" id="p-kind"></span>
+      <button class="iconbtn x" id="p-close" type="button" title="Close (Esc)">close</button></div>
+    <h3 id="p-title"></h3>
+    <div class="meta" id="p-meta"></div>
+  </div>
+  <div class="pb" id="p-body"></div>
+  <button class="iconbtn follow" id="p-follow" type="button">follow &darr;</button>
+</aside>
+
+<dialog id="keydlg">
+  <form id="keyform" method="dialog">
+    <h3>API key</h3>
+    <p>This server needs its API key (started with --api-key). The page keeps it in this browser and sends it with every request.</p>
+    <input id="keyin" type="password" autocomplete="off" spellcheck="false" placeholder="key" aria-label="API key">
+    <div class="err" id="keyerr"></div>
+    <div class="btns"><button type="button" id="keyforget">forget</button><button type="submit" class="pri">use key</button></div>
+  </form>
+</dialog>
+
+<script>
+"use strict";
+(function () {
+  // ---- settings ----------------------------------------------------------------------------------------------------
+  const TICK_MS = 1500;            // /metrics, /slots and /api/models while the page is visible
+  const TICK_HIDDEN_MS = 10000;    // ... while it is hidden
+  const AGENTS_MS = 3000;          // /api/agents (6 s while a detail is open: the detail is read every tick instead)
+  const AGENTS_HIDDEN_MS = 30000;
+  const WINDOW_S = 300;            // the charts' span
+  const AGENT_WINDOW_S = 3 * 3600; // agents active in the last 3 hours
+  const DONE_SHOW_MS = 6000;       // a finished request stays on its slot this long
+  const EXPERTS_MS = 200;          // /api/routes while the experts are shown
+  const KEY_STORE = "nibbler.apiKey";
+
+  const $ = (id) => document.getElementById(id);
+
+  const nf0 = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
+  const nf1 = new Intl.NumberFormat(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+
+  // Everything the page shows as HTML goes through html`...`: each value put in is escaped, unless it is HTML made the
+  // same way (or a list of such). Texts come from clients and models, so there is no other way in: setHtml() below is
+  // the only place that writes HTML, and it takes nothing else. Attributes stand in double quotes.
+  const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ESC[c]);
+  class Html { constructor(text) { this.text = text; } }
+  const piece = (v) => v instanceof Html ? v.text : Array.isArray(v) ? v.map(piece).join("") : v === false ? "" : esc(v);
+  const html = (texts, ...values) => new Html(texts.reduce((out, text, i) => out + piece(values[i - 1]) + text));
+  const NONE = html``;
+  const lastHtml = new WeakMap();
+  function setHtml(el, h) {   // false: it is what the element already shows
+    if (!(h instanceof Html)) throw new TypeError("setHtml takes html`...`");
+    if (lastHtml.get(el) === h.text) return false;
+    lastHtml.set(el, h.text);
+    el.innerHTML = h.text;
+    return true;
+  }
+
+  const num = (v) => (typeof v === "number" && isFinite(v) ? v : 0);
+  const int = (v) => nf0.format(Math.round(num(v)));
+  const speed = (v) => (v == null || !isFinite(v) ? "–" : v > 0 && v < 100 ? nf1.format(v) : nf0.format(Math.round(v)));
+  function compact(v) {
+    v = num(v);
+    if (v >= 1e6) return (v / 1e6).toFixed(v >= 1e7 ? 0 : 1) + "M";
+    if (v >= 1e4) return (v / 1e3).toFixed(v >= 1e5 ? 0 : 1) + "K";
+    return nf0.format(Math.round(v));
+  }
+  function dur(s) {
+    s = Math.max(0, Math.round(s));
+    if (s < 60) return s + " s";
+    if (s < 3600) return Math.floor(s / 60) + " min" + (s < 600 && s % 60 ? " " + (s % 60) + " s" : "");
+    if (s < 86400) return Math.floor(s / 3600) + " h " + Math.floor((s % 3600) / 60) + " min";
+    return Math.floor(s / 86400) + " d " + Math.floor((s % 86400) / 3600) + " h";
+  }
+  const pct = (a, b) => (b > 0 ? Math.round((100 * a) / b) + "%" : "–");
+  const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+  // ---- state -------------------------------------------------------------------------------------------------------
+  const S = {
+    key: localStorage.getItem(KEY_STORE) || "",
+    needsKey: false,       // /health says the server has a key
+    waitingKey: false,     // polling paused until the user gives one
+    up: null,              // true, false (unreachable), null (not yet known)
+    props: null, propsAt: 0,
+    slots: [], metrics: null,
+    models: null,          // the rows of /api/models; null: not known
+    pending: new Map(),    // model id -> "load" or "unload": asked for, not answered yet
+    refused: new Map(),    // model id -> why the last load or unload was refused
+    totals: null,          // { since, g, p, m, lastP }: written and read tokens and reading ms so far
+    samples: [],           // { t (ms, this clock), g, p, run } over WINDOW_S
+    lastPoll: 0,
+    finished: new Map(),   // id -> request line of /metrics, kept beyond its 12 newest
+    firstMetrics: true,
+    doneBySlot: new Map(), // slot -> { at (ms), line }
+    skew: 0,               // server clock - this clock, seconds (from /api/agents "now")
+    agents: [], agentsAt: 0, agentsErr: "",
+    open: null,            // key of the agent whose detail is open
+    hidden: document.visibilityState === "hidden",
+  };
+  const serverNow = () => Date.now() / 1000 + S.skew;
+  const loaded = () => (S.models || []).filter((m) => m.state === "loaded");
+  const manyModels = () => (S.models || []).length > 1;
+
+  // ---- fetching ----------------------------------------------------------------------------------------------------
+  class HttpError extends Error {
+    constructor(status, message) { super(message || "HTTP " + status); this.status = status; }
+  }
+  async function ask(path, options, timeoutMs) {
+    const ac = new AbortController();
+    const timer = timeoutMs ? setTimeout(() => ac.abort(), timeoutMs) : 0;
+    try {
+      const headers = { ...(options && options.headers) };
+      if (S.key) headers["Authorization"] = "Bearer " + S.key;
+      const r = await fetch(path, { ...options, headers, cache: "no-store", signal: ac.signal });
+      if (!r.ok) {
+        const said = await r.json().catch(() => null);
+        throw new HttpError(r.status, said && said.error && typeof said.error.message === "string" ? said.error.message : "");
+      }
+      return await r.json();
+    } finally { clearTimeout(timer); }
+  }
+  const get = (path, timeoutMs) => ask(path, null, timeoutMs || 4000);
+  // No time limit: loading a model can take minutes.
+  const post = (path, body) => ask(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  // null for a route that has nothing to say now, for example because no model is loaded.
+  async function getIfAny(path) {
+    try { return await get(path); }
+    catch (e) { if (e instanceof HttpError && e.status !== 401) return null; throw e; }
+  }
+
+  // ---- the API key -------------------------------------------------------------------------------------------------
+  function askKey(wrong) {
+    S.waitingKey = true;
+    setStatus("key", "API key needed");
+    const dlg = $("keydlg");
+    $("keyerr").textContent = wrong ? "The server refused this key." : "";
+    $("keyin").value = S.key;
+    if (!dlg.open) { try { dlg.showModal(); } catch (e) { dlg.setAttribute("open", ""); } }
+    $("keyin").focus();
+  }
+  $("keyform").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    S.key = $("keyin").value.trim();
+    if (S.key) localStorage.setItem(KEY_STORE, S.key); else localStorage.removeItem(KEY_STORE);
+    $("keydlg").close();
+    S.waitingKey = false;
+    S.propsAt = 0;
+    kick();
+  });
+  $("keyforget").addEventListener("click", () => {
+    S.key = ""; localStorage.removeItem(KEY_STORE); $("keyin").value = ""; $("keyin").focus();
+  });
+  $("h-key").addEventListener("click", () => askKey(false));
+  function onAuthFail() { askKey(!!S.key); }
+
+  // ---- the server: /metrics, then /slots (in this order: see the totals below), then /api/models -------------------
+  async function pollServer() {
+    let met = null, slots = null, models = null;
+    try {
+      met = await getIfAny("/metrics");
+      slots = await getIfAny("/slots");
+      models = await getIfAny("/api/models");
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 401) { onAuthFail(); return false; }
+      S.up = false; S.totals = null; S.lastPoll = 0;
+      pushSample(null, null, null);
+      return true;
+    }
+    S.up = true;
+    const t = performance.now();
+    const dt = S.lastPoll ? (t - S.lastPoll) / 1000 : 0;
+    S.lastPoll = t;
+    S.slots = Array.isArray(slots) ? slots : [];
+    S.metrics = met;
+    S.models = models && Array.isArray(models.models) ? models.models.filter((m) => m && typeof m.id === "string") : null;
+    S.defaultModel = models ? models.default : null;
+    // The speeds from the totals plus the tokens of the running requests. The totals are read before /slots and the
+    // sums never go down, so a request that ends between the two reads is counted once.
+    // Reading is over its own time: the tokens read since the last poll over the reading ms they took (totals.prompt_ms
+    // plus every slot's read_ms, which moves with prefill_done). Over the time between polls, a prompt that is read in
+    // large pieces would show 0 at one poll and too much at the next. While a piece is under way neither number moves:
+    // the last speed holds. Without read_ms the time between the polls has to do.
+    let g = null, p = null;
+    const tot = met && met.totals;
+    if (tot) {
+      let cg = num(tot.written), cp = num(tot.prompt) - num(tot.reused), cm = num(tot.prompt_ms);
+      const timed = S.slots.some((s) => s && typeof s === "object" && "read_ms" in s);
+      let reading = false;
+      for (const s of S.slots) if (s.is_processing) {
+        cg += num(s.generated);
+        cp += Math.max(0, num(s.prefill_done) - num(s.reused));
+        cm += num(s.read_ms);
+        if (s.state === "prefill" && num(s.read_ms) > 0) reading = true;
+      }
+      if (S.totals && S.totals.since === tot.since && dt > 0) {
+        const dp = Math.max(0, cp - S.totals.p), dm = Math.max(0, cm - S.totals.m);
+        g = Math.max(0, cg - S.totals.g) / dt;
+        if (!timed) p = dp / dt;
+        else if (dm > 0) p = dp * 1000 / dm;
+        else p = reading ? S.totals.lastP : 0;
+        S.totals.lastP = p;
+        S.totals.g = Math.max(S.totals.g, cg); S.totals.p = Math.max(S.totals.p, cp); S.totals.m = Math.max(S.totals.m, cm);
+      } else {
+        S.totals = { since: tot.since, g: cg, p: cp, m: cm, lastP: 0 };   // first read, or the server restarted
+      }
+    }
+    const run = S.slots.filter((s) => s.is_processing).length;
+    if (g != null) pushSample(g, p, run);
+    takeFinished(met);
+    return true;
+  }
+
+  function pushSample(g, p, run) {
+    const now = Date.now();
+    S.samples.push({ t: now, g, p, run });
+    while (S.samples.length && S.samples[0].t < now - (WINDOW_S + 5) * 1000) S.samples.shift();
+  }
+
+  function takeFinished(met) {
+    const list = (met && Array.isArray(met.requests)) ? met.requests : [];
+    const now = Date.now();
+    for (const q of list) {
+      if (!q || !q.id || S.finished.has(q.id)) continue;
+      q._seen = now;
+      q._fresh = !S.firstMetrics;
+      S.finished.set(q.id, q);
+      if (!S.firstMetrics && q.slot != null) S.doneBySlot.set(q.slot, { at: now, line: q });
+    }
+    S.firstMetrics = false;
+    if (S.finished.size > 60) {
+      const keep = [...S.finished.values()].sort((a, b) => (b.time + b.duration_s) - (a.time + a.duration_s)).slice(0, 50);
+      S.finished = new Map(keep.map((q) => [q.id, q]));
+    }
+    for (const [slot, d] of S.doneBySlot) if (now - d.at > DONE_SHOW_MS) S.doneBySlot.delete(slot);
+  }
+
+  async function pollProps() {
+    S.propsAt = Date.now();
+    try {
+      S.props = await getIfAny("/props");
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 401) onAuthFail();
+    }
+  }
+
+  async function pollHealth() {
+    try {
+      const h = await get("/health", 3000);
+      S.needsKey = !!h.api_key;
+    } catch (e) { /* unreachable: the server poll says so */ }
+  }
+
+  // ---- agents: GET /api/agents (the monitor's requests grouped into conversations by the server) -----------------
+  async function pollAgents() {
+    S.agentsAt = Date.now();
+    try {
+      const a = await get("/api/agents?window=" + AGENT_WINDOW_S);
+      if (typeof a.now === "number") S.skew = a.now - Date.now() / 1000;
+      S.agents = Array.isArray(a.agents) ? a.agents : [];
+      S.agentsErr = "";
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 401) { onAuthFail(); return; }
+      S.agentsErr = "agents: " + e.message;
+    }
+  }
+
+  async function pollDetail() {
+    const key = S.open;
+    if (!key) return;
+    let d = null;
+    try { d = await get("/api/agents/detail?key=" + encodeURIComponent(key)); }
+    catch (e) {
+      if (e instanceof HttpError && e.status === 401) { onAuthFail(); return; }
+      if (e instanceof HttpError && e.status === 404) d = { key, lines: [{ kind: "info", s: "This agent is no longer in the monitor." }] };
+      else return;
+    }
+    if (S.open === key && d) renderDetail(d);
+  }
+
+  // ---- the loop ----------------------------------------------------------------------------------------------------
+  let timer = 0, running = false, again = false;
+  function kick() { clearTimeout(timer); timer = setTimeout(loop, 0); }
+  async function loop() {
+    if (running) { again = true; return; }
+    running = true;
+    const t0 = performance.now();
+    try {
+      if (!S.waitingKey) {
+        const ok = await pollServer();
+        if (ok && S.up && !S.waitingKey) {
+          if (Date.now() - S.propsAt > 30000) { await pollHealth(); await pollProps(); }
+          // with a detail open the detail is read every tick and the list less often
+          const every = S.hidden ? AGENTS_HIDDEN_MS : S.open ? AGENTS_MS * 2 : AGENTS_MS;
+          if (Date.now() - S.agentsAt >= every - 50) await pollAgents();
+          if (S.open && !S.hidden) await pollDetail();
+        }
+        if (!S.up) S.propsAt = 0;
+      }
+      render();
+    } catch (e) {
+      console.error(e);
+    } finally {
+      running = false;
+    }
+    const period = S.hidden ? TICK_HIDDEN_MS : TICK_MS;
+    clearTimeout(timer);
+    timer = setTimeout(loop, again ? 0 : Math.max(100, period - (performance.now() - t0)));
+    again = false;
+  }
+  document.addEventListener("visibilitychange", () => {
+    S.hidden = document.visibilityState === "hidden";
+    if (!S.hidden) kick();
+  });
+
+  // ---- rendering: header and figures ------------------------------------------------------------------------------
+  function setStatus(s, text) {
+    const el = $("h-status");
+    el.dataset.s = s;
+    $("h-status-t").textContent = text;
+  }
+
+  function render() {
+    const busy = S.slots.filter((s) => s.is_processing).length;
+    const models = loaded();
+    const loading = (S.models || []).some((m) => m.state === "loading") || [...S.pending.values()].includes("load");
+    const total = S.slots.length || models.reduce((n, m) => n + num(m.slots), 0);
+    let title = "";
+    const status = (s, text) => { setStatus(s, text); title = text; };
+    if (S.waitingKey) status("key", "API key needed");
+    else if (S.up === false) status("down", "unreachable");
+    else if (S.up) {
+      if (busy) status("busy", "busy");
+      else if (loading) status("loading", "loading");
+      else if (models.length && models.every((m) => m.failed)) status("down", "failed");
+      else if (S.models && !models.length) status("", "no model");
+      else status("ready", "ready");
+    }
+    document.title = "Nibbler" + (title ? " · " + (busy && S.up ? busy + " running" : title) : "");
+    const banner = $("banner");
+    if (S.up === false) {
+      banner.textContent = "The server at " + location.host + " does not answer. The page keeps trying.";
+      banner.classList.add("on");
+    } else banner.classList.remove("on");
+
+    $("nomodel").classList.toggle("on", !!(S.up && S.models && S.models.length && !models.length && !loading));
+
+    $("h-key").hidden = !(S.needsKey || S.waitingKey);
+    if (S.up) {
+      const shown = models.length ? models : (S.models || []).filter((m) => m.state === "loading");
+      $("h-model").textContent = [...shown.map((m) => m.id), location.host].join(" · ");
+      $("h-ctx").textContent = models.length === 1 && num(models[0].context) ? int(models[0].context) : "–";
+      $("h-slots").textContent = total ? int(total) : "–";
+      const build = (S.props && S.props.build_info) || "";
+      $("h-build").textContent = build;
+      $("h-build").hidden = !build;
+    }
+    const since = S.metrics && S.metrics.totals && S.metrics.totals.since;
+    $("h-up").textContent = since && S.up ? dur(serverNow() - since) : "–";
+
+    // figures
+    const last = S.samples.length ? S.samples[S.samples.length - 1] : null;
+    const live = S.up && last && last.g != null;
+    $("k-write").textContent = live ? speed(last.g) : "–";
+    $("k-read").textContent = live ? speed(last.p) : "–";
+    const peak = (k) => { let m = 0; for (const s of S.samples) if (s[k] != null && s[k] > m) m = s[k]; return m; };
+    $("k-write-s").textContent = S.samples.length ? "peak " + speed(peak("g")) + " in 5 min" : "";
+    $("k-read-s").textContent = S.samples.length ? "peak " + speed(peak("p")) + " in 5 min" : "";
+    $("k-run").textContent = S.up ? int(busy) : "–";
+    $("k-run-of").textContent = total ? "of " + int(total) : "";
+    const queued = S.metrics && S.metrics.engine ? num(S.metrics.engine.queued) : 0;
+    const tot = S.metrics && S.metrics.totals;
+    $("k-run-s").textContent = (queued ? int(queued) + " waiting · " : "") + (tot ? int(tot.requests) + " done since start" : "");
+    const working = S.agents.filter((a) => a.active).length;
+    $("k-agents").textContent = int(working);
+    $("k-agents-s").textContent = S.agents.length ? int(S.agents.length) + " in the last 3 hours" : "none in the last 3 hours";
+
+    for (const c of charts) c.render();
+    if (chartsAsTable) renderChartTable();
+    renderModels();
+    renderSlots(total);
+    renderExperts();
+    renderFinished();
+    renderAgents();
+  }
+
+  // ---- charts (SVG by hand): one measure per chart, one scale each -------------------------------------------------
+  const svgNS = "http://www.w3.org/2000/svg";
+  function niceStep(max, ticks) {
+    const raw = max / ticks, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    for (const m of [1, 2, 2.5, 5, 10]) if (m * mag >= raw) return m * mag;
+    return 10 * mag;
+  }
+  function tickText(v, step) {
+    if (v >= 1e4) return compact(v);
+    if (v === 0) return "0";
+    let digits = 0;
+    while (digits < 3 && Math.abs(step * Math.pow(10, digits) - Math.round(step * Math.pow(10, digits))) > 1e-6) digits++;
+    return new Intl.NumberFormat(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(v);
+  }
+  function makeChart(id, title, key, color, opts) {
+    const el = $(id);
+    setHtml(el, html`<div class="sect"><h2>${title}</h2><span class="right now"></span></div>
+      <div class="plot" tabindex="0"><svg aria-hidden="true"></svg><div class="tip"></div></div>`);
+    const plot = el.querySelector(".plot"), svg = el.querySelector("svg"), tip = el.querySelector(".tip");
+    const nowEl = el.querySelector(".now");
+    plot.setAttribute("role", "img");
+    let hover = null;   // index into the shown points, or null
+    let geom = null;
+    function points() {
+      const t0 = Date.now() - WINDOW_S * 1000;
+      return S.samples.filter((s) => s.t >= t0);
+    }
+    function render() {
+      const W = plot.clientWidth, H = plot.clientHeight;
+      if (!W || !H) return;
+      const pad = { l: 46, r: 14, t: 10, b: 24 };
+      const pts = points();
+      const now = Date.now(), t0 = now - WINDOW_S * 1000;
+      let max = 0;
+      for (const s of pts) if (s[key] != null && s[key] > max) max = s[key];
+      max = Math.max(max, opts.floor(), 1e-9);
+      const ticks = opts.integer ? Math.min(4, Math.max(1, Math.ceil(max))) : 4;
+      let step = niceStep(max, ticks);
+      if (opts.integer) step = Math.max(1, Math.ceil(step));
+      const yMax = Math.ceil(max / step - 1e-9) * step;
+      const x = (t) => pad.l + ((t - t0) / (WINDOW_S * 1000)) * (W - pad.l - pad.r);
+      const y = (v) => pad.t + (1 - v / yMax) * (H - pad.t - pad.b);
+      geom = { x, y, pts };
+      const g = [];
+      for (let v = 0; v <= yMax + 1e-9; v += step) {
+        const yy = Math.round(y(v)) + 0.5;
+        g.push(html`<line x1="${pad.l}" x2="${W - pad.r}" y1="${yy}" y2="${yy}" stroke="var(${v === 0 ? "--axis" : "--grid"})" stroke-width="1"/>
+          <text x="${pad.l - 8}" y="${yy + 4}" text-anchor="end" font-size="11" fill="var(--ink-2)"
+            style="font-variant-numeric:tabular-nums">${tickText(v, step)}</text>`);
+      }
+      for (let m = 0; m <= WINDOW_S / 60; m++) {
+        const label = m === WINDOW_S / 60 ? "now" : "−" + (WINDOW_S / 60 - m) + " min";
+        // Centred on the tick, even at the ends: on a narrow chart a first label that starts there runs into the second.
+        g.push(html`<text x="${x(t0 + m * 60000)}" y="${H - 6}" text-anchor="middle" font-size="11" fill="var(--ink-2)">${label}</text>`);
+      }
+      // the line, broken where the server did not answer
+      let line = "", area = "", seg = [];
+      const flush = () => {
+        if (!seg.length) return;
+        let d = "";
+        seg.forEach((s, i) => {
+          const xx = x(s.t).toFixed(1), yy = y(s[key]).toFixed(1);
+          if (i === 0) d += "M" + xx + "," + yy;
+          else if (opts.step) d += "H" + xx + "V" + yy;
+          else d += "L" + xx + "," + yy;
+        });
+        line += d;
+        area += d + "V" + y(0).toFixed(1) + "H" + x(seg[0].t).toFixed(1) + "Z";
+        seg = [];
+      };
+      for (const s of pts) { if (s[key] == null) flush(); else seg.push(s); }
+      flush();
+      g.push(html`<path d="${area}" fill="var(${color})" fill-opacity="0.10" stroke="none"/>
+        <path d="${line}" fill="none" stroke="var(${color})" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`);
+      const dot = (s, radius) => html`<circle cx="${x(s.t).toFixed(1)}" cy="${y(s[key]).toFixed(1)}" r="${radius}" fill="var(${color})"
+        stroke="var(--surface)" stroke-width="2"/>`;
+      const lastP = pts.length ? pts[pts.length - 1] : null;
+      if (lastP && lastP[key] != null) g.push(dot(lastP, 4));
+      if (!pts.some((s) => s[key] != null))
+        g.push(html`<text x="${(W + pad.l) / 2}" y="${H / 2}" text-anchor="middle" font-size="12" fill="var(--ink-3)">no data yet</text>`);
+      if (hover != null && pts[hover] && pts[hover][key] != null) {
+        const xx = x(pts[hover].t).toFixed(1);
+        g.push(html`<line x1="${xx}" x2="${xx}" y1="${pad.t}" y2="${H - pad.b}" stroke="var(--ink-3)" stroke-width="1"/>`, dot(pts[hover], 5));
+      }
+      svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+      setHtml(svg, html`${g}`);
+      const cur = lastP && lastP[key] != null ? lastP[key] : null;
+      setHtml(nowEl, cur == null ? NONE : html`<b>${opts.fmt(cur)}</b> ${opts.unit}`);
+      plot.setAttribute("aria-label", title + ", last 5 minutes" + (cur == null ? "" : ", now " + opts.fmt(cur) + " " + opts.unit));
+      showTip();
+    }
+    function showTip() {
+      const pts = geom ? geom.pts : [];
+      const s = hover != null ? pts[hover] : null;
+      if (!s || s[key] == null) { tip.style.display = "none"; return; }
+      setHtml(tip, html`<div class="v"><i style="background:var(${color})"></i>${opts.fmt(s[key])} ${opts.unit}</div>
+        <div class="t">${dur((Date.now() - s.t) / 1000)} ago · ${new Date(s.t).toLocaleTimeString()}</div>`);
+      tip.style.display = "block";
+      const px = geom.x(s.t), W = plot.clientWidth, tw = tip.offsetWidth;
+      tip.style.left = Math.min(Math.max(0, px + 12 + tw > W ? px - tw - 12 : px + 12), Math.max(0, W - tw)) + "px";
+      tip.style.top = "4px";
+    }
+    function nearest(clientX) {
+      if (!geom || !geom.pts.length) return null;
+      const r = plot.getBoundingClientRect(), px = clientX - r.left;
+      let best = null, bd = Infinity;
+      geom.pts.forEach((s, i) => { if (s[key] == null) return; const d = Math.abs(geom.x(s.t) - px); if (d < bd) { bd = d; best = i; } });
+      return best;
+    }
+    plot.addEventListener("pointermove", (e) => { hover = nearest(e.clientX); render(); });
+    plot.addEventListener("pointerleave", () => { hover = null; render(); });
+    plot.addEventListener("blur", () => { hover = null; render(); });
+    plot.addEventListener("keydown", (e) => {
+      if (!geom || !geom.pts.length) return;
+      const n = geom.pts.length;
+      if (e.key === "ArrowLeft") hover = hover == null ? n - 1 : Math.max(0, hover - 1);
+      else if (e.key === "ArrowRight") hover = hover == null ? n - 1 : Math.min(n - 1, hover + 1);
+      else if (e.key === "Escape") hover = null;
+      else return;
+      e.preventDefault(); render();
+    });
+    if (window.ResizeObserver) new ResizeObserver(() => render()).observe(plot);
+    return { render };
+  }
+  const totalSlots = () => S.slots.length || 1;
+  const charts = [
+    makeChart("c-write", "Writing", "g", "--write", { unit: "tok/s", fmt: speed, floor: () => 10 }),
+    makeChart("c-read", "Reading", "p", "--read", { unit: "tok/s", fmt: speed, floor: () => 100 }),
+    makeChart("c-run", "Requests running", "run", "--run", { unit: "running", fmt: int, floor: totalSlots, integer: true, step: true }),
+  ];
+
+  // The charts as a table: 15-second steps, newest first.
+  let chartsAsTable = false;
+  $("charts-toggle").addEventListener("click", () => {
+    chartsAsTable = !chartsAsTable;
+    $("charts-wrap").classList.toggle("as-table", chartsAsTable);
+    $("charts-toggle").textContent = chartsAsTable ? "charts" : "table";
+    $("charts-toggle").setAttribute("aria-pressed", String(chartsAsTable));
+    if (chartsAsTable) renderChartTable(); else for (const c of charts) c.render();
+  });
+  function renderChartTable() {
+    const now = Date.now(), rows = [];
+    for (let b = 0; b < WINDOW_S / 15; b++) {
+      const hi = now - b * 15000, lo = hi - 15000;
+      const in_ = S.samples.filter((s) => s.t > lo && s.t <= hi && s.g != null);
+      const when = b * 15 + "–" + (b * 15 + 15) + " s ago";
+      if (!in_.length) { rows.push(html`<tr><td class="l">${when}</td><td class="dim" colspan="3">no data</td></tr>`); continue; }
+      const avg = (k) => in_.reduce((a, s) => a + s[k], 0) / in_.length;
+      const mx = in_.reduce((a, s) => Math.max(a, s.run), 0);
+      rows.push(html`<tr><td class="l">${when}</td><td>${speed(avg("g"))}</td><td>${speed(avg("p"))}</td><td>${int(mx)}</td></tr>`);
+    }
+    setHtml($("charts-table"), html`<div class="tbl-wrap"><table><thead><tr><th class="l">when</th><th>writing tok/s (mean)</th>
+      <th>reading tok/s (mean)</th><th>requests running (most)</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+  }
+
+  // ---- models ------------------------------------------------------------------------------------------------------
+  const MODEL_STATES = {
+    unloaded: { color: "--ink-3", label: "unloaded", ring: true },
+    loading: { color: "--warning", label: "loading", active: true },
+    unloading: { color: "--warning", label: "unloading", active: true },
+    loaded: { color: "--good", label: "loaded" },
+    failed: { color: "--critical", label: "failed", error: true },
+  };
+  // What a model's button does, and why it cannot be pressed now.
+  function modelButton(m) {
+    const waiting = S.pending.get(m.id);
+    if (waiting === "unload") return { text: "Unload", off: "The model is being unloaded." };
+    if (waiting === "load" || m.state === "loading") return { text: "Load", off: "The model is being loaded." };
+    if (m.state === "loaded")
+      return { text: "Unload", act: "unload", off: m.idle === false ? "Requests are running. The model can be unloaded when they are done." : "" };
+    const other = S.pending.size || (S.models || []).some((x) => x.state === "loading");
+    return { text: "Load", act: "load", off: other ? "Wait until the other model is ready." : "" };
+  }
+  function renderModels() {
+    const list = S.models;
+    $("models-card").hidden = !list;
+    if (!list) return;
+    const el = $("models");
+    if (!list.length) {
+      $("models-note").textContent = "";
+      setHtml(el, html`<div class="empty">The server has not found a model.</div>`);
+      return;
+    }
+    const n = loaded().length;
+    $("models-note").textContent = n ? n + " of " + list.length + " loaded" : "none loaded";
+    const now = serverNow();
+    const focused = document.activeElement && el.contains(document.activeElement) ? document.activeElement.dataset.model : null;
+    const changed = setHtml(el, html`${list.map((m) => {
+      const waiting = S.pending.get(m.id);
+      const state = waiting ? waiting + "ing" : m.failed ? "failed" : m.state;
+      const button = modelButton(m), kernel = m.kernel || {};
+      const why = [...new Set([S.refused.get(m.id), m.failed && !waiting ? m.error || "The model stopped working." : ""])].filter(Boolean);
+      return html`<div class="mdl">${stateHtml(MODEL_STATES[state] || { color: "--ink-3", label: state })}
+        <span class="name"><span title="${m.path || m.id}">${m.id}</span>${m.id === S.defaultModel && html`<span class="chip">default</span>`}</span>
+        <span class="act" title="${button.off}"><button class="iconbtn" type="button" data-model="${m.id}" data-act="${button.act}"
+          aria-label="${button.text + " " + m.id}" ${button.off ? html`disabled` : NONE}>${button.text}</button></span>
+        <div class="meta">${kernel.name && html`<span>kernel ${kernel.name} ${kernel.version}</span>`}
+          ${num(m.context) > 0 && html`<span>context ${int(m.context)}</span>`}
+          ${num(m.slots) > 0 && html`<span>${int(m.slots)} ${m.slots === 1 ? "slot" : "slots"}</span>`}
+          ${m.state === "loaded" && m.loaded_at != null && html`<span>loaded ${dur(now - num(m.loaded_at))} ago</span>`}
+          ${m.state === "loaded" && m.idle === false && html`<span>requests running</span>`}</div>
+        ${why.map((text) => html`<div class="why" role="alert">${text}</div>`)}</div>`;
+    })}`);
+    if (changed && focused) {
+      const button = [...el.querySelectorAll("button")].find((b) => b.dataset.model === focused);
+      if (button) button.focus();
+    }
+  }
+  $("models").addEventListener("click", (e) => {
+    const button = e.target.closest("button");
+    if (button && button.dataset.act) changeModel(button.dataset.model, button.dataset.act);
+  });
+  async function changeModel(id, act) {
+    if (S.pending.has(id)) return;
+    S.pending.set(id, act);
+    S.refused.clear();
+    render();
+    try {
+      await post("/models/" + act, { model: id });
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 401) onAuthFail();
+      else S.refused.set(id, e instanceof HttpError ? e.message : "The server did not answer.");
+    }
+    S.pending.delete(id);
+    kick();
+  }
+
+  // ---- slots -------------------------------------------------------------------------------------------------------
+  function renderSlots(total) {
+    const el = $("slots");
+    if (!S.slots.length) {
+      const none = S.up === false ? "The server does not answer." : !S.models || loaded().length ? "Waiting for the server…"
+        : S.models.some((m) => m.state === "loading") ? "The model is loading."
+        : S.models.length ? "No model is loaded. Load one above." : "No model is loaded.";
+      setHtml(el, html`<div class="empty">${none}</div>`);
+      $("slots-note").textContent = "";
+      return;
+    }
+    const busy = S.slots.filter((s) => s.is_processing).length;
+    $("slots-note").textContent = busy ? busy + " of " + total + " busy" : "all idle";
+    const now = serverNow();
+    setHtml(el, html`${S.slots.map((s) => {
+      const id = s.id;
+      const head = (color, label) => html`<div class="h"><span class="n">slot ${id}</span>
+        ${s.api && s.is_processing && html`<span title="${s.path}">${s.api}</span>`}
+        <span class="st"><span class="dot" style="background:var(${color})"></span>${label}</span></div>`;
+      if (!s.is_processing) {
+        const d = S.doneBySlot.get(id), q = d && d.line;
+        const body = q ? html`<div class="done"><span class="ok">✓</span>done <b>${int(q.output_tokens)}</b> tok${
+          num(q.decode_tok_s) > 0 && html` · <b>${speed(q.decode_tok_s)}</b> t/s`}</div>
+          <div class="line">${q.finish} · ${int(q.prompt_tokens)} prompt · ${dur(q.duration_s)}</div>`
+          : html`<div class="line" style="margin-top:10px">idle</div>`;
+        return html`<div class="slot idle">${head("--ink-3", "idle")}${body}</div>`;
+      }
+      const nP = num(s.prompt_tokens), done = num(s.prefill_done), reused = num(s.reused), nCtx = num(s.n_ctx);
+      const bar = (percent, color) => html`<span style="width:${Math.min(100, Math.max(0, percent)).toFixed(1)}%;background:var(${color})"></span>`;
+      const ctxLine = html`<div class="meter thin" title="context used">${bar((100 * num(s.ctx_used)) / (nCtx || 1), "--ink-3")}</div>
+        <div class="line"><span>context <b>${int(s.ctx_used)}</b> (${pct(num(s.ctx_used), nCtx)})</span>
+        ${num(s.started) > 0 && html`<span>${dur(now - s.started)}</span>`}</div>`;
+      if (s.state === "prefill" || (num(s.generated) === 0 && done < nP)) {
+        const read = nP > 0 ? Math.min(100, (100 * done) / nP) : 0, cached = nP > 0 ? (100 * Math.min(reused, done)) / nP : 0;
+        return html`<div class="slot">${head("--read", "reading")}
+          <div class="big">${Math.floor(read)}%<small>of ${int(nP)} prompt tokens</small></div>
+          <div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.floor(read)}">
+          ${cached > 0 && html`<span style="width:${cached.toFixed(1)}%;background:var(--read);opacity:0.45" title="cached"></span>`}
+          ${bar(read - cached, "--read")}</div>
+          <div class="line"><span><b>${int(Math.max(0, done - reused))}</b> read</span>
+          ${reused > 0 && html`<span><b>${int(reused)}</b> cached</span>`}</div>${ctxLine}</div>`;
+      }
+      const gen = num(s.generated), maxT = num(s.max_tokens);
+      return html`<div class="slot">${head("--write", "writing")}
+        <div class="big">${speed(num(s.tok_s))}<small>t/s</small></div>
+        <div class="meter" title="tokens written of the most it may write">${bar(maxT > 0 ? (100 * gen) / maxT : 0, "--write")}</div>
+        <div class="line"><span><b>${int(gen)}</b>${maxT > 0 && " of " + compact(maxT)} written</span>
+        ${num(s.drafts_offered) > 0 && html`<span>drafts <b>${pct(num(s.drafts_accepted), num(s.drafts_offered))}</b></span>`}
+        ${s.ttft_s != null && html`<span>first token ${nf1.format(num(s.ttft_s))} s</span>`}</div>${ctxLine}</div>`;
+    })}`);
+  }
+
+  // ---- finished requests -------------------------------------------------------------------------------------------
+  function renderFinished() {
+    const rows = [...S.finished.values()].sort((a, b) => (b.time + b.duration_s) - (a.time + a.duration_s)).slice(0, 25);
+    $("fin-note").textContent = rows.length ? "newest first" : "";
+    if (!rows.length) { setHtml($("fin"), html`<div class="empty">no requests yet</div>`); return; }
+    const now = Date.now(), many = manyModels();
+    setHtml($("fin"), html`<table><thead><tr><th class="l">ended</th>${many && html`<th class="l">model</th>`}<th>slot</th><th>prompt</th>
+      <th>cached</th><th>written</th><th>read t/s</th><th>write t/s</th><th>first token</th><th>drafts</th><th>took</th>
+      <th class="l">finish</th></tr></thead><tbody>${rows.map((q) => {
+        const read = num(q.prompt_tokens) - num(q.reused);
+        const readTps = q.prompt_ms > 0 && read > 0 ? read / (q.prompt_ms / 1000) : null;
+        const fin = String(q.finish || ""), dim = (off) => (off ? "dim" : "");
+        return html`<tr class="${q._fresh && now - q._seen < 3000 ? "fresh" : ""}"><td class="l">${clock(num(q.time) + num(q.duration_s))}</td>
+          ${many && html`<td class="l">${q.model || "–"}</td>`}<td>${q.slot == null ? "–" : q.slot}</td><td>${int(q.prompt_tokens)}</td>
+          <td class="${dim(!q.reused)}">${int(q.reused)}</td><td>${int(q.output_tokens)}</td>
+          <td class="${dim(readTps == null)}">${speed(readTps)}</td><td>${speed(q.decode_tok_s || null)}</td>
+          <td>${q.ttft_s != null ? nf1.format(q.ttft_s) + " s" : "–"}</td>
+          <td class="${dim(!num(q.drafts_offered))}">${num(q.drafts_offered) ? pct(num(q.drafts_accepted), num(q.drafts_offered)) : "–"}</td>
+          <td>${nf1.format(num(q.duration_s))} s</td>
+          <td class="l"><span class="fin ${fin.replace(/[^a-z_]/g, "")}"><i></i>${fin}</span></td></tr>`;
+      })}</tbody></table>`);
+  }
+
+  // ---- agents ------------------------------------------------------------------------------------------------------
+  // A tool call has one colour: solid while the model writes it, a ring while the client runs it (out of the
+  // server's hands, like a finished agent's grey ring).
+  const STATES = {
+    waiting: { color: "--ink-3", label: "waiting" },
+    reading: { color: "--read", label: "reading" },
+    thinking: { color: "--think", label: "thinking" },
+    writing: { color: "--write", label: "writing" },
+    calling: { color: "--tool", label: "calling" },
+    tool: { color: "--tool", label: "running tool", ring: true },
+    done: { color: "--ink-3", label: "done", ring: true },
+    error: { color: "--critical", label: "error" },
+  };
+  function stateHtml(st) {
+    const hollow = st.ring ? "background:transparent;box-shadow:inset 0 0 0 2px var(" + st.color + ")" : "background:var(" + st.color + ")";
+    return html`<span class="state ${st.active ? "active" : ""} ${st.error ? "error" : ""}"><span class="dot" style="${hollow}"></span>${st.label}</span>`;
+  }
+  const agentState = (a) => stateHtml({ ...(STATES[a.state] || { color: "--ink-3", label: String(a.state || "?") }),
+    active: a.active && a.state !== "done", error: a.state === "error" });
+  const count = (n, one, many) => int(n) + " " + (num(n) === 1 ? one : many);
+  function agentMeta(a) {
+    return html`<span class="chip ${a.kind === "main" ? "main" : ""}">${a.kind || "agent"}</span>
+      <span>${count(a.requests, "request", "requests")}</span><span>${count(a.tools, "tool call", "tool calls")}</span>
+      ${num(a.ctx_tokens) > 0 && html`<span>context ${compact(a.ctx_tokens)}</span>`}
+      ${a.slot != null && html`<span>slot ${a.slot}</span>`}
+      ${manyModels() && a.model && html`<span>${a.model}</span>`}`;
+  }
+  function renderAgents() {
+    const el = $("agents");
+    // In the server's order: the working ones first, by when they began, so that rows do not swap while several write.
+    const list = S.agents;
+    const working = list.filter((a) => a.active).length;
+    $("agents-note").textContent = (S.agentsErr ? S.agentsErr + " · " : "") +
+      (list.length ? working + " working · " + list.length + " in 3 h" : "");
+    if (!list.length) {
+      setHtml(el, html`<div class="empty">${S.up === false ? "The server does not answer." : "no agents in the last 3 hours"}</div>`);
+      return;
+    }
+    const now = serverNow();
+    const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
+    const changed = setHtml(el, html`${list.slice(0, 60).map((a) => {
+      const ago = a.active && a.state !== "done" && a.state !== "tool" ? "now" : dur(now - num(a.last_at)) + " ago";
+      return html`<div class="agent ${a.key === S.open ? "sel" : ""} ${!a.active ? "old" : ""} ${a.state === "error" ? "err" : ""}" role="button"
+        tabindex="0" data-key="${a.key}">${agentState(a)}<span class="title" title="${a.title}">${a.title || "(no task)"}</span>
+        <span class="ago">${ago}</span><div class="meta">${agentMeta(a)}</div></div>`;
+    })}`);
+    if (wantOpen && list.some((a) => a.key === wantOpen)) { const k = wantOpen; wantOpen = null; openAgent(k); return; }
+    if (changed && focused) { const f = el.querySelector('[data-key="' + CSS.escape(focused) + '"]'); if (f) f.focus(); }
+    if (S.open) renderPanelHead();
+  }
+  $("agents").addEventListener("click", (e) => {
+    const row = e.target.closest(".agent");
+    if (row) openAgent(row.dataset.key);
+  });
+  $("agents").addEventListener("keydown", (e) => {
+    const row = e.target.closest(".agent");
+    if (!row) return;
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openAgent(row.dataset.key); }
+    else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const sib = e.key === "ArrowDown" ? row.nextElementSibling : row.previousElementSibling;
+      if (sib) sib.focus();
+    }
+  });
+
+  // ---- the agent's detail panel ------------------------------------------------------------------------------------
+  const body = $("p-body");
+  // an agent named in the URL (#agent=KEY) opens once the list has it: a reload keeps the panel
+  let wantOpen = new URLSearchParams(location.hash.slice(1)).get("agent");
+  let stick = true;   // follow the end while the user has not scrolled up
+  let blocks = [];    // [{ kind, s, el, textEl }]
+  function openAgent(key) {
+    if (S.open !== key) { body.textContent = ""; blocks = []; stick = true; }
+    S.open = key;
+    history.replaceState(null, "", "#agent=" + encodeURIComponent(key));
+    $("panel").classList.add("open"); $("panel").setAttribute("aria-hidden", "false");
+    $("scrim").classList.add("on");
+    renderPanelHead();
+    renderAgents();
+    pollDetail();
+    $("p-close").focus();
+  }
+  function closeAgent() {
+    const key = S.open;
+    S.open = null; blocks = []; body.textContent = "";
+    history.replaceState(null, "", location.pathname + location.search);
+    $("panel").classList.remove("open"); $("panel").setAttribute("aria-hidden", "true");
+    $("scrim").classList.remove("on");
+    renderAgents();
+    const row = key && $("agents").querySelector('[data-key="' + CSS.escape(key) + '"]');
+    if (row) row.focus();
+  }
+  $("p-close").addEventListener("click", closeAgent);
+  $("scrim").addEventListener("click", closeAgent);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.open && !$("keydlg").open) closeAgent(); });
+  function renderPanelHead() {
+    const a = S.agents.find((x) => x.key === S.open);
+    if (!a) return;
+    setHtml($("p-state"), agentState(a));
+    $("p-kind").textContent = a.kind || "agent";
+    $("p-title").textContent = a.title || "(no task)";
+    const now = serverNow();
+    const meta = [count(a.requests, "request", "requests"), count(a.tools, "tool call", "tool calls")];
+    if (a.model) meta.push(a.model);
+    if (num(a.ctx_tokens)) meta.push("context " + int(a.ctx_tokens) + " tokens");
+    if (a.slot != null) meta.push("slot " + a.slot);
+    if (a.started_at) meta.push("started " + clock(a.started_at));
+    if (a.last_at) meta.push("last " + (a.active && a.state !== "done" && a.state !== "tool" ? "now" : dur(now - a.last_at) + " ago"));
+    $("p-meta").textContent = meta.join(" · ");
+  }
+  body.addEventListener("scroll", () => {
+    stick = body.scrollTop + body.clientHeight >= body.scrollHeight - 24;
+    $("p-follow").classList.toggle("on", !stick);
+  });
+  $("p-follow").addEventListener("click", () => { stick = true; body.scrollTop = body.scrollHeight; $("p-follow").classList.remove("on"); });
+
+  // The server sends one line per line of text, with info lines as section heads ("task", "error", "thinking", ...).
+  // Consecutive lines of one kind make one block; a call line that starts with a tool name starts a new call; the
+  // lines after the "error" head are the error. Blocks are updated in place, so a folded thinking stays folded and
+  // the scroll position holds.
+  const HEADS = ["task", "latest instruction", "error", "thinking", "answer", "tool call", "tool calls"];
+  function toBlocks(lines) {
+    const out = [];
+    let section = "";
+    for (const l of lines || []) {
+      if (!l) continue;
+      let kind = ["text", "thinking", "answer", "call", "info"].includes(l.kind) ? l.kind : "info";
+      const s = String(l.s == null ? "" : l.s);
+      if (kind === "info" && HEADS.includes(s)) {
+        section = s;
+        if (s !== "thinking") out.push({ kind: "head", s });   // the thinking's fold says it
+        continue;
+      }
+      if (kind === "info" && section === "error") kind = "error";
+      const prev = out[out.length - 1];
+      const newCall = kind === "call" && /^[A-Za-z_][\w.:\-]*( {2}|$)/.test(s);
+      if (prev && prev.kind === kind && kind !== "info" && kind !== "head" && !newCall) prev.s += "\n" + s;
+      else out.push({ kind, s });
+    }
+    return out;
+  }
+  function makeBlock(b, isLast, active) {
+    let el, textEl;
+    if (b.kind === "thinking") {
+      el = document.createElement("details");
+      el.className = "blk thinking";
+      const sum = document.createElement("summary");
+      el.appendChild(sum);
+      textEl = document.createElement("div");
+      el.appendChild(textEl);
+      el.open = isLast && active;
+      sum.addEventListener("click", () => { el.dataset.user = "1"; });
+    } else if (b.kind === "call") {
+      el = document.createElement("div");
+      el.className = "blk call";
+      const fn = document.createElement("span");
+      fn.className = "fn";
+      el.appendChild(fn);
+      textEl = document.createElement("span");
+      el.appendChild(textEl);
+    } else {
+      el = document.createElement("div");
+      el.className = "blk " + b.kind;
+      textEl = el;
+    }
+    const blk = { kind: b.kind, s: null, el, textEl };
+    setBlock(blk, b.s);
+    return blk;
+  }
+  function setBlock(blk, s) {
+    if (blk.s === s) return;
+    blk.s = s;
+    if (blk.kind === "call") {
+      const m = /^(\S+) {0,2}([\s\S]*)$/.exec(s) || [s, s, ""];
+      blk.el.firstChild.textContent = m[1];
+      blk.textEl.textContent = m[2] ? "  " + m[2] : "";
+    } else blk.textEl.textContent = s;
+    if (blk.kind === "thinking") {
+      const words = s.trim() ? s.trim().split(/\s+/).length : 0;
+      blk.el.firstChild.textContent = "thinking · " + int(words) + " words";
+    }
+  }
+  function renderDetail(d) {
+    const want = toBlocks(d.lines);
+    const a = S.agents.find((x) => x.key === S.open);
+    const active = !!(a && a.active && a.state !== "done");
+    const wasStick = stick;
+    let i = 0;
+    for (; i < want.length && i < blocks.length; i++) {
+      if (blocks[i].kind !== want[i].kind) break;
+      setBlock(blocks[i], want[i].s);
+    }
+    for (let j = blocks.length - 1; j >= i; j--) blocks[j].el.remove();
+    blocks.length = i;
+    for (; i < want.length; i++) {
+      // an earlier thinking the user did not touch folds once something follows it
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.kind === "thinking" && prev.el.open && prev.el.dataset.user !== "1") prev.el.open = false;
+      const blk = makeBlock(want[i], i === want.length - 1, active);
+      body.appendChild(blk.el);
+      blocks.push(blk);
+    }
+    if (wasStick) body.scrollTop = body.scrollHeight;
+  }
+
+  // ---- experts: the ones each token took, a cell for every expert of every layer -----------------------------------
+  // Read only while they are shown: the engine keeps the record only as long as somebody asks for it.
+  const X = { open: false, timer: 0, since: 0, model: null, layers: 0, experts: 0, topK: 0, heat: null, taken: null, tokens: 0 };
+  // A cell's heat is the share of the latest tokens that took the expert, the older ones fading by this at every poll.
+  // Four times what an even spread would give is the full colour.
+  const FADE = 0.88;
+  const canvas = $("x-canvas"), pen = canvas.getContext("2d");
+  const hue = (name) => {   // #rrggbb of a style variable, as three numbers
+    const v = parseInt(getComputedStyle(document.documentElement).getPropertyValue(name).trim().slice(1), 16);
+    return [v >> 16, (v >> 8) & 255, v & 255];
+  };
+  const COLD = hue("--surface-2"), HOT = hue("--write");
+  const withExperts = () => loaded().find((m) => Array.isArray(m.abilities) && m.abilities.includes("routes"));
+  function renderExperts() {
+    const m = S.up ? withExperts() : null;
+    $("experts").hidden = !m;
+    if (m && X.open && !S.hidden && !X.timer) X.timer = setTimeout(pollExperts, 0);
+  }
+  $("x-toggle").addEventListener("click", () => {
+    X.open = !X.open;
+    X.since = 0; X.model = null;
+    $("x-grid").hidden = !X.open;
+    $("x-toggle").textContent = X.open ? "hide" : "show";
+    $("x-toggle").setAttribute("aria-expanded", String(X.open));
+    $("x-note").textContent = "";
+    renderExperts();
+  });
+  async function pollExperts() {
+    let r = null;
+    try { r = await getIfAny("/api/routes?since=" + X.since); }
+    catch (e) { if (e instanceof HttpError) onAuthFail(); }
+    X.timer = 0;
+    if (r && X.open) takeExperts(r);
+    if (X.open && !S.hidden && !S.waitingKey && S.up && withExperts()) X.timer = setTimeout(pollExperts, r ? EXPERTS_MS : TICK_MS);
+  }
+  function takeExperts(r) {
+    const layers = num(r.layers), experts = num(r.experts), topK = num(r.top_k);
+    if (!(layers > 0 && experts > 0 && topK > 0 && layers * experts <= 1e7)) { $("experts").hidden = true; return; }
+    if (r.model !== X.model || layers !== X.layers || experts !== X.experts) {
+      Object.assign(X, { model: r.model, layers, experts, topK, heat: new Float32Array(layers * experts),
+        taken: new Uint32Array(layers * experts), tokens: 0 });
+      canvas.width = experts; canvas.height = layers;
+      canvas.style.height = Math.min(400, Math.max(120, layers * 6)) + "px";
+      $("x-note").textContent = int(layers) + " layers × " + int(experts) + " experts, " + int(topK) + " for each token";
+    }
+    X.since = num(r.next);
+    for (let i = 0; i < X.heat.length; i++) X.heat[i] *= FADE;
+    const tokens = (Array.isArray(r.tokens) ? r.tokens : []).filter((t) => t && Array.isArray(t.experts) && t.experts.length === layers * topK);
+    for (const t of tokens) {
+      t.experts.forEach((e, i) => {
+        if (!(e >= 0 && e < experts)) return;
+        const cell = Math.floor(i / topK) * experts + e;
+        X.heat[cell] += (1 - FADE) / tokens.length;
+        X.taken[cell]++;
+      });
+      X.tokens++;
+    }
+    const image = pen.createImageData(experts, layers);
+    for (let i = 0; i < X.heat.length; i++) {
+      const light = Math.min(1, (X.heat[i] * experts) / (4 * topK));
+      for (let c = 0; c < 3; c++) image.data[4 * i + c] = COLD[c] + (HOT[c] - COLD[c]) * light;
+      image.data[4 * i + 3] = 255;
+    }
+    pen.putImageData(image, 0, 0);
+    expertsInfo();
+  }
+  let cell = null;   // the one under the pointer: { layer, expert }
+  function expertsInfo() {
+    if (cell && cell.layer < X.layers && cell.expert < X.experts)
+      $("x-info").textContent = "layer " + (cell.layer + 1) + ", expert " + (cell.expert + 1) + ": taken by " +
+        int(X.taken[cell.layer * X.experts + cell.expert]) + " of " + int(X.tokens) + " tokens";
+    else $("x-info").textContent = X.tokens ? "A row is a layer, a column an expert. The more tokens take an expert, the brighter it is. " +
+      count(X.tokens, "token", "tokens") + " so far." : "Waiting for a token.";
+  }
+  canvas.addEventListener("pointermove", (e) => {
+    const box = canvas.getBoundingClientRect();
+    cell = { layer: Math.max(0, Math.floor(((e.clientY - box.top) / box.height) * X.layers)),
+      expert: Math.max(0, Math.floor(((e.clientX - box.left) / box.width) * X.experts)) };
+    expertsInfo();
+  });
+  canvas.addEventListener("pointerleave", () => { cell = null; expertsInfo(); });
+
+  // ---- start -------------------------------------------------------------------------------------------------------
+  pollHealth().then(kick);
+})();
+</script>
+</body>
+</html>

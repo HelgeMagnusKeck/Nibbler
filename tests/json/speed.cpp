@@ -2,8 +2,8 @@
 // 20 MB request that looks like a coding agent's, escaping long strings, writing one streaming event. Each
 // number is the fastest of several runs on one thread. Three of them are requirements and fail the test when
 // missed: 1 GB/s for reading, 1 GB/s for escaping, an event in well under a microsecond.
-#include "src/json/json.h"
-#include "src/json/writer.h"
+#include "sdk/json/json.h"
+#include "sdk/json/writer.h"
 #include "tests/json/check.h"
 
 #include <charconv>
@@ -11,7 +11,7 @@
 #include <memory>
 #include <vector>
 
-using namespace fp4::json;
+using namespace nibbler::json;
 using namespace std::string_view_literals;
 
 namespace {

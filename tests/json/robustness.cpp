@@ -2,14 +2,14 @@
 // touch memory outside their buffers: every text lies against pages that cannot be accessed. Whatever the
 // reader accepts must print and read back unchanged. The writer is driven with random calls into buffers of
 // random size and checked against the reader and the printer.
-#include "src/json/json.h"
-#include "src/json/writer.h"
+#include "sdk/json/json.h"
+#include "sdk/json/writer.h"
 #include "tests/json/check.h"
 
 #include <cmath>
 #include <cstring>
 
-using namespace fp4::json;
+using namespace nibbler::json;
 using namespace std::string_view_literals;
 
 namespace {

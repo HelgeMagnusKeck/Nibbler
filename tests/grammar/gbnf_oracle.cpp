@@ -10,7 +10,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace fp4::grammar::oracle {
+namespace nibbler::grammar::oracle {
 
 namespace {
 
@@ -1165,4 +1165,4 @@ bool Chart::complete() const {
     return false;
 }
 
-}  // namespace fp4::grammar::oracle
+}  // namespace nibbler::grammar::oracle

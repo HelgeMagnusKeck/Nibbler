@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="142" viewBox="0 0 1120 142" role="img" aria-label="Qwen4-35B-A3B, NVIDIA RTX Spark, DGX Spark. The all-rounder: code, tools, pictures, video. 16,126 tokens per second reading prompts, peak (15,053 at 128K, 9,375 at 1M); 1,376 tokens per second rewriting a file (editing one: up to 629); 264 tokens per second writing new code (thinking first: up to 198); 1,122 tokens per second 32 requests at once (626 with 8)">
+<rect width="1120" height="142" rx="14" fill="#111111"/>
+<g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif">
+<rect x="0.5" y="0.5" width="1119" height="141" rx="14" fill="none" stroke="#ffffff" stroke-opacity="0.12"/>
+<text x="28" y="56" font-size="31" fill="#efefef" font-weight="600">Qwen4-35B-A3B</text>
+<text x="28" y="86" font-size="16" fill="#efefef">NVIDIA RTX Spark, DGX Spark</text>
+<text x="28" y="110" font-size="14" fill="#9c9c9c">The all-rounder: code, tools, pictures, video</text>
+<rect x="376" y="34" width="3" height="84" fill="#e76624"/>
+<text x="392" y="68" font-size="42" fill="#efefef" font-weight="600">16,126<tspan font-size="15" font-weight="400" fill="#9c9c9c" dx="6">tok/s</tspan></text>
+<text x="392" y="95" font-size="15" fill="#efefef">reading prompts, peak</text>
+<text x="392" y="115" font-size="12.5" fill="#9c9c9c">15,053 at 128K, 9,375 at 1M</text>
+<rect x="556" y="34" width="3" height="84" fill="#338ced"/>
+<text x="572" y="24" font-size="11" fill="#e5b43c" font-weight="600" letter-spacing="1">★ BEST OF ALL</text>
+<text x="572" y="68" font-size="42" fill="#efefef" font-weight="600">1,376<tspan font-size="15" font-weight="400" fill="#9c9c9c" dx="6">tok/s</tspan></text>
+<text x="572" y="95" font-size="15" fill="#efefef">rewriting a file</text>
+<text x="572" y="115" font-size="12.5" fill="#9c9c9c">editing one: up to 629</text>
+<rect x="736" y="34" width="3" height="84" fill="#338ced"/>
+<text x="752" y="24" font-size="11" fill="#e5b43c" font-weight="600" letter-spacing="1">★ BEST OF ALL</text>
+<text x="752" y="68" font-size="42" fill="#efefef" font-weight="600">264<tspan font-size="15" font-weight="400" fill="#9c9c9c" dx="6">tok/s</tspan></text>
+<text x="752" y="95" font-size="15" fill="#efefef">writing new code</text>
+<text x="752" y="115" font-size="12.5" fill="#9c9c9c">thinking first: up to 198</text>
+<rect x="916" y="34" width="3" height="84" fill="#338ced"/>
+<text x="932" y="24" font-size="11" fill="#e5b43c" font-weight="600" letter-spacing="1">★ BEST OF ALL</text>
+<text x="932" y="68" font-size="42" fill="#efefef" font-weight="600">1,122<tspan font-size="15" font-weight="400" fill="#9c9c9c" dx="6">tok/s</tspan></text>
+<text x="932" y="95" font-size="15" fill="#efefef">32 requests at once</text>
+<text x="932" y="115" font-size="12.5" fill="#9c9c9c">626 with 8</text>
+</g>
+</svg>
