@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="142" viewBox="0 0 1120 142" role="img" aria-label="Nemotron Cascade-3 (preview), Laptops with an RTX 4070, 8 GB. A 20.9 GB model on an 8 GB graphics card. 4,597 tokens per second reading prompts, peak (3,785 at 60K); 563 tokens per second rewriting a file (editing one: 524); 98 tokens per second writing new code (thinking first: 103); 0.13 s to the first token (of a short prompt)">
+<rect width="1120" height="142" rx="14" fill="#111111"/>
+<g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif">
+<rect x="0.5" y="0.5" width="1119" height="141" rx="14" fill="none" stroke="#ffffff" stroke-opacity="0.12"/>
+<text x="28" y="56" font-size="31" fill="#efefef" font-weight="600">Nemotron Cascade-3</text>
+<text x="28" y="86" font-size="16" fill="#efefef">Laptops with an RTX 4070, 8 GB</text>
+<text x="28" y="110" font-size="14" fill="#9c9c9c">A 20.9 GB model on an 8 GB graphics card</text>
+<text x="28" y="24" font-size="11" fill="#e5b43c" font-weight="600" letter-spacing="1.5">PREVIEW</text>
+<rect x="376" y="34" width="3" height="84" fill="#e76624"/>
+<text x="392" y="68" font-size="42" fill="#efefef" font-weight="600">4,597<tspan font-size="15" font-weight="400" fill="#9c9c9c" dx="6">tok/s</tspan></text>
+<text x="392" y="95" font-size="15" fill="#efefef">reading prompts, peak</text>
+<text x="392" y="115" font-size="12.5" fill="#9c9c9c">3,785 at 60K</text>
+<rect x="556" y="34" width="3" height="84" fill="#338ced"/>
+<text x="572" y="68" font-size="42" fill="#efefef" font-weight="600">563<tspan font-size="15" font-weight="400" fill="#9c9c9c" dx="6">tok/s</tspan></text>
+<text x="572" y="95" font-size="15" fill="#efefef">rewriting a file</text>
+<text x="572" y="115" font-size="12.5" fill="#9c9c9c">editing one: 524</text>
+<rect x="736" y="34" width="3" height="84" fill="#338ced"/>
+<text x="752" y="68" font-size="42" fill="#efefef" font-weight="600">98<tspan font-size="15" font-weight="400" fill="#9c9c9c" dx="6">tok/s</tspan></text>
+<text x="752" y="95" font-size="15" fill="#efefef">writing new code</text>
+<text x="752" y="115" font-size="12.5" fill="#9c9c9c">thinking first: 103</text>
+<rect x="916" y="34" width="3" height="84" fill="#9c9c9c"/>
+<text x="932" y="68" font-size="42" fill="#efefef" font-weight="600">0.13<tspan font-size="15" font-weight="400" fill="#9c9c9c" dx="6">s</tspan></text>
+<text x="932" y="95" font-size="15" fill="#efefef">to the first token</text>
+<text x="932" y="115" font-size="12.5" fill="#9c9c9c">of a short prompt</text>
+</g>
+</svg>

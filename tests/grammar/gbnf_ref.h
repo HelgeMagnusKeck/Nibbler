@@ -2,7 +2,7 @@
 // automaton, no precomputed masks, no trie), with stacks of (expression, progress) items, character classes matched
 // by code point with its own UTF-8 prefix rules and state loops read from their rules as written, the rounds counted
 // on the stack. Correctness first; stacks are numbered and each (stack, byte) step is remembered, so that a mask over
-// all 248,320 ids costs tens of milliseconds.
+// a whole vocabulary stays affordable.
 #pragma once
 
 #include <algorithm>
@@ -13,11 +13,10 @@
 #include <unordered_map>
 #include <vector>
 
-#include "src/chat/call_names.h"
-#include "src/grammar/constraint.h"
-#include "src/grammar/gbnf_parse.h"
+#include "server/grammar/gbnf_parse.h"
+#include "tests/grammar/test_model.h"
 
-namespace fp4::grammar::test {
+namespace nibbler::grammar::test {
 
 class RefMatcher {
 public:
@@ -41,13 +40,13 @@ public:
         if (s.size() > 1) canon(out);
     }
 
-    Set step_special(const Set& s, int32_t id) {
+    Set step_control(const Set& s, int32_t id) {
         std::vector<Stack> out, seen;
         for (const int32_t n : s) {
             const Stack st = stacks_[static_cast<size_t>(n)];
             if (st.empty()) continue;
             const Expr& e = expr(st.back());
-            if (e.kind == Expr::kSpecial && e.a == id) {
+            if (e.kind == Expr::kControl && e.a == id) {
                 Stack c = st;
                 c.pop_back();
                 seen.clear();
@@ -57,10 +56,10 @@ public:
         return number(out);
     }
 
-    Set step_token(const Set& s, int32_t id, const text::Tokenizer& tok) {
-        if (tok.is_special(id)) return step_special(s, id);
+    Set step_token(const Set& s, int32_t id, const TestModel& model) {
+        if (model.front.special(id)) return step_control(s, id);
         Set cur = s, nx;
-        for (const char c : tok.token_bytes(id)) {
+        for (const char c : model.bytes(id)) {
             step_byte(cur, static_cast<uint8_t>(c), nx);
             cur.swap(nx);
             if (cur.empty()) break;
@@ -75,16 +74,16 @@ public:
         return true;
     }
 
-    // Every id the set allows next, one bit each (kMaskWords words): each token's bytes stepped from the set, the steps
+    // Every id the set allows next, one bit each (TestModel::words words): each token's bytes stepped from the set, the steps
     // of a prefix shared with the previous token (in byte order) reused.
-    void mask(const Set& s, const chat::TokenIndex& index, std::vector<uint32_t>& bits) {
-        bits.assign(static_cast<size_t>(kMaskWords), 0u);
+    void mask(const Set& s, const TestModel& model, std::vector<uint32_t>& bits) {
+        bits.assign(model.words, 0u);
         lv_.resize(260);
         lv_[0] = s;
         size_t valid = 0;
         std::string_view prev;
-        for (int i = 0; i < index.size(); ++i) {
-            const std::string_view b = index.bytes(i);
+        for (const int32_t id : model.sorted) {
+            const std::string_view b = model.bytes(id);
             size_t d = 0;
             const size_t lim = std::min({b.size(), prev.size(), valid});
             while (d < lim && b[d] == prev[d]) ++d;
@@ -95,13 +94,13 @@ public:
             }
             valid = d;
             prev = b;
-            if (d == b.size() && !lv_[d].empty()) bits[static_cast<size_t>(index.id(i)) >> 5] |= 1u << (index.id(i) & 31);
+            if (d == b.size() && !lv_[d].empty()) bits[static_cast<size_t>(id) >> 5] |= 1u << (id & 31);
         }
         for (const int32_t n : s) {
             const Stack& st = stacks_[static_cast<size_t>(n)];
             if (st.empty()) continue;
             const Expr& e = expr(st.back());
-            if (e.kind == Expr::kSpecial) bits[static_cast<size_t>(e.a) >> 5] |= 1u << (e.a & 31);
+            if (e.kind == Expr::kControl) bits[static_cast<size_t>(e.a) >> 5] |= 1u << (e.a & 31);
         }
     }
 
@@ -240,7 +239,7 @@ private:
                 }
                 case Expr::kBytes:
                 case Expr::kClass:
-                case Expr::kSpecial: out.push_back(st); return;
+                case Expr::kControl: out.push_back(st); return;
             }
         }
     }
@@ -330,4 +329,4 @@ private:
     std::vector<Set> lv_;
 };
 
-}  // namespace fp4::grammar::test
+}  // namespace nibbler::grammar::test

@@ -1,7 +1,7 @@
 // conformance.cpp - cases written by hand for the reader, the printer and the writer: what RFC 8259 allows and
 // forbids, with the position and the reason of every rejection, and the behaviour the server relies on.
-#include "src/json/json.h"
-#include "src/json/writer.h"
+#include "sdk/json/json.h"
+#include "sdk/json/writer.h"
 #include "tests/json/check.h"
 
 #include <charconv>
@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-using namespace fp4::json;
+using namespace nibbler::json;
 using namespace std::string_view_literals;
 
 namespace {

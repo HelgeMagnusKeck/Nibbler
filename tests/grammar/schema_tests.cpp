@@ -1,7 +1,7 @@
-// schema_tests.cpp - the JSON schema compiler (src/grammar/json_schema.h) against the reference recognizer
+// schema_tests.cpp - the JSON schema compiler (server/grammar/json_schema.h) against the reference recognizer
 // (gbnf_oracle.h) and a validator of its own (schema_check.h): the corpus in schemas/ (valid documents accepted in
 // three spellings, invalid ones refused, random documents from each grammar valid), number and pattern grammars
-// against exact predicates, constrained strings inside a tool call ('<' free, no call tag), strict-mode errors,
+// against exact predicates, constrained strings inside a tool call (no tag, everything else free), strict-mode errors,
 // golden grammar texts, and the oracle itself.
 // Usage: schema_tests [section ...] [--update-goldens]; sections: oracle golden corpus numbers strings call strict.
 //        schema_tests --print-call raw|json <schema>: the grammar of a string parameter inside a tool call.
@@ -13,24 +13,26 @@
 #include <fstream>
 #include <random>
 #include <sstream>
+#include <span>
 #include <string>
 #include <vector>
 
-#include "src/grammar/json_schema.h"
-#include "src/grammar/schema_compiler.h"
-#include "src/json/json.h"
+#include "sdk/json/json.h"
+#include "server/grammar/json_schema.h"
+#include "server/grammar/schema_compiler.h"
 #include "tests/grammar/gbnf_oracle.h"
 #include "tests/grammar/schema_check.h"
 
-#ifndef FP4_REPO_DIR
-#error FP4_REPO_DIR must be set by CMake
-#endif
-
 namespace {
 
-using namespace fp4;
+using namespace nibbler;
 using grammar::oracle::Grammar;
 using grammar::oracle::symbols;
+
+constexpr int32_t kEnd = 77;   // stands for the token that ends a reply
+const std::string kFolder = GRAMMAR_TEST_DIR;
+// What a tool call's values keep out: the texts that end a value.
+const std::vector<std::string> kTags = {"</parameter>", "</function>"};
 
 int g_checks = 0, g_failed = 0;
 
@@ -39,6 +41,11 @@ void expect(bool ok, const std::string& what) {
     if (ok) return;
     ++g_failed;
     if (g_failed <= 60) std::printf("  FAIL %s\n", what.c_str());
+}
+
+bool good(const Result<>& r, std::string& err) {
+    if (!r) err = r.error().message;
+    return r.has_value();
 }
 
 std::string read_file(const std::filesystem::path& p) {
@@ -93,7 +100,7 @@ bool compile(std::string_view schema_text, bool strict, Grammar& g, std::string&
     }
     std::string err;
     gbnf.clear();
-    if (!grammar::schema_rules(s.root(), "json", {strict}, gbnf, err)) {
+    if (!good(grammar::schema_rules(s.root(), "json", {strict}, gbnf), err)) {
         expect(false, what + ": compile: " + err);
         return false;
     }
@@ -161,14 +168,14 @@ void test_oracle() {
     {   // tokens
         Grammar g;
         std::string err;
-        expect(g.load("root ::= \"a\" <[248046]>\n", err), "token grammar loads");
+        expect(g.load("root ::= \"a\" <[77]>\n", err), "token grammar loads");
         std::vector<int32_t> in = symbols("a");
         expect(!g.match(in) && g.prefix(in), "token pending");
-        in.push_back(grammar::oracle::kToken + 248046);
+        in.push_back(grammar::oracle::kToken + kEnd);
         expect(g.match(in), "token matches");
-        in.back() = grammar::oracle::kToken + 248045;
+        in.back() = grammar::oracle::kToken + kEnd - 1;
         expect(!g.match(in), "other token refused");
-        expect(!g.match(symbols("a<[248046]>")), "token text is not the token");
+        expect(!g.match(symbols("a<[77]>")), "token text is not the token");
     }
     const char* bad[] = {
         "root ::= a\na ::= a \"x\" | \"y\"\n",       // left recursion
@@ -189,22 +196,22 @@ void test_oracle() {
 
 // ---- golden grammar texts ----
 
-void test_golden(const std::string& repo, bool update) {
+void test_golden(const std::string& folder, bool update) {
     const char* names[] = {"openai_user_data", "openai_linked_list", "openai_weather", "enums_mixed", "optional_props"};
     for (const char* name : names) {
         Parsed entry;
-        if (!entry.parse(read_file(repo + "/tests/grammar/schemas/" + name + ".json"))) {
+        if (!entry.parse(read_file(folder + "/schemas/" + name + ".json"))) {
             expect(false, std::string("golden: corpus file ") + name);
             continue;
         }
         std::string gbnf, err;
-        if (!grammar::schema_rules(entry.root()["schema"], "json", {}, gbnf, err)) {
+        if (!good(grammar::schema_rules(entry.root()["schema"], "json", {}, gbnf), err)) {
             expect(false, std::string("golden: compile ") + name + ": " + err);
             continue;
         }
-        const std::string path = repo + "/tests/grammar/golden/" + name + ".gbnf";
+        const std::string path = folder + "/golden/" + name + ".gbnf";
         if (update) {
-            std::filesystem::create_directories(repo + "/tests/grammar/golden");
+            std::filesystem::create_directories(folder + "/golden");
             std::ofstream(path, std::ios::binary) << gbnf;
             std::printf("  wrote %s\n", path.c_str());
             continue;
@@ -223,9 +230,9 @@ struct SizeRow {
     double compile_us;
 };
 
-void test_corpus(const std::string& repo, std::vector<SizeRow>& sizes) {
+void test_corpus(const std::string& folder, std::vector<SizeRow>& sizes) {
     std::vector<std::filesystem::path> files;
-    for (const auto& e : std::filesystem::directory_iterator(repo + "/tests/grammar/schemas"))
+    for (const auto& e : std::filesystem::directory_iterator(folder + "/schemas"))
         if (e.path().extension() == ".json") files.push_back(e.path());
     std::sort(files.begin(), files.end());
     expect(files.size() >= 20, "corpus has at least 20 schemas");
@@ -245,7 +252,7 @@ void test_corpus(const std::string& repo, std::vector<SizeRow>& sizes) {
         bool compiled = true;
         for (int rep = 0; rep < 20 && compiled; ++rep) {   // mean of 20: the compile time alone
             gbnf.clear();
-            compiled = grammar::schema_rules(schema, "json", {strict}, gbnf, err);
+            compiled = good(grammar::schema_rules(schema, "json", {strict}, gbnf), err);
         }
         const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - c0).count() / 20;
         if (!compiled) {
@@ -299,11 +306,11 @@ void test_corpus(const std::string& repo, std::vector<SizeRow>& sizes) {
         }
         // the same schema as a whole answer
         std::string whole;
-        expect(grammar::response_format_gbnf(&schema, {strict}, 248046, whole, err), name + ": response_format: " + err);
+        expect(good(grammar::response_format_gbnf(&schema, {strict}, kEnd, whole), err), name + ": response_format: " + err);
         Grammar w;
         if (w.load(whole, err) && e["valid"].size() > 0) {
             std::vector<int32_t> in = symbols(" \n" + dump(e["valid"][0], 2) + "\n");
-            in.push_back(grammar::oracle::kToken + 248046);
+            in.push_back(grammar::oracle::kToken + kEnd);
             expect(w.match(in), name + ": response_format refuses a valid answer");
         }
         sizes.push_back(row);
@@ -347,7 +354,7 @@ void test_numbers() {
         Parsed p;
         p.parse(s);
         std::string gbnf, err;
-        const bool compiled = grammar::schema_rules(p.root(), "json", {}, gbnf, err);
+        const bool compiled = good(grammar::schema_rules(p.root(), "json", {}, gbnf), err);
         // a range with no multiple of the step is a schema that allows nothing: an error is right then
         bool any = !has_lo || !has_hi;
         if (!any) {
@@ -421,7 +428,7 @@ void test_numbers() {
             first = first % m == 0 ? first : first + (m - ((first % m) + m) % m);
             any = hi_ex ? first < hi : first <= hi;
         }
-        if (!grammar::schema_rules(p.root(), "json", {}, gbnf, err)) {
+        if (!good(grammar::schema_rules(p.root(), "json", {}, gbnf), err)) {
             expect(!any && err.find("allows no") != std::string::npos, "decimals: " + s + ": " + err);
             continue;
         }
@@ -549,13 +556,12 @@ void test_strings() {
     }
 }
 
-// ---- constrained strings inside a tool call: '<' free, the call tags (as cut) never ----
+// ---- constrained strings inside a tool call: everything but the tags (as cut) never ----
 
-// The call tags cut to `cut` characters (src/grammar/schema_guard.h), by this test's own reading.
-std::vector<std::string> cut_tags(int cut) {
+// The tags cut to `cut` characters (server/grammar/schema_guard.h), by this test's own reading.
+std::vector<std::string> cut_tags(const std::vector<std::string>& tags, int cut) {
     std::vector<std::string> t;
-    for (std::string_view tag : grammar::detail::kCallTags)
-        t.emplace_back(tag.substr(0, std::min(tag.size(), static_cast<size_t>(cut))));
+    for (const std::string& tag : tags) t.push_back(tag.substr(0, static_cast<size_t>(cut)));
     return t;
 }
 
@@ -586,36 +592,41 @@ std::string guarded(std::string_view text, const std::vector<std::string>& tags)
     return out;
 }
 
-void test_call_strings() {
+constexpr const char* kAngles[] = {"<", "/", "</", "</p", "</param", "</parameter", "</parameter>", "</f", "</functio",
+                                   "</function>", ">", "p", "a", "r", "m", "e", "t", "f", "u", "n", "c", "i", "o", "b", "x",
+                                   " ", "\n", "\xc3\xa9", "\"", "\\", "@", ".", "<b>", "</PARAMETER>", "</parameter >",
+                                   "<</function", "</parameterx>", "</p>", "</para>", "</functio>", "</parametr>"};
+constexpr const char* kAts[] = {"@", "@@", "@s", "@st", "@sto", "@stop", "@e", "@en", "@end", "@end!", "!", "s", "t", "o", "p",
+                                "e", "n", "d", "@@end!", "@END!", "@end?", "@st@stop", "a", "b", " ", "\n", "\xc3\xa9", "\"",
+                                "\\", "<", ">", "</parameter>", "/", ".", "stop"};
+
+// `whole`: the cut that keeps out exactly the tags. `pieces`: what the random texts are made of.
+void test_call_strings(const std::vector<std::string>& all_tags, int whole, std::span<const char* const> pieces) {
     struct Case {
         const char* schema;
-        int cut;   // expected tag cut, 0: not checked
+        bool whole;   // exactly the tags are kept out
     };
     const Case cases[] = {
-        {R"({"type":"string","maxLength":60})", 12},
-        {R"({"type":"string","minLength":3})", 12},
-        {R"({"type":"string","pattern":"^<[a-z/]{1,12}>$"})", 12},
-        {R"({"type":"string","pattern":"^[^\\n]*$","maxLength":30})", 12},
-        {R"({"type":"string","pattern":"<b>"})", 12},
-        {R"({"type":"string","pattern":"^(<[a-z]+>|[a-z ])*$"})", 12},
-        {R"({"type":"string","pattern":"^(</?[a-z]{1,3}>){1,4}$"})", 12},
-        {R"({"type":"string","pattern":"^a.{0,20}b$"})", 12},
-        {R"({"type":"string","pattern":"^[<>/a-z]{2,}$"})", 12},
-        {R"({"type":"string","pattern":"^.{0,30}parameter>$"})", 12},
-        {R"({"type":"string","pattern":"^(<[a-z/]{1,11}>|[a-z]){8,40}$"})", 12},
-        {R"({"type":"string","minLength":10,"maxLength":40})", 12},
-        {R"({"type":"string","maxLength":200})", 12},
-        {R"({"type":"string","maxLength":700})", 12},
-        {R"({"type":"string","maxLength":5000})", 12},
-        {R"({"type":"string","format":"email"})", 0},
+        {R"({"type":"string","maxLength":60})", true},
+        {R"({"type":"string","minLength":3})", true},
+        {R"({"type":"string","pattern":"^<[a-z/]{1,12}>$"})", true},
+        {R"({"type":"string","pattern":"^[^\\n]*$","maxLength":30})", true},
+        {R"({"type":"string","pattern":"<b>"})", true},
+        {R"({"type":"string","pattern":"^(<[a-z]+>|[a-z ])*$"})", true},
+        {R"({"type":"string","pattern":"^(</?[a-z]{1,3}>){1,4}$"})", true},
+        {R"({"type":"string","pattern":"^a.{0,20}b$"})", true},
+        {R"({"type":"string","pattern":"^[<>/a-z]{2,}$"})", true},
+        {R"({"type":"string","pattern":"^.{0,30}parameter>$"})", true},
+        {R"({"type":"string","pattern":"^(<[a-z/]{1,11}>|[a-z]){8,40}$"})", true},
+        {R"({"type":"string","minLength":10,"maxLength":40})", true},
+        {R"({"type":"string","maxLength":200})", true},
+        {R"({"type":"string","maxLength":700})", true},
+        {R"({"type":"string","maxLength":5000})", true},
+        {R"({"type":"string","format":"email"})", false},
     };
-    const char* pieces[] = {"<", "/", "</", "</p", "</param", "</parameter", "</parameter>", "</f", "</functio",
-                            "</function>", ">", "p", "a", "r", "m", "e", "t", "f", "u", "n", "c", "i", "o", "b", "x",
-                            " ", "\n", "\xc3\xa9", "\"", "\\", "@", ".", "<b>", "</PARAMETER>", "</parameter >",
-                            "<</function", "</parameterx>", "</p>", "</para>", "</functio>", "</parametr>"};
     std::mt19937_64 rng(13);
     // every tenth text long (near the bounds of the longer strings)
-    std::uniform_int_distribution<size_t> pick(0, std::size(pieces) - 1), len(0, 12), len_long(12, 48);
+    std::uniform_int_distribution<size_t> pick(0, pieces.size() - 1), len(0, 12), len_long(12, 48);
     const auto options = gen_options();
     int generated = 0, compared = 0, rules_most = 0;
     for (const Case& c : cases) {
@@ -628,15 +639,14 @@ void test_call_strings() {
             const std::string what = std::string("call ") + (raw ? "raw " : "json ") + c.schema;
             std::string gbnf, err;
             grammar::gw::Rules rules("v", gbnf);
-            grammar::detail::SchemaCompiler sc(rules, {true}, true);
-            grammar::gw::Ex out;
-            const bool ok = raw ? sc.raw_text(sp.root(), sp.root(), "#", false, out, err)
-                                : sc.value(sp.root(), sp.root(), "#", "", out, err);
-            if (!ok) {
-                expect(false, what + ": " + err);
+            grammar::detail::SchemaCompiler sc(rules, {true}, all_tags);
+            const Result<grammar::gw::Ex> out = raw ? sc.raw_text(sp.root(), sp.root(), "#", false)
+                                                    : sc.value(sp.root(), sp.root(), "#", "");
+            if (!out) {
+                expect(false, what + ": " + out.error().message);
                 continue;
             }
-            gbnf += "root ::= " + out.t + "\n";
+            gbnf += "root ::= " + out->t + "\n";
             Grammar g;
             if (!g.load(gbnf, err)) {
                 expect(false, what + ": oracle load: " + err);
@@ -644,8 +654,8 @@ void test_call_strings() {
             }
             rules_most = std::max(rules_most, static_cast<int>(count_rules(gbnf)));
             const int cut = sc.guard_cut();
-            if (c.cut) expect(cut == c.cut, what + ": cut " + std::to_string(cut) + ", want " + std::to_string(c.cut));
-            const std::vector<std::string> tags = cut_tags(cut);
+            if (c.whole) expect(cut == whole, what + ": cut " + std::to_string(cut) + ", want " + std::to_string(whole));
+            const std::vector<std::string> tags = cut_tags(all_tags, cut);
             const auto valid = [&](const std::string& v, bool& known) {
                 grammar::check::Node n;
                 n.kind = grammar::check::Node::string;
@@ -695,8 +705,10 @@ void test_call_strings() {
     }
     std::printf("  %zu schemas as raw text and JSON: %d generated strings checked, %d random strings compared, largest "
                 "grammar %d rules\n", std::size(cases), generated, compared, rules_most);
+}
+
+void test_six_strings() {
     // one grammar of six different strings of up to 100 characters: each keeps out the whole tags and nothing else
-    // (they once shared a budget of lattice rules, which narrowed the later ones down to no '<' at all)
     Parsed six;
     six.parse(R"({"type":"object","properties":{"a":{"type":"string","pattern":"^[^0]{0,100}$"},
         "b":{"type":"string","pattern":"^[^1]{0,100}$"},"c":{"type":"string","pattern":"^[^2]{0,100}$"},
@@ -704,10 +716,11 @@ void test_call_strings() {
         "f":{"type":"string","pattern":"^[^5]{0,100}$"}},"required":["a","b","c","d","e","f"],"additionalProperties":false})");
     std::string gbnf, err;
     grammar::gw::Rules rules("v", gbnf);
-    grammar::detail::SchemaCompiler sc(rules, {true}, true);
-    grammar::gw::Ex out;
-    expect(sc.value(six.root(), six.root(), "#", "", out, err), "call: six strings: " + err);
-    gbnf += "root ::= " + out.t + "\n";
+    grammar::detail::SchemaCompiler sc(rules, {true}, kTags);
+    const Result<grammar::gw::Ex> out = sc.value(six.root(), six.root(), "#", "");
+    expect(out.has_value(), "call: six strings");
+    if (!out) return;
+    gbnf += "root ::= " + out->t + "\n";
     const size_t n = count_rules(gbnf);
     expect(sc.guard_cut() == 12 && n < 1000, "call: six strings: last cut " + std::to_string(sc.guard_cut()) + ", " +
                                                  std::to_string(n) + " rules");
@@ -774,12 +787,12 @@ void test_strict() {
             continue;
         }
         std::string gbnf, err;
-        const bool ok = grammar::schema_rules(p.root(), "json", {true}, gbnf, err);
+        const bool ok = good(grammar::schema_rules(p.root(), "json", {true}, gbnf), err);
         expect(!ok && err.find(c.error) != std::string::npos && gbnf.empty(),
                std::string("strict: ") + c.schema + " -> \"" + err + "\", want \"" + c.error + "\"");
         gbnf.clear();
         err.clear();
-        const bool loose = grammar::schema_rules(p.root(), "json", {false}, gbnf, err);
+        const bool loose = good(grammar::schema_rules(p.root(), "json", {false}, gbnf), err);
         expect(loose == c.nonstrict_ok, std::string("not strict: ") + c.schema + " -> " + (loose ? "compiles" : err));
         if (loose) {
             Grammar g;
@@ -791,7 +804,7 @@ void test_strict() {
     a.parse(R"({"type":"object","properties":{"x":{"type":"string","pattern":"^a+$"}},"required":["x"]})");
     b.parse(R"({"type":"array","items":{"type":"integer","minimum":3}})");
     std::string gbnf, err;
-    expect(grammar::schema_rules(a.root(), "one", {}, gbnf, err) && grammar::schema_rules(b.root(), "two", {}, gbnf, err),
+    expect(good(grammar::schema_rules(a.root(), "one", {}, gbnf), err) && good(grammar::schema_rules(b.root(), "two", {}, gbnf), err),
            "two rule sets: " + err);
     gbnf += "root ::= one | two\n";
     Grammar g;
@@ -806,14 +819,14 @@ void test_strict() {
     expect(accepts(ga, "[1, {\"a\": null}, \"\\u00e9\", -0.5e-3, true]") && !accepts(ga, "[1,]") && !accepts(ga, "'a'"),
            "any_json_rules matches JSON");
     std::string whole;
-    expect(grammar::response_format_gbnf(nullptr, {}, 248046, whole, err), "response_format json_object: " + err);
+    expect(good(grammar::response_format_gbnf(nullptr, {}, kEnd, whole), err), "response_format json_object: " + err);
     Grammar gw;
     if (gw.load(whole, err)) {
         std::vector<int32_t> in = symbols("\n{\"a\": [1, 2]}\n");
-        in.push_back(grammar::oracle::kToken + 248046);
+        in.push_back(grammar::oracle::kToken + kEnd);
         expect(gw.match(in), "json_object answer");
         in = symbols("[1]");
-        in.push_back(grammar::oracle::kToken + 248046);
+        in.push_back(grammar::oracle::kToken + kEnd);
         expect(!gw.match(in), "json_object refuses an array");
     }
 }
@@ -821,18 +834,18 @@ void test_strict() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const std::string repo = FP4_REPO_DIR;
     if (argc == 4 && std::strcmp(argv[1], "--print-call") == 0) {
         Parsed sp;
         std::string gbnf, err;
         grammar::gw::Rules rules("v", gbnf);
-        grammar::detail::SchemaCompiler sc(rules, {true}, true);
-        grammar::gw::Ex out;
+        grammar::detail::SchemaCompiler sc(rules, {true}, kTags);
         const bool raw = std::strcmp(argv[2], "raw") == 0;
-        const bool ok = sp.parse(argv[3]) && (raw ? sc.raw_text(sp.root(), sp.root(), "#", false, out, err)
-                                                  : sc.value(sp.root(), sp.root(), "#", "", out, err));
-        std::printf("%sroot ::= %s\n# cut %d, %s\n", gbnf.c_str(), out.t.c_str(), sc.guard_cut(), ok ? "ok" : err.c_str());
-        return ok ? 0 : 1;
+        if (!sp.parse(argv[3])) return 1;
+        const Result<grammar::gw::Ex> out = raw ? sc.raw_text(sp.root(), sp.root(), "#", false)
+                                                : sc.value(sp.root(), sp.root(), "#", "");
+        if (out) std::printf("%sroot ::= %s\n# cut %d\n", gbnf.c_str(), out->t.c_str(), sc.guard_cut());
+        else std::printf("%s\n", out.error().message.c_str());
+        return out ? 0 : 1;
     }
     bool update = false;
     std::vector<std::string> only;
@@ -853,11 +866,15 @@ int main(int argc, char** argv) {
     };
     std::vector<SizeRow> sizes;
     section("oracle", [] { test_oracle(); });
-    section("golden", [&] { test_golden(repo, update); });
-    section("corpus", [&] { test_corpus(repo, sizes); });
+    section("golden", [&] { test_golden(kFolder, update); });
+    section("corpus", [&] { test_corpus(kFolder, sizes); });
     section("numbers", [] { test_numbers(); });
     section("strings", [] { test_strings(); });
-    section("call", [] { test_call_strings(); });
+    section("call", [] {
+        test_call_strings(kTags, 12, kAngles);
+        test_call_strings({"@stop", "@end!"}, 5, kAts);
+        test_six_strings();
+    });
     section("strict", [] { test_strict(); });
     if (!sizes.empty()) {
         std::printf("grammar sizes (schema: rules, bytes, compile time (mean of 20); documents valid / invalid / random)\n");

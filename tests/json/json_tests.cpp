@@ -1,6 +1,6 @@
-// json_tests.cpp - the test program of the JSON component (src/json): conformance cases, the differential test
+// json_tests.cpp - the test program of the JSON component (sdk/json): conformance cases, the differential test
 // against Python's json module, robustness against arbitrary bytes, and the speed measurements.
-// usage: json_tests [conformance] [differential] [robustness] [attack] [speed]     no argument: all five
+// usage: json_tests [conformance] [differential] [robustness] [attack] [speed]     no argument: all but speed
 // Prints what it checked and exits with 0 when everything holds, with 1 otherwise.
 #include "tests/json/check.h"
 
@@ -279,13 +279,14 @@ int main(int argc, char** argv) {
     bool fast_enough = true;
     if (wanted("conformance")) test_conformance();
     std::fflush(stdout);
-    if (wanted("differential")) test_differential(FP4_JSON_TEST_DIR "/cases.bin");
+    if (wanted("differential")) test_differential(JSON_TEST_DIR "/cases.bin");
     std::fflush(stdout);
     if (wanted("robustness")) test_robustness();
     std::fflush(stdout);
     if (wanted("attack")) test_attack();
     std::fflush(stdout);
-    if (wanted("speed")) fast_enough = test_speed();
+    // Only when asked for: its targets hold for a quiet computer with fast cores.
+    if (argc > 1 && wanted("speed")) fast_enough = test_speed();
 
     const bool passed = test::counters.failures == 0 && fast_enough;
     std::printf("\n%s: %zu checks, %zu failed%s, %.1f s\n", passed ? "PASSED" : "FAILED", test::counters.checks,

@@ -1,0 +1,18 @@
+# The tests. Each is a program that prints what it checked and ends with 0 or 1; tests/run.py runs all
+# but nvidia_tests, the one that needs a GPU.
+add_subdirectory(json)
+add_subdirectory(base)
+add_subdirectory(text)
+add_subdirectory(http)
+add_subdirectory(dialects)
+add_subdirectory(api)
+add_subdirectory(media)
+add_subdirectory(grammar)
+add_subdirectory(border)
+add_subdirectory(models)
+add_subdirectory(fake)
+if(NIBBLER_CUDA)
+    add_subdirectory(nvidia)
+endif()
+add_subdirectory(watch)
+add_subdirectory(installer)
