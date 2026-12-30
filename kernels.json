@@ -329,9 +329,9 @@
       "repository": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B",
       "releases": [
         {
-          "version": "1.0.1",
+          "version": "1.0.2",
           "interface": 1,
-          "commit": "d726697928600e2a681434605d976fa5c4729e99",
+          "commit": "aeb2c3246279541a1d59a2d50b6623c6d130d7f8",
           "model": {
             "format": 1,
             "kernel": "cascade3",
@@ -485,24 +485,24 @@
           },
           "packages": {
             "win-arm64": {
-              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.0.1/Nibbler-Kernel-cascade3-1.0.1-win-arm64.zip",
-              "size": 3645153,
-              "sha256": "0d8920d7b7bb53999655c5bada2de8561e8ab7113ce86df092d43d1eba35a5dd"
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.0.2/Nibbler-Kernel-cascade3-1.0.2-win-arm64.zip",
+              "size": 3647637,
+              "sha256": "be023f5aff7a790998aafa330d87c895fc9b591460123440c6c644642d7df1be"
             },
             "win-x64": {
-              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.0.1/Nibbler-Kernel-cascade3-1.0.1-win-x64.zip",
-              "size": 1743980,
-              "sha256": "d714628d4e94417d70627dbb530213a916b60f6491952b2a47c2efbfac86d41f"
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.0.2/Nibbler-Kernel-cascade3-1.0.2-win-x64.zip",
+              "size": 1746741,
+              "sha256": "8ecd6e9d4de75b627b638ce685ae138b988a9fbdde8ad62c65575a88e7b0c9ae"
             },
             "linux-arm64": {
-              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.0.1/Nibbler-Kernel-cascade3-1.0.1-linux-arm64.tar.gz",
-              "size": 4133632,
-              "sha256": "ecd40162a0a4f095cc54d61eb6745e055c48f4e8b392390315918e706feb7822"
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.0.2/Nibbler-Kernel-cascade3-1.0.2-linux-arm64.tar.gz",
+              "size": 4135101,
+              "sha256": "ea68ed1faf6f3fe23d0d416145e80e821c4917d678f267156bca318d3a08d912"
             },
             "linux-x64": {
-              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.0.1/Nibbler-Kernel-cascade3-1.0.1-linux-x64.tar.gz",
-              "size": 2318574,
-              "sha256": "330900b13f6a9edc6ffba7b8cff161b3280610e5277406a1b0869e2966ec90b5"
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.0.2/Nibbler-Kernel-cascade3-1.0.2-linux-x64.tar.gz",
+              "size": 2322110,
+              "sha256": "79cabc624031f6d276f6fd9987b4fe5da7dfb67fe9fa241fbe06b18e9acc1257"
             }
           }
         }
