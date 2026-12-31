@@ -1,11 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="142" viewBox="0 0 1120 142" role="img" aria-label="Nemotron Cascade-3 (preview), NVIDIA RTX Spark, DGX Spark. Reads fastest up to 64K tokens: text and tools. 21,271 tokens per second reading prompts, peak (11,527 at 128K, 2,074 at 1M); 949 tokens per second rewriting a file (editing one: up to 443); 186 tokens per second writing new code (thinking first: up to 180); 676 tokens per second 32 requests at once (392 with 8)">
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="142" viewBox="0 0 1120 142" role="img" aria-label="Nemotron Cascade-3, NVIDIA RTX Spark, DGX Spark. Reads fastest up to 64K tokens: text and tools. 21,271 tokens per second reading prompts, peak (11,527 at 128K, 2,074 at 1M); 949 tokens per second rewriting a file (editing one: up to 443); 186 tokens per second writing new code (thinking first: up to 180); 676 tokens per second 32 requests at once (392 with 8)">
 <rect width="1120" height="142" rx="14" fill="#111111"/>
 <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif">
 <rect x="0.5" y="0.5" width="1119" height="141" rx="14" fill="none" stroke="#ffffff" stroke-opacity="0.12"/>
 <text x="28" y="56" font-size="31" fill="#efefef" font-weight="600">Nemotron Cascade-3</text>
 <text x="28" y="86" font-size="16" fill="#efefef">NVIDIA RTX Spark, DGX Spark</text>
 <text x="28" y="110" font-size="14" fill="#9c9c9c">Reads fastest up to 64K tokens: text and tools</text>
-<text x="28" y="24" font-size="11" fill="#e5b43c" font-weight="600" letter-spacing="1.5">PREVIEW</text>
 <rect x="376" y="34" width="3" height="84" fill="#e76624"/>
 <text x="392" y="24" font-size="11" fill="#e5b43c" font-weight="600" letter-spacing="1">★ BEST OF ALL</text>
 <text x="392" y="68" font-size="42" fill="#efefef" font-weight="600">21,271<tspan font-size="15" font-weight="400" fill="#9c9c9c" dx="6">tok/s</tspan></text>
