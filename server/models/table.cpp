@@ -287,7 +287,8 @@ Result<> Table::start(Model& m) {
                     "options that need less", gib(least), gib(free));
     host_.log(Host::Level::info, std::format("loading {} with the kernel {} {}", m.id, m.kernel->name(), m.kernel->version()));
     auto turns = gate_.lane();
-    if (need->abilities.turns) start.turns = turns.get();
+    // Null says that no other engine will be open: some then keep the GPU awake between their requests.
+    if (config_.side_by_side && need->abilities.turns) start.turns = turns.get();
     auto engine = [&] {
         Turn turn(turns.get());
         return m.kernel->open(start);
