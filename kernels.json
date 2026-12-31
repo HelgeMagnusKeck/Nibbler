@@ -329,9 +329,9 @@
       "repository": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B",
       "releases": [
         {
-          "version": "1.0.2",
+          "version": "1.2.1",
           "interface": 1,
-          "commit": "aeb2c3246279541a1d59a2d50b6623c6d130d7f8",
+          "commit": "644621ae6446924cd5abdeb682bb654e8fe1bbfd",
           "model": {
             "format": 1,
             "kernel": "cascade3",
@@ -439,10 +439,51 @@
                 ]
               },
               {
+                "name": "drafter-dspark",
+                "title": "The drafter, trained for this model",
+                "about": "Writing is about a fifth faster with it, most of all code, thinking and explanations; replies stay the same.",
+                "folder": "cascade-3-dspark",
+                "gpus": [
+                  "nvidia:12.1"
+                ],
+                "required": false,
+                "option": "drafter",
+                "file": "",
+                "files": [
+                  {
+                    "name": "config.json",
+                    "size": 1995,
+                    "sha256": "e390ae49aaf2137b4bf3009c229cba852c44032163bb151b20bbc2376d3a6125",
+                    "repo": "HelgeKeck/Nemotron-Labs-Cascade-3-30B-A3B-Nibbler",
+                    "commit": "a53082578c2669a361c6d0312480ad2cc97ee2d2",
+                    "path": "config.json"
+                  },
+                  {
+                    "name": "LICENSE",
+                    "size": 2618,
+                    "sha256": "8a0c5e232551abcb102d1bd39a34866ef4520361b613bd6405d55b36562e4d88",
+                    "repo": "HelgeKeck/Nemotron-Labs-Cascade-3-30B-A3B-Nibbler",
+                    "commit": "a53082578c2669a361c6d0312480ad2cc97ee2d2",
+                    "path": "LICENSE"
+                  },
+                  {
+                    "name": "model.safetensors",
+                    "size": 1349057504,
+                    "sha256": "14b63bf96fbd5c9a45b8c6f7c1bb848f42d99f0c471353bb33c6526c33d16883",
+                    "repo": "HelgeKeck/Nemotron-Labs-Cascade-3-30B-A3B-Nibbler",
+                    "commit": "a53082578c2669a361c6d0312480ad2cc97ee2d2",
+                    "path": "model.safetensors"
+                  }
+                ]
+              },
+              {
                 "name": "drafter",
                 "title": "The drafter",
-                "about": "A small model that guesses the next words: new code is written about 14 % faster on an RTX Spark. On an RTX 4070 thinking gets faster, but rewriting a file slower.",
+                "about": "A small model that guesses the next words: thinking gets faster, but rewriting a file slower.",
                 "folder": "cascade-3-dflash2",
+                "gpus": [
+                  "nvidia:8.9"
+                ],
                 "required": false,
                 "option": "drafter",
                 "file": "",
@@ -485,24 +526,24 @@
           },
           "packages": {
             "win-arm64": {
-              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.0.2/Nibbler-Kernel-cascade3-1.0.2-win-arm64.zip",
-              "size": 3647637,
-              "sha256": "be023f5aff7a790998aafa330d87c895fc9b591460123440c6c644642d7df1be"
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.2.1/Nibbler-Kernel-cascade3-1.2.1-win-arm64.zip",
+              "size": 4732929,
+              "sha256": "23947c80e491cb0fd96d838cd748e5f766235efa7439261dbcbbadc6b613d8f8"
             },
             "win-x64": {
-              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.0.2/Nibbler-Kernel-cascade3-1.0.2-win-x64.zip",
-              "size": 1746741,
-              "sha256": "8ecd6e9d4de75b627b638ce685ae138b988a9fbdde8ad62c65575a88e7b0c9ae"
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.2.1/Nibbler-Kernel-cascade3-1.2.1-win-x64.zip",
+              "size": 1772843,
+              "sha256": "79d5a25d99340c055d346f6a885f37c5ed5c73946a6cc8b10078483837439ac1"
             },
             "linux-arm64": {
-              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.0.2/Nibbler-Kernel-cascade3-1.0.2-linux-arm64.tar.gz",
-              "size": 4135101,
-              "sha256": "ea68ed1faf6f3fe23d0d416145e80e821c4917d678f267156bca318d3a08d912"
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.2.1/Nibbler-Kernel-cascade3-1.2.1-linux-arm64.tar.gz",
+              "size": 5217047,
+              "sha256": "d65fa21fd185bb3aa683d79e22a6dbb50734ac0271442ed635571ab400cc7b1a"
             },
             "linux-x64": {
-              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.0.2/Nibbler-Kernel-cascade3-1.0.2-linux-x64.tar.gz",
-              "size": 2322110,
-              "sha256": "79cabc624031f6d276f6fd9987b4fe5da7dfb67fe9fa241fbe06b18e9acc1257"
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.2.1/Nibbler-Kernel-cascade3-1.2.1-linux-x64.tar.gz",
+              "size": 2352642,
+              "sha256": "12a0f87ed86cd3a56947327179add6142d752c76ca1e01c4886772aa4372638e"
             }
           }
         }
