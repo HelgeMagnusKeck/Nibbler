@@ -7,9 +7,9 @@
       "repository": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Qwen4-35B-A3B",
       "releases": [
         {
-          "version": "1.0.1",
+          "version": "1.0.2",
           "interface": 1,
-          "commit": "2696149aa3645c46e912ef0cdd6a49607e8b8d56",
+          "commit": "7c5e6e8da8086691091041bf2df78f0d15059c1c",
           "model": {
             "format": 1,
             "kernel": "qwen4",
@@ -158,14 +158,14 @@
           },
           "packages": {
             "win-arm64": {
-              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Qwen4-35B-A3B/releases/download/v1.0.1/Nibbler-Kernel-qwen4-1.0.1-win-arm64.zip",
-              "size": 11884423,
-              "sha256": "b3024e83bf51e0d17d4bd23787134231ec621ff67ed5fbe2e591ae84abaefcc1"
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Qwen4-35B-A3B/releases/download/v1.0.2/Nibbler-Kernel-qwen4-1.0.2-win-arm64.zip",
+              "size": 11832066,
+              "sha256": "21b68c80f55e838fcc626f8e5d9216b1c0593aefcd5abf2cb2c637c8df4a6aae"
             },
             "linux-arm64": {
-              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Qwen4-35B-A3B/releases/download/v1.0.1/Nibbler-Kernel-qwen4-1.0.1-linux-arm64.tar.gz",
-              "size": 12459411,
-              "sha256": "c6bbbf74960abd63fb85bd561bf59940a958e6bf8c8e7c776f9fce170aff955f"
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Qwen4-35B-A3B/releases/download/v1.0.2/Nibbler-Kernel-qwen4-1.0.2-linux-arm64.tar.gz",
+              "size": 12462332,
+              "sha256": "219c2bec544539194000617a76e9a97b762384b2da3c43ac0fa35a078a0871b2"
             }
           }
         }
