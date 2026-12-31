@@ -78,13 +78,13 @@ function Get-Notes($Model) {
 # The one this server takes the place of is in its own folder, and later on only its settings are, under another name.
 function Get-Earlier {
     $kept = Join-Path $Root $Rules.inPlace.settings
-    $here = $InPlace -or (Test-Path -LiteralPath $kept)
+    $here = $InPlace -or $OldForm -or (Test-Path -LiteralPath $kept)
     foreach ($e in $Rules.installations) {
         $at = Join-Path $EarlierIn $e.windows
         $isHere = $here -and $e.kernel -eq $Rules.inPlace.kernel
         if ($isHere) { $at = $Root } elseif ($at -eq $Root) { continue }
         $file = Join-Path $at 'settings.json'
-        if ($isHere -and -not ($InPlace -and (Test-Path -LiteralPath $file))) { $file = $kept }
+        if ($isHere -and -not (($InPlace -or $OldForm) -and (Test-Path -LiteralPath $file))) { $file = $kept }
         if (-not (Test-Path -LiteralPath $file) -and -not (Test-Path -LiteralPath (Join-Path $at 'bin\nibbler.exe'))) { continue }
         $newest = @(Get-Item -Path (Join-Path $at 'logs\*.log'), $file -ErrorAction SilentlyContinue) | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
         $s = if (Test-Path -LiteralPath $file) { Read-Json $file } else { [ordered]@{} }
@@ -307,12 +307,27 @@ function Test-Package {
     }
 }
 
+# Whether settings.json is still the earlier installation's. It can be so beside this server's program too: when the package
+# was unpacked over the earlier one, or when that one was not recognised.
+function Test-OldForm {
+    $file = Join-Path $Root 'settings.json'
+    if (-not (Test-Path -LiteralPath $file)) { return $false }
+    $s = Read-Json $file
+    -not $s.models -and [bool]($Rules.inPlace.signs | Where-Object { $s.Contains($_) })
+}
+
 # Whether the folder holds an earlier installation, which this server takes the place of. A very old one had no
-# package.json; models.json was never this server's.
+# package.json, and some people deleted it; models.json was never this server's.
 function Test-InPlace {
     $package = Join-Path $Root 'package.json'
     if (Test-Path -LiteralPath $package) { $p = Read-Json $package; return $p.name -eq $Rules.inPlace.package -and -not (Test-Ours $p) }
-    (Test-Path -LiteralPath (Join-Path $Root 'models.json')) -and (Test-Path -LiteralPath (Join-Path $Root 'bin\nibbler.exe'))
+    ($OldForm -or (Test-Path -LiteralPath (Join-Path $Root 'models.json'))) -and (Test-Path -LiteralPath (Join-Path $Root 'bin\nibbler.exe'))
+}
+
+# Gives the earlier installation's settings.json another name.
+function Save-Earlier {
+    $file = Join-Path $Root 'settings.json'
+    if (Test-Path -LiteralPath $file) { Move-Item -LiteralPath $file (Join-Path $Root $Rules.inPlace.settings) -Force }
 }
 
 # Makes room for this server in an earlier installation: its settings get another name, and what has no successor goes.
@@ -320,8 +335,7 @@ function Test-InPlace {
 function Clear-Earlier {
     if (Get-Shortcuts $Root 'Startup') { $script:Autostart = -not $NoAutostart }
     $script:OnDesktop = [bool]@(Get-Shortcuts $Root 'Desktop')
-    $file = Join-Path $Root 'settings.json'
-    if (Test-Path -LiteralPath $file) { Move-Item -LiteralPath $file (Join-Path $Root $Rules.inPlace.settings) -Force }
+    Save-Earlier
     foreach ($name in $Rules.inPlace.windows) { Remove-Retrying (Join-Path $Root $name) }
     Get-ChildItem -LiteralPath (Join-Path $Root 'bin') -File -ErrorAction SilentlyContinue | ForEach-Object { Remove-Retrying $_.FullName }
     Remove-Shortcuts $Root
@@ -436,6 +450,7 @@ Invoke-Main { try {
     # The place
     $before = $null
     $its = Join-Path $Root 'package.json'
+    $OldForm = Test-OldForm
     $InPlace = Test-InPlace
     if (Test-Path -LiteralPath $its) {
         $before = Read-Json $its
@@ -455,7 +470,7 @@ Invoke-Main { try {
 
     # The settings as they are, or those of the earlier installations
     $file = Join-Path $Root 'settings.json'
-    $settings = if (-not $InPlace -and (Test-Path -LiteralPath $file)) { Read-Json $file }
+    $settings = if (-not $InPlace -and -not $OldForm -and (Test-Path -LiteralPath $file)) { Read-Json $file }
     $old = ConvertTo-NiceJson $settings
     $isNew = $null -eq $settings
     if ($isNew) { $settings = [ordered]@{ port = 8085; store = ConvertTo-SettingsPath (Join-Path $Root 'store'); defaultModel = ''; models = New-Object Collections.ArrayList } }
@@ -545,7 +560,7 @@ Invoke-Main { try {
     $left = @($earlier)
     $earlier = @(foreach ($e in $earlier) {
         $n = $e.Rule.kernel
-        if ($wanted -notcontains $n -and ($Models -or -not $isNew) -and -not ($InPlace -and $e.IsHere)) { continue }
+        if ($wanted -notcontains $n -and ($Models -or -not $isNew) -and -not (($InPlace -or $OldForm) -and $e.IsHere)) { continue }
         if (-not $kernels[$n].Described) {
             Add-Offers $kernels
             $k = $kernels[$n]
@@ -628,7 +643,7 @@ Invoke-Main { try {
     }
 
     # A server that works is not replaced by one without its model
-    if ($InPlace -and ($left | Where-Object { $_.IsHere -and -not $_.Taken })) {
+    if (($InPlace -or $OldForm) -and ($left | Where-Object { $_.IsHere -and -not $_.Taken })) {
         throw "The installation in $Root is left as it is, because its settings cannot be taken over: the note above says why. -NoConvert installs this server without them."
     }
 
@@ -696,7 +711,7 @@ Invoke-Main { try {
         $ran = Stop-OwnServer $Root -Force:$Force
         if ($ran) { Say 'The server has stopped.' }
     }
-    if ($InPlace) { Clear-Earlier }
+    if ($InPlace) { Clear-Earlier } elseif ($OldForm) { Save-Earlier }
     foreach ($name in $program | Sort-Object { $_ -eq 'package.json' }) {   # package.json last
         if ($name -match '^bin/kernels/([^/]+)/' -and $kept -contains $Matches[1]) { continue }
         Copy-Retrying (Join-Path $Source $name) (Join-Path $Root $name)
@@ -721,7 +736,8 @@ Invoke-Main { try {
 
     Say ''
     Say "Nibbler $($package.version) is installed in $Root"
-    if ($InPlace) { Say "It has taken the place of version $($before.version). The settings of that one are kept in $($Rules.inPlace.settings)." }
+    if ($InPlace) { Say "It has taken the place of $(if ($before) { "version $($before.version)" } else { 'an earlier version' }). The settings of that one are kept in $($Rules.inPlace.settings)." }
+    elseif ($OldForm) { Say "The settings there were those of an earlier version. They are kept in $($Rules.inPlace.settings)." }
     if ($taken | Where-Object { -not $_.IsHere }) { Say 'The earlier installations in other folders are untouched. Stop their servers before this one starts; when all is well, remove them with their own uninstallers - but keep model files this server uses there.' }
     if (-not $settings.models.Count) { Say 'No model is installed yet: run install.cmd there to add one.'; return }
     if ($NoStart -and -not $ran) { Say 'Start it with start-nibbler.cmd there.'; return }

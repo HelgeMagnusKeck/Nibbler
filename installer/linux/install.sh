@@ -83,17 +83,22 @@ remove_kernels() {   # root, dry, force, start
 }
 
 # Whether the folder holds an earlier installation, which this server takes the place of. A very old one had no
-# package.json; models.json was never this server's.
-in_place() {   # root
+# package.json, and some people deleted it; models.json was never this server's.
+in_place() {   # root, whether its settings are in the earlier form
     if [ -f "$1/package.json" ]; then [ "$(json value "$1/package.json" name)" = "$(json value "$RULES" inPlace package)" ] && ! ours "$1"
-    else [ -f "$1/models.json" ] && [ -f "$1/bin/nibbler" ]; fi
+    else { [ "$2" = 1 ] || [ -f "$1/models.json" ]; } && [ -f "$1/bin/nibbler" ]; fi
+}
+
+# Gives the earlier installation's settings.json another name.
+save_earlier() {   # root
+    if [ -f "$1/settings.json" ]; then mv -f -- "$1/settings.json" "$1/$(json value "$RULES" inPlace settings)"; fi
 }
 
 # Makes room for this server in an earlier installation: its settings get another name, and what has no successor goes. The
 # model files stay. WAS_SERVICE: it started by itself.
 clear_earlier() {   # root
     local f
-    if [ -f "$1/settings.json" ]; then mv -f -- "$1/settings.json" "$1/$(json value "$RULES" inPlace settings)"; fi
+    save_earlier "$1"
     while read -r f; do rm -f -- "$1/$f"; done < <(json lines "$RULES" inPlace linux)
     find "$1/bin" -maxdepth 1 -type f -delete
     if earlier_unit "$1"; then
@@ -153,9 +158,10 @@ main() {
     if ldd "$HERE/bin/nibbler" 2> /dev/null | grep -q 'libcurl.*not found'; then die 'The server needs libcurl, which is not installed: sudo apt install libcurl4t64'; fi
 
     # The place
-    local before='' in_place=0
+    local before='' in_place=0 old_form
     RULES=$HERE/installer/earlier-settings.json
-    if in_place "$root"; then in_place=1; fi
+    old_form=$(json old-form "$root/settings.json" "$RULES")
+    if in_place "$root" "$old_form"; then in_place=1; fi
     version=$(json value "$HERE/package.json" version)
     if [ -f "$root/package.json" ]; then
         name=$(json value "$root/package.json" name)
@@ -178,7 +184,7 @@ main() {
     if [ "$((${#with[@]} + ${#without[@]} + port + auto + no_auto + verify))$default" != 0 ]; then more=1; fi
     # What was asked for and what is there, for models.py. Lists go over as lines, since names may hold anything else
     ROOT=$root SOURCE=$HERE PLATFORM=$plat ASK=$ask DRY=$dry VERIFY=$verify FORCE=$force CONVERT=$convert PORT=$port DEFAULT=$default \
-        EARLIER=$earlier SAME=$same IN_PLACE=$in_place BEFORE=$before ADD=$add UPDATE=$update ASKS_MORE=$more MODELS=$(IFS=,; echo "${models[*]}") \
+        EARLIER=$earlier SAME=$same IN_PLACE=$in_place OLD_FORM=$old_form BEFORE=$before ADD=$add UPDATE=$update ASKS_MORE=$more MODELS=$(IFS=,; echo "${models[*]}") \
         WITH=$(IFS=,; echo "${with[*]}") WITHOUT=$(IFS=,; echo "${without[*]}") DIRS=$(printf '%s\n' "${dirs[@]}") \
         REMOVE=$(IFS=,; echo "${remove[*]}") REMOVE_MODELS=$remove_models json request "$TEMP_DIR"
     if [ ${#remove[@]} -gt 0 ]; then remove_kernels "$root" "$dry" "$force" "$start"; return; fi
@@ -195,7 +201,7 @@ main() {
         say 'The server has stopped.'
     fi
     WAS_SERVICE=0
-    if [ "$in_place" = 1 ]; then clear_earlier "$root"; fi
+    if [ "$in_place" = 1 ]; then clear_earlier "$root"; elif [ "$old_form" = 1 ]; then save_earlier "$root"; fi
     if [ "$WAS_SERVICE$no_auto" = 10 ]; then auto=1; fi
     if [ "$same" = 0 ]; then
         mkdir -p "$root/bin/kernels"
@@ -235,7 +241,8 @@ main() {
 
     say
     say "Nibbler $version is installed in $root"
-    if [ "$in_place" = 1 ]; then say "It has taken the place of version $before. The settings of that one are kept in $(json value "$RULES" inPlace settings)."; fi
+    if [ "$in_place" = 1 ]; then say "It has taken the place of ${before:+version }${before:-an earlier version}. The settings of that one are kept in $(json value "$RULES" inPlace settings)."
+    elif [ "$old_form" = 1 ]; then say "The settings there were those of an earlier version. They are kept in $(json value "$RULES" inPlace settings)."; fi
     if [ "$(json value "$TEMP_DIR/plan.json" converted)" = true ]; then
         say 'The earlier installations in other folders are untouched. Stop their servers before this one starts; when all is well, remove them with their own uninstallers - but keep model files this server uses there.'
     fi

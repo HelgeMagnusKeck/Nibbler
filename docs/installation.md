@@ -109,6 +109,9 @@ same port. The model files stay in `models/` under the same names, or in the fol
 nothing is downloaded again. A start at sign-in, or the service on Linux, goes on with this server, and so do shortcuts on
 the desktop.
 
+- The installer also knows the earlier server by its `settings.json`, when `package.json` is missing or this server's
+  package was unpacked over it. That file names no model in `models` and has settings only the earlier server had, such as
+  `modelDir` or `ctx`.
 - The earlier settings are kept as `settings.earlier.json`. To go back, remove `settings.json`, give this file its name
   again, and run the installer of the earlier version.
 - When the settings cannot be taken over, nothing is changed and the earlier server stays as it is. `-NoConvert` installs
