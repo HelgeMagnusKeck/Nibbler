@@ -1252,6 +1252,38 @@ def in_place_refused():
     check(code == 1 and "holds another program (Another program)" in other.text, "another program's folder is refused", other.text)
 
 
+def in_place_unmarked():
+    """An earlier installation without the files that say what it is, or with this server's program over it already"""
+    for name, gone, over, models in (("no package.json", ["package.json"], False, None), ("nor models.json", ["package.json", "models.json"], False, None),
+                                     ("a package over it", ["package.json", "models.json"], True, None), ("an install that kept its settings", ["package.json", "models.json"], True, [])):
+        p = Place(f"in place, {name}", SHELL)
+        model = put_part(p.home / "Qwen", "qwen4")
+        old = {"port": 18444, "ctx": 65536, "listen": "127.0.0.1", "w4": False, "modelDir": str(model), **({} if models is None else {"models": models})}
+        put_in_place(p, old)
+        for g in gone:
+            (p.root / g).unlink()
+        if over:
+            shutil.copytree(p.package, p.root, dirs_exist_ok=True)
+        before = listing(p.root)
+        install = p.change if over else p.install
+        code = install(unattended=True, dry_run=True)
+        check(code == 0 and "Take over the settings" in p.text and listing(p.root) == before, f"{name}: a dry run finds the settings and changes nothing", p.text)
+        code = install(unattended=True)
+        s = p.settings
+        kept = p.root / "settings.earlier.json"
+        check(code == 0 and s["port"] == 18444 and s["models"][0]["dir"] == path_of(model) and s["models"][0]["options"]["context"] == 65536 and not {"ctx", "listen", "w4"} & set(s),
+              f"{name}: its settings are taken over", (p.text, s))
+        check(kept.is_file() and json.loads(kept.read_text(encoding="utf-8-sig"))["ctx"] == 65536 and "are kept in settings.earlier.json" in p.text and (p.root / "bin" / EXE).is_file()
+              and "there is no setting" not in p.text and "of version ." not in p.text, f"{name}: they are kept, and the server reads the new ones", p.text)
+        code = install(unattended=True)
+        check(code == 0 and p.settings == s, f"{name}: the next run changes nothing", p.text)
+    p = Place("in place, ours", SHELL)
+    p.install(unattended=True)
+    (p.root / "settings.json").write_text(json.dumps({"port": 18445, "models": []}))
+    code = p.install(unattended=True)
+    check(code == 0 and p.settings == {"port": 18445, "models": []} and not (p.root / "settings.earlier.json").exists(), "this server's settings without a model stay as they are", p.text)
+
+
 def in_place_service():
     """Linux: the service of the earlier installation"""
     for enabled in (True, False):
@@ -1300,7 +1332,7 @@ def service():
 
 
 GROUPS = [package, fresh, again, update, downloads, folders, refusals, adding, fetching, lists, fitting, cards, readers, updating, default_kernel, without_kernel, removing,
-          questions, from_qwen, from_mistral, from_cascade, from_all, from_later, in_place, in_place_refused]
+          questions, from_qwen, from_mistral, from_cascade, from_all, from_later, in_place, in_place_refused, in_place_unmarked]
 if not WINDOWS:
     GROUPS += [service, in_place_service]
 if sys.argv[2:]:

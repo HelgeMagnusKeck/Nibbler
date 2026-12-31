@@ -9,8 +9,8 @@
     "switched: two earlier settings, on or off and a value, that are one option now; otherwise: the value when none was given.",
     "disk: conversations saved on the disk had a folder of their own; now a size is all there is to set.",
     "inPlace: the installation whose folder is this server's usual one, so that this server takes its place: its kernel, the",
-    "name in its package.json (which knows no kernel interface), the name its settings.json is kept under, and its files that",
-    "have no successor here."
+    "name in its package.json (which knows no kernel interface), the name its settings.json is kept under, settings by which",
+    "one can tell its settings.json from this server's, and its files that have no successor here."
   ],
   "installations": [
     {
@@ -102,6 +102,7 @@
     "kernel": "qwen4",
     "package": "Nibbler",
     "settings": "settings.earlier.json",
+    "signs": ["modelDir", "listen", "ctx", "slots", "w4"],
     "windows": ["banner.ps1", "models.json", "nibbler.ico", "settings.json.bad", "Start Nibbler.cmd", "Stop Nibbler.cmd", "Uninstall Nibbler.cmd"],
     "linux": ["models.json", "settings.json.bad"]
   }

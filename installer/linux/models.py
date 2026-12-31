@@ -167,13 +167,13 @@ class Plan:
         kept = self.root / mine["settings"]
         for rule in self.rules["installations"]:
             at = pathlib.Path(self.r["earlier_in"]) / rule["linux"]
-            here = (in_place or kept.is_file()) and rule["kernel"] == mine["kernel"]
+            here = (in_place or self.r["old_form"] or kept.is_file()) and rule["kernel"] == mine["kernel"]
             if here:
                 at = self.root
             elif at == self.root:
                 continue
             file = at / "settings.json"
-            if here and not (in_place and file.is_file()):
+            if here and not ((in_place or self.r["old_form"]) and file.is_file()):
                 file = kept
             if not (file.is_file() or (at / "bin" / "nibbler").is_file()):
                 continue
@@ -432,7 +432,7 @@ class Plan:
         taken = []
         for e in earlier:
             name, title = e["rule"]["kernel"], e["rule"]["title"]
-            if name not in chosen and not always and not (self.r["in_place"] and e["here"]):
+            if name not in chosen and not always and not ((self.r["in_place"] or self.r["old_form"]) and e["here"]):
                 continue
             if not self.kernels.usable(name):
                 self.kernels.add_offers()
@@ -464,7 +464,7 @@ class Plan:
 
         # The settings as they are, or those of the earlier installations
         file = self.root / "settings.json"
-        settings = read_json(file) if file.is_file() and not r["in_place"] else None
+        settings = read_json(file) if file.is_file() and not r["in_place"] and not r["old_form"] else None
         old, is_new = nice(settings), settings is None
         if is_new:
             settings = {"port": 8085, "store": str(self.root / "store"), "defaultModel": "", "models": []}
@@ -576,7 +576,7 @@ class Plan:
             self.lines += [f"  {u['part']['title']}: {u['at']}, used where it is" for u in used if u["part"]["option"]]
 
         # A server that works is not replaced by one without its model
-        if r["in_place"] and any(e["here"] and not e["taken"] for e in left):
+        if (r["in_place"] or r["old_form"]) and any(e["here"] and not e["taken"] for e in left):
             raise Problem(f"The installation in {self.root} is left as it is, because its settings cannot be taken over: the note above says why. "
                           "--no-convert installs this server without them.")
 
@@ -714,6 +714,15 @@ def write_settings(plan):
         write_json(pathlib.Path(plan["root"]) / "settings.json", plan["settings"], 0o600)   # it may hold a key
 
 
+def in_old_form(file, rules):
+    """Whether settings.json is still the earlier installation's. It can be so beside this server's program too: when the
+    package was unpacked over the earlier one, or when that one was not recognised."""
+    if not pathlib.Path(file).is_file():
+        return False
+    s = read_json(file)
+    return isinstance(s, dict) and not s.get("models") and any(k in s for k in read_json(rules)["inPlace"]["signs"])
+
+
 def request(folder):
     """What the plan needs to know: the options and this computer."""
     folder, env = pathlib.Path(folder), os.environ
@@ -728,7 +737,7 @@ def request(folder):
                                       + "".join(f", with the kernel {k['name']} {k['version']}" for k in package["kernels"])]
     write_json(folder / "request.json", {
         "root": str(root), "source": str(source), "temp": str(folder), "rules": str(source / "installer" / "earlier-settings.json"),
-        "in_place": env["IN_PLACE"] == "1",
+        "in_place": env["IN_PLACE"] == "1", "old_form": env["OLD_FORM"] == "1",
         "platform": env["PLATFORM"], "gpus": [] if remove else find(), "ram_gib": ram, "own_kernels": [k["name"] for k in package["kernels"]], "same": same,
         "before": env["BEFORE"], "head": head, "ask": env["ASK"] == "1", "dry_run": env["DRY"] == "1", "verify": env["VERIFY"] == "1",
         "force": env["FORCE"] == "1", "no_convert": env["CONVERT"] == "0", "earlier_in": env["EARLIER"], "models": listed("MODELS"),
@@ -766,6 +775,8 @@ def main():
         for f in plan["new"] + (plan["own"] if args[1] == "all" else []):
             for x in f["part"]["files"]:
                 store.fetch(f["part"], x)
+    elif command == "old-form":
+        print(int(in_old_form(*args)))
     elif command == "settings":
         write_settings(read_json(args[0]))
     elif command == "uninstall":
