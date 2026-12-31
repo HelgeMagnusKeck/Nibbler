@@ -418,6 +418,16 @@ void side_by_side() {
     CHECK(!host.together);
 }
 
+// Where only one model is loaded at a time an engine is told so: it may use the GPU between its requests too.
+void alone() {
+    SideBySide s;
+    s.config.side_by_side = false;
+    Table& t = s.open();
+    CHECK(t.load(*t.find("a"), true).has_value() && t.load(*t.find("b"), true).has_value() && s.loaded() == "b");
+    std::this_thread::sleep_for(20ms);
+    CHECK(host.turns == 0);
+}
+
 void side_by_side_limits() {
     SideBySide s;
     // The system's memory counts too, with what must stay free.
@@ -552,7 +562,7 @@ int main() {
     fs::remove_all(root);
     forget_gpus();
     the_list(), turns(), many(), giving_up(), no_switching(), by_hand(), odd_turns(), failing(), memory();
-    side_by_side(), side_by_side_limits(), two_makers(), holding(), keeping(), closing();
+    side_by_side(), alone(), side_by_side_limits(), two_makers(), holding(), keeping(), closing();
     fs::remove_all(root);
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

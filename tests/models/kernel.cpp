@@ -1,6 +1,6 @@
 // kernel.cpp - a kernel whose loading can be watched: it takes as long as its option says, it fails while the model
 // folder holds a file named "broken". It refuses to have two engines at once, and one that
-// takes turns works all the time and says so in the log, so that a test sees whether two work at once.
+// is given turns works all the time and says so in the log, so that a test sees whether two work at once.
 // Its GPU is a folder, TEST_GPU, which all these kernels share as they would share a real one: the file <maker> says
 // what is free while nothing is loaded, or "none"; every engine leaves a file with what it uses. A kernel for nvidia
 // counts what it holds itself, one for amd what all of them hold.
@@ -145,7 +145,7 @@ Result<Need> plan(const Start& start) {
 
 Result<std::unique_ptr<Engine>> open(const Start& start) {
     if (!start.device || start.device->name != "a folder") return fail(Fault::broken, "its GPU is not started");
-    if (start.options->flag("turns") != (start.turns != nullptr)) return fail(Fault::broken, "turns, but not as asked");
+    if (start.turns && !start.options->flag("turns")) return fail(Fault::broken, "turns, but not as asked");
     if (engines.fetch_add(1) != 0) {
         --engines;
         return fail(Fault::broken, "two engines at once");
