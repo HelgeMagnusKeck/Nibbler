@@ -1,9 +1,9 @@
-// tool_set.h - the tools of the tool-grammar tests in a chat request's form (toolgrammar_tests, grammar_cross_tests):
+// tool_set.h - the tools of the tool-grammar tests in a chat request's form (call_grammar_tests, grammar_cross_tests):
 // strict and free tools, enums, bounds, formats, nested objects and $ref, a tool without arguments, a non-ASCII name,
 // and string parameters with patterns and lengths that hold '<' (the guard against </parameter> and </function>).
 #pragma once
 
-namespace fp4::grammar::test {
+namespace nibbler::grammar::test {
 
 inline constexpr const char* kTools = R"([
  {"type": "function", "function": {"name": "get_weather", "strict": true, "parameters": {"type": "object",
@@ -59,4 +59,4 @@ inline constexpr const char* kTools = R"([
    "required": ["tag", "snippet", "notes", "lines"], "additionalProperties": false}}}
 ])";
 
-}  // namespace fp4::grammar::test
+}  // namespace nibbler::grammar::test

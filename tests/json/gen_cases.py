@@ -1,7 +1,7 @@
 # gen_cases.py - writes cases.bin, the differential test data of json_tests: several thousand JSON texts, random
 # and adversarial, each with what Python's json module makes of it: rejected, or the bytes json.dumps prints for
 # both ensure_ascii settings and for other separators and indents. Python is the oracle; where the engine
-# decides differently on purpose (README.md of src/json), the oracle below applies the same rule.
+# decides differently on purpose (README.md of sdk/json), the oracle below applies the same rule.
 #
 # usage:  python -I gen_cases.py            (writes cases.bin next to this file; same output on every run)
 import decimal
@@ -662,7 +662,7 @@ def main():
         counts[0 if valid else 1] += 1
 
     with open(OUT, "wb") as file:
-        file.write(b"FP4JCASE" + struct.pack("<III", 1, len(records), len(groups)))
+        file.write(b"NIBJCASE" + struct.pack("<III", 1, len(records), len(groups)))
         for group in groups:
             name = group.encode("ascii")
             file.write(struct.pack("<B", len(name)) + name)

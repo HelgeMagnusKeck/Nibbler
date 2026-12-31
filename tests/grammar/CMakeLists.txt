@@ -1,42 +1,20 @@
-# gbnf_tests: the GBNF engine (gbnf.h) on the real vocabulary: parse errors, recognition, every fill against the
-# reference matcher gbnf_ref.h, rollback, special tokens and UTF-8, and the speed of compile / fill / accept / rollback.
-add_executable(gbnf_tests
-    gbnf_tests.cpp
-    gbnf_ref.h
-)
-target_link_libraries(gbnf_tests PRIVATE fp4_grammar)
-# schema_tests: the JSON schema compiler against the reference recognizer (gbnf_oracle) and a validator of its own
-# (schema_check), over the corpus in schemas/.
-add_executable(schema_tests
-    schema_tests.cpp
-    gbnf_oracle.cpp
-    gbnf_oracle.h
-    schema_check.cpp
-    schema_check.h
-)
-target_link_libraries(schema_tests PRIVATE fp4_grammar)
-target_compile_definitions(schema_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
-# toolgrammar_tests: the tool-call grammar against the reply parser (src/chat): random and hostile calls read back
-# exactly, whole answers of min..max calls. Needs the tokenizer: the model folder as argument or NIBBLER_MODEL_DIR.
-add_executable(toolgrammar_tests
-    toolgrammar_tests.cpp
-    tool_set.h
-    gbnf_oracle.cpp
-    gbnf_oracle.h
-    schema_check.cpp
-    schema_check.h
-)
-target_link_libraries(toolgrammar_tests PRIVATE fp4_grammar)
-# grammar_cross_tests: the engine (gbnf.h) against the reference recognizer (gbnf_oracle) on the grammars the server
-# writes (the corpus as response_format, any JSON, the tool grammars of tool_set.h): every id at every state of random
-# paths, finished texts against schema_check and chat::Parser; and each grammar's compile and fill cost.
-add_executable(grammar_cross_tests
-    grammar_cross_tests.cpp
-    gbnf_oracle.cpp
-    gbnf_oracle.h
-    schema_check.cpp
-    schema_check.h
-    tool_set.h
-)
-target_link_libraries(grammar_cross_tests PRIVATE fp4_grammar)
-target_compile_definitions(grammar_cross_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
+# grammar_test_model: vocabularies and call formats made for the tests; no model file is read. gbnf_oracle, schema_check:
+# a reference recognizer for grammar texts and a JSON schema validator, both without code of server/grammar.
+add_library(grammar_test_model STATIC test_model.cpp test_model.h gbnf_oracle.cpp gbnf_oracle.h schema_check.cpp schema_check.h)
+target_link_libraries(grammar_test_model PUBLIC nib_grammar)
+# The schemas and golden texts are read from the source folder.
+target_compile_definitions(grammar_test_model PUBLIC GRAMMAR_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
+# gbnf_tests: the engine; every mask against the reference matcher gbnf_ref.h.
+add_executable(gbnf_tests gbnf_tests.cpp gbnf_ref.h)
+# schema_tests: the JSON schema compiler over the corpus in schemas/.
+add_executable(schema_tests schema_tests.cpp)
+# call_grammar_tests: tool calls in three formats, read back.
+add_executable(call_grammar_tests call_grammar_tests.cpp tool_set.h)
+# grammar_cross_tests: the engine against gbnf_oracle on every grammar the server writes.
+add_executable(grammar_cross_tests grammar_cross_tests.cpp tool_set.h)
+# structured_tests: formats, plans, texts and the cache, as the routes use them.
+add_executable(structured_tests structured_tests.cpp)
+foreach(test gbnf_tests schema_tests call_grammar_tests grammar_cross_tests structured_tests)
+    target_link_libraries(${test} PRIVATE grammar_test_model)
+endforeach()

@@ -1,0 +1,600 @@
+{
+  "format": 1,
+  "default": "qwen4",
+  "kernels": [
+    {
+      "name": "qwen4",
+      "repository": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Qwen4-35B-A3B",
+      "releases": [
+        {
+          "version": "1.0.1",
+          "interface": 1,
+          "commit": "2696149aa3645c46e912ef0cdd6a49607e8b8d56",
+          "model": {
+            "format": 1,
+            "kernel": "qwen4",
+            "title": "Qwen4-35B-A3B",
+            "about": "A model for conversation, code and tools that reads pictures and videos and holds up to a million tokens. NVIDIA's 4-bit version.",
+            "license": {
+              "name": "Apache License 2.0",
+              "url": "https://www.apache.org/licenses/LICENSE-2.0"
+            },
+            "gpus": [
+              "nvidia:12.1"
+            ],
+            "platforms": [
+              "win-arm64",
+              "linux-arm64"
+            ],
+            "memory": {
+              "gpu_gib": 28,
+              "ram_gib": 28
+            },
+            "options": {
+              "context": 196608
+            },
+            "parts": [
+              {
+                "name": "model",
+                "title": "The model",
+                "about": "NVIDIA's checkpoint in NVFP4.",
+                "folder": "qwen4-nvfp4",
+                "required": true,
+                "option": "",
+                "file": "",
+                "files": [
+                  {
+                    "name": "config.json",
+                    "size": 26082,
+                    "sha256": "1066b73057d266cc59c722ba2c0372f79c9928e9a0b95d15c91bdf78e9ad4e79",
+                    "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+                    "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+                    "path": "config.json"
+                  },
+                  {
+                    "name": "tiktoken.model",
+                    "size": 4827458,
+                    "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+                    "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+                    "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+                    "path": "tiktoken.model"
+                  },
+                  {
+                    "name": "tokenizer_config.json",
+                    "size": 7334,
+                    "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+                    "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+                    "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+                    "path": "tokenizer_config.json"
+                  },
+                  {
+                    "name": "model-00001-of-00004.safetensors",
+                    "size": 20480479940,
+                    "sha256": "18e032207305f8b8c5f544c29edc2d9d239d0aa043a46d50b7ce3529690307d7",
+                    "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+                    "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+                    "path": "model-00001-of-00004.safetensors"
+                  },
+                  {
+                    "name": "model-00002-of-00004.safetensors",
+                    "size": 10006116632,
+                    "sha256": "861eff72c0a56f389155d972b44a24337f25bff458db29ab03739c0a418c2d27",
+                    "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+                    "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+                    "path": "model-00002-of-00004.safetensors"
+                  },
+                  {
+                    "name": "model-00003-of-00004.safetensors",
+                    "size": 10007327728,
+                    "sha256": "b5ae34bb832c9dce29e84f21fff93959dbf67bb6e5c7e595cecbca303c625a7e",
+                    "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+                    "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+                    "path": "model-00003-of-00004.safetensors"
+                  },
+                  {
+                    "name": "model-00004-of-00004.safetensors",
+                    "size": 6384025288,
+                    "sha256": "3096b3b6ce39b9752dd2edb86e92d2edfc54dae96f70724c32bbf5164c81230f",
+                    "sha256_also": [
+                      "0fb81e2c2937cf96bd6a0a45b764cd842b9db8c413aeb9cacd5d773e724a8b33"
+                    ],
+                    "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+                    "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+                    "path": "model-00004-of-00004.safetensors"
+                  }
+                ]
+              },
+              {
+                "name": "drafter",
+                "title": "The drafter",
+                "about": "A small model that guesses the next words, which makes writing several times faster.",
+                "folder": "dflash2",
+                "required": true,
+                "option": "drafter",
+                "file": "",
+                "files": [
+                  {
+                    "name": "config.json",
+                    "size": 2072,
+                    "sha256": "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f",
+                    "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+                    "commit": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+                    "path": "config.json"
+                  },
+                  {
+                    "name": "model.safetensors",
+                    "size": 790326352,
+                    "sha256": "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
+                    "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+                    "commit": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+                    "path": "model.safetensors"
+                  }
+                ]
+              },
+              {
+                "name": "w4",
+                "title": "The dense layers in 4 bits",
+                "about": "Writing is 13 to 20 % faster with it, and long prompts are read faster.",
+                "folder": "w4",
+                "required": false,
+                "recommended": true,
+                "option": "w4File",
+                "file": "dense-nvfp4.safetensors",
+                "without": {
+                  "w4": false
+                },
+                "files": [
+                  {
+                    "name": "dense-nvfp4.safetensors",
+                    "size": 764667344,
+                    "sha256": "7c48f3905f74ca8b83eb083b028b1a5b640f305d33f3d1b35b853142af11ef3b",
+                    "repo": "HelgeKeck/Qwen4-35B-A3B-NVFP4-Nibbler",
+                    "commit": "2651e836a34cc5db1891e5e11b150852f10417a7",
+                    "path": "dense-nvfp4.safetensors"
+                  }
+                ]
+              }
+            ]
+          },
+          "packages": {
+            "win-arm64": {
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Qwen4-35B-A3B/releases/download/v1.0.1/Nibbler-Kernel-qwen4-1.0.1-win-arm64.zip",
+              "size": 11884423,
+              "sha256": "b3024e83bf51e0d17d4bd23787134231ec621ff67ed5fbe2e591ae84abaefcc1"
+            },
+            "linux-arm64": {
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Qwen4-35B-A3B/releases/download/v1.0.1/Nibbler-Kernel-qwen4-1.0.1-linux-arm64.tar.gz",
+              "size": 12459411,
+              "sha256": "c6bbbf74960abd63fb85bd561bf59940a958e6bf8c8e7c776f9fce170aff955f"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "nano5",
+      "repository": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-NemoChonk-Nano-95B-A7B",
+      "releases": [
+        {
+          "version": "1.0.1",
+          "interface": 1,
+          "commit": "0e1ce390c20591955a13dd76715f73fbd3717a68",
+          "model": {
+            "format": 1,
+            "kernel": "nano5",
+            "title": "Mistral 5 Nano",
+            "about": "A model of 95 billion weights for conversation, code and tools that reads pictures. It needs 64 GB of memory for the GPU.",
+            "license": {
+              "name": "Mistral 5 Ecosystem Open-Weight License",
+              "url": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md"
+            },
+            "gpus": [
+              "nvidia:12.1"
+            ],
+            "platforms": [
+              "win-arm64",
+              "linux-arm64"
+            ],
+            "memory": {
+              "gpu_gib": 60,
+              "ram_gib": 8
+            },
+            "options": {
+              "context": 262144,
+              "slots": 8,
+              "kv8": true,
+              "snapshots": 3,
+              "snapStride": 8192,
+              "trunk8": true,
+              "head8": true,
+              "headScreen": 16384,
+              "moeSparse": true,
+              "promptA8": "2",
+              "promptMoe4": true,
+              "mtp": 1,
+              "mtpHot": 32768,
+              "copy": 32,
+              "copyWide": "128"
+            },
+            "parts": [
+              {
+                "name": "model",
+                "title": "The model",
+                "about": "Mistral's checkpoint.",
+                "folder": "mistral-5-nano",
+                "required": true,
+                "option": "",
+                "file": "",
+                "files": [
+                  {
+                    "name": "params.json",
+                    "size": 3908,
+                    "sha256": "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297",
+                    "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+                    "commit": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
+                    "path": "params.json"
+                  },
+                  {
+                    "name": "tekken.json",
+                    "size": 33528416,
+                    "sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
+                    "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+                    "commit": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
+                    "path": "tekken.json"
+                  },
+                  {
+                    "name": "consolidated.safetensors.index.json",
+                    "size": 5169469,
+                    "sha256": "9e0350894488e0523c593261ce9a952fb89ef2c8b086ad75cba7943c848bd36c",
+                    "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+                    "commit": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
+                    "path": "consolidated.safetensors.index.json"
+                  },
+                  {
+                    "name": "consolidated-00001-of-00004.safetensors",
+                    "size": 19998636842,
+                    "sha256": "f7a6ffbcbe96242076b318ede8d13e9e38564722a32408d8518a8120ba25ba3e",
+                    "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+                    "commit": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
+                    "path": "consolidated-00001-of-00004.safetensors"
+                  },
+                  {
+                    "name": "consolidated-00002-of-00004.safetensors",
+                    "size": 19978548978,
+                    "sha256": "6b7d762f3d42c0814af95b8072eeb80cf6fdf84bce5a11872cc76d8d7b5f156e",
+                    "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+                    "commit": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
+                    "path": "consolidated-00002-of-00004.safetensors"
+                  },
+                  {
+                    "name": "consolidated-00003-of-00004.safetensors",
+                    "size": 19998712196,
+                    "sha256": "c223213ae9037270e62d21d140c9df7dea0811c7f7cd5586b2cb1eeb59e3e1c5",
+                    "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+                    "commit": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
+                    "path": "consolidated-00003-of-00004.safetensors"
+                  },
+                  {
+                    "name": "consolidated-00004-of-00004.safetensors",
+                    "size": 3314684526,
+                    "sha256": "259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54",
+                    "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+                    "commit": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
+                    "path": "consolidated-00004-of-00004.safetensors"
+                  }
+                ]
+              },
+              {
+                "name": "trunk4",
+                "title": "The dense layers in 4 bits",
+                "about": "Writing is faster with it, and more conversation fits in the memory; replies differ a little from the original model's.",
+                "folder": "trunk4",
+                "required": false,
+                "option": "trunk4File",
+                "file": "trunk-nvfp4.safetensors",
+                "with": {
+                  "trunk4": "gdp,dsa,dense,shared,mtp",
+                  "promptT4x2": true
+                },
+                "files": [
+                  {
+                    "name": "trunk-nvfp4.safetensors",
+                    "size": 1870458664,
+                    "sha256": "a3a8325b7ee36ed1e6844ad022fcad57618de66b81c79e5e8b7ce1a3d0ea1a5d",
+                    "repo": "HelgeKeck/Mistral-5-Nano-95B-A7B-Nibbler",
+                    "commit": "3512efeb65d5dd9aaec680a41f62044f3a192280",
+                    "path": "trunk-nvfp4.safetensors"
+                  }
+                ]
+              }
+            ]
+          },
+          "packages": {
+            "win-arm64": {
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-NemoChonk-Nano-95B-A7B/releases/download/v1.0.1/Nibbler-Kernel-nano5-1.0.1-win-arm64.zip",
+              "size": 6593413,
+              "sha256": "be7e06f74614051cf651040c7fd84b61d9d29f0e91ddeefbf6370295b8f19305"
+            },
+            "linux-arm64": {
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-NemoChonk-Nano-95B-A7B/releases/download/v1.0.1/Nibbler-Kernel-nano5-1.0.1-linux-arm64.tar.gz",
+              "size": 7102866,
+              "sha256": "4c3b7a7b57d71c37f66d1b80f125388b52eb755bc9a370b52fcc8dbd6a0828ff"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "cascade3",
+      "repository": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B",
+      "releases": [
+        {
+          "version": "1.0.2",
+          "interface": 1,
+          "commit": "aeb2c3246279541a1d59a2d50b6623c6d130d7f8",
+          "model": {
+            "format": 1,
+            "kernel": "cascade3",
+            "title": "Nemotron Cascade-3",
+            "about": "NVIDIA's fast model of 30 billion weights for text, code and tools. It also runs on a laptop with an RTX 4070 and 8 GB.",
+            "license": {
+              "name": "OpenMDW 1.1",
+              "url": "https://openmdw.ai/license/1-1/"
+            },
+            "gpus": [
+              "nvidia:12.1",
+              "nvidia:8.9"
+            ],
+            "platforms": [
+              "win-arm64",
+              "win-x64",
+              "linux-arm64",
+              "linux-x64"
+            ],
+            "memory": {
+              "gpu_gib": 20,
+              "ram_gib": 1
+            },
+            "memory_on": {
+              "nvidia:8.9": {
+                "gpu_gib": 6,
+                "ram_gib": 13
+              }
+            },
+            "options": {},
+            "parts": [
+              {
+                "name": "model",
+                "title": "The model",
+                "about": "Xylolabs' checkpoint in NVFP4.",
+                "folder": "cascade-3",
+                "required": true,
+                "option": "",
+                "file": "",
+                "files": [
+                  {
+                    "name": "config.json",
+                    "size": 9849,
+                    "sha256": "97027588a5b820804ac6868dc0997f38233df89db97d995b9ee88c9af0460085",
+                    "repo": "Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4",
+                    "commit": "3775a5601245018a9ee6c21625c84a9e63d8aadc",
+                    "path": "config.json"
+                  },
+                  {
+                    "name": "tokenizer.json",
+                    "size": 17078326,
+                    "sha256": "3e2ca77237bf38244493a2cc8259ee308923fe008459f886178a523b981f66f8",
+                    "repo": "Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4",
+                    "commit": "3775a5601245018a9ee6c21625c84a9e63d8aadc",
+                    "path": "tokenizer.json"
+                  },
+                  {
+                    "name": "model.safetensors.index.json",
+                    "size": 2377636,
+                    "sha256": "93ad11282954aca87a246a28276a9a552452b23d247c1b8eb88762f13ce0d609",
+                    "repo": "Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4",
+                    "commit": "3775a5601245018a9ee6c21625c84a9e63d8aadc",
+                    "path": "model.safetensors.index.json"
+                  },
+                  {
+                    "name": "model-00001-of-00005.safetensors",
+                    "size": 4799803840,
+                    "sha256": "8b4675d4d441d9208e6d83cbc78d3201b61580b3a350cfa4a6f8c2b6377fa351",
+                    "repo": "Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4",
+                    "commit": "3775a5601245018a9ee6c21625c84a9e63d8aadc",
+                    "path": "model-00001-of-00005.safetensors"
+                  },
+                  {
+                    "name": "model-00002-of-00005.safetensors",
+                    "size": 4799025240,
+                    "sha256": "9bb27a746226b96194f984aef66ce96994b7238f37f7a321ab7e4d374e35d4bf",
+                    "repo": "Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4",
+                    "commit": "3775a5601245018a9ee6c21625c84a9e63d8aadc",
+                    "path": "model-00002-of-00005.safetensors"
+                  },
+                  {
+                    "name": "model-00003-of-00005.safetensors",
+                    "size": 4799025408,
+                    "sha256": "60bbd08d28b0a579ac7a167ece4ba63eb911aad83f6254d6e63346f962510fea",
+                    "repo": "Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4",
+                    "commit": "3775a5601245018a9ee6c21625c84a9e63d8aadc",
+                    "path": "model-00003-of-00005.safetensors"
+                  },
+                  {
+                    "name": "model-00004-of-00005.safetensors",
+                    "size": 4799728768,
+                    "sha256": "f1fd5e4c25a13f4ffcd8f86db5cbcb873b623b9f2e9710d7a4f4e0a95f39b190",
+                    "repo": "Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4",
+                    "commit": "3775a5601245018a9ee6c21625c84a9e63d8aadc",
+                    "path": "model-00004-of-00005.safetensors"
+                  },
+                  {
+                    "name": "model-00005-of-00005.safetensors",
+                    "size": 1735009416,
+                    "sha256": "9b3595d5ffa274cab7812f92ea63d51e7be288de2df2a21bbb977147fd7d99f7",
+                    "repo": "Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4",
+                    "commit": "3775a5601245018a9ee6c21625c84a9e63d8aadc",
+                    "path": "model-00005-of-00005.safetensors"
+                  }
+                ]
+              },
+              {
+                "name": "drafter",
+                "title": "The drafter",
+                "about": "A small model that guesses the next words: new code is written about 14 % faster on an RTX Spark. On an RTX 4070 thinking gets faster, but rewriting a file slower.",
+                "folder": "cascade-3-dflash2",
+                "required": false,
+                "option": "drafter",
+                "file": "",
+                "files": [
+                  {
+                    "name": "config.json",
+                    "size": 1231,
+                    "sha256": "8026a26f71e02c5d557633bb08c6000d0ddc7d896db11f409dd57654e50e9d60",
+                    "repo": "latencylabs/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2",
+                    "commit": "4063803b21fb5099d93a05879096a7c38d7fc873",
+                    "path": "config.json"
+                  },
+                  {
+                    "name": "LICENSE",
+                    "size": 2619,
+                    "sha256": "dd6b7d50e7d7f8ce3fb28487011c6a324d812e0315ed7c6f34f2a9048932b3bf",
+                    "repo": "latencylabs/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2",
+                    "commit": "4063803b21fb5099d93a05879096a7c38d7fc873",
+                    "path": "LICENSE"
+                  },
+                  {
+                    "name": "NOTICE",
+                    "size": 816,
+                    "sha256": "b03e21c200da715c7a421296d5689485cac097b9bab3ea1ec2dc8758fc284ca8",
+                    "repo": "latencylabs/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2",
+                    "commit": "4063803b21fb5099d93a05879096a7c38d7fc873",
+                    "path": "NOTICE"
+                  },
+                  {
+                    "name": "model.safetensors",
+                    "size": 822980656,
+                    "sha256": "9621d94af3db2a09465c1437717e2d0e385c6e6f5da755207b2529cb50baa419",
+                    "repo": "latencylabs/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2",
+                    "commit": "4063803b21fb5099d93a05879096a7c38d7fc873",
+                    "path": "model.safetensors"
+                  }
+                ]
+              }
+            ]
+          },
+          "packages": {
+            "win-arm64": {
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.0.2/Nibbler-Kernel-cascade3-1.0.2-win-arm64.zip",
+              "size": 3647637,
+              "sha256": "be023f5aff7a790998aafa330d87c895fc9b591460123440c6c644642d7df1be"
+            },
+            "win-x64": {
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.0.2/Nibbler-Kernel-cascade3-1.0.2-win-x64.zip",
+              "size": 1746741,
+              "sha256": "8ecd6e9d4de75b627b638ce685ae138b988a9fbdde8ad62c65575a88e7b0c9ae"
+            },
+            "linux-arm64": {
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.0.2/Nibbler-Kernel-cascade3-1.0.2-linux-arm64.tar.gz",
+              "size": 4135101,
+              "sha256": "ea68ed1faf6f3fe23d0d416145e80e821c4917d678f267156bca318d3a08d912"
+            },
+            "linux-x64": {
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/releases/download/v1.0.2/Nibbler-Kernel-cascade3-1.0.2-linux-x64.tar.gz",
+              "size": 2322110,
+              "sha256": "79cabc624031f6d276f6fd9987b4fe5da7dfb67fe9fa241fbe06b18e9acc1257"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "qwen4_amd",
+      "repository": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-AMD-Qwen4-35B-A3B",
+      "releases": [
+        {
+          "version": "0.1.0",
+          "interface": 1,
+          "commit": "d24ece2928aa4825ed317a039c889f7f43cf0fbd",
+          "model": {
+            "format": 1,
+            "kernel": "qwen4_amd",
+            "title": "Qwen4-35B-A3B for Radeon cards (experimental)",
+            "about": "Experimental. A model for conversation, code and tools that reads pictures. A version in 3 bits for graphics cards with 16 GB.",
+            "license": {
+              "name": "Apache License 2.0",
+              "url": "https://www.apache.org/licenses/LICENSE-2.0"
+            },
+            "gpus": [
+              "amd:gfx1030"
+            ],
+            "platforms": [
+              "linux-x64"
+            ],
+            "memory": {
+              "gpu_gib": 15,
+              "ram_gib": 16
+            },
+            "options": {},
+            "parts": [
+              {
+                "name": "model",
+                "title": "The model",
+                "about": "ISTA-DASLab's GSQ-RCO version in 3.25 bits, and the table of word sequences all versions share.",
+                "folder": "qwen4-gsq-iq3-xxs",
+                "required": true,
+                "option": "",
+                "file": "",
+                "files": [
+                  {
+                    "name": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+                    "size": 15537914144,
+                    "sha256": "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033",
+                    "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                    "commit": "5b8788d17dd22efd7ba0b78c05ac2d02ce35a121",
+                    "path": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+                  },
+                  {
+                    "name": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
+                    "size": 11520258240,
+                    "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+                    "commit": "b068eeccbecff93347583944ec4d42bca763b8ce",
+                    "path": "UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00002-of-00002.gguf"
+                  }
+                ]
+              },
+              {
+                "name": "pictures",
+                "title": "The picture encoder",
+                "about": "For questions about pictures and screenshots.",
+                "folder": "qwen4-pictures",
+                "required": false,
+                "recommended": true,
+                "option": "picturesFile",
+                "file": "mmproj-F16.gguf",
+                "files": [
+                  {
+                    "name": "mmproj-F16.gguf",
+                    "size": 899283200,
+                    "sha256": "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6",
+                    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+                    "commit": "b068eeccbecff93347583944ec4d42bca763b8ce",
+                    "path": "mmproj-F16.gguf"
+                  }
+                ]
+              }
+            ]
+          },
+          "packages": {
+            "linux-x64": {
+              "url": "https://github.com/HelgeMagnusKeck/Nibbler-Kernel-AMD-Qwen4-35B-A3B/releases/download/v0.1.0/Nibbler-Kernel-qwen4_amd-0.1.0-linux-x64.tar.gz",
+              "size": 17778403,
+              "sha256": "7e9537268645bedad889725a282a4c3224835a9f69d7251e57d1c4371d8e87d8"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

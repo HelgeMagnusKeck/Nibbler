@@ -1,0 +1,109 @@
+{
+  "about": [
+    "How the settings of the earlier installations, one server for each model, become those of this server; the installers",
+    "of both systems read it. A setting that is named nowhere here keeps its name. It is taken over when the model's kernel",
+    "has an option of that name and it differs from 'unset', and reported when there is no such option.",
+    "zeroIsUnset, negativeIsUnset: with such a value the earlier server took its own default.",
+    "values: an earlier value and the one that means the same now; null: the default now.",
+    "onlyWith: settings that had an effect only with another one on. with: what that other one brought along unsaid.",
+    "switched: two earlier settings, on or off and a value, that are one option now; otherwise: the value when none was given.",
+    "disk: conversations saved on the disk had a folder of their own; now a size is all there is to set.",
+    "inPlace: the installation whose folder is this server's usual one, so that this server takes its place: its kernel, the",
+    "name in its package.json (which knows no kernel interface), the name its settings.json is kept under, settings by which",
+    "one can tell its settings.json from this server's, and its files that have no successor here."
+  ],
+  "installations": [
+    {
+      "kernel": "qwen4",
+      "title": "Nibbler for Qwen4-35B-A3B",
+      "windows": "Nibbler",
+      "linux": "nibbler",
+      "modelDir": "modelDir",
+      "options": {"ctx": "context", "images": "vision"},
+      "values": {"copyWide": {"0": "off"}, "ultraAccept": {"0": false, "3,0.1": null}, "ultraAcceptSampled": {"0": false, "3,0.1": null}},
+      "zeroIsUnset": ["kvGib", "promptChunk", "ngramCacheMib", "ngramBits", "hostCacheGib", "copyCorpusMib", "promptSliceMs"],
+      "negativeIsUnset": ["copyWide", "snapStride", "snapshots", "promptK8Min", "agentSliceMs"],
+      "onlyWith": {"ngramCacheMib": "ngramSsd", "ultraAccept": "ultra", "ultraAcceptSampled": "ultra"},
+      "with": {},
+      "switched": [],
+      "disk": {"folder": "kvDiskDir", "option": "kvDiskGib", "gib": 8}
+    },
+    {
+      "kernel": "nano5",
+      "title": "Nibbler for Mistral 5 Nano",
+      "windows": "Nibbler-Mistral",
+      "linux": "Nibbler-Mistral",
+      "modelDir": "modelDir",
+      "options": {"ctx": "context", "ctxStrict": "contextStrict"},
+      "values": {"headScreen": {"true": 16384, "false": 0}, "copyWide": {"true": "128", "false": "0"}},
+      "zeroIsUnset": ["promptChunk", "promptBudget", "copyCorpusMib", "expertsHostGib"],
+      "negativeIsUnset": ["snapshots", "snapStride"],
+      "onlyWith": {
+        "trunk4File": "trunk4",
+        "trunk4Skip": "trunk4",
+        "promptT4x2": "trunk4",
+        "router8": "ultra",
+        "mtpAuto": "ultra",
+        "mtpSample": "ultra",
+        "promptGdpc": "ultra",
+        "promptDsa8": "ultra",
+        "kvPool": "ultra"
+      },
+      "with": {
+        "trunk4": {"promptT4x2": true},
+        "ultra": {
+          "router8": true,
+          "mtpAuto": true,
+          "mtpSample": true,
+          "promptGdpc": true,
+          "promptDsa8": true,
+          "kvPool": true
+        }
+      },
+      "switched": [
+        {
+          "switch": "trunk4",
+          "value": "trunk4Groups",
+          "option": "trunk4",
+          "otherwise": "gdp,dsa,dense,shared,mtp"
+        }
+      ],
+      "disk": {"folder": "kvDiskDir", "option": "kvDiskGib", "gib": 8}
+    },
+    {
+      "kernel": "cascade3",
+      "title": "Nibbler for Nemotron Cascade-3",
+      "windows": "Nibbler-Cascade",
+      "linux": "Nibbler-Cascade",
+      "modelDir": "modelDir",
+      "options": {"ctx": "context", "copyDrafts": "copy"},
+      "values": {"copyWide": {"true": null, "false": 0}},
+      "zeroIsUnset": ["promptChunk", "hostCacheGib"],
+      "negativeIsUnset": ["snapshots", "snapStride", "copyWide", "warmHold"],
+      "onlyWith": {},
+      "with": {},
+      "switched": [{"switch": "drafter", "value": "drafterDir", "option": "drafter", "otherwise": null}],
+      "disk": null
+    }
+  ],
+  "host": {
+    "port": "port",
+    "listen": "host",
+    "apiKey": "apiKey",
+    "allowedHosts": "allowedHosts",
+    "trustedOrigins": "trustedOrigins",
+    "imageFetch": "imageFetch",
+    "imageFetchPrivate": "imageFetchPrivate",
+    "thinkingLoop": "thinkingLoop",
+    "answerRoom": "answerRoom"
+  },
+  "name": "alias",
+  "inPlace": {
+    "kernel": "qwen4",
+    "package": "Nibbler",
+    "settings": "settings.earlier.json",
+    "signs": ["modelDir", "listen", "ctx", "slots", "w4"],
+    "windows": ["banner.ps1", "models.json", "nibbler.ico", "settings.json.bad", "Start Nibbler.cmd", "Stop Nibbler.cmd", "Uninstall Nibbler.cmd"],
+    "linux": ["models.json", "settings.json.bad"]
+  }
+}

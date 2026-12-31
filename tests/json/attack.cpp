@@ -1,7 +1,7 @@
-// attack.cpp - the reviewer's tests: the reader's fast paths against references written here independently of
-// src/json (a byte-at-a-time string decoder, a UTF-8 decoder that computes code points, strtod for numbers),
+// attack.cpp - the reader's fast paths against references written here independently of
+// sdk/json (a byte-at-a-time string decoder, a UTF-8 decoder that computes code points, strtod for numbers),
 // with the tricky bytes put at every place around the 16- and 64-byte blocks the reader works in.
-#include "src/json/json.h"
+#include "sdk/json/json.h"
 #include "tests/json/check.h"
 
 #include <cerrno>
@@ -10,7 +10,7 @@
 #include <optional>
 #include <string>
 
-using namespace fp4::json;
+using namespace nibbler::json;
 
 namespace {
 
@@ -70,7 +70,7 @@ long hex4_at(std::string_view s, size_t i) {
 }
 
 // What the reader must make of the bytes between two quotes: the unescaped text, or nothing if they are not a
-// JSON string. Lone surrogates become U+FFFD, as src/json decided (see README.md there).
+// JSON string. Lone surrogates become U+FFFD, as sdk/json decided (see README.md there).
 std::optional<std::string> ref_string(std::string_view s) {
     std::string out;
     for (size_t i = 0; i < s.size();) {

@@ -1,14 +1,14 @@
 // differential.cpp - Python's json module as the oracle. Reads cases.bin, written by gen_cases.py, and checks
 // that the reader accepts exactly the texts Python accepts (with the documented differences applied by the
 // generator) and that the printer reproduces Python's bytes for every stored setting of json.dumps.
-#include "src/json/json.h"
+#include "sdk/json/json.h"
 #include "tests/json/check.h"
 
 #include <cstring>
 #include <optional>
 #include <vector>
 
-using namespace fp4::json;
+using namespace nibbler::json;
 
 namespace {
 
@@ -73,7 +73,7 @@ void test_differential(const char* cases_file) {
     std::printf("differential: Python's json module is the oracle\n");
     const std::vector<char> file = read_file(cases_file);
     Cursor cursor{file.data(), file.data() + file.size()};
-    const bool magic = cursor.bytes(8) == "FP4JCASE";
+    const bool magic = cursor.bytes(8) == "NIBJCASE";
     const uint32_t version = cursor.number<uint32_t>();
     const uint32_t count = cursor.number<uint32_t>();
     const uint32_t group_count = cursor.number<uint32_t>();

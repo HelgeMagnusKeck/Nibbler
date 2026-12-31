@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="142" viewBox="0 0 1120 142" role="img" aria-label="Mistral 5 Nano, NVIDIA RTX Spark, DGX Spark. 95B parameters on a laptop, reads pictures. 9,823 tokens per second reading prompts, peak (8,565 at 128K, 6,134 at 1M); 617 tokens per second rewriting a file (editing one: up to 223); 126 tokens per second writing new code (thinking first: up to 125); 636 tokens per second 32 requests at once (384 with 8)">
+<rect width="1120" height="142" rx="14" fill="#111111"/>
+<g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif">
+<rect x="0.5" y="0.5" width="1119" height="141" rx="14" fill="none" stroke="#ffffff" stroke-opacity="0.12"/>
+<text x="28" y="56" font-size="31" fill="#efefef" font-weight="600">Mistral 5 Nano</text>
+<text x="28" y="86" font-size="16" fill="#efefef">NVIDIA RTX Spark, DGX Spark</text>
+<text x="28" y="110" font-size="14" fill="#9c9c9c">95B parameters on a laptop, reads pictures</text>
+<rect x="376" y="34" width="3" height="84" fill="#e76624"/>
+<text x="392" y="68" font-size="42" fill="#efefef" font-weight="600">9,823<tspan font-size="15" font-weight="400" fill="#9c9c9c" dx="6">tok/s</tspan></text>
+<text x="392" y="95" font-size="15" fill="#efefef">reading prompts, peak</text>
+<text x="392" y="115" font-size="12.5" fill="#9c9c9c">8,565 at 128K, 6,134 at 1M</text>
+<rect x="556" y="34" width="3" height="84" fill="#338ced"/>
+<text x="572" y="68" font-size="42" fill="#efefef" font-weight="600">617<tspan font-size="15" font-weight="400" fill="#9c9c9c" dx="6">tok/s</tspan></text>
+<text x="572" y="95" font-size="15" fill="#efefef">rewriting a file</text>
+<text x="572" y="115" font-size="12.5" fill="#9c9c9c">editing one: up to 223</text>
+<rect x="736" y="34" width="3" height="84" fill="#338ced"/>
+<text x="752" y="68" font-size="42" fill="#efefef" font-weight="600">126<tspan font-size="15" font-weight="400" fill="#9c9c9c" dx="6">tok/s</tspan></text>
+<text x="752" y="95" font-size="15" fill="#efefef">writing new code</text>
+<text x="752" y="115" font-size="12.5" fill="#9c9c9c">thinking first: up to 125</text>
+<rect x="916" y="34" width="3" height="84" fill="#338ced"/>
+<text x="932" y="68" font-size="42" fill="#efefef" font-weight="600">636<tspan font-size="15" font-weight="400" fill="#9c9c9c" dx="6">tok/s</tspan></text>
+<text x="932" y="95" font-size="15" fill="#efefef">32 requests at once</text>
+<text x="932" y="115" font-size="12.5" fill="#9c9c9c">384 with 8</text>
+</g>
+</svg>

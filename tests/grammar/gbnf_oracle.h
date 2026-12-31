@@ -1,7 +1,6 @@
-// gbnf_oracle.h - a reference recognizer for the GBNF dialect of src/grammar/README.md, test-only: an Earley parser
+// gbnf_oracle.h - a reference recognizer for the GBNF dialect of server/grammar/README.md, an Earley parser
 // over bytes (classes match one UTF-8 character by its code point, <[ID]> matches a token marker). Slow and plain on
-// purpose: it is the independent check for the schema and tool grammars and, at integration, for the matcher's masks.
-// It shares no code with src/grammar.
+// purpose: it is the independent check for the schema and tool grammars and for the matcher's masks. It shares no code with server/grammar.
 #pragma once
 
 #include <cstdint>
@@ -11,9 +10,9 @@
 #include <string_view>
 #include <vector>
 
-namespace fp4::grammar::oracle {
+namespace nibbler::grammar::oracle {
 
-// Input symbols: 0-255 are bytes, kToken + ID is the special token ID (the grammar's <[ID]>).
+// Input symbols: 0-255 are bytes, kToken + ID is the control token ID (the grammar's <[ID]>).
 inline constexpr int32_t kToken = 256;
 
 std::vector<int32_t> symbols(std::string_view bytes);
@@ -118,4 +117,4 @@ private:
     uint32_t stamp_ = 0;
 };
 
-}  // namespace fp4::grammar::oracle
+}  // namespace nibbler::grammar::oracle

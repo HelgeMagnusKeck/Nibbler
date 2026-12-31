@@ -132,7 +132,7 @@ std::string random_text(Random& random, size_t length, bool valid_utf8);
 void test_conformance();
 void test_differential(const char* cases_file);
 void test_robustness();
-// The reviewer's attacks: the reader against references written independently of it (attack.cpp).
+// Attacks: the reader against references written independently of it (attack.cpp).
 void test_attack();
 // Returns false if a measured speed is below what the server needs.
 bool test_speed();

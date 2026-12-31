@@ -1,6 +1,6 @@
-// schema_check.h - test-only: a JSON reader that keeps every number's text and a JSON schema validator over it, so
+// schema_check.h - a JSON reader that keeps every number's text and a JSON schema validator over it, so
 // documents made from the schema grammars can be checked exactly (numbers as decimals, lengths in code points,
-// patterns through std::wregex, formats by hand-written checks). Shares no code with src/grammar.
+// patterns through std::wregex, formats by hand-written checks). Shares no code with server/grammar.
 #pragma once
 
 #include <string>
@@ -8,9 +8,9 @@
 #include <utility>
 #include <vector>
 
-#include "src/json/json.h"
+#include "sdk/json/json.h"
 
-namespace fp4::grammar::check {
+namespace nibbler::grammar::check {
 
 struct Node {
     enum Kind : uint8_t { null, boolean, number, string, array, object } kind = null;
@@ -37,4 +37,4 @@ bool format_ok(std::string_view format, std::string_view s);
 // means them, named groups unnamed). False with `known` false when std::wregex cannot take it.
 bool pattern_search(std::string_view pattern, std::string_view s, bool& known);
 
-}  // namespace fp4::grammar::check
+}  // namespace nibbler::grammar::check
