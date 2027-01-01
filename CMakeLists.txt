@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.28)
 # The C and C++ runtime linked in too: the programs need only the system's own libraries and the GPU driver.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(nibbler VERSION 1.0.1 LANGUAGES CXX)
+project(nibbler VERSION 1.0.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

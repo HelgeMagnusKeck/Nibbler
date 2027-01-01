@@ -1,5 +1,7 @@
 // mirror.cpp - the kernel of the border test. It checks everything it is given against values.h and answers with values
 // the test knows; what does not match becomes an error, which the test then reports.
+#include <mutex>
+#include <string>
 #include <thread>
 
 #include "tests/border/values.h"
@@ -105,6 +107,14 @@ std::string try_grammar(const Grammar& g) {
     return "";
 }
 
+// The calls of keep_display(): "+" for on, the seconds for off.
+std::mutex g_display_mutex;
+std::string g_display;
+void keep_display(bool on, int32_t linger_s) {
+    std::lock_guard lock(g_display_mutex);
+    g_display += on ? "+" : std::to_string(linger_s);
+}
+
 struct MirrorEngine final : Engine {
     std::thread thread;
     ~MirrorEngine() override {
@@ -155,7 +165,10 @@ struct MirrorEngine final : Engine {
         s.slots.push_back({});
         return s;
     }
-    std::string extras() const override { return "{\"cancelled\":" + std::to_string(cancelled) + "}"; }
+    std::string extras() const override {
+        std::lock_guard lock(g_display_mutex);
+        return "{\"cancelled\":" + std::to_string(cancelled) + ",\"display\":\"" + g_display + "\"}";
+    }
     uint64_t trim(uint64_t bytes) override { return bytes / 2; }
     uint64_t routes(uint64_t since, size_t most, std::vector<Route>& out) const override {
         for (size_t i = 0; i < most; ++i) {
@@ -183,7 +196,7 @@ Result<Device> start_gpu(Host* host) {
 }
 Result<Memory> memory() { return kMemory; }
 Result<Gpu::Held> held() { return Gpu::Held{kHeld, true}; }
-constexpr Gpu kGpu{"amd", start_gpu, memory, held};
+constexpr Gpu kGpu{"amd", start_gpu, memory, held, keep_display};
 
 Result<> runs_on(const Device& d) {
     if (d.arch == "gfx1") return {};

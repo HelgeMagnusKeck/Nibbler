@@ -27,6 +27,7 @@ constexpr Option kOptions[] = {
     {"load-at-start", "loadAtStart", "load the default model when the server starts", OptionKind::flag, "on"},
     {"side-by-side", "sideBySide", "keep models loaded beside each other where the memory holds them", OptionKind::flag, "off"},
     {"free-ram-gib", "freeRamGib", "GiB of system memory that must stay free then", OptionKind::integer, "8"},
+    {"keep-display-on", "keepDisplayOn", "keep the display on while a model works", OptionKind::flag, "on"},
     {"image-fetch", "imageFetch", "get pictures and videos that a request names by URL", OptionKind::flag, "on"},
     {"image-fetch-private", "imageFetchPrivate", "also from addresses of the local network", OptionKind::flag, "off"},
     {"answer-room", "answerRoom", "tokens of a reply that thinking must leave for the answer; -1: a quarter of them",
@@ -89,6 +90,7 @@ struct Reader {
         s.switch_on_request = options.flag("switch-on-request");
         s.load_at_start = options.flag("load-at-start");
         s.side_by_side = options.flag("side-by-side");
+        s.keep_display_on = options.flag("keep-display-on");
         s.image_fetch = options.flag("image-fetch");
         s.image_fetch_private = options.flag("image-fetch-private");
         return std::move(s);

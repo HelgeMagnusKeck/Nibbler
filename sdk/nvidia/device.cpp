@@ -94,7 +94,8 @@ Result<Gpu::Held> held_now() {
 
 }  // namespace
 
-const Gpu kNvidia{.maker = "nvidia", .start = start_for, .memory = free_now, .held = held_now};
+const Gpu kNvidia{.maker = "nvidia", .start = start_for, .memory = free_now, .held = held_now,
+                  .keep_display = platform::keep_display};
 
 Result<> check(cudaError_t status, std::string_view what) {
     if (status == cudaSuccess) return {};

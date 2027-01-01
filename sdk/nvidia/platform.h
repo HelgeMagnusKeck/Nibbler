@@ -16,6 +16,9 @@ const char* share_source(const DeviceInfo& d);
 // reason not to start. Linux: nothing to do.
 void stay_fast();
 
+// Gpu::keep_display. Linux: nothing to do.
+void keep_display(bool on, int32_t linger_s);
+
 // Sleeps for about half a millisecond: for waits that last many of them.
 void nap();
 

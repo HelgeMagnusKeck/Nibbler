@@ -127,6 +127,10 @@ struct Gpu {
         bool process = false;                 // by the whole process; else by this kernel file alone
     };
     Result<Held> (*held)() = nullptr;
+    // Keeps the display on while an engine of this kernel file works: loads, has requests, closes. `on`: from now on.
+    // Else it may turn off once `linger_s` seconds have passed without another call; with 0 at once, and nothing of this
+    // function runs on when it returns. One call at a time, any thread; must not throw. Null: the display is left alone.
+    void (*keep_display)(bool on, int32_t linger_s) = nullptr;
 };
 
 // What a kernel finds in a folder it can load.
@@ -543,6 +547,8 @@ struct Start {
     Turns* turns = nullptr;                   // null: no other engine is open as long as this one is
     const HeldMemory* freed = nullptr;        // plan(): memory in use that counts as free, because the models that hold it
                                               // are unloaded before this start; null: none
+    bool display_may_sleep = false;           // the user lets the display turn off while the engine works: the SDK then
+                                              // does not call Gpu::keep_display
 };
 
 // A kernel. `commit` names its source in status output. All texts are constants.

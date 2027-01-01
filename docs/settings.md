@@ -64,12 +64,23 @@ JSON, without touching the GPU; its exit code is 1 if one of them could not be l
 | `--load-at-start` | `loadAtStart` | load the default model when the server starts | on |
 | `--side-by-side` | `sideBySide` | a model is loaded beside the others where the memory holds them, instead of in their place | off |
 | `--free-ram-gib` | `freeRamGib` | GiB of system memory that must stay free then | 8 |
+| `--keep-display-on` | `keepDisplayOn` | Windows, NVIDIA GPUs: the display stays on while a model works and for two minutes after; [below](#the-display) | on |
 | `--image-fetch` | `imageFetch` | get pictures and videos that a request names by URL | on |
 | `--image-fetch-private` | `imageFetchPrivate` | also from addresses of the local network | off |
 | `--answer-room` | `answerRoom` | tokens of a reply that thinking must leave for the answer; -1: a quarter | -1 |
 | `--thinking-loop` | `thinkingLoop` | equal tokens in a row that end a thinking; 0: never | 256 |
 
 A switch is turned off with `--no-<name>` or `off` as its value.
+
+## The display
+
+On Windows a kernel for NVIDIA GPUs keeps the computer from going to sleep for as long as the server runs, and the
+display from turning off while its model works: while it loads, answers, and for two minutes after. Then the times of
+the power plan hold again. A display that is off when a request comes stays off.
+
+The reason is a fault seen on computers with an RTX Spark: Windows stopped with the bug check 0x19C when the display was
+to turn on again under a working GPU. Where that does not happen, and the display should follow the power plan also under a
+server that is always busy (an OLED panel), `--no-keep-display-on` or `"keepDisplayOn": false` leaves it alone.
 
 ## Stopping
 
