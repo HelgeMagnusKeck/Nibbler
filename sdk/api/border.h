@@ -245,6 +245,7 @@ typedef struct NibOpen {
     NibStr store;                        // a folder for this model's saved conversations; empty: none
     const NibTurns* turns;               // `user` outlives the engine; null: no other engine is open meanwhile
     const NibHeld* freed;                // for plan: in use, but free before this start; null: none
+    int32_t display_may_sleep;           // the display may turn off while the engine works; 0: the kernel may keep it on
 } NibOpen;
 
 // A compiled grammar, made by the server (kernel.h, class Grammar). hold() and release() count its users; a state

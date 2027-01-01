@@ -25,6 +25,7 @@ struct Settings {
     bool load_at_start = true;                 // the default model, and those that are kept
     bool side_by_side = false;                 // several models may be loaded at once
     int free_ram_gib = 0;                      // system memory that must stay free when one is loaded beside others
+    bool keep_display_on = true;               // while a model works, where its kernel does that
     bool image_fetch = true;                   // pictures and videos may be named by http(s) URL
     bool image_fetch_private = false;          // also on the local network
     int answer_room = -1;                      // tokens of a reply that thinking leaves for the answer; -1: a quarter

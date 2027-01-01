@@ -66,6 +66,10 @@ while another one is loaded, and that one leaves before the new one comes. So th
 by then in `Start::freed`, and the kernel counts it as free (`gpu::system_memory(start.freed)` for NVIDIA GPUs). Without
 `held`, a loaded model of the kernel counts like any other program that uses the GPU.
 
+`keep_display` keeps the display on, for systems where it must not turn off under a working GPU. The SDK calls it, not the
+kernel: on when an engine begins to load, gets a request or a prompt to prepare, or closes, and off when nothing of that
+runs any more. With `Start::display_may_sleep` it is never called. A `Gpu` without it leaves the display alone.
+
 **No two engines may have work on the GPU at the same time.** The driver keeps no order between programs that share a
 context, and work that overlaps can stop a round from ever ending. So an engine submits GPU work only between the start
 of `open` and the end of closing. In between it may also work while it has no request, for example to prepare for the

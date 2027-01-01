@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cwchar>
 #include <format>
+#include <mutex>
 #include <string_view>
 #include <vector>
 
@@ -19,6 +20,85 @@ namespace nibbler::gpu {
 namespace {
 
 HANDLE g_power_request = nullptr;   // lives until the process ends
+
+HANDLE power_request(const wchar_t* why) {
+    REASON_CONTEXT reason{};
+    reason.Version = POWER_REQUEST_CONTEXT_VERSION;
+    reason.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+    reason.Reason.SimpleReasonString = const_cast<wchar_t*>(why);
+    const HANDLE h = PowerCreateRequest(&reason);
+    return h == INVALID_HANDLE_VALUE ? nullptr : h;
+}
+
+// What keep_display() works with. Computers with an RTX Spark have stopped with the bug check 0x19C, Windows waiting for
+// the display to turn on, after they had gone to standby under a working GPU. So the display stays on while there is
+// work. One that is off already is left off: the request would turn it on under that very load.
+struct Display {
+    std::mutex mutex;              // of the four flags
+    bool wanted = false;           // there is work, or was a moment ago
+    bool ending = false;           // the timer may end that
+    bool lit = false;              // the display is on
+    bool held = false;             // the request is set
+    HANDLE request = nullptr;      // null: closed
+    PTP_TIMER timer = nullptr;
+    HPOWERNOTIFY notices = nullptr;
+
+    void settle() {
+        const bool hold = wanted && lit;
+        if (hold == held) return;
+        if (hold) held = PowerSetRequest(request, PowerRequestDisplayRequired) != 0;
+        else PowerClearRequest(request, PowerRequestDisplayRequired), held = false;
+    }
+    bool open();
+    void close();
+};
+Display g_display;
+
+void CALLBACK on_linger_over(PTP_CALLBACK_INSTANCE, void*, PTP_TIMER) {
+    std::lock_guard lock(g_display.mutex);
+    if (!g_display.ending) return;   // work has come meanwhile
+    g_display.wanted = false;
+    g_display.settle();
+}
+
+// Called with the present state right after the registration, then with every change.
+ULONG CALLBACK on_display_state(void*, ULONG type, void* data) {
+    const auto* s = static_cast<const POWERBROADCAST_SETTING*>(data);
+    if (type != PBT_POWERSETTINGCHANGE || !s || s->PowerSetting != GUID_CONSOLE_DISPLAY_STATE) return 0;
+    std::lock_guard lock(g_display.mutex);
+    g_display.lit = s->Data[0] != 0;   // 0 off, 1 on, 2 dimmed
+    g_display.settle();
+    return 0;
+}
+
+bool Display::open() {
+    request = power_request(L"Nibbler's model is working");
+    if (!request) return false;
+    timer = CreateThreadpoolTimer(on_linger_over, nullptr, nullptr);
+    if (!timer) return CloseHandle(request), request = nullptr, false;
+    static DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS to{on_display_state, nullptr};
+    if (PowerSettingRegisterNotification(&GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_CALLBACK, &to, &notices) != ERROR_SUCCESS) {
+        notices = nullptr;
+        std::lock_guard lock(mutex);
+        lit = true;   // not known: as if it were on
+    }
+    return true;
+}
+
+// The functions that wait for callbacks are called without the mutex, which the callbacks take.
+void Display::close() {
+    {
+        std::lock_guard lock(mutex);
+        wanted = ending = false;
+        settle();
+    }
+    if (notices) PowerSettingUnregisterNotification(notices), notices = nullptr;
+    SetThreadpoolTimer(timer, nullptr, 0, 0);
+    WaitForThreadpoolTimerCallbacks(timer, TRUE);
+    CloseThreadpoolTimer(timer), timer = nullptr;
+    CloseHandle(request), request = nullptr;
+    lit = false;
+}
 
 // Sums the values of all instances of a wildcard counter path whose name starts with `prefix` and names the adapter.
 Result<uint64_t> sum_counter(const wchar_t* path, const std::wstring& prefix, uint32_t luid_low, int32_t luid_high) {
@@ -95,21 +175,36 @@ const char* share_source(const DeviceInfo& d) { return d.integrated ? "the GPU's
 // Windows may refuse any of these, for example to a program started over SSH. The server works without them.
 void stay_fast() {
     if (!g_power_request) {
-        REASON_CONTEXT reason{};
-        reason.Version = POWER_REQUEST_CONTEXT_VERSION;
-        reason.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
-        reason.Reason.SimpleReasonString = const_cast<wchar_t*>(L"Nibbler serves a language model");
-        if (const HANDLE h = PowerCreateRequest(&reason); h != INVALID_HANDLE_VALUE) {
-            g_power_request = h;
-            PowerSetRequest(h, PowerRequestSystemRequired);
-            PowerSetRequest(h, PowerRequestDisplayRequired);
-        }
+        g_power_request = power_request(L"Nibbler serves a language model");
+        if (g_power_request) PowerSetRequest(g_power_request, PowerRequestSystemRequired);
     }
     PROCESS_POWER_THROTTLING_STATE state{};
     state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
     state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
     state.StateMask = 0;
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state);
+}
+
+void keep_display(bool on, int32_t linger_s) {
+    Display& d = g_display;
+    if (on) {
+        if (!d.request && !d.open()) return;
+        SetThreadpoolTimer(d.timer, nullptr, 0, 0);
+        std::lock_guard lock(d.mutex);
+        d.wanted = true, d.ending = false;
+        d.settle();
+        return;
+    }
+    if (!d.request) return;
+    if (linger_s <= 0) return d.close();
+    {
+        std::lock_guard lock(d.mutex);
+        d.ending = true;
+    }
+    ULARGE_INTEGER due;
+    due.QuadPart = static_cast<ULONGLONG>(-10'000'000LL * linger_s);   // in 100 ns, negative: from now
+    FILETIME at{due.LowPart, due.HighPart};
+    SetThreadpoolTimer(d.timer, &at, 0, 1000);
 }
 
 // Sleep() counts in the system's ticks, up to 15.6 ms; this timer does not.

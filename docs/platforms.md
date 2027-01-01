@@ -33,6 +33,7 @@ topology in Linux, by the number of the device in Windows.
 | Names of files | UTF-8 in the whole process, kernels included (`server/nibbler.manifest`) | as they are |
 | Downloads | WinHTTP | libcurl (`libcurl4-openssl-dev` to build) |
 | Installer | `install.ps1`, for Windows PowerShell 5.1 and PowerShell 7, plain ASCII | `install.sh` for bash, with the system's Python 3 for JSON |
+| Sleep and the display | no sleep while the server runs; the display stays on while a model on an NVIDIA GPU works ([settings.md](settings.md#the-display)) | as the system is set |
 | Being asked to stop | Ctrl+C, a closed console, the event `Local\nibbler-stop-<process id>` | SIGINT, SIGTERM, SIGHUP |
 | Where GPU memory landed | the system's counters say it; the arena checks | no counter |
 | Pinned memory | `cudaHostAlloc` | own pages, faulted in by several threads, then registered: several times faster |

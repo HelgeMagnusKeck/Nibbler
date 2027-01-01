@@ -65,6 +65,7 @@ public:
         bool switch_on_request = true;    // a request for a model that is not loaded loads it
         bool side_by_side = false;        // a model is loaded beside the others where they fit
         uint64_t free_ram = 0;            // system memory that must stay free then
+        bool display_may_sleep = false;   // also while a model works
         Holding freed;                    // held by a server that is gone before a model of this table is loaded
     };
     // A model of the table. It stays where it is for as long as the table lives.

@@ -328,6 +328,7 @@ struct Opening {
         open.front = s.front ? static_cast<const FrontProxy*>(s.front)->handle() : nullptr;
         open.host = &host;
         open.pool = s.pool, open.store = nd::str(s.store);
+        open.display_may_sleep = s.display_may_sleep;
         if (s.freed) freed = nd::border(*s.freed), open.freed = &freed;
         if (!s.turns) return;
         turns = {sizeof turns, s.turns,

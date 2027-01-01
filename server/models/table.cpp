@@ -277,7 +277,8 @@ Result<bool> Table::fits_beside(Model& m) {
 Result<> Table::start(Model& m) {
     NIBBLER_TRY(know(m));
     // Nobody changes these once know() has succeeded.
-    Start start{.folder = m.settings.folder, .options = &m.options, .front = m.front.get(), .host = &host_, .store = m.store};
+    Start start{.folder = m.settings.folder, .options = &m.options, .front = m.front.get(), .host = &host_, .store = m.store,
+                .display_may_sleep = config_.display_may_sleep};
     NIBBLER_TRY(m.kernel->start_gpu());
     auto need = m.kernel->plan(start);
     if (!need) return std::unexpected(need.error());

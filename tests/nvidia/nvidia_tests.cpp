@@ -7,10 +7,13 @@
 #include <format>
 #include <vector>
 
-#ifndef _WIN32
-#include <sched.h>
-
 #include <thread>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <powrprof.h>
+#else
+#include <sched.h>
 #endif
 
 #include "sdk/nvidia/arena.h"
@@ -42,6 +45,41 @@ int cores() {
 }
 #endif
 
+#ifdef _WIN32
+// Whether any program keeps the display on, as Windows sees it.
+bool display_kept() {
+    ULONG state = 0;
+    CallNtPowerInformation(SystemExecutionState, nullptr, 0, &state, sizeof state);
+    return (state & ES_DISPLAY_REQUIRED) != 0;
+}
+// Waits until it is so, at most `ms`.
+bool becomes(bool kept, int ms) {
+    for (int t = 0; t < ms && display_kept() != kept; t += 10) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return display_kept() == kept;
+}
+
+void display() {
+    const auto keep = gpu::kNvidia.keep_display;
+    if (display_kept()) return (void)std::printf("       the display: not tested, another program keeps it on\n");
+    keep(true, 0);
+    if (!becomes(true, 1000)) return check(false, "the display is kept on (it must be on for this test)");
+    check(true, "the display is kept on while there is work");
+    keep(false, 1);
+    check(!becomes(false, 500), "and a little longer");
+    keep(true, 0);
+    check(!becomes(false, 2500), "new work in that time keeps it on");
+    keep(false, 1);
+    check(becomes(false, 4000), "then it may turn off");
+    keep(true, 0);
+    check(becomes(true, 1000), "until the next work");
+    keep(false, 0);
+    check(becomes(false, 100), "and at once when the model is unloaded");
+    keep(false, 0);
+    keep(true, 0), keep(false, 0);
+    check(becomes(false, 100), "also right after it was asked for");
+}
+#endif
+
 Result<> run() {
     check(!gpu::attach().has_value(), "attach() fails while nobody has started the device");
     // A plan reads the computer's memory before the device is started, and start() must still be able to set how the
@@ -56,6 +94,9 @@ Result<> run() {
           "the waiting thread spins, also after system_memory()");
     const auto attached = gpu::attach();
     check(attached && attached->sms == started->sms && attached->name == started->name, "attach() finds the same device");
+#ifdef _WIN32
+    display();
+#endif
     const auto memory = gpu::system_memory();
     if (!memory) return std::unexpected(memory.error());
     check(memory->share > 0 && memory->ram_total > 0 && memory->ram_free > 0 && memory->ram_free <= memory->ram_total,
