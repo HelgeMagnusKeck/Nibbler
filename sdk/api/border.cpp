@@ -2,6 +2,7 @@
 // classes (kernel.h). Nothing here decides anything; it translates, and it turns C++ exceptions into error sentences.
 #include <atomic>
 #include <exception>
+#include <mutex>
 
 #include "sdk/api/convert.h"
 
@@ -74,6 +75,35 @@ private:
     NibTurns t_;
 };
 
+// The display stays on this long after the last work, so that it does not turn off between the requests of one task.
+constexpr int32_t kDisplayLinger = 120;   // seconds
+
+std::mutex g_work_mutex;
+int g_works = 0;   // in this file, by all its engines
+
+// Lives as long as a piece of an engine's work, and keeps the display on meanwhile (Gpu::keep_display).
+class Work {
+public:
+    Work(bool keeps_display, int32_t linger)
+        : keep_(keeps_display && g_kernel->gpu ? g_kernel->gpu->keep_display : nullptr), linger_(linger) {
+        if (!keep_) return;
+        std::lock_guard lock(g_work_mutex);
+        if (g_works++ == 0) keep_(true, 0);
+    }
+    ~Work() {
+        if (!keep_) return;
+        std::lock_guard lock(g_work_mutex);
+        if (--g_works == 0) keep_(false, linger_);
+    }
+    Work(const Work&) = delete;
+    Work& operator=(const Work&) = delete;
+    void linger(int32_t seconds) { linger_ = seconds; }
+
+private:
+    void (*keep_)(bool, int32_t);
+    int32_t linger_;
+};
+
 // Runs f; an exception becomes an error sentence and `otherwise`.
 template <class R, class F>
 R guarded(NibError error, R otherwise, F&& f) noexcept {
@@ -108,6 +138,7 @@ struct NibEngine {
     Options options;
     std::unique_ptr<TurnsProxy> turns;
     HeldMemory freed;
+    bool keeps_display = false;
     std::unique_ptr<Engine> engine;
 };
 
@@ -151,7 +182,7 @@ private:
 // One per request; deletes itself after done(), when the engine has let go of it.
 class SinkProxy final : public Sink {
 public:
-    explicit SinkProxy(const NibSink* s) : s_(nd::take(s)) {}
+    SinkProxy(const NibSink* s, bool keeps_display) : work_(keeps_display, kDisplayLinger), s_(nd::take(s)) {}
     void progress(const Progress& p) override {
         if (!s_.progress) return;
         const NibProgress b{sizeof b, p.total, p.cached, p.processed, p.ms};
@@ -172,6 +203,7 @@ public:
     }
 
 private:
+    Work work_;   // the request's
     NibSink s_;
     std::vector<NibTokenInfo> info_;
 };
@@ -333,11 +365,13 @@ bool keep(const NibOpen& o, NibEngine& e, NibError error) {
     e.folder = nd::view(o.folder), e.store = nd::view(o.store);
     if (o.turns) e.turns = std::make_unique<TurnsProxy>(o.turns);
     if (o.freed) e.freed = nd::held(nd::take(o.freed));
+    e.keeps_display = !o.display_may_sleep;
     return read_settings(o, e.options, error);
 }
 Start start_of(const NibOpen& o, NibEngine& e) {
     return {e.folder, &e.options, g_started, o.front ? o.front->front.get() : nullptr,
-            &e.host,  o.pool,     e.store, e.turns.get(), o.freed ? &e.freed : nullptr};
+            &e.host,  o.pool,     e.store, e.turns.get(), o.freed ? &e.freed : nullptr,
+            o.display_may_sleep != 0};
 }
 
 int32_t plan(const NibOpen* open, NibNeed* need, NibOut detail, NibError error) {
@@ -359,16 +393,22 @@ NibEngine* engine_open(const NibOpen* open, NibError error) {
         const NibOpen o = nd::take(open);
         auto e = std::unique_ptr<NibEngine>(new NibEngine{.host = HostProxy(o.host)});
         if (!keep(o, *e, error)) return nullptr;
+        Work loading(e->keeps_display, 0);
         auto r = g_kernel->open(start_of(o, *e));
         if (!r) return nd::put(error, r.error()), nullptr;
         e->engine = std::move(*r);
+        loading.linger(kDisplayLinger);
         return e.release();
     });
 }
-void engine_close(NibEngine* e) { delete e; }
+void engine_close(NibEngine* e) {
+    const Work closing(e->keeps_display, 0);
+    delete e;
+}
 
 int32_t prepare(NibEngine* engine, NibPrompt* prompt, int32_t cache, NibError error) {
     return guarded(error, 0, [&] {
+        const Work preparing(engine->keeps_display, kDisplayLinger);
         const auto r = engine->engine->prepare(*prompt->prompt, cache != 0);
         if (!r) nd::put(error, r.error());
         return r ? 1 : 0;
@@ -394,7 +434,7 @@ uint64_t submit(NibEngine* engine, const NibRequest* request, const NibSink* sin
             r.grammar_start = static_cast<GrammarStart>(g.start), r.grammar_trigger = g.trigger;
         }
         r.prediction = nd::view(q.prediction);
-        auto to = std::make_unique<SinkProxy>(sink);
+        auto to = std::make_unique<SinkProxy>(sink, engine->keeps_display);
         const auto id = engine->engine->submit(r, to.get());
         if (!id) return nd::put(error, id.error()), 0;
         to.release();   // it is the engine's now and ends with done()

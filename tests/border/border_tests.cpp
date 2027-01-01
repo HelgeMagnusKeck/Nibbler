@@ -1,8 +1,10 @@
 // border_tests.cpp - every field of the interface in both directions, through a real kernel file (mirror.cpp), and the
 // files that must be refused.
+#include <chrono>
 #include <cstdio>
 #include <condition_variable>
 #include <mutex>
+#include <thread>
 
 #include "server/models/kernel_file.h"
 #include "tests/border/values.h"
@@ -192,6 +194,16 @@ void the_mirror() {
         check(!unseen, "a frame that is not there");
     }
 
+    // Whether the display has been kept on for that many pieces of work. A request's ends a moment after its done().
+    const auto kept_on = [&](int times) {
+        std::string calls = "\"display\":\"";
+        for (int i = 0; i < times; ++i) calls += "+120";
+        calls += "\"}";
+        for (int i = 0; i < 400 && !(*engine)->extras().ends_with(calls); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return (*engine)->extras().ends_with(calls);
+    };
+
     Request r;
     r.prompt = prompt->get();
     TestSink none;
@@ -202,7 +214,7 @@ void the_mirror() {
     const auto small_id = (*engine)->submit(r, &small);
     check(small_id.has_value(), small_id ? "a request with nothing but the necessary" : small_id.error().message);
     if (small_id) small.wait();
-    check(small.logprobs.empty() && same(small.ids, {1, 2}), "its tokens");
+    check(small.logprobs.empty() && same(small.ids, {1, 2}) && kept_on(5), "its tokens");
 
     const std::vector<int32_t> behind{7, 8}, stops{33};
     r.max_tokens = 11, r.more = behind, r.sampling = kSampling, r.stop_ids = stops, r.top_logprobs = 2;
@@ -236,12 +248,21 @@ void the_mirror() {
               s.slots[1].first_token_s == -1,
           "a slot");
     (*engine)->cancel(77);
-    check((*engine)->extras() == "{\"cancelled\":77}" && (*engine)->trim(10) == 5, "cancel, extras, trim");
+    check(kept_on(6), "the display is kept on while the engine loads, prepares and has a request");
+    const std::string worked = "+120+120+120+120+120+120";
+    check((*engine)->extras() == "{\"cancelled\":77,\"display\":\"" + worked + "\"}" && (*engine)->trim(10) == 5,
+          "cancel, extras, trim");
     std::vector<Route> routes;
     check((*engine)->routes(3, 2, routes) == 5 && routes.size() == 2 && routes[1].seq == 5 && routes[1].request == 5 &&
               routes[1].slot == 1 && routes[1].token == 9 && routes[1].experts == std::vector<uint16_t>{5, 1, 2, 3, 4, 5},
           "routes");
 
+    engine->reset();
+    start.display_may_sleep = true;
+    engine = k->open(start);
+    check(engine && (*engine)->extras() == "{\"cancelled\":0,\"display\":\"" + worked + "+0\"}",
+          "the display is let go when the engine closes, and left alone when it may sleep");
+    if (!engine) return;
     k.reset();   // the file stays loaded for the engine
     engine->reset();
     check(g_grammars == 0, "the grammar is let go");

@@ -89,6 +89,7 @@ Result<int> run(Settings settings, Log& log) {
     models::Table table({.models = settings.models, .default_model = settings.default_model, .store = settings.store,
                          .switch_on_request = settings.switch_on_request, .side_by_side = settings.side_by_side,
                          .free_ram = static_cast<uint64_t>(settings.free_ram_gib) << 30,
+                         .display_may_sleep = !settings.keep_display_on,
                          .freed = settings.plan ? api::held_by_running_server(settings) : models::Holding{}},
                         kernels, log);
     if (!settings.default_model.empty() && !table.find(settings.default_model))

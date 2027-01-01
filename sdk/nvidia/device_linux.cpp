@@ -134,6 +134,9 @@ Result<SystemMemory> read_memory() {
 // computer that is set to suspend when idle suspends under a running server.
 void stay_fast() {}
 
+// Nothing is known against a display that turns off under a working GPU here.
+void keep_display(bool, int32_t) {}
+
 void nap() { std::this_thread::sleep_for(std::chrono::microseconds(500)); }
 
 }  // namespace platform
